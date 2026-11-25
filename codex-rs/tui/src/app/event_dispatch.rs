@@ -1605,6 +1605,48 @@ impl App {
             AppEvent::OpenDesktopThread { thread_id } => {
                 self.open_desktop_thread(thread_id);
             }
+            AppEvent::SendToDot {
+                source_thread_id,
+                target_thread_id,
+                prompt,
+            } => {
+                let request_handle = app_server.request_handle();
+                let app_event_tx = self.app_event_tx.clone();
+                let request = crate::send_to_dot::send_to_dot_request(
+                    codex_app_server_protocol::RequestId::String(format!(
+                        "send-to-dot-{}",
+                        uuid::Uuid::new_v4()
+                    )),
+                    source_thread_id,
+                    target_thread_id,
+                    prompt,
+                );
+                tokio::spawn(async move {
+                    let result = request_handle
+                        .request_typed::<codex_app_server_protocol::McpServerToolCallResponse>(
+                            request,
+                        )
+                        .await
+                        .map(|response| {
+                            if response.is_error == Some(true) {
+                                Err("The Desktop Dot rejected the message.".to_string())
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                    app_event_tx.send(AppEvent::SendToDotCompleted { result });
+                });
+            }
+            AppEvent::SendToDotCompleted { result } => match result {
+                Ok(()) => self.chat_widget.add_info_message(
+                    "Sent the chat to the Desktop Dot.".to_string(),
+                    None,
+                ),
+                Err(error) => self.chat_widget.add_error_message(format!(
+                    "Could not send the chat to the Desktop Dot: {error}"
+                )),
+            },
             AppEvent::PetSelected { pet_id } => {
                 self.handle_pet_selected(tui, pet_id);
             }

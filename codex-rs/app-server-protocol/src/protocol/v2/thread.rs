@@ -436,6 +436,12 @@ pub struct ThreadResumeParams {
     /// and `thread/items/list` instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_turns: bool,
+    /// Allows the trusted Dot task-management route to resume a local task
+    /// created by another ChatGPT account. Ordinary clients must leave this
+    /// disabled so the creator-account guard remains enforced.
+    #[experimental("thread/resume.allowCrossAccount")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_cross_account: bool,
     /// When present, include a `thread/turns/list` page in the resume response
     /// so clients can bootstrap recent turns without a second request.
     #[experimental("thread/resume.initialTurnsPage")]

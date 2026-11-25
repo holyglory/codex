@@ -4070,9 +4070,11 @@ impl ThreadRequestProcessor {
             developer_instructions,
             personality,
             exclude_turns,
+            allow_cross_account,
             initial_turns_page,
         } = params.clone();
         let include_turns = !exclude_turns;
+        let mut resume_account_id = None;
 
         let prepared_model_context = prepared_config
             .as_mut()
@@ -4099,7 +4101,9 @@ impl ThreadRequestProcessor {
                 app_server_client_name.as_deref(),
                 &self.auth_manager,
                 &stored_thread,
+                allow_cross_account,
             )?;
+            resume_account_id = stored_thread.creator_account_id.clone();
             let (thread_history, stored_thread) = self
                 .load_resume_initial_history_from_stored_thread(
                     stored_thread,
@@ -4281,6 +4285,9 @@ impl ThreadRequestProcessor {
             developer_instructions,
             personality,
         );
+        if allow_cross_account && app_server_client_name.as_deref() == Some("codex-tui") {
+            typesafe_overrides.process_account = resume_account_id;
+        }
         if typesafe_overrides.approval_policy.is_none()
             && let Some(value) = request_overrides
                 .as_mut()
@@ -4754,6 +4761,7 @@ impl ThreadRequestProcessor {
                 app_server_client_name.as_deref(),
                 &self.auth_manager,
                 &source_thread,
+                params.allow_cross_account,
             )?;
             let paginated_resume =
                 matches!(source_thread.history_mode, ThreadHistoryMode::Paginated);

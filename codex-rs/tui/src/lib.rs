@@ -143,6 +143,7 @@ mod permission_discovery;
 mod pets;
 mod realtime_call;
 mod security_setup;
+mod send_to_dot;
 mod worktree_browser;
 pub use custom_terminal::Terminal;
 mod assistant_directives;

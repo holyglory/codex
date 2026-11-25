@@ -16,6 +16,8 @@ use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 use crate::goal_display::GOAL_USAGE;
 use crate::goal_files::GoalDraft;
+use crate::send_to_dot::SEND_TO_DOT_USAGE;
+use crate::send_to_dot::parse_send_to_dot_args;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlashCommandDispatchSource {
@@ -327,6 +329,9 @@ impl ChatWidget {
                 };
                 self.app_event_tx
                     .send(AppEvent::OpenDesktopThread { thread_id });
+            }
+            SlashCommand::SendToDot => {
+                self.add_error_message(SEND_TO_DOT_USAGE.to_string());
             }
             SlashCommand::Init => {
                 const INIT_PROMPT: &str = include_str!("../../assets/prompt_for_init_command.md");
@@ -947,6 +952,22 @@ impl ChatWidget {
                     Some(trimmed.to_string()),
                 );
             }
+            SlashCommand::SendToDot if !trimmed.is_empty() => {
+                let Some(source_thread_id) = self.thread_id else {
+                    self.add_error_message(
+                        "The chat must be started before it can be sent to a Dot.".to_string(),
+                    );
+                    return;
+                };
+                match parse_send_to_dot_args(trimmed) {
+                    Ok(request) => self.app_event_tx.send(AppEvent::SendToDot {
+                        source_thread_id,
+                        target_thread_id: request.target_thread_id,
+                        prompt: request.prompt,
+                    }),
+                    Err(message) => self.add_error_message(message.to_string()),
+                }
+            }
             SlashCommand::Plan if !trimmed.is_empty() => {
                 let plan_available = self.apply_plan_slash_command();
                 let mut user_message = self.prepared_inline_user_message(
@@ -1365,6 +1386,7 @@ impl ChatWidget {
             | SlashCommand::Hooks
             | SlashCommand::Title
             | SlashCommand::Statusline
+            | SlashCommand::SendToDot
             | SlashCommand::Config
             | SlashCommand::Theme
             | SlashCommand::Tui

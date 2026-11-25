@@ -37,6 +37,8 @@ pub enum SlashCommand {
     Fork,
     Worktree,
     App,
+    #[strum(serialize = "send-to-dot", serialize = "dot")]
+    SendToDot,
     Init,
     Compact,
     Config,
@@ -108,6 +110,7 @@ impl SlashCommand {
             SlashCommand::Fork => "fork the current chat",
             SlashCommand::Worktree => "start or continue a conversation in a new worktree",
             SlashCommand::App => "continue this session in the Desktop app",
+            SlashCommand::SendToDot => "send this chat to a Desktop Dot",
             SlashCommand::Quit | SlashCommand::Exit => "exit Codex",
             SlashCommand::Copy => "copy the last response or part of it",
             SlashCommand::Export => "export the conversation as markdown",
@@ -197,6 +200,7 @@ impl SlashCommand {
                 | SlashCommand::Side
                 | SlashCommand::Btw
                 | SlashCommand::Resume
+                | SlashCommand::SendToDot
         )
     }
 
@@ -272,6 +276,7 @@ impl SlashCommand {
             | SlashCommand::Logout
             | SlashCommand::MemoryDrop
             | SlashCommand::MemoryUpdate => false,
+            SlashCommand::SendToDot => false,
             SlashCommand::Diff
             | SlashCommand::Archive
             | SlashCommand::Resume

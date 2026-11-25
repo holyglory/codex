@@ -1083,6 +1083,18 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
     },
 
+    /// Send an instruction from the current CLI thread to a selected Desktop Dot.
+    SendToDot {
+        source_thread_id: ThreadId,
+        target_thread_id: String,
+        prompt: String,
+    },
+
+    /// Result of a direct Dot handoff.
+    SendToDotCompleted {
+        result: Result<(), String>,
+    },
+
     /// Persist a pet selection and reload the ambient pet.
     PetSelected {
         pet_id: String,

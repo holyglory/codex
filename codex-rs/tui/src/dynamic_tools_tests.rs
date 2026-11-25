@@ -12,6 +12,40 @@ use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 
+#[test]
+fn cross_account_dot_routing_is_explicit_in_task_tools() {
+    let DynamicToolSpec::Namespace(namespace) = tool_specs().into_iter().next().unwrap() else {
+        panic!("task tools should be exposed as a namespace");
+    };
+    let function = |name: &str| {
+        namespace
+            .tools
+            .iter()
+            .find_map(|tool| match tool {
+                DynamicToolNamespaceTool::Function(function) if function.name == name => {
+                    Some(function)
+                }
+                _ => None,
+            })
+            .expect("task tool exists")
+    };
+    for name in [
+        "list_threads",
+        "list_archived_threads",
+        "send_message_to_thread",
+    ] {
+        let function = function(name);
+        assert!(function.input_schema["properties"]["includeOtherAccounts"].is_object());
+        assert!(
+            !function.input_schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "includeOtherAccounts")
+        );
+    }
+}
+
 async fn test_server(
     tool_arguments: Value,
 ) -> color_eyre::Result<(TempDir, AppServerSession, String, String)> {

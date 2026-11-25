@@ -729,6 +729,7 @@ mod thread_processor_behavior_tests {
             developer_instructions: None,
             personality: None,
             exclude_turns: false,
+            allow_cross_account: false,
             initial_turns_page: None,
         };
         let config_snapshot = ThreadConfigSnapshot {

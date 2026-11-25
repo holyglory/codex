@@ -54,3 +54,19 @@ command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/multi2-l
 port = false
 route = false
 persistent_paths = ["codex-rs/target/multi2-local-plan.json"]
+
+[test.multi3-local-package]
+timeout_seconds = 9000
+[test.multi3-local-package.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+PYTHONDONTWRITEBYTECODE = "1"
+INSTA_UPDATE = "no"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/multi3-release-target"
+V8_HANDOFF_DIR = "/mnt/build-storage/codex/npm-0.170.0-multi.2/gnu-v8-source-dd39d78217"
+V8_PRODUCER_COMMIT = "dd39d7821757897919adc95e2b2c0f3a938983b4"
+[[test.multi3-local-package.check]]
+name = "build-exact-local-package"
+tier = "release"
+timeout_seconds = 8400
+command = ["python3", "scripts/build_multi3_local_package.py"]
+retained_artifacts = [{name = "multi3-package-proof", path = "codex-rs/target/multi3-local", max_bytes = 1073741824}]
