@@ -86,12 +86,13 @@ const MAX_OUTPUT_CHARS: usize = 20_000;
 const MAX_ERROR_CHARS: usize = 248;
 const MAX_INPUT_BYTES: usize = 1_000;
 const MAX_DELEGATED_INPUT_BYTES: usize = MAX_INPUT_BYTES + 256;
-const MAX_WAIT_TARGETS: usize = 8;
+pub(super) const MAX_WAIT_TARGETS: usize = 8;
 const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListArguments {
+    search_term: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
     include_other_accounts: Option<bool>,
@@ -286,10 +287,14 @@ pub(crate) fn non_delegation_tool_specs() -> Vec<DynamicToolSpec> {
 pub(crate) fn failure_response(message: impl Into<String>) -> DynamicToolCallResponse {
     DynamicToolCallResponse {
         content_items: vec![DynamicToolCallOutputContentItem::InputText {
-            text: truncate(&message.into(), MAX_ERROR_CHARS),
+            text: bounded_error(&message.into()),
         }],
         success: false,
     }
+}
+
+pub(super) fn bounded_error(message: &str) -> String {
+    truncate(message, MAX_ERROR_CHARS)
 }
 
 pub(crate) async fn execute(
@@ -307,6 +312,7 @@ pub(crate) async fn execute(
         features,
         status_updates,
         app_event_tx,
+        HistoryClient::Tui,
     )
     .await
     .and_then(success_response)
@@ -324,6 +330,50 @@ fn success_response(value: Value) -> Result<DynamicToolCallResponse, String> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryClient {
+    Tui,
+    LocalReader,
+}
+
+/// The standalone bridge can dispatch only the four history operations.
+#[derive(Clone, Copy, PartialEq, Eq, strum_macros::AsRefStr, strum_macros::EnumString)]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum HistoryTool {
+    ListThreads,
+    ListArchivedThreads,
+    ReadThread,
+    WaitThreads,
+}
+
+pub(super) async fn inspect(
+    handle: AppServerRequestHandle,
+    source_thread_id: Option<&str>,
+    tool: HistoryTool,
+    arguments: Value,
+    status_updates: broadcast::Receiver<ThreadStatusChangedNotification>,
+) -> Result<String, String> {
+    let params = DynamicToolCallParams {
+        thread_id: source_thread_id.unwrap_or_default().to_owned(),
+        turn_id: String::new(),
+        call_id: String::new(),
+        namespace: None,
+        tool: tool.as_ref().to_owned(),
+        arguments,
+    };
+    let value = execute_inner(
+        handle,
+        params,
+        ThreadStartParams::default(),
+        Features::default(),
+        status_updates,
+        None,
+        HistoryClient::LocalReader,
+    )
+    .await?;
+    response::serialize(value)
+}
+
 async fn execute_inner(
     handle: AppServerRequestHandle,
     params: DynamicToolCallParams,
@@ -331,6 +381,7 @@ async fn execute_inner(
     features: Features,
     mut status_updates: broadcast::Receiver<ThreadStatusChangedNotification>,
     app_event_tx: Option<&AppEventSender>,
+    history_client: HistoryClient,
 ) -> Result<Value, String> {
     let mcp_config = thread_start_params.config.as_ref().and_then(|overrides| {
         let key = format!("mcp_servers.{NAMESPACE}");
@@ -347,7 +398,7 @@ async fn execute_inner(
             }
             let archived = params.tool == "list_archived_threads";
             let include_other_accounts = arguments.include_other_accounts.unwrap_or(false);
-            if !archived && arguments.cursor.is_some() {
+            if history_client == HistoryClient::Tui && !archived && arguments.cursor.is_some() {
                 return Err("list_threads does not accept a cursor".to_string());
             }
             let response: ThreadListResponse =
@@ -370,14 +421,14 @@ async fn execute_inner(
                         project_id: None,
                         cwd: None,
                         use_state_db_only: true,
-                        search_term: None,
+                        search_term: arguments.search_term,
                         parent_thread_id: None,
                         ancestor_thread_id: None,
                     },
                 })
                 .await?;
             let threads = response.data.iter().map(thread_summary).collect::<Vec<_>>();
-            if archived {
+            if archived || history_client == HistoryClient::LocalReader {
                 return Ok(json!({"threads": threads, "nextCursor": response.next_cursor}));
             }
             Ok(json!({
@@ -414,7 +465,15 @@ async fn execute_inner(
                         cursor: arguments.cursor.clone(),
                         limit: Some(turn_limit),
                         sort_direction: Some(SortDirection::Desc),
-                        items_view: Some(TurnItemsView::Full),
+                        items_view: Some(
+                            if history_client == HistoryClient::LocalReader
+                                && arguments.include_outputs != Some(true)
+                            {
+                                TurnItemsView::Summary
+                            } else {
+                                TurnItemsView::Full
+                            },
+                        ),
                     },
                 })
                 .await;

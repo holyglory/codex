@@ -658,6 +658,13 @@ enum AppServerSubcommand {
     /// Proxy stdio bytes to the running app-server control socket.
     Proxy(AppServerProxyCommand),
 
+    /// Serve read-only local Codex thread tools over MCP stdio.
+    ThreadTools {
+        /// Allow individual tool calls to request threads under other local account profiles.
+        #[arg(long)]
+        allow_other_accounts: bool,
+    },
+
     /// [experimental] Generate TypeScript bindings for the app server protocol.
     GenerateTs(GenerateTsCommand),
 
@@ -1526,6 +1533,12 @@ async fn dispatch_cli(
                         }
                     };
                     codex_stdio_to_uds::run(socket_path.as_path()).await?;
+                }
+                Some(AppServerSubcommand::ThreadTools {
+                    allow_other_accounts,
+                }) => {
+                    codex_tui::run_local_thread_tools(find_codex_home()?, allow_other_accounts)
+                        .await?;
                 }
                 Some(AppServerSubcommand::GenerateTs(gen_cli)) => {
                     let options = codex_app_server_protocol::GenerateTsOptions {
@@ -2528,6 +2541,7 @@ fn app_server_subcommand_name(subcommand: Option<&AppServerSubcommand>) -> &'sta
             AppServerDaemonSubcommand::PidUpdateLoop { .. } => "app-server daemon pid-update-loop",
         },
         Some(AppServerSubcommand::Proxy(_)) => "app-server proxy",
+        Some(AppServerSubcommand::ThreadTools { .. }) => "app-server thread-tools",
         Some(AppServerSubcommand::GenerateTs(_)) => "app-server generate-ts",
         Some(AppServerSubcommand::GenerateJsonSchema(_)) => "app-server generate-json-schema",
         Some(AppServerSubcommand::GenerateInternalJsonSchema(_)) => {

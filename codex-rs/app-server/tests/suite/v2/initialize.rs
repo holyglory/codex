@@ -87,8 +87,10 @@ async fn initialize_uses_client_info_name_as_originator() -> Result<()> {
     Ok(())
 }
 
+#[test_case::test_case("codex_app_server_daemon"; "daemon")]
+#[test_case::test_case("codex-local-thread-tools"; "thread_tools")]
 #[tokio::test]
-async fn initialize_probe_does_not_override_originator() -> Result<()> {
+async fn initialize_probe_does_not_override_originator(client_name: &str) -> Result<()> {
     let responses = Vec::new();
     let server = create_mock_responses_server_sequence_unchecked(responses).await;
     let codex_home = TempDir::new()?;
@@ -104,8 +106,8 @@ async fn initialize_probe_does_not_override_originator() -> Result<()> {
     let message = timeout(
         DEFAULT_READ_TIMEOUT,
         mcp.initialize_with_client_info(ClientInfo {
-            name: "codex_app_server_daemon".to_string(),
-            title: Some("Codex App Server Daemon".to_string()),
+            name: client_name.to_string(),
+            title: None,
             version: "0.1.0".to_string(),
         }),
     )
