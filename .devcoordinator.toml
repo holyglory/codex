@@ -70,3 +70,29 @@ tier = "release"
 timeout_seconds = 8400
 command = ["python3", "scripts/build_multi3_local_package.py"]
 retained_artifacts = [{name = "multi3-package-proof", path = "codex-rs/target/multi3-local", max_bytes = 1073741824}]
+
+[test.local-thread-bridge]
+timeout_seconds = 10800
+[test.local-thread-bridge.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.95.0"
+PKG_CONFIG = "/mnt/build-storage/codex/state/npm-capacity-test-environment-v2/native/native/cargo-pkg-config"
+LD_LIBRARY_PATH = "/mnt/build-storage/codex/state/npm-capacity-test-environment-v2/native/native/prefix/lib:/mnt/build-storage/codex/state/model-capacity-voice-tests/alsa/usr/lib/x86_64-linux-gnu"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/codex/npm-0.170.0-multi.3/gnu-v8-source-906ea6f77b/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/codex/npm-0.170.0-multi.3/gnu-v8-source-906ea6f77b/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+INSTA_UPDATE = "no"
+[[test.local-thread-bridge.check]]
+name = "tui-handoff"
+tier = "release"
+timeout_seconds = 10600
+command = ["just", "test", "--locked", "-p", "codex-tui", "--lib", "-E", "test(send_to_dot) | test(dynamic_tools::tests::)"]
+[[test.local-thread-bridge.check]]
+name = "app-server-routing"
+tier = "release"
+timeout_seconds = 10600
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(send_to_dot) | test(thread_resume_account_check) | test(initialize_probe_does_not_override_originator)"]
+[[test.local-thread-bridge.check]]
+name = "stdio-history"
+tier = "release"
+timeout_seconds = 10600
+command = ["just", "test", "--locked", "-p", "codex-cli", "--test", "thread_tools"]

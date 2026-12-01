@@ -3350,6 +3350,28 @@ async fn slash_app_requests_desktop_handoff() {
 }
 
 #[tokio::test]
+async fn slash_send_to_dot_routes_the_selected_chat_and_explains_the_host_option() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let source = ThreadId::new();
+    chat.thread_id = Some(source);
+    chat.bottom_pane.set_task_running(true);
+    chat.dispatch_command(SlashCommand::SendToDot);
+    let [cell]: [_; 1] = drain_insert_history(&mut rx)
+        .try_into()
+        .expect("usage cell");
+    insta::assert_snapshot!(lines_to_single_string(&cell), @r"
+■ Usage: /send-to-dot [--source-host <desktop-host-id>] <dot-thread-id> [instruction]
+");
+    let input = "--source-host remote-ssh-discovered:server dot-id Read this chat";
+    chat.bottom_pane
+        .set_composer_text(format!("/send-to-dot {input}"), Vec::new(), Vec::new());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
+    assert_matches!(rx.try_recv(), Ok(AppEvent::SendToDot {source_thread_id, args})
+        if source_thread_id == source && args == crate::send_to_dot::parse_send_to_dot_args(input).unwrap());
+}
+
+#[tokio::test]
 async fn slash_app_without_thread_id_shows_starting_error() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 

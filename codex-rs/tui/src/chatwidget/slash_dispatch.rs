@@ -960,10 +960,9 @@ impl ChatWidget {
                     return;
                 };
                 match parse_send_to_dot_args(trimmed) {
-                    Ok(request) => self.app_event_tx.send(AppEvent::SendToDot {
+                    Ok(args) => self.app_event_tx.send(AppEvent::SendToDot {
                         source_thread_id,
-                        target_thread_id: request.target_thread_id,
-                        prompt: request.prompt,
+                        args,
                     }),
                     Err(message) => self.add_error_message(message.to_string()),
                 }

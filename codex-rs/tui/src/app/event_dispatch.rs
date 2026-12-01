@@ -1607,45 +1607,27 @@ impl App {
             }
             AppEvent::SendToDot {
                 source_thread_id,
-                target_thread_id,
-                prompt,
+                args,
             } => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud {
+                    self.chat_widget.add_error_message(
+                        "Open the local Codex chat on its owning computer to use /send-to-dot.".to_owned(),
+                    );
+                    return Ok(AppRunControl::Continue);
+                }
                 let request_handle = app_server.request_handle();
                 let app_event_tx = self.app_event_tx.clone();
-                let request = crate::send_to_dot::send_to_dot_request(
-                    codex_app_server_protocol::RequestId::String(format!(
-                        "send-to-dot-{}",
-                        uuid::Uuid::new_v4()
-                    )),
-                    source_thread_id,
-                    target_thread_id,
-                    prompt,
-                );
                 tokio::spawn(async move {
-                    let result = request_handle
-                        .request_typed::<codex_app_server_protocol::McpServerToolCallResponse>(
-                            request,
-                        )
-                        .await
-                        .map(|response| {
-                            if response.is_error == Some(true) {
-                                Err("The Desktop Dot rejected the message.".to_string())
-                            } else {
-                                Ok(())
-                            }
-                        })
-                        .unwrap_or_else(|error| Err(error.to_string()));
+                    let result = crate::send_to_dot::send_to_dot(&request_handle, source_thread_id, args).await;
                     app_event_tx.send(AppEvent::SendToDotCompleted { result });
                 });
             }
             AppEvent::SendToDotCompleted { result } => match result {
                 Ok(()) => self.chat_widget.add_info_message(
-                    "Sent the chat to the Desktop Dot.".to_string(),
+                    "Sent the local thread reference to the Desktop Dot.".to_string(),
                     None,
                 ),
-                Err(error) => self.chat_widget.add_error_message(format!(
-                    "Could not send the chat to the Desktop Dot: {error}"
-                )),
+                Err(error) => self.chat_widget.add_error_message(error),
             },
             AppEvent::PetSelected { pet_id } => {
                 self.handle_pet_selected(tui, pet_id);

@@ -276,7 +276,6 @@ impl SlashCommand {
             | SlashCommand::Logout
             | SlashCommand::MemoryDrop
             | SlashCommand::MemoryUpdate => false,
-            SlashCommand::SendToDot => false,
             SlashCommand::Diff
             | SlashCommand::Archive
             | SlashCommand::Resume
@@ -300,6 +299,7 @@ impl SlashCommand {
             | SlashCommand::Ps
             | SlashCommand::Stop
             | SlashCommand::App
+            | SlashCommand::SendToDot
             | SlashCommand::Goal
             | SlashCommand::Voice
             | SlashCommand::Mcp

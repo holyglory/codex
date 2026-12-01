@@ -1086,8 +1086,7 @@ pub(crate) enum AppEvent {
     /// Send an instruction from the current CLI thread to a selected Desktop Dot.
     SendToDot {
         source_thread_id: ThreadId,
-        target_thread_id: String,
-        prompt: String,
+        args: crate::send_to_dot::SendToDotArgs,
     },
 
     /// Result of a direct Dot handoff.
