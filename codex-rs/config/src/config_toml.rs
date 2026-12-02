@@ -162,6 +162,18 @@ pub struct FeatureToggleToml {
     pub enabled: Option<bool>,
 }
 
+/// Controls how automatic account selection shares new chats across profiles.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AccountRoutingToml {
+    /// Maximum number of account profiles that automatic selection may use.
+    #[schemars(range(min = 1))]
+    pub max_accounts: Option<NonZeroUsize>,
+    /// Usage percentage at which a busy account is held to one running turn.
+    #[schemars(range(min = 0, max = 100))]
+    pub usage_threshold_percent: Option<u8>,
+}
+
 /// Base config deserialized from ~/.codex/config.toml.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -175,6 +187,10 @@ pub struct ConfigToml {
 
     /// Provider to use from the model_providers map.
     pub model_provider: Option<String>,
+
+    /// Account pool and concurrency settings for automatic profile selection.
+    #[serde(default)]
+    pub account_routing: Option<AccountRoutingToml>,
 
     /// Size of the context window for the model, in tokens.
     pub model_context_window: Option<i64>,

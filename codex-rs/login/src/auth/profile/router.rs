@@ -18,11 +18,12 @@ use codex_account_registry::RegistryStoreError;
 use codex_account_selection::AccountLimitCache;
 use codex_account_selection::CacheUpdate;
 use codex_account_selection::LimitCacheError;
+use codex_account_selection::SelectionConstraints;
 use codex_account_selection::SelectionError;
 use codex_account_selection::SelectionReason;
 use codex_account_selection::SelectionRequest;
 use codex_account_selection::UnknownReason;
-use codex_account_selection::select_account;
+use codex_account_selection::select_account_with_constraints;
 use codex_config::types::AuthCredentialsStoreMode;
 use thiserror::Error;
 use tokio::sync::RwLock as AsyncRwLock;
@@ -198,6 +199,8 @@ struct SharedRouterInner {
     upstream_auth_manager: Option<Arc<AuthManager>>,
     limit_cache: Mutex<AccountLimitCache>,
     selected_account: Mutex<SelectedAccountState>,
+    assigned_accounts: Mutex<HashSet<AccountId>>,
+    assignment_lock: Semaphore,
     selection_probe_lock: Semaphore,
 }
 
@@ -235,6 +238,8 @@ impl SharedProfileAuthRouter {
                 upstream_auth_manager: None,
                 limit_cache: Mutex::new(AccountLimitCache::default()),
                 selected_account: Mutex::new(SelectedAccountState::default()),
+                assigned_accounts: Mutex::new(HashSet::new()),
+                assignment_lock: Semaphore::new(1),
                 selection_probe_lock: Semaphore::new(1),
             }),
         }
@@ -254,6 +259,8 @@ impl SharedProfileAuthRouter {
                 upstream_auth_manager: Some(upstream_auth_manager),
                 limit_cache: Mutex::new(AccountLimitCache::default()),
                 selected_account: Mutex::new(SelectedAccountState::default()),
+                assigned_accounts: Mutex::new(HashSet::new()),
+                assignment_lock: Semaphore::new(1),
                 selection_probe_lock: Semaphore::new(1),
             }),
         }
@@ -274,6 +281,8 @@ impl SharedProfileAuthRouter {
                 upstream_auth_manager: Some(upstream_auth_manager),
                 limit_cache: Mutex::new(AccountLimitCache::default()),
                 selected_account: Mutex::new(SelectedAccountState::default()),
+                assigned_accounts: Mutex::new(HashSet::new()),
+                assignment_lock: Semaphore::new(1),
                 selection_probe_lock: Semaphore::new(1),
             }),
         }
@@ -428,6 +437,40 @@ impl SharedProfileAuthRouter {
         &self,
         external_auth: RouterExternalAuthState,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
+        self.lease_for_turn_with_external_auth_and_assignment_internal(
+            external_auth,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Acquires a turn lease while retaining a selected account for a chat and applying the
+    /// configured account-pool and usage-threshold limits to new chats.
+    pub async fn lease_for_turn_with_external_auth_and_assignment(
+        &self,
+        external_auth: RouterExternalAuthState,
+        assigned_account_id: Option<&AccountId>,
+        max_accounts: usize,
+        usage_threshold_percent: u8,
+    ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
+        self.lease_for_turn_with_external_auth_and_assignment_internal(
+            external_auth,
+            assigned_account_id,
+            Some(max_accounts),
+            Some(usage_threshold_percent),
+        )
+        .await
+    }
+
+    async fn lease_for_turn_with_external_auth_and_assignment_internal(
+        &self,
+        external_auth: RouterExternalAuthState,
+        assigned_account_id: Option<&AccountId>,
+        max_accounts: Option<usize>,
+        usage_threshold_percent: Option<u8>,
+    ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
         let Some(router) = self
             .router_if_configured_with_external(external_auth)
             .await?
@@ -439,6 +482,11 @@ impl SharedProfileAuthRouter {
         }
         router.reload_at_turn_boundary().await?;
         let registry = router.registry_snapshot()?;
+        if let Some(account_id) = assigned_account_id {
+            let lease = router.lease(&registry, account_id)?;
+            self.record_assigned_account(account_id)?;
+            return Ok(Some(lease));
+        }
         if !registry.auto_selection.enabled {
             let account_id = registry
                 .default_account_id
@@ -452,8 +500,22 @@ impl SharedProfileAuthRouter {
                 .map_err(|_| router_state_error())?;
             selected.account_id = Some(lease.account_id().clone());
             selected.observed_default_account_id = registry.default_account_id;
+            if max_accounts.is_some() {
+                self.record_assigned_account(lease.account_id())?;
+            }
             return Ok(Some(lease));
         }
+        let _assignment_guard = if assigned_account_id.is_none() && max_accounts.is_some() {
+            Some(
+                self.inner
+                    .assignment_lock
+                    .acquire()
+                    .await
+                    .map_err(|_| router_state_error())?,
+            )
+        } else {
+            None
+        };
         let current_account_id = {
             let selected = self
                 .inner
@@ -475,12 +537,20 @@ impl SharedProfileAuthRouter {
             .lock()
             .map_err(|_| router_state_error())?
             .clone();
-        let lease = router.lease_for_turn_with_loaded_selection(
+        let assigned_accounts = self.assigned_accounts_snapshot(&registry)?;
+        let running_turns = router.active_lease_counts()?;
+        let lease = router.lease_for_turn_with_loaded_selection_and_constraints(
             &cache,
             current_account_id.as_ref(),
             /*relevant_limit_id*/ None,
             Utc::now().timestamp(),
             MAX_LIMIT_AGE_SECONDS,
+            SelectionConstraints {
+                assigned_account_ids: max_accounts.map(|_| &assigned_accounts),
+                running_turns: max_accounts.map(|_| &running_turns),
+                max_accounts,
+                usage_threshold_percent,
+            },
         )?;
         let mut selected = self
             .inner
@@ -489,7 +559,40 @@ impl SharedProfileAuthRouter {
             .map_err(|_| router_state_error())?;
         selected.account_id = Some(lease.account_id().clone());
         selected.observed_default_account_id = registry.default_account_id;
+        if max_accounts.is_some() {
+            self.record_assigned_account(lease.account_id())?;
+        }
         Ok(Some(lease))
+    }
+
+    fn record_assigned_account(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<(), ProfileAuthRouterError> {
+        self.inner
+            .assigned_accounts
+            .lock()
+            .map_err(|_| router_state_error())?
+            .insert(account_id.clone());
+        Ok(())
+    }
+
+    fn assigned_accounts_snapshot(
+        &self,
+        registry: &AccountRegistry,
+    ) -> Result<HashSet<AccountId>, ProfileAuthRouterError> {
+        let mut assigned = self
+            .inner
+            .assigned_accounts
+            .lock()
+            .map_err(|_| router_state_error())?;
+        assigned.retain(|account_id| {
+            registry
+                .accounts
+                .iter()
+                .any(|account| account.enabled && &account.id == account_id)
+        });
+        Ok(assigned.clone())
     }
 
     pub fn record_rate_limits(
@@ -1009,48 +1112,65 @@ impl ProfileAuthRouter {
         now: i64,
         max_limit_age_seconds: i64,
     ) -> Result<AccountLease, ProfileAuthRouterError> {
-        let managers = self.manager_snapshot()?;
-        let authenticated_accounts = managers
-            .iter()
-            .filter(|(_, manager)| manager.auth_cached().is_some())
-            .map(|(id, _)| id.clone())
-            .collect::<HashSet<_>>();
-        self.lease_for_turn_with_authenticated_accounts(
+        self.lease_for_turn_with_loaded_selection_and_constraints(
             cache,
             current_account_id,
             relevant_limit_id,
             now,
             max_limit_age_seconds,
-            &authenticated_accounts,
+            SelectionConstraints::default(),
         )
     }
 
-    fn lease_for_turn_with_authenticated_accounts(
+    fn lease_for_turn_with_loaded_selection_and_constraints(
         &self,
         cache: &AccountLimitCache,
         current_account_id: Option<&AccountId>,
         relevant_limit_id: Option<&str>,
         now: i64,
         max_limit_age_seconds: i64,
-        authenticated_accounts: &HashSet<AccountId>,
+        constraints: SelectionConstraints<'_>,
     ) -> Result<AccountLease, ProfileAuthRouterError> {
-        let registry = self.registry_snapshot()?;
-        let decision = select_account(
-            &registry,
+        let managers = self.manager_snapshot()?;
+        let authenticated_accounts = managers
+            .iter()
+            .filter(|(_, manager)| manager.auth_cached().is_some())
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        self.lease_for_turn_with_authenticated_accounts_and_constraints(
             cache,
             SelectionRequest {
                 current_account_id,
                 pinned_account_id: None,
-                authenticated_accounts,
+                authenticated_accounts: &authenticated_accounts,
                 relevant_limit_id,
                 now,
                 max_limit_age_seconds,
             },
+            constraints,
         )
-        .map_err(ProfileAuthRouterError::Selection)?;
+    }
+
+    fn lease_for_turn_with_authenticated_accounts_and_constraints(
+        &self,
+        cache: &AccountLimitCache,
+        request: SelectionRequest<'_>,
+        constraints: SelectionConstraints<'_>,
+    ) -> Result<AccountLease, ProfileAuthRouterError> {
+        let registry = self.registry_snapshot()?;
+        let decision = select_account_with_constraints(&registry, cache, request, constraints)
+            .map_err(ProfileAuthRouterError::Selection)?;
         let mut lease = self.lease(&registry, &decision.account_id)?;
         lease.automatic_switch = decision.switched;
         Ok(lease)
+    }
+
+    pub fn active_lease_counts(&self) -> Result<HashMap<AccountId, usize>, ProfileAuthRouterError> {
+        self.inner
+            .active_leases
+            .lock()
+            .map(|leases| leases.clone())
+            .map_err(|_| router_state_error())
     }
 
     pub async fn activate_default(

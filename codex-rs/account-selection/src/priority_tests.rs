@@ -188,3 +188,115 @@ fn later_resets_do_not_override_priority_eligibility_or_pins() {
         );
     }
 }
+
+#[test]
+fn least_busy_selection_stays_within_the_assigned_pool() {
+    let first = account("first", /*priority*/ 1_000);
+    let second = account("second", /*priority*/ 1_000);
+    let third = account("third", /*priority*/ 1_000);
+    let outside = account("outside", /*priority*/ 1_000);
+    let mut registry = AccountRegistry::default();
+    registry.auto_selection.enabled = true;
+    for candidate in [&first, &second, &third, &outside] {
+        registry
+            .add_account(candidate.clone())
+            .expect("add account");
+    }
+    let authenticated = HashSet::from([
+        first.id.clone(),
+        second.id.clone(),
+        third.id.clone(),
+        outside.id.clone(),
+    ]);
+    let mut cache = AccountLimitCache::default();
+    for candidate in [&first, &second, &third, &outside] {
+        cache
+            .update(candidate.id.clone(), 1_000, vec![snapshot("codex", 10.0)])
+            .expect("cache limits");
+    }
+    let assigned = HashSet::from([first.id.clone(), second.id.clone(), third.id.clone()]);
+    let running = HashMap::from([
+        (first.id, 3),
+        (second.id, 2),
+        (third.id.clone(), 0),
+        (outside.id, 0),
+    ]);
+    let selection = select_account_with_constraints(
+        &registry,
+        &cache,
+        request(None, None, &authenticated),
+        SelectionConstraints {
+            assigned_account_ids: Some(&assigned),
+            running_turns: Some(&running),
+            max_accounts: Some(3),
+            usage_threshold_percent: Some(90),
+        },
+    )
+    .expect("selection");
+    assert_eq!(selection.account_id, third.id);
+}
+
+#[test]
+fn thresholded_account_with_running_turn_is_skipped() {
+    let busy = account("busy", /*priority*/ 1_000);
+    let available = account("available", /*priority*/ 1_000);
+    let mut registry = AccountRegistry::default();
+    registry.auto_selection.enabled = true;
+    registry.add_account(busy.clone()).expect("add busy");
+    registry
+        .add_account(available.clone())
+        .expect("add available");
+    let authenticated = HashSet::from([busy.id.clone(), available.id.clone()]);
+    let mut cache = AccountLimitCache::default();
+    cache
+        .update(busy.id.clone(), 1_000, vec![snapshot("codex", 95.0)])
+        .expect("cache busy");
+    cache
+        .update(available.id.clone(), 1_000, vec![snapshot("codex", 95.0)])
+        .expect("cache available");
+    let running = HashMap::from([(busy.id, 1), (available.id.clone(), 0)]);
+    let selection = select_account_with_constraints(
+        &registry,
+        &cache,
+        request(None, None, &authenticated),
+        SelectionConstraints {
+            assigned_account_ids: None,
+            running_turns: Some(&running),
+            max_accounts: None,
+            usage_threshold_percent: Some(90),
+        },
+    )
+    .expect("selection");
+    assert_eq!(selection.account_id, available.id);
+}
+
+#[test]
+fn a_busy_current_account_does_not_override_a_less_busy_peer() {
+    let current = account("current", /*priority*/ 1_000);
+    let peer = account("peer", /*priority*/ 1_000);
+    let mut registry = AccountRegistry::default();
+    registry.auto_selection.enabled = true;
+    registry.add_account(current.clone()).expect("add current");
+    registry.add_account(peer.clone()).expect("add peer");
+    let authenticated = HashSet::from([current.id.clone(), peer.id.clone()]);
+    let mut cache = AccountLimitCache::default();
+    for candidate in [&current, &peer] {
+        cache
+            .update(candidate.id.clone(), 1_000, vec![snapshot("codex", 10.0)])
+            .expect("cache limits");
+    }
+    let running = HashMap::from([(current.id.clone(), 2), (peer.id.clone(), 0)]);
+    let selection = select_account_with_constraints(
+        &registry,
+        &cache,
+        request(Some(&current.id), None, &authenticated),
+        SelectionConstraints {
+            assigned_account_ids: None,
+            running_turns: Some(&running),
+            max_accounts: None,
+            usage_threshold_percent: None,
+        },
+    )
+    .expect("selection");
+    assert_eq!(selection.account_id, peer.id);
+}

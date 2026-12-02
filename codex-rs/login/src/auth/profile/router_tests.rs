@@ -278,6 +278,99 @@ async fn shared_auto_selection_uses_cache_and_retains_selected_account() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial(codex_auth_env)]
+async fn constrained_selection_spreads_three_active_chats_and_keeps_cross_account_leases() {
+    let home = tempdir().expect("home");
+    let accounts = [
+        seed_chatgpt_account(home.path(), "first"),
+        seed_chatgpt_account(home.path(), "second"),
+        seed_chatgpt_account(home.path(), "third"),
+    ];
+    seed_registry(home.path(), accounts.to_vec(), /*default*/ 0);
+    RegistryStore::new(home.path())
+        .compare_and_swap(
+            /*expected_generation*/ 0,
+            |registry| registry.auto_selection.enabled = true,
+        )
+        .expect("enable auto selection");
+    let shared = SharedProfileAuthRouter::new_with_external_auth(
+        config(home.path()),
+        RouterExternalAuthState::default(),
+        AuthManager::from_auth_for_testing(CodexAuth::from_api_key("upstream")),
+    );
+    let observed_at = Utc::now().timestamp();
+    for account in &accounts {
+        shared
+            .record_rate_limits(account.id.clone(), observed_at, vec![limits(95.0)])
+            .expect("record usage");
+    }
+
+    let first = shared
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            None,
+            3,
+            90,
+        )
+        .await
+        .expect("select first account")
+        .expect("first lease");
+    let second = shared
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            None,
+            3,
+            90,
+        )
+        .await
+        .expect("select second account")
+        .expect("second lease");
+    let third = shared
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            None,
+            3,
+            90,
+        )
+        .await
+        .expect("select third account")
+        .expect("third lease");
+
+    let selected = [first.account_id(), second.account_id(), third.account_id()];
+    assert_eq!(
+        selected
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    assert_eq!(
+        shared
+            .require_router()
+            .await
+            .expect("router")
+            .active_lease_counts()
+            .expect("counts")
+            .len(),
+        3
+    );
+
+    let assigned = first.account_id().clone();
+    let retained = shared
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&assigned),
+            3,
+            90,
+        )
+        .await
+        .expect("retain assigned account")
+        .expect("retained lease");
+    assert_eq!(retained.account_id(), &assigned);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial(codex_auth_env)]
 async fn shared_auto_selection_fails_closed_for_unknown_capacity() {
     let home = tempdir().expect("home");
     let account_a = seed_chatgpt_account(home.path(), "a");

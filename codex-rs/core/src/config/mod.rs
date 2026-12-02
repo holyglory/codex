@@ -630,11 +630,31 @@ pub enum ThreadStoreConfig {
     InMemory { id: String },
 }
 
+/// Resolved automatic account-routing settings used at turn boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountRoutingConfig {
+    /// Maximum number of account profiles selected for new chats.
+    pub max_accounts: NonZeroUsize,
+    /// Usage percentage at which a busy account is held to one running turn.
+    pub usage_threshold_percent: u8,
+}
+
+impl Default for AccountRoutingConfig {
+    fn default() -> Self {
+        Self {
+            max_accounts: NonZeroUsize::MIN,
+            usage_threshold_percent: 90,
+        }
+    }
+}
+
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Invocation-only profile pin; never loaded from or persisted to config.toml.
     pub process_account: Option<String>,
+    /// Automatic account-routing settings for new chats and turns.
+    pub account_routing: AccountRoutingConfig,
     /// App-server-owned destination policy; other runtimes remain unmanaged.
     pub application_network_policy: codex_http_client::NetworkPolicy,
     /// Auth bootstrap routing installed by the app-server configuration owner.
@@ -3385,6 +3405,17 @@ impl Config {
                 "model_post_turn_compact_threshold_percent must be between 0 and 100",
             ));
         }
+        if cfg
+            .account_routing
+            .as_ref()
+            .and_then(|routing| routing.usage_threshold_percent)
+            .is_some_and(|percent| percent > 100)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "account_routing.usage_threshold_percent must be between 0 and 100",
+            ));
+        }
         let async_compaction_threshold_percent = cfg.features.as_ref()
             .and_then(|features| features.async_compaction.as_ref())
             .and_then(|feature| match feature {
@@ -4567,6 +4598,15 @@ impl Config {
             profile_workspace_roots,
         )
         .map_err(std::io::Error::from)?;
+        let account_routing = cfg
+            .account_routing
+            .map(|routing| AccountRoutingConfig {
+                max_accounts: routing
+                    .max_accounts
+                    .unwrap_or(NonZeroUsize::MIN),
+                usage_threshold_percent: routing.usage_threshold_percent.unwrap_or(90),
+            })
+            .unwrap_or_default();
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
         let mut config = Self {
             plugins: cfg.plugins,
@@ -4587,6 +4627,7 @@ impl Config {
             model_provider_id,
             model_provider,
             process_account,
+            account_routing,
             cwd: resolved_cwd,
             workspace_roots: workspace_roots.clone(),
             workspace_roots_explicit,

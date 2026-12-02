@@ -35,6 +35,13 @@ enum SelectionStateDisposition {
     Preview,
 }
 
+#[derive(Clone, Copy, Default)]
+struct AccountRoutingConstraints<'a> {
+    assigned_account_id: Option<&'a AccountId>,
+    max_accounts: Option<usize>,
+    usage_threshold_percent: Option<u8>,
+}
+
 impl SharedProfileAuthRouter {
     /// Atomically replaces stale availability with an explicit provider usage rejection.
     /// A same-second preflight or concurrent observation cannot occupy a clear/write gap.
@@ -73,6 +80,37 @@ impl SharedProfileAuthRouter {
             SelectionStateDisposition::Commit,
             &excluded_account_ids,
             /*require_auto_selection*/ false,
+            AccountRoutingConstraints::default(),
+            probe,
+        )
+        .await
+    }
+
+    /// Acquires a turn lease while retaining an optional chat assignment and applying account
+    /// pool routing constraints after availability probing.
+    pub async fn lease_for_turn_with_external_auth_and_probe_and_assignment<Probe, ProbeFuture>(
+        &self,
+        external_auth: RouterExternalAuthState,
+        assigned_account_id: Option<&AccountId>,
+        max_accounts: usize,
+        usage_threshold_percent: u8,
+        probe: Probe,
+    ) -> Result<Option<AccountLease>, ProfileAuthRouterError>
+    where
+        Probe: Fn(AuthManagerLease) -> ProbeFuture + Send + Sync,
+        ProbeFuture: Future<Output = Option<Vec<RateLimitSnapshot>>> + Send,
+    {
+        let excluded_account_ids = HashSet::new();
+        self.lease_with_external_auth_and_probe(
+            external_auth,
+            SelectionStateDisposition::Commit,
+            &excluded_account_ids,
+            /*require_auto_selection*/ false,
+            AccountRoutingConstraints {
+                assigned_account_id,
+                max_accounts: Some(max_accounts),
+                usage_threshold_percent: Some(usage_threshold_percent),
+            },
             probe,
         )
         .await
@@ -97,6 +135,7 @@ impl SharedProfileAuthRouter {
             SelectionStateDisposition::Preview,
             &excluded_account_ids,
             /*require_auto_selection*/ false,
+            AccountRoutingConstraints::default(),
             probe,
         )
         .await
@@ -125,6 +164,42 @@ impl SharedProfileAuthRouter {
             SelectionStateDisposition::Commit,
             excluded_account_ids,
             /*require_auto_selection*/ true,
+            AccountRoutingConstraints::default(),
+            probe,
+        )
+        .await
+    }
+
+    /// Acquires a different automatically selected profile after a usage-limit rejection while
+    /// applying the configured account-pool and usage-threshold limits.
+    pub async fn lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment<
+        Probe,
+        ProbeFuture,
+    >(
+        &self,
+        external_auth: RouterExternalAuthState,
+        excluded_account_ids: &HashSet<AccountId>,
+        max_accounts: usize,
+        usage_threshold_percent: u8,
+        probe: Probe,
+    ) -> Result<Option<AccountLease>, ProfileAuthRouterError>
+    where
+        Probe: Fn(AuthManagerLease) -> ProbeFuture + Send + Sync,
+        ProbeFuture: Future<Output = Option<Vec<RateLimitSnapshot>>> + Send,
+    {
+        if excluded_account_ids.is_empty() {
+            return Ok(None);
+        }
+        self.lease_with_external_auth_and_probe(
+            external_auth,
+            SelectionStateDisposition::Commit,
+            excluded_account_ids,
+            /*require_auto_selection*/ true,
+            AccountRoutingConstraints {
+                assigned_account_id: None,
+                max_accounts: Some(max_accounts),
+                usage_threshold_percent: Some(usage_threshold_percent),
+            },
             probe,
         )
         .await
@@ -136,6 +211,7 @@ impl SharedProfileAuthRouter {
         disposition: SelectionStateDisposition,
         excluded_account_ids: &HashSet<AccountId>,
         require_auto_selection: bool,
+        routing: AccountRoutingConstraints<'_>,
         probe: Probe,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError>
     where
@@ -156,13 +232,31 @@ impl SharedProfileAuthRouter {
         }
 
         router.reload_at_turn_boundary().await?;
-        if !router.registry_snapshot()?.auto_selection.enabled {
+        let registry = router.registry_snapshot()?;
+        if let Some(account_id) = routing.assigned_account_id {
+            let lease = router.lease(&registry, account_id)?;
+            self.record_assigned_account(account_id)?;
+            return Ok(Some(lease));
+        }
+        if !registry.auto_selection.enabled {
             if require_auto_selection {
                 return Ok(None);
             }
             return match disposition {
                 SelectionStateDisposition::Commit => {
-                    self.lease_for_turn_with_external_auth(external_auth).await
+                    match (routing.max_accounts, routing.usage_threshold_percent) {
+                        (Some(max_accounts), Some(usage_threshold_percent)) => {
+                            self.lease_for_turn_with_external_auth_and_assignment_internal(
+                                external_auth,
+                                routing.assigned_account_id,
+                                Some(max_accounts),
+                                Some(usage_threshold_percent),
+                            )
+                            .await
+                        }
+                        (None, None) => self.lease_for_turn_with_external_auth(external_auth).await,
+                        _ => unreachable!("account routing constraints must be paired"),
+                    }
                 }
                 SelectionStateDisposition::Preview => {
                     let registry = router.registry_snapshot()?;
@@ -175,6 +269,20 @@ impl SharedProfileAuthRouter {
             };
         }
 
+        let constrained_assignment =
+            routing.assigned_account_id.is_none() && routing.max_accounts.is_some();
+        let assignment_guard = if constrained_assignment {
+            Some(
+                self.inner
+                    .assignment_lock
+                    .acquire()
+                    .await
+                    .map_err(|_| router_state_error())?,
+            )
+        } else {
+            None
+        };
+
         let initial = self
             .probe_selection_state(&router, excluded_account_ids)
             .await?;
@@ -184,6 +292,8 @@ impl SharedProfileAuthRouter {
                 initial,
                 disposition,
                 require_auto_selection,
+                routing.max_accounts,
+                routing.usage_threshold_percent,
             );
         }
 
@@ -199,13 +309,28 @@ impl SharedProfileAuthRouter {
                 .probe_selection_state(&router, excluded_account_ids)
                 .await?;
             if !state.registry.auto_selection.enabled {
+                drop(assignment_guard);
                 drop(probe_guard);
                 if require_auto_selection {
                     return Ok(None);
                 }
                 return match disposition {
                     SelectionStateDisposition::Commit => {
-                        self.lease_for_turn_with_external_auth(external_auth).await
+                        match (routing.max_accounts, routing.usage_threshold_percent) {
+                            (Some(max_accounts), Some(usage_threshold_percent)) => {
+                                self.lease_for_turn_with_external_auth_and_assignment_internal(
+                                    external_auth,
+                                    routing.assigned_account_id,
+                                    Some(max_accounts),
+                                    Some(usage_threshold_percent),
+                                )
+                                .await
+                            }
+                            (None, None) => {
+                                self.lease_for_turn_with_external_auth(external_auth).await
+                            }
+                            _ => unreachable!("account routing constraints must be paired"),
+                        }
                     }
                     SelectionStateDisposition::Preview => {
                         let account_id = state
@@ -223,6 +348,8 @@ impl SharedProfileAuthRouter {
                     state,
                     disposition,
                     require_auto_selection,
+                    routing.max_accounts,
+                    routing.usage_threshold_percent,
                 );
             };
 
@@ -296,14 +423,27 @@ impl SharedProfileAuthRouter {
         router: &ProfileAuthRouter,
         state: ProbeSelectionState,
         disposition: SelectionStateDisposition,
+        max_accounts: Option<usize>,
+        usage_threshold_percent: Option<u8>,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
-        let lease = router.lease_for_turn_with_authenticated_accounts(
+        let assigned_accounts = self.assigned_accounts_snapshot(&state.registry)?;
+        let running_turns = router.active_lease_counts()?;
+        let lease = router.lease_for_turn_with_authenticated_accounts_and_constraints(
             &state.cache,
-            state.current_account_id.as_ref(),
-            /*relevant_limit_id*/ None,
-            state.now,
-            MAX_LIMIT_AGE_SECONDS,
-            &state.authenticated_accounts,
+            codex_account_selection::SelectionRequest {
+                current_account_id: state.current_account_id.as_ref(),
+                pinned_account_id: None,
+                authenticated_accounts: &state.authenticated_accounts,
+                relevant_limit_id: None,
+                now: state.now,
+                max_limit_age_seconds: MAX_LIMIT_AGE_SECONDS,
+            },
+            codex_account_selection::SelectionConstraints {
+                assigned_account_ids: max_accounts.map(|_| &assigned_accounts),
+                running_turns: max_accounts.map(|_| &running_turns),
+                max_accounts,
+                usage_threshold_percent,
+            },
         )?;
         if matches!(disposition, SelectionStateDisposition::Commit) {
             let mut selected = self
@@ -314,6 +454,9 @@ impl SharedProfileAuthRouter {
             selected.account_id = Some(lease.account_id().clone());
             selected.observed_default_account_id = state.registry.default_account_id;
         }
+        if max_accounts.is_some() {
+            self.record_assigned_account(lease.account_id())?;
+        }
         Ok(Some(lease))
     }
 
@@ -323,8 +466,16 @@ impl SharedProfileAuthRouter {
         state: ProbeSelectionState,
         disposition: SelectionStateDisposition,
         return_none_when_exhausted: bool,
+        max_accounts: Option<usize>,
+        usage_threshold_percent: Option<u8>,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
-        match self.finish_probed_selection(router, state, disposition) {
+        match self.finish_probed_selection(
+            router,
+            state,
+            disposition,
+            max_accounts,
+            usage_threshold_percent,
+        ) {
             Err(ProfileAuthRouterError::Selection(SelectionError::NoEligibleAccount {
                 ..
             })) if return_none_when_exhausted => Ok(None),

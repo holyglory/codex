@@ -21,6 +21,9 @@ pub(super) struct TurnAuth {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct ThreadAccountAssignment(AccountId);
+
 struct TurnModelClient(ModelClient);
 
 #[derive(Default)]
@@ -161,12 +164,16 @@ impl Session {
             .get::<SharedProfileAuthRouter>()?;
         let mut external = router_external_auth_state(&turn.config);
         external.header_or_host |= self.services.model_client.runtime_auth_is_owned();
+        let max_accounts = turn.config.account_routing.max_accounts.get();
+        let usage_threshold_percent = turn.config.account_routing.usage_threshold_percent;
         let base_url = turn.config.chatgpt_base_url.clone();
         let factory = turn.config.http_client_factory();
         let lease = router
-            .lease_for_usage_limit_failover_with_external_auth_and_probe(
+            .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
                 external,
                 &rejected,
+                max_accounts,
+                usage_threshold_percent,
                 move |lease| {
                     codex_backend_client::fetch_profile_rate_limits(
                         lease,
@@ -177,6 +184,9 @@ impl Session {
             )
             .await
             .ok()??;
+        self.services
+            .thread_extension_data
+            .insert(ThreadAccountAssignment(lease.account_id().clone()));
         Some(turn.with_auth_lease(self, AuthManagerLease::profile(lease)))
     }
 
@@ -226,6 +236,11 @@ impl Session {
         };
         let mut external = router_external_auth_state(config);
         external.header_or_host |= self.services.model_client.runtime_auth_is_owned();
+        let assigned_account_id = self
+            .services
+            .thread_extension_data
+            .get::<ThreadAccountAssignment>()
+            .map(|assignment| assignment.0.clone());
         let result = match mode {
             TurnContextBuildMode::StartupPrewarm => {
                 router
@@ -234,15 +249,28 @@ impl Session {
             }
             TurnContextBuildMode::Full | TurnContextBuildMode::InjectItems => {
                 router
-                    .lease_for_turn_with_external_auth_and_probe(external, probe)
+                    .lease_for_turn_with_external_auth_and_probe_and_assignment(
+                        external,
+                        assigned_account_id.as_ref(),
+                        config.account_routing.max_accounts.get(),
+                        config.account_routing.usage_threshold_percent,
+                        probe,
+                    )
                     .await
             }
         };
         match result {
-            Ok(lease) => TurnAuth {
-                lease: lease.map(AuthManagerLease::profile),
-                error: None,
-            },
+            Ok(lease) => {
+                let lease = lease.map(|lease| {
+                    if matches!(mode, TurnContextBuildMode::Full) && assigned_account_id.is_none() {
+                        self.services
+                            .thread_extension_data
+                            .insert(ThreadAccountAssignment(lease.account_id().clone()));
+                    }
+                    AuthManagerLease::profile(lease)
+                });
+                TurnAuth { lease, error: None }
+            }
             Err(error) => TurnAuth {
                 lease: None,
                 error: Some(error.safe_message()),

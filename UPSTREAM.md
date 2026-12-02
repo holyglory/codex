@@ -6,8 +6,8 @@
 - Annotated tag object: `72f97c309fb0f78b6f35cce455adf416e6a51571`
 - Peeled commit: `29eb79e9866b3262a777fdf8195c1b9e63684c91`
 - Selected: 2026-11-19
-- Downstream Rust version: `0.170.0+multi.3`
-- Downstream npm version: `0.170.0-multi.3`
+- Downstream Rust version: `0.170.0+multi.4`
+- Downstream npm version: `0.170.0-multi.4`
 
 The stable tag is the reproducible source boundary. The tag object and peeled
 commit must be recorded before the candidate is built.

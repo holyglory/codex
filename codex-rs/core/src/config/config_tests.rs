@@ -255,6 +255,32 @@ async fn load_config_applies_optional_mcp_startup_grace() -> std::io::Result<()>
 }
 
 #[tokio::test]
+async fn load_config_resolves_account_routing_defaults_and_overrides() -> std::io::Result<()> {
+    let codex_home = tempdir()?;
+    let defaults = Config::load_from_base_config_with_overrides(
+        ConfigToml::default(),
+        ConfigOverrides::default(),
+        codex_home.abs(),
+    )
+    .await?;
+    assert_eq!(defaults.account_routing.max_accounts.get(), 1);
+    assert_eq!(defaults.account_routing.usage_threshold_percent, 90);
+
+    let configured: ConfigToml =
+        toml::from_str("[account_routing]\nmax_accounts = 3\nusage_threshold_percent = 75\n")
+            .expect("account routing settings should parse");
+    let config = Config::load_from_base_config_with_overrides(
+        configured,
+        ConfigOverrides::default(),
+        codex_home.abs(),
+    )
+    .await?;
+    assert_eq!(config.account_routing.max_accounts.get(), 3);
+    assert_eq!(config.account_routing.usage_threshold_percent, 75);
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_thread_unload_delay() -> anyhow::Result<()> {
     let codex_home = tempdir()?;
     for (toml, seconds) in [

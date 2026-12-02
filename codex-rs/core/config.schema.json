@@ -6,6 +6,26 @@
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
       "type": "string"
     },
+    "AccountRoutingToml": {
+      "additionalProperties": false,
+      "description": "Controls how automatic account selection shares new chats across profiles.",
+      "properties": {
+        "max_accounts": {
+          "description": "Maximum number of account profiles that automatic selection may use.",
+          "format": "uint",
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "usage_threshold_percent": {
+          "description": "Usage percentage at which a busy account is held to one running turn.",
+          "format": "uint8",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "AgentRoleToml": {
       "additionalProperties": false,
       "properties": {
@@ -7737,6 +7757,15 @@
   },
   "description": "Base config deserialized from ~/.codex/config.toml.",
   "properties": {
+    "account_routing": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AccountRoutingToml"
+        }
+      ],
+      "default": null,
+      "description": "Account pool and concurrency settings for automatic profile selection."
+    },
     "agents": {
       "allOf": [
         {

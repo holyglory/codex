@@ -182,6 +182,34 @@ impl AccountLimitCache {
         }
     }
 
+    /// Returns whether a fresh usage snapshot is at or above the configured threshold.
+    ///
+    /// Missing or stale usage data is treated as below the threshold. Capacity eligibility still
+    /// handles the fail-closed path for accounts whose availability cannot be established.
+    pub fn usage_above_threshold(
+        &self,
+        account_id: &AccountId,
+        relevant_limit_id: Option<&str>,
+        now: i64,
+        max_age_seconds: i64,
+        threshold_percent: u8,
+    ) -> bool {
+        let Ok(snapshot) = self.fresh_snapshot(account_id, relevant_limit_id, now, max_age_seconds)
+        else {
+            return false;
+        };
+        let threshold = f64::from(threshold_percent);
+        snapshot
+            .primary
+            .iter()
+            .chain(snapshot.secondary.iter())
+            .any(|window| window.used_percent >= threshold)
+            || snapshot
+                .individual_limit
+                .as_ref()
+                .is_some_and(|limit| f64::from(100 - limit.remaining_percent) >= threshold)
+    }
+
     fn fresh_snapshot(
         &self,
         account_id: &AccountId,
@@ -332,6 +360,19 @@ pub struct SelectionRequest<'a> {
     pub max_limit_age_seconds: i64,
 }
 
+/// Optional account-routing constraints used by automatic selection.
+///
+/// The ordinary selector keeps its previous behavior when this value is left at its default.
+/// `assigned_account_ids` tracks the bounded account pool for new chats, while `running_turns`
+/// lets selection spread work across the least-busy eligible profiles.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SelectionConstraints<'a> {
+    pub assigned_account_ids: Option<&'a HashSet<AccountId>>,
+    pub running_turns: Option<&'a HashMap<AccountId, usize>>,
+    pub max_accounts: Option<usize>,
+    pub usage_threshold_percent: Option<u8>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum SelectionError {
     #[error("selected account is unknown")]
@@ -352,6 +393,15 @@ pub fn select_account(
     registry: &AccountRegistry,
     cache: &AccountLimitCache,
     request: SelectionRequest<'_>,
+) -> Result<SelectionDecision, SelectionError> {
+    select_account_with_constraints(registry, cache, request, SelectionConstraints::default())
+}
+
+pub fn select_account_with_constraints(
+    registry: &AccountRegistry,
+    cache: &AccountLimitCache,
+    request: SelectionRequest<'_>,
+    constraints: SelectionConstraints<'_>,
 ) -> Result<SelectionDecision, SelectionError> {
     if let Some(pinned_id) = request.pinned_account_id {
         let account = account_by_id(registry, pinned_id)?;
@@ -407,7 +457,9 @@ pub fn select_account(
     let current_reason = current_reason(current, cache, &request);
     match registry.auto_selection.policy {
         SelectionPolicy::Priority => {
-            if let Some(account) = priority::select_by_priority(registry, cache, &request) {
+            if let Some(account) =
+                priority::select_by_priority(registry, cache, &request, constraints)
+            {
                 return Ok(SelectionDecision {
                     account_id: account.id.clone(),
                     switched: request.current_account_id != Some(&account.id),

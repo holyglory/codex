@@ -6,6 +6,7 @@ use codex_account_registry::AccountRegistry;
 use super::AccountLimitCache;
 use super::AutomaticCapacity;
 use super::DEFAULT_LIMIT_ID;
+use super::SelectionConstraints;
 use super::SelectionRequest;
 use super::supports_automatic_selection;
 
@@ -15,8 +16,14 @@ pub(super) fn select_by_priority<'a>(
     registry: &'a AccountRegistry,
     cache: &AccountLimitCache,
     request: &SelectionRequest<'_>,
+    constraints: SelectionConstraints<'_>,
 ) -> Option<&'a AccountMetadata> {
     let limit_id = request.relevant_limit_id.unwrap_or(DEFAULT_LIMIT_ID);
+    let pool_is_full = constraints.max_accounts.is_some_and(|max_accounts| {
+        constraints
+            .assigned_account_ids
+            .is_some_and(|assigned| max_accounts > 0 && assigned.len() >= max_accounts)
+    });
     let candidates = registry
         .accounts
         .iter()
@@ -24,6 +31,23 @@ pub(super) fn select_by_priority<'a>(
             account.enabled
                 && request.authenticated_accounts.contains(&account.id)
                 && supports_automatic_selection(account.auth_mode)
+                && (!pool_is_full
+                    || constraints
+                        .assigned_account_ids
+                        .is_some_and(|assigned| assigned.contains(&account.id)))
+                && !(constraints
+                    .usage_threshold_percent
+                    .zip(constraints.running_turns)
+                    .is_some_and(|(threshold, running)| {
+                        running.get(&account.id).copied().unwrap_or_default() > 0
+                            && cache.usage_above_threshold(
+                                &account.id,
+                                request.relevant_limit_id,
+                                request.now,
+                                request.max_limit_age_seconds,
+                                threshold,
+                            )
+                    }))
         })
         .map(|account| {
             (
@@ -38,7 +62,7 @@ pub(super) fn select_by_priority<'a>(
         })
         .collect::<Vec<_>>();
     let mut current = None;
-    let (selected, included, reset) = candidates
+    let (selected, included, reset, running) = candidates
         .iter()
         .filter(|(account, capacity)| match capacity {
             AutomaticCapacity::Included => true,
@@ -51,6 +75,10 @@ pub(super) fn select_by_priority<'a>(
         .map(|(account, capacity)| {
             let account = *account;
             let included = *capacity == AutomaticCapacity::Included;
+            let running = constraints
+                .running_turns
+                .and_then(|running| running.get(&account.id).copied())
+                .unwrap_or_default();
             let reset = cache
                 .entries
                 .get(&account.id)
@@ -87,22 +115,24 @@ pub(super) fn select_by_priority<'a>(
                         .min()
                 });
             if request.current_account_id == Some(&account.id) {
-                current = Some((account, included, reset));
+                current = Some((account, included, reset, running));
             }
-            (account, included, reset)
+            (account, included, reset, running)
         })
-        .max_by_key(|(account, included, reset)| {
+        .max_by_key(|(account, included, reset, running)| {
             (
                 account.priority,
                 *included,
+                Reverse(*running),
                 *reset,
                 request.current_account_id == Some(&account.id),
                 Reverse(&account.id),
             )
         })?;
-    if let Some((current, current_included, Some(current_reset))) = current
+    if let Some((current, current_included, Some(current_reset), current_running)) = current
         && current.priority == selected.priority
         && current_included == included
+        && current_running <= running
         && let Some(reset) = reset
         && reset.saturating_sub(current_reset) < MIN_RESET_ADVANTAGE_SECONDS
     {
