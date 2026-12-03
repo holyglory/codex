@@ -785,7 +785,7 @@ class LocalDeployAccountRoutingTests(unittest.TestCase):
 
     def test_installed_config_check_is_read_only(self):
         home = Path("/fixture/codex")
-        version = "0.170.0+multi.5"
+        version = "0.170.0+multi.6"
         rpc = Mock()
         rpc.call.side_effect = [
             {"codexHome": str(home), "userAgent": f"fixture/{version}"},
