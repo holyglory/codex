@@ -1,14 +1,9 @@
 //! A usage rejection must not terminate a chat that has another eligible account.
 
 use anyhow::Result;
-use app_test_support::ChatGptAuthFixture;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
-use app_test_support::write_chatgpt_auth;
-use chrono::Utc;
-use codex_account_registry::AccountMetadata;
-use codex_account_registry::AccountRegistry;
-use codex_account_registry::RegistryStore;
+use app_test_support::write_managed_chatgpt_profiles;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadStartParams;
@@ -17,12 +12,7 @@ use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
-use codex_config::types::AuthCredentialsStoreMode;
 use codex_features::Feature;
-use codex_login::AuthKeyringBackendKind;
-use codex_login::ProfileAuthStorage;
-use codex_login::load_auth_dot_json;
-use codex_protocol::auth::AuthMode;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -53,43 +43,7 @@ async fn weekly_limit_continues_the_same_chat_turn_on_another_account(
     let post_turn_goal = matches!(phase, LimitPhase::PostTurnGoal);
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
-    let fixture_home = TempDir::new()?;
-    let mut accounts = Vec::new();
-    for alias in ["alpha", "beta"] {
-        let mut account = AccountMetadata::new(alias.parse()?, AuthMode::Chatgpt, Utc::now());
-        if alias == "alpha" {
-            account.priority += 1;
-        }
-        write_chatgpt_auth(
-            fixture_home.path(),
-            ChatGptAuthFixture::new(format!("{alias}-access"))
-                .account_id(format!("{alias}-workspace"))
-                .chatgpt_account_id(format!("{alias}-workspace"))
-                .plan_type("pro"),
-            AuthCredentialsStoreMode::File,
-        )?;
-        let auth = load_auth_dot_json(
-            fixture_home.path(),
-            AuthCredentialsStoreMode::File,
-            AuthKeyringBackendKind::default(),
-        )?
-        .expect("fixture credentials");
-        ProfileAuthStorage::new(
-            home.path(),
-            account.id.clone(),
-            AuthCredentialsStoreMode::File,
-            AuthKeyringBackendKind::default(),
-        )?
-        .save(&auth)?;
-        accounts.push(account);
-    }
-    let mut registry = AccountRegistry {
-        default_account_id: Some(accounts[0].id.clone()),
-        accounts,
-        ..AccountRegistry::default()
-    };
-    registry.auto_selection.enabled = true;
-    RegistryStore::new(home.path()).create(&registry)?;
+    write_managed_chatgpt_profiles(home.path(), &[("alpha", 1001), ("beta", 1000)])?;
     MockResponsesConfig::new(&server.uri())
         .with_provider_name("OpenAI")
         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")

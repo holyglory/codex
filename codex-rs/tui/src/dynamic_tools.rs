@@ -1704,3 +1704,7 @@ fn truncate(text: &str, limit: usize) -> String {
 #[cfg(test)]
 #[path = "dynamic_tools_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dynamic_tools_account_routing_tests.rs"]
+mod account_routing_tests;
