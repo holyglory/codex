@@ -36,6 +36,7 @@ class ServingReceiptWaitTests(unittest.TestCase):
             self.assertTrue(
                 immutable_package_matches(package, package_sha, executable_sha)
             )
+            self.assertFalse(immutable_package_matches(package, package_sha, "other"))
             (package / "codex-package.json").write_text(
                 '{"entrypoint":"bin/codex","changed":true}\n'
             )
@@ -43,43 +44,78 @@ class ServingReceiptWaitTests(unittest.TestCase):
                 immutable_package_matches(package, package_sha, executable_sha)
             )
 
-    def test_wait_for_managed_child_accepts_a_slow_matching_child(self):
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd")
+    def test_canonical_readiness_error_waits_only_for_the_original_live_child(self):
         import local_deploy_owner
 
-        observed = {
-            "pid": 42,
-            "uid": os.getuid(),
-            "startTicks": "7",
-            "executableSha256": "candidate",
-            "managed": True,
-            "cgroup": "owner-cgroup",
-            "noNewPrivileges": 0,
-        }
-        owner = object.__new__(local_deploy_owner.Owner)
-        owner.endpoint = Path("/tmp/slow-cold-start.sock")
-        owner.plan = {
-            "ownerUid": os.getuid(),
-            "executableSha256": "candidate",
-        }
-        owner.startup_pidfd = None
-        pidfd = Mock()
-        pidfd.fileno.return_value = 4
-
-        def fake_identity(pid):
-            if pid == os.getpid():
-                return {"cgroup": "owner-cgroup"}
-            return observed
-
-        with (
-            patch.object(local_deploy_owner, "peer", return_value=observed),
-            patch.object(local_deploy_owner, "identity", side_effect=fake_identity),
-            patch.object(owner, "managed_identity") as managed_identity,
-            patch.object(owner, "_candidate_pidfd", return_value=pidfd),
-            patch.object(local_deploy_owner.time, "monotonic", return_value=1),
-        ):
-            self.assertEqual(owner._wait_for_managed_child(), observed)
-        managed_identity.assert_called_once_with(observed)
-        self.assertIs(owner.startup_pidfd, pidfd)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            owner = object.__new__(local_deploy_owner.Owner)
+            owner.state = owner.task_codex_home = root
+            owner.endpoint = root / "control.sock"
+            owner.receipt = {"owner": {"cgroup": "owner-cgroup"}, "events": []}
+            binary = root / "packages/app-server-daemon/current/bin/codex"
+            binary.parent.mkdir(parents=True)
+            binary.write_text(
+                "#!/bin/sh\n"
+                'echo "Error: app server did not become ready on $TEST_ENDPOINT" >&2\n'
+                "echo 'Caused by: Connection refused (os error 111)' >&2\n"
+                "exit 1\n"
+            )
+            binary.chmod(0o700)
+            owner.env = {"TEST_ENDPOINT": str(owner.endpoint)}
+            observed = {
+                **local_deploy_owner.identity(os.getpid()),
+                "executableSha256": local_deploy_owner.digest(binary),
+                "managed": True,
+                "cgroup": "owner-cgroup",
+                "noNewPrivileges": 0,
+            }
+            owner.plan = {
+                "ownerUid": observed["uid"],
+                "executableSha256": observed["executableSha256"],
+            }
+            record = root / "app-server-daemon/daemon.pid"
+            record.parent.mkdir()
+            record.write_text(
+                json.dumps(
+                    {
+                        "pid": observed["pid"],
+                        "processIdentity": {
+                            "bootId": Path("/proc/sys/kernel/random/boot_id")
+                            .read_text()
+                            .strip(),
+                            "startTicks": int(observed["startTicks"]),
+                        },
+                    }
+                )
+            )
+            with patch.object(local_deploy_owner, "identity", return_value=observed):
+                with (
+                    patch.object(
+                        local_deploy_owner, "peer", side_effect=[None, observed]
+                    ),
+                    patch.object(
+                        local_deploy_owner, "exited", return_value=False
+                    ) as waited,
+                ):
+                    self.assertEqual(
+                        owner.start_canonical_daemon(str(binary)), observed
+                    )
+                    waited.assert_called_once()
+                with (
+                    patch.object(local_deploy_owner, "peer", return_value=None),
+                    patch.object(local_deploy_owner, "exited", return_value=True),
+                    self.assertRaisesRegex(RuntimeError, "child-exited-before-ready"),
+                ):
+                    owner.start_canonical_daemon(str(binary))
+                with (
+                    patch.object(
+                        local_deploy_owner, "peer", return_value={**observed, "pid": 1}
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "endpoint-identity-mismatch"),
+                ):
+                    owner.start_canonical_daemon(str(binary))
 
     def test_waits_through_missing_and_incomplete_receipts_for_the_same_package(self):
         from verify_local_account_routing import wait_for_serving_receipt

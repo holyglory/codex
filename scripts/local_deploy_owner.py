@@ -53,7 +53,7 @@ def immutable_package_matches(root, package_sha256, executable_sha256):
             and package_digest(root) == package_sha256
             and digest(root / "bin/codex") == executable_sha256
         )
-    except (FileNotFoundError, OSError):
+    except OSError:
         return False
 
 
@@ -143,7 +143,6 @@ class Owner:
         self.rollback_peer = None
         self.selected = None
         self.fixture_children = []
-        self.startup_pidfd = None
 
     def event(self, phase, **fields):
         self.receipt["phase"] = phase
@@ -173,75 +172,58 @@ class Owner:
         if result.returncode:
             raise RuntimeError(f"{name}-exit-{result.returncode}")
 
-    def _selected_package_matches(self, selection):
-        return immutable_package_matches(
-            selection,
-            self.plan["packageSha256"],
-            self.plan["executableSha256"],
+    def start_canonical_daemon(self, binary):
+        start = self.command_result(
+            "canonical-start", [binary, "app-server", "daemon", "start"]
         )
+        if not start.returncode:
+            return self.managed_identity(peer(self.endpoint))
 
-    def _candidate_pidfd(self):
+        # The CLI prints the same first line for early child exit and timeout.
+        # Wait only for the process it actually published for this installation.
+        diagnostic = f"Error: app server did not become ready on {self.endpoint}"
+        stderr = (self.state / "canonical-start.stderr").read_text(errors="replace")
+        if diagnostic not in stderr.splitlines():
+            raise RuntimeError(f"canonical-start-exit-{start.returncode}")
         record_path = self.task_codex_home / "app-server-daemon/daemon.pid"
         try:
-            record = json.loads(record_path.read_text())
-            native = record.get("processIdentity", record.get("linuxProcessIdentity"))
-            pid = int(record["pid"])
-            observed = identity(pid)
-            expected_native = {
-                "bootId": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                "startTicks": int(observed["startTicks"]),
-            }
-            if (
-                native != expected_native
-                or not observed["managed"]
-                or observed["uid"] != self.plan["ownerUid"]
-                or observed["executableSha256"] != self.plan["executableSha256"]
-                or observed["noNewPrivileges"] != 0
-                or observed["cgroup"] != identity(os.getpid())["cgroup"]
-            ):
-                return None
+            pid = int(json.loads(record_path.read_text())["pid"])
             descriptor = os.fdopen(os.pidfd_open(pid), "rb")
-            if identity(pid) != observed:
-                descriptor.close()
-                return None
-            return descriptor
-        except (FileNotFoundError, KeyError, OSError, TypeError, ValueError):
-            return None
-
-    def _wait_for_managed_child(self):
-        deadline = time.monotonic() + CANONICAL_START_SURVIVAL_TIMEOUT
-        while time.monotonic() < deadline:
-            try:
-                observed = peer(self.endpoint)
-            except (
-                ConnectionResetError,
-                FileNotFoundError,
-                ProcessLookupError,
-                TimeoutError,
+        except (
+            FileNotFoundError,
+            ProcessLookupError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as err:
+            raise RuntimeError("canonical-start-child-unavailable") from err
+        with descriptor:
+            candidate = self.managed_identity(identity(pid))
+            if (
+                candidate["uid"] != self.plan["ownerUid"]
+                or candidate["executableSha256"] != self.plan["executableSha256"]
+                or candidate["noNewPrivileges"] != 0
+                or candidate["cgroup"] != self.receipt["owner"]["cgroup"]
             ):
-                observed = None
-            if observed:
-                if (
-                    observed["uid"] != self.plan["ownerUid"]
-                    or observed["executableSha256"] != self.plan["executableSha256"]
-                    or not observed["managed"]
-                    or observed["noNewPrivileges"] != 0
-                    or observed["cgroup"] != identity(os.getpid())["cgroup"]
+                raise RuntimeError("canonical-child-identity-mismatch")
+            self.event("canonical-start-readiness-wait", exitCode=start.returncode)
+            deadline = time.monotonic() + CANONICAL_START_SURVIVAL_TIMEOUT
+            while time.monotonic() < deadline:
+                try:
+                    observed = peer(self.endpoint)
+                except (
+                    ConnectionResetError,
+                    FileNotFoundError,
+                    ProcessLookupError,
+                    TimeoutError,
                 ):
-                    raise RuntimeError("replacement-endpoint-identity-mismatch")
-                candidate_pidfd = self._candidate_pidfd()
-                if candidate_pidfd is not None:
-                    self.managed_identity(observed)
-                    if self.startup_pidfd is not None:
-                        self.startup_pidfd.close()
-                    self.startup_pidfd = candidate_pidfd
+                    observed = None
+                if observed is not None:
+                    if observed != candidate:
+                        raise RuntimeError("replacement-endpoint-identity-mismatch")
                     return observed
-            if self.startup_pidfd is None:
-                self.startup_pidfd = self._candidate_pidfd()
-            elif exited(self.startup_pidfd.fileno(), 0):
-                self.startup_pidfd.close()
-                self.startup_pidfd = None
-            time.sleep(CANONICAL_START_POLL_SECONDS)
+                if exited(descriptor.fileno(), CANONICAL_START_POLL_SECONDS):
+                    raise RuntimeError("canonical-start-child-exited-before-ready")
         raise RuntimeError("canonical-start-survival-timeout")
 
     def stage(self):
@@ -374,11 +356,7 @@ class Owner:
             self.receipt["result"] = "passed"
             self.event("serving-verified")
         self.install_lock.close()
-        descriptor = self.startup_pidfd
-        self.startup_pidfd = None
-        if descriptor is None:
-            descriptor = os.fdopen(os.pidfd_open(observed["pid"]), "rb")
-        with descriptor:
+        with os.fdopen(os.pidfd_open(observed["pid"]), "rb") as descriptor:
             if identity(observed["pid"]) != observed:
                 raise RuntimeError("candidate-changed-before-supervision")
             exited(descriptor.fileno())
@@ -564,7 +542,11 @@ class Owner:
                 )
             )
             if prior_daemon:
-                if self._selected_package_matches(prior_selection):
+                if immutable_package_matches(
+                    prior_selection,
+                    self.plan["packageSha256"],
+                    self.plan["executableSha256"],
+                ):
                     self.event(
                         "canonical-update-skipped",
                         reason="daemon-selection-already-matches-candidate",
@@ -582,26 +564,7 @@ class Owner:
                             "--yes",
                         ],
                     )
-            start = self.command_result(
-                "canonical-start", [binary, "app-server", "daemon", "start"]
-            )
-            if start.returncode:
-                stderr = (self.state / "canonical-start.stderr").read_text(
-                    errors="replace"
-                )
-                if not any(
-                    marker in stderr.lower()
-                    for marker in (
-                        "timed out",
-                        "readiness_timeout",
-                        "readiness timeout",
-                    )
-                ):
-                    raise RuntimeError(f"canonical-start-exit-{start.returncode}")
-                self.event(
-                    "canonical-start-readiness-timeout", exitCode=start.returncode
-                )
-            observed = self._wait_for_managed_child()
+            observed = self.start_canonical_daemon(binary)
             mode = "managed"
             if observed["cgroup"] != identity(os.getpid())["cgroup"]:
                 raise RuntimeError("canonical-child-outside-owner-unit")
