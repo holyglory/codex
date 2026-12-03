@@ -48,7 +48,10 @@ async fn routed_model_response(
         .unwrap();
     // Keep every first turn live until all three model requests have reached the provider.
     if input.starts_with("seed ") {
-        seeds.wait().await;
+        eprintln!("Fixture provider received an initial turn for {workspace}");
+        tokio::time::timeout(Duration::from_secs(/*secs*/ 25), seeds.wait())
+            .await
+            .expect("all three seed turns must reach the fixture concurrently");
     }
     let id = Uuid::new_v4().to_string();
     let answer = format!("{workspace}\n{input}");
@@ -71,6 +74,13 @@ async fn completed_chat(
             .next_event()
             .await
             .ok_or_else(|| eyre!("app server disconnected"))?;
+        if let AppServerEvent::ServerRequest(request) = &event.event {
+            let request = serde_json::to_value(request)?;
+            return Err(eyre!(
+                "probe needs a client response to {}",
+                request["method"]
+            ));
+        }
         if let AppServerEvent::ServerNotification(notification) = event.event
             && let ServerNotification::TurnCompleted(done) = *notification
             && chats.contains(&done.thread_id)
@@ -142,6 +152,7 @@ async fn exchange_messages(
 ) -> color_eyre::Result<()> {
     let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let (statuses, _) = broadcast::channel(/*capacity*/ 32);
+    eprintln!("Starting the TUI messaging tool");
     server
         .start_dynamic_tool_mcp(config.clone(), AppEventSender::new(events), statuses)
         .await?;
@@ -175,6 +186,7 @@ async fn exchange_messages(
             .await
             .map_err(color_eyre::eyre::Error::msg)?;
         chats.push(thread.thread.id);
+        eprintln!("Started probe chat {}", chats.len());
     }
     for thread in chats.iter() {
         let text = match provider {
@@ -196,6 +208,7 @@ async fn exchange_messages(
         })
         .await
         .map_err(color_eyre::eyre::Error::msg)?;
+        eprintln!("App server accepted the seed turn for {thread}");
     }
     let assignment = |thread: &str| {
         std::fs::read_to_string(
@@ -227,6 +240,7 @@ async fn exchange_messages(
             }
         };
         owners.insert(thread, owner);
+        eprintln!("Verified {} initial replies", owners.len());
     }
     ensure!(
         owners.values().collect::<BTreeSet<_>>().len() == 3,
@@ -242,6 +256,7 @@ async fn exchange_messages(
         let sender = &chats[from];
         let recipient = &chats[to];
         let token = format!("ACK-{from}-{to}");
+        eprintln!("Sending {token} through the TUI messaging tool");
         let message = format!("Local delivery test. Reply with exactly {token}. Use no tools.");
         let sent: McpServerToolCallResponse =
             request(&handle, |request_id| ClientRequest::McpServerToolCall {
@@ -285,6 +300,7 @@ async fn exchange_messages(
                 );
             }
         }
+        eprintln!("Verified {token} in recipient history");
     }
     Ok(())
 }
@@ -326,6 +342,7 @@ async fn three_accounts_exchange_messages_in_both_directions() -> color_eyre::Re
         .codex_home(home.path().to_owned())
         .build()
         .await?;
+    eprintln!("Starting the isolated app server");
     let mut server = crate::start_embedded_app_server_for_picker(&config).await?;
     let mut chats = Vec::new();
     let result = tokio::time::timeout(
@@ -333,8 +350,8 @@ async fn three_accounts_exchange_messages_in_both_directions() -> color_eyre::Re
         exchange_messages(&mut server, &config, Provider::Fixture, &mut chats),
     )
     .await;
-    server.shutdown().await?;
     provider.abort();
+    server.shutdown().await?;
     result?
 }
 

@@ -6,6 +6,16 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 retries = 1
 
 [[profile.default.overrides]]
+# This integration test starts three app-server threads and observes six recipient turns.
+filter = 'package(codex-tui) & test(=dynamic_tools::account_routing_tests::three_accounts_exchange_messages_in_both_directions)'
+slow-timeout = { period = "1m", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The opt-in installed-daemon check waits for nine real model responses and archives the test chats.
+filter = 'package(codex-tui) & test(=dynamic_tools::account_routing_tests::installed_daemon_exchanges_account_messages)'
+slow-timeout = { period = "1m", terminate-after = 9 }
+
+[[profile.default.overrides]]
 # These fixtures share OAuth callback ports 1455/1457. nextest runs each case
 # in a separate process, so #[serial(login_port)] cannot serialize them.
 # Keep this exact family before broader app-server group overrides.
