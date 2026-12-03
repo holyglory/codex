@@ -12,7 +12,7 @@ from local_deploy_rpc import read_installed_account_routing
 from qualify_local_delivery import authoritative_source_sha256, governed_worktree_id
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
+PACKAGE_ROOT = ROOT / "codex-rs/target/multi6-local"
 OUTPUT = ROOT / "codex-rs/target/routing-delivery"
 TARGET = "holyglory-local-daemon"
 ARTIFACT = "routing-local-executable"
@@ -50,7 +50,7 @@ def main():
     check = os.environ["DEVCOORDINATOR_CHECK_NAME"]
     home = Path(os.environ["CODEXMULTI_ROUTING_LIVE_HOME"])
     socket = home / "app-server-control/app-server-control.sock"
-    plan = json.loads((ROOT / "codex-rs/target/multi5-local-plan.json").read_text())
+    plan = json.loads((ROOT / "codex-rs/target/multi6-local-plan.json").read_text())
     if home != Path(plan["codexHome"]):
         raise RuntimeError("local verification home does not match the activation plan")
     proof = json.loads((PACKAGE_ROOT / "package-proof.json").read_text())

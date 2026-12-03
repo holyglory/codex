@@ -1,4 +1,4 @@
-"""Prepare an identity-bound plan for the governed local 0.170.0+multi.5 activation."""
+"""Prepare an identity-bound plan for the governed local 0.170.0+multi.6 activation."""
 
 import hashlib
 import json
@@ -10,7 +10,7 @@ import subprocess
 from local_deploy_owner import peer
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
+PACKAGE_ROOT = ROOT / "codex-rs/target/multi6-local"
 SOCKET = Path("/home/holyglory/.codex/app-server-control/app-server-control.sock")
 STATE_ROOT = Path("/mnt/build-storage/codex/state")
 
@@ -21,8 +21,8 @@ def digest(path: Path) -> str:
 
 
 proof = json.loads((PACKAGE_ROOT / "package-proof.json").read_text())
-if proof["version"] != "0.170.0+multi.5":
-    raise RuntimeError("package proof is not 0.170.0+multi.5")
+if proof["version"] != "0.170.0+multi.6":
+    raise RuntimeError("package proof is not 0.170.0+multi.6")
 commit = subprocess.check_output(
     ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
 ).strip()
@@ -31,7 +31,7 @@ if commit != proof["source_commit"] or re.fullmatch(r"[0-9a-f]{40}", commit) is 
 run_id = os.environ["DEVCOORDINATOR_RUN_ID"]
 if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", run_id):
     raise RuntimeError("invalid activation-plan run identifier")
-state = STATE_ROOT / f"local-multi5-live-{run_id}"
+state = STATE_ROOT / f"local-multi6-live-{run_id}"
 if state.exists():
     raise RuntimeError("this plan already has activation evidence")
 old = peer(SOCKET)
@@ -65,7 +65,7 @@ plan = {
     "drainSeconds": 30,
     "old": old,
 }
-output = ROOT / "codex-rs/target/multi5-local-plan.json"
+output = ROOT / "codex-rs/target/multi6-local-plan.json"
 if output.exists():
     raise RuntimeError("preserve prior activation plan")
 output.write_text(json.dumps(plan, indent=2) + "\n")

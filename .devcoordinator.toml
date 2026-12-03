@@ -138,43 +138,58 @@ tier = "release"
 timeout_seconds = 10000
 command = ["just", "test", "--locked", "-p", "codex-core", "--test", "all", "--no-tests=fail", "-E", "test(suite::account_profiles::failover::)", "--retries", "0"]
 
-[test.multi5-local-package]
+[test.multi6-v8]
+timeout_seconds = 7500
+[test.multi6-v8.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+TARGET = "x86_64-unknown-linux-gnu"
+BAZEL_PLATFORM = "linux_x86_64"
+BAZEL_CONFIG = "ci"
+SOURCE_VERSION = "0.170.0+multi.6"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/account-routing-multi6-v8"
+[[test.multi6-v8.check]]
+name = "build-native-v8-pair"
+tier = "release"
+timeout_seconds = 7200
+command = ["bash", ".github/scripts/downstream-unix-native.sh", "source-v8"]
+
+[test.multi6-local-package]
 timeout_seconds = 9600
-[test.multi5-local-package.env]
+[test.multi6-local-package.env]
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 CODEX_REPO_ROOT = "."
 PYTHONDONTWRITEBYTECODE = "1"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/multi4-release-target"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/account-routing-multi5-v8"
-[[test.multi5-local-package.check]]
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/account-routing-multi6-v8"
+[[test.multi6-local-package.check]]
 name = "local-handover-settings"
 tier = "release"
 timeout_seconds = 180
 command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_local_deploy_*.py"]
-[[test.multi5-local-package.check]]
+[[test.multi6-local-package.check]]
 name = "build-exact-local-package"
 tier = "release"
 timeout_seconds = 9000
-command = ["python3", "scripts/build_multi5_local_package.py"]
-retained_artifacts = [{name = "multi5-package-proof", path = "codex-rs/target/multi5-local", max_bytes = 1073741824}]
-[[test.multi5-local-package.check]]
+command = ["python3", "scripts/build_multi6_local_package.py"]
+retained_artifacts = [{name = "multi6-package-proof", path = "codex-rs/target/multi6-local", max_bytes = 1073741824}]
+[[test.multi6-local-package.check]]
 name = "identity-bound-activation-plan"
 tier = "release"
 requires = ["build-exact-local-package", "local-handover-settings"]
 timeout_seconds = 90
-command = ["python3", "scripts/prepare_local_multi5_plan.py"]
+command = ["python3", "scripts/prepare_local_multi6_plan.py"]
 
-[deployment.local-activation-multi5]
+[deployment.local-activation-multi6]
 source = ["worktree"]
 components = ["owner"]
 public = false
-[deployment.local-activation-multi5.component.owner]
+[deployment.local-activation-multi6.component.owner]
 type = "process"
 allow_new_privileges = true
-command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/multi5-local-plan.json"]
+command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/multi6-local-plan.json"]
 port = false
 route = false
-persistent_paths = ["codex-rs/target/multi5-local-plan.json"]
+persistent_paths = ["codex-rs/target/multi6-local-plan.json"]
 
 [test.live-account-routing]
 timeout_seconds = 6600

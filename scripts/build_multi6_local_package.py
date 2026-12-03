@@ -10,7 +10,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-unknown-linux-gnu"
-PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
+PACKAGE_ROOT = ROOT / "codex-rs/target/multi6-local"
 CARGO_TARGET = Path(
     os.environ.get("CARGO_TARGET_DIR", "/mnt/build-storage/codex/multi4-release-target")
 )
@@ -121,7 +121,7 @@ def prepare_v8(environment: dict[str, str], version: str) -> dict:
 
 def main() -> None:
     version = source_version()
-    if version != "0.170.0+multi.5":
+    if version != "0.170.0+multi.6":
         raise RuntimeError(f"unexpected product version: {version}")
     commit = git("rev-parse", "HEAD")
     if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
@@ -187,7 +187,7 @@ def main() -> None:
             raise RuntimeError(f"missing package file: {relative}")
     proof = {
         "schema": 1,
-        "kind": "multi5-local-package",
+        "kind": "multi6-local-package",
         "source_commit": commit,
         "version": version,
         "target": TARGET,
