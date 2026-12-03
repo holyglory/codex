@@ -133,10 +133,10 @@ timeout_seconds = 10000
 command = ["just", "test", "--locked", "-p", "codex-core", "--lib", "-E", "test(account_routing)", "--retries", "0"]
 
 [[test.account-routing.check]]
-name = "restarted-chat-assignment"
+name = "chat-failover-and-restart"
 tier = "release"
 timeout_seconds = 10000
-command = ["just", "test", "--locked", "-p", "codex-core", "--test", "all", "-E", "test(restarted_chat_retains_the_profile_selected_by_usage_failover)", "--retries", "0"]
+command = ["just", "test", "--locked", "-p", "codex-core", "--test", "all", "--no-tests=fail", "-E", "test(suite::account_profiles::failover::)", "--retries", "0"]
 
 [test.multi5-local-package]
 timeout_seconds = 9600
