@@ -125,7 +125,7 @@ command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all"
 name = "streamed-account-exhaustion"
 tier = "release"
 timeout_seconds = 10000
-command = ["just", "test", "--locked", "-p", "codex-api", "--lib", "--no-tests=fail", "-E", "test(managed_usage_limit)", "--retries", "0"]
+command = ["just", "test", "--locked", "-p", "codex-api", "--no-tests=fail", "--retries", "0"]
 [[test.account-routing.check]]
 name = "core-account-routing"
 tier = "release"
