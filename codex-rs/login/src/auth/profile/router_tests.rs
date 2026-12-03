@@ -112,7 +112,7 @@ fn limits(used_percent: f64) -> codex_protocol::protocol::RateLimitSnapshot {
 #[cfg(unix)]
 #[tokio::test]
 #[serial(codex_auth_env)]
-async fn usage_limit_failover_excludes_rejected_profiles_and_respects_process_pins() {
+async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pins() {
     let home = tempdir().expect("home");
     let mut account_a = seed_chatgpt_account(home.path(), "a");
     let mut account_b = seed_chatgpt_account(home.path(), "b");
@@ -144,7 +144,12 @@ async fn usage_limit_failover_excludes_rejected_profiles_and_respects_process_pi
     }
 
     let first = shared
-        .lease_for_turn_with_external_auth(RouterExternalAuthState::default())
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            /*assigned_account_id*/ None,
+            /*max_accounts*/ 1,
+            /*usage_threshold_percent*/ 90,
+        )
         .await
         .expect("select first profile")
         .expect("configured profile router");
@@ -159,9 +164,11 @@ async fn usage_limit_failover_excludes_rejected_profiles_and_respects_process_pi
         .expect("rejection replaces the same-second availability probe");
     let mut excluded = HashSet::from([account_a.id.clone()]);
     let second = shared
-        .lease_for_usage_limit_failover_with_external_auth_and_probe(
+        .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
             RouterExternalAuthState::default(),
             &excluded,
+            /*max_accounts*/ 1,
+            /*usage_threshold_percent*/ 90,
             |_| async { None },
         )
         .await
@@ -172,9 +179,11 @@ async fn usage_limit_failover_excludes_rejected_profiles_and_respects_process_pi
 
     excluded.insert(account_b.id.clone());
     let third = shared
-        .lease_for_usage_limit_failover_with_external_auth_and_probe(
+        .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
             RouterExternalAuthState::default(),
             &excluded,
+            /*max_accounts*/ 1,
+            /*usage_threshold_percent*/ 90,
             |_| async { None },
         )
         .await
@@ -185,9 +194,11 @@ async fn usage_limit_failover_excludes_rejected_profiles_and_respects_process_pi
     excluded.insert(account_c.id.clone());
     assert!(
         shared
-            .lease_for_usage_limit_failover_with_external_auth_and_probe(
+            .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
                 RouterExternalAuthState::default(),
                 &excluded,
+                /*max_accounts*/ 1,
+                /*usage_threshold_percent*/ 90,
                 |_| async { None },
             )
             .await
@@ -203,9 +214,11 @@ async fn usage_limit_failover_excludes_rejected_profiles_and_respects_process_pi
     );
     assert!(
         pinned
-            .lease_for_usage_limit_failover_with_external_auth_and_probe(
+            .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
                 RouterExternalAuthState::default(),
-                &HashSet::from([account_a.id]),
+                &HashSet::from([account_a.id.clone()]),
+                /*max_accounts*/ 1,
+                /*usage_threshold_percent*/ 90,
                 |_| async { None },
             )
             .await
@@ -278,12 +291,13 @@ async fn shared_auto_selection_uses_cache_and_retains_selected_account() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial(codex_auth_env)]
-async fn constrained_selection_spreads_three_active_chats_and_keeps_cross_account_leases() {
+async fn constrained_selection_spreads_three_active_chats_and_caps_sticky_turns() {
     let home = tempdir().expect("home");
     let accounts = [
         seed_chatgpt_account(home.path(), "first"),
         seed_chatgpt_account(home.path(), "second"),
         seed_chatgpt_account(home.path(), "third"),
+        seed_chatgpt_account(home.path(), "outside"),
     ];
     seed_registry(home.path(), accounts.to_vec(), /*default*/ 0);
     RegistryStore::new(home.path())
@@ -300,16 +314,16 @@ async fn constrained_selection_spreads_three_active_chats_and_keeps_cross_accoun
     let observed_at = Utc::now().timestamp();
     for account in &accounts {
         shared
-            .record_rate_limits(account.id.clone(), observed_at, vec![limits(95.0)])
+            .record_rate_limits(account.id.clone(), observed_at, vec![limits(90.0)])
             .expect("record usage");
     }
 
     let first = shared
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
-            None,
-            3,
-            90,
+            /*assigned_account_id*/ None,
+            /*max_accounts*/ 3,
+            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("select first account")
@@ -317,9 +331,9 @@ async fn constrained_selection_spreads_three_active_chats_and_keeps_cross_accoun
     let second = shared
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
-            None,
-            3,
-            90,
+            /*assigned_account_id*/ None,
+            /*max_accounts*/ 3,
+            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("select second account")
@@ -327,9 +341,9 @@ async fn constrained_selection_spreads_three_active_chats_and_keeps_cross_accoun
     let third = shared
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
-            None,
-            3,
-            90,
+            /*assigned_account_id*/ None,
+            /*max_accounts*/ 3,
+            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("select third account")
@@ -343,29 +357,174 @@ async fn constrained_selection_spreads_three_active_chats_and_keeps_cross_accoun
             .len(),
         3
     );
-    assert_eq!(
+    let router = shared.require_router().await.expect("router");
+    assert_eq!(router.running_turn_counts().expect("counts").len(), 3);
+    assert!(matches!(
         shared
-            .require_router()
-            .await
-            .expect("router")
-            .active_lease_counts()
-            .expect("counts")
-            .len(),
-        3
-    );
+            .lease_for_turn_with_external_auth_and_assignment(
+                RouterExternalAuthState::default(),
+                /*assigned_account_id*/ None,
+                /*max_accounts*/ 3,
+                /*usage_threshold_percent*/ 90,
+            )
+            .await,
+        Err(ProfileAuthRouterError::Selection(
+            SelectionError::TurnCapacityInUse
+        )),
+    ));
+
+    let another_router = SharedProfileAuthRouter::new(config(home.path()));
+    assert!(matches!(
+        another_router
+            .lease_for_turn_with_external_auth_and_assignment(
+                RouterExternalAuthState::default(),
+                /*assigned_account_id*/ None,
+                /*max_accounts*/ 3,
+                /*usage_threshold_percent*/ 90,
+            )
+            .await,
+        Err(ProfileAuthRouterError::Selection(
+            SelectionError::TurnCapacityInUse
+        )),
+    ));
 
     let assigned = first.account_id().clone();
-    let retained = shared
+    let retained_by_tool = AuthManagerLease::profile(first.clone());
+    assert!(matches!(
+        shared
+            .lease_for_turn_with_external_auth_and_probe_and_assignment(
+                RouterExternalAuthState::default(),
+                Some(&assigned),
+                /*max_accounts*/ 3,
+                /*usage_threshold_percent*/ 90,
+                |_| async { panic!("fresh assignment needs no probe") },
+            )
+            .await,
+        Err(ProfileAuthRouterError::Selection(
+            SelectionError::TurnCapacityInUse
+        )),
+    ));
+    retained_by_tool.release_turn();
+    assert_eq!(router.running_turn_counts().expect("counts").len(), 2);
+    assert_eq!(router.active_lease_counts().expect("leases").len(), 3);
+
+    let management = shared
+        .lease_for_account(&assigned)
+        .await
+        .expect("operation lease");
+    let preview = shared
+        .lease_for_profile_preview(
+            RouterExternalAuthState::default(),
+            Some(&assigned),
+            |_| async { panic!("fixed preview needs no probe") },
+        )
+        .await
+        .expect("preview")
+        .expect("preview lease");
+    let resumed = shared
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
             Some(&assigned),
-            3,
-            90,
+            /*max_accounts*/ 3,
+            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("retain assigned account")
         .expect("retained lease");
-    assert_eq!(retained.account_id(), &assigned);
+    assert_eq!(resumed.account_id(), &assigned);
+    assert_eq!(router.running_turn_counts().expect("counts").len(), 3);
+    drop((resumed, first, second, third));
+    assert_eq!(
+        router.running_turn_counts().expect("counts"),
+        HashMap::new()
+    );
+    assert_eq!(preview.account_id(), &assigned);
+    assert_eq!(management.account_id(), Some(&assigned));
+    assert_eq!(retained_by_tool.account_id(), Some(&assigned));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn independent_process_pin_routers_share_the_usage_cap() {
+    let home = tempdir().expect("home");
+    let account = seed_chatgpt_account(home.path(), "pinned");
+    seed_registry(home.path(), vec![account.clone()], /*default*/ 0);
+    let new_pin = || {
+        SharedProfileAuthRouter::new_pinned(
+            config(home.path()),
+            account.alias.as_str().to_string(),
+            RouterExternalAuthState::default(),
+            AuthManager::from_auth_for_testing(CodexAuth::from_api_key("upstream")),
+        )
+    };
+    let first_router = new_pin();
+    let second_router = new_pin();
+    let now = Utc::now().timestamp();
+    first_router
+        .record_rate_limits(account.id.clone(), now, vec![limits(89.0)])
+        .expect("record below-threshold usage");
+
+    async fn acquire(
+        router: &SharedProfileAuthRouter,
+    ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
+        router
+            .lease_for_turn_with_external_auth_and_probe_and_assignment(
+                RouterExternalAuthState::default(),
+                /*assigned_account_id*/ None,
+                /*max_accounts*/ 1,
+                /*usage_threshold_percent*/ 90,
+                |_| async { None },
+            )
+            .await
+    }
+    let (a, b) = tokio::join!(acquire(&first_router), acquire(&second_router));
+    let a = a.expect("first turn can start").expect("first lease");
+    let b = b.expect("second turn can start").expect("second lease");
+    assert_eq!(a.account_id(), &account.id);
+    assert_eq!(b.account_id(), &account.id);
+
+    // The provider can report a threshold crossing in the same second as a probe.
+    // The local cache keeps the probe while shared admission honors the new high usage.
+    assert_eq!(
+        first_router.observe_rate_limits(account.id.clone(), now, vec![limits(90.0)]),
+        Err(LimitCacheError::ConflictingObservation),
+    );
+    assert!(matches!(
+        acquire(&second_router).await,
+        Err(ProfileAuthRouterError::Selection(
+            SelectionError::TurnCapacityInUse
+        )),
+    ));
+    drop((a, b));
+    let abandoned_marker = home
+        .path()
+        .join("account-turn-activity-v1")
+        .join(account.id.as_str())
+        .join("turn-abandoned");
+    std::fs::write(&abandoned_marker, b"").expect("abandoned marker from a closed process");
+
+    let (a, b) = tokio::join!(acquire(&first_router), acquire(&second_router));
+    let admitted = match (a, b) {
+        (
+            Ok(Some(lease)),
+            Err(ProfileAuthRouterError::Selection(SelectionError::TurnCapacityInUse)),
+        )
+        | (
+            Err(ProfileAuthRouterError::Selection(SelectionError::TurnCapacityInUse)),
+            Ok(Some(lease)),
+        ) => lease,
+        other => panic!("exactly one pinned turn can start: {other:?}"),
+    };
+    assert_eq!(admitted.account_id(), &account.id);
+    assert!(!abandoned_marker.exists());
+    drop(admitted);
+    assert!(
+        acquire(&second_router)
+            .await
+            .expect("slot releases on drop")
+            .is_some()
+    );
 }
 
 #[cfg(unix)]

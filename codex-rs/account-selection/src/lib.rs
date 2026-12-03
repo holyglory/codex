@@ -383,6 +383,8 @@ pub enum SelectionError {
     NotAuthenticated,
     #[error("selected account has reached its limit")]
     LimitReached(ReachedReason),
+    #[error("account profile is busy near its usage limit. Retry after its running turn finishes")]
+    TurnCapacityInUse,
     #[error("selected account capacity is unknown")]
     CapacityUnknown(UnknownReason),
     #[error("no eligible account is available")]

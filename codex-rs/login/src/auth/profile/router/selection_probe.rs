@@ -5,10 +5,13 @@ use chrono::Utc;
 use codex_account_registry::AccountId;
 use codex_account_registry::AccountRegistry;
 use codex_account_selection::AccountLimitCache;
+use codex_account_selection::AutomaticCapacity;
 use codex_account_selection::CacheUpdate;
 use codex_account_selection::Eligibility;
 use codex_account_selection::LimitCacheError;
+use codex_account_selection::SelectionConstraints;
 use codex_account_selection::SelectionError;
+use codex_account_selection::SelectionRequest;
 use codex_account_selection::supports_automatic_selection;
 use codex_protocol::protocol::RateLimitSnapshot;
 
@@ -20,11 +23,16 @@ use super::ProfileAuthRouterError;
 use super::RouterExternalAuthState;
 use super::SharedProfileAuthRouter;
 use super::router_state_error;
+use super::turn_admission::SharedTurnAdmission;
+use super::turn_admission::TurnActivity;
+use super::turn_admission::TurnRoutingLimits;
+use super::turn_admission::TurnUsageObservation;
 
 struct ProbeSelectionState {
     registry: AccountRegistry,
     current_account_id: Option<AccountId>,
     authenticated_accounts: HashSet<AccountId>,
+    activity: TurnActivity,
     cache: AccountLimitCache,
     now: i64,
 }
@@ -38,8 +46,7 @@ enum SelectionStateDisposition {
 #[derive(Clone, Copy, Default)]
 struct AccountRoutingConstraints<'a> {
     assigned_account_id: Option<&'a AccountId>,
-    max_accounts: Option<usize>,
-    usage_threshold_percent: Option<u8>,
+    limits: Option<TurnRoutingLimits>,
 }
 
 impl SharedProfileAuthRouter {
@@ -51,13 +58,19 @@ impl SharedProfileAuthRouter {
         observed_at: i64,
         snapshot: RateLimitSnapshot,
     ) -> Result<CacheUpdate, LimitCacheError> {
-        let mut cache = self
-            .inner
-            .limit_cache
-            .lock()
-            .map_err(|_| LimitCacheError::ConflictingObservation)?;
-        cache.remove(&account_id);
-        cache.update(account_id, observed_at, vec![snapshot])
+        let usage =
+            TurnUsageObservation::from_snapshots(observed_at, std::slice::from_ref(&snapshot));
+        let updated = {
+            let mut cache = self
+                .inner
+                .limit_cache
+                .lock()
+                .map_err(|_| LimitCacheError::ConflictingObservation)?;
+            cache.remove(&account_id);
+            cache.update(account_id.clone(), observed_at, vec![snapshot])?
+        };
+        self.share_turn_usage(&account_id, usage);
+        Ok(updated)
     }
 
     /// Acquires a turn lease after explicitly probing unknown automatic-selection candidates.
@@ -108,8 +121,10 @@ impl SharedProfileAuthRouter {
             /*require_auto_selection*/ false,
             AccountRoutingConstraints {
                 assigned_account_id,
-                max_accounts: Some(max_accounts),
-                usage_threshold_percent: Some(usage_threshold_percent),
+                limits: Some(TurnRoutingLimits {
+                    max_accounts,
+                    usage_threshold_percent,
+                }),
             },
             probe,
         )
@@ -129,13 +144,30 @@ impl SharedProfileAuthRouter {
         Probe: Fn(AuthManagerLease) -> ProbeFuture + Send + Sync,
         ProbeFuture: Future<Output = Option<Vec<RateLimitSnapshot>>> + Send,
     {
-        let excluded_account_ids = HashSet::new();
+        self.lease_for_profile_preview(external_auth, /*assigned_account_id*/ None, probe)
+            .await
+    }
+
+    /// Resolves authentication for context or prewarm work without occupying a running-turn slot.
+    pub async fn lease_for_profile_preview<Probe, ProbeFuture>(
+        &self,
+        external_auth: RouterExternalAuthState,
+        assigned_account_id: Option<&AccountId>,
+        probe: Probe,
+    ) -> Result<Option<AccountLease>, ProfileAuthRouterError>
+    where
+        Probe: Fn(AuthManagerLease) -> ProbeFuture + Send + Sync,
+        ProbeFuture: Future<Output = Option<Vec<RateLimitSnapshot>>> + Send,
+    {
         self.lease_with_external_auth_and_probe(
             external_auth,
             SelectionStateDisposition::Preview,
-            &excluded_account_ids,
+            &HashSet::new(),
             /*require_auto_selection*/ false,
-            AccountRoutingConstraints::default(),
+            AccountRoutingConstraints {
+                assigned_account_id,
+                limits: None,
+            },
             probe,
         )
         .await
@@ -197,12 +229,41 @@ impl SharedProfileAuthRouter {
             /*require_auto_selection*/ true,
             AccountRoutingConstraints {
                 assigned_account_id: None,
-                max_accounts: Some(max_accounts),
-                usage_threshold_percent: Some(usage_threshold_percent),
+                limits: Some(TurnRoutingLimits {
+                    max_accounts,
+                    usage_threshold_percent,
+                }),
             },
             probe,
         )
         .await
+    }
+
+    pub(super) async fn lease_using_cached_capacity(
+        &self,
+        external_auth: RouterExternalAuthState,
+        assigned_account_id: Option<&AccountId>,
+        limits: Option<TurnRoutingLimits>,
+    ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
+        let Some(router) = self
+            .router_if_configured_with_external(external_auth)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let state = self
+            .probe_selection_state(&router, &HashSet::new(), limits)
+            .await?;
+        self.finish_selection(
+            &router,
+            state,
+            SelectionStateDisposition::Commit,
+            /*require_auto_selection*/ false,
+            AccountRoutingConstraints {
+                assigned_account_id,
+                limits,
+            },
+        )
     }
 
     async fn lease_with_external_auth_and_probe<Probe, ProbeFuture>(
@@ -224,150 +285,68 @@ impl SharedProfileAuthRouter {
         else {
             return Ok(None);
         };
-        if router.inner.process_pin.is_some() {
-            if require_auto_selection {
-                return Ok(None);
-            }
-            return router.lease_for_turn().await.map(Some);
+        if require_auto_selection && router.inner.process_pin.is_some() {
+            return Ok(None);
         }
-
-        router.reload_at_turn_boundary().await?;
-        let registry = router.registry_snapshot()?;
-        if let Some(account_id) = routing.assigned_account_id {
-            let lease = router.lease(&registry, account_id)?;
-            self.record_assigned_account(account_id)?;
-            return Ok(Some(lease));
-        }
-        if !registry.auto_selection.enabled {
-            if require_auto_selection {
-                return Ok(None);
-            }
-            return match disposition {
-                SelectionStateDisposition::Commit => {
-                    match (routing.max_accounts, routing.usage_threshold_percent) {
-                        (Some(max_accounts), Some(usage_threshold_percent)) => {
-                            self.lease_for_turn_with_external_auth_and_assignment_internal(
-                                external_auth,
-                                routing.assigned_account_id,
-                                Some(max_accounts),
-                                Some(usage_threshold_percent),
-                            )
-                            .await
-                        }
-                        (None, None) => self.lease_for_turn_with_external_auth(external_auth).await,
-                        _ => unreachable!("account routing constraints must be paired"),
-                    }
-                }
-                SelectionStateDisposition::Preview => {
-                    let registry = router.registry_snapshot()?;
-                    let account_id = registry
-                        .default_account_id
-                        .as_ref()
-                        .ok_or(ProfileAuthRouterError::UnknownAccount)?;
-                    router.lease(&registry, account_id).map(Some)
-                }
-            };
-        }
-
-        let constrained_assignment =
-            routing.assigned_account_id.is_none() && routing.max_accounts.is_some();
-        let assignment_guard = if constrained_assignment {
-            Some(
-                self.inner
-                    .assignment_lock
-                    .acquire()
-                    .await
-                    .map_err(|_| router_state_error())?,
-            )
-        } else {
-            None
-        };
-
+        let mut attempted = excluded_account_ids.clone();
         let initial = self
-            .probe_selection_state(&router, excluded_account_ids)
+            .probe_selection_state(&router, excluded_account_ids, routing.limits)
             .await?;
-        if next_probe_target(&initial, &HashSet::new()).is_none() {
-            return self.finish_probed_selection_or_none(
+        if next_probe_target(
+            &router,
+            &initial,
+            &attempted,
+            routing,
+            require_auto_selection,
+        )
+        .is_none()
+        {
+            return self.finish_selection(
                 &router,
                 initial,
                 disposition,
                 require_auto_selection,
-                routing.max_accounts,
-                routing.usage_threshold_percent,
+                routing,
             );
         }
 
-        let probe_guard = self
+        // A probe never holds the turn admission lock. Only callers needing fresh capacity
+        // wait here, and they recheck the observations after another caller refreshes them.
+        let _probe_guard = self
             .inner
             .selection_probe_lock
             .acquire()
             .await
             .map_err(|_| router_state_error())?;
-        let mut attempted = excluded_account_ids.clone();
         loop {
             let state = self
-                .probe_selection_state(&router, excluded_account_ids)
+                .probe_selection_state(&router, excluded_account_ids, routing.limits)
                 .await?;
-            if !state.registry.auto_selection.enabled {
-                drop(assignment_guard);
-                drop(probe_guard);
-                if require_auto_selection {
-                    return Ok(None);
-                }
-                return match disposition {
-                    SelectionStateDisposition::Commit => {
-                        match (routing.max_accounts, routing.usage_threshold_percent) {
-                            (Some(max_accounts), Some(usage_threshold_percent)) => {
-                                self.lease_for_turn_with_external_auth_and_assignment_internal(
-                                    external_auth,
-                                    routing.assigned_account_id,
-                                    Some(max_accounts),
-                                    Some(usage_threshold_percent),
-                                )
-                                .await
-                            }
-                            (None, None) => {
-                                self.lease_for_turn_with_external_auth(external_auth).await
-                            }
-                            _ => unreachable!("account routing constraints must be paired"),
-                        }
-                    }
-                    SelectionStateDisposition::Preview => {
-                        let account_id = state
-                            .registry
-                            .default_account_id
-                            .as_ref()
-                            .ok_or(ProfileAuthRouterError::UnknownAccount)?;
-                        router.lease(&state.registry, account_id).map(Some)
-                    }
-                };
-            }
-            let Some(account_id) = next_probe_target(&state, &attempted) else {
-                return self.finish_probed_selection_or_none(
+            let Some(account_id) =
+                next_probe_target(&router, &state, &attempted, routing, require_auto_selection)
+            else {
+                return self.finish_selection(
                     &router,
                     state,
                     disposition,
                     require_auto_selection,
-                    routing.max_accounts,
-                    routing.usage_threshold_percent,
+                    routing,
                 );
             };
-
+            attempted.insert(account_id.clone());
             let lease = match router.lease_for_account(&account_id).await {
                 Ok(lease) => lease,
                 Err(
                     ProfileAuthRouterError::UnknownAccount
                     | ProfileAuthRouterError::DisabledAccount
                     | ProfileAuthRouterError::NotAuthenticated,
-                ) => {
-                    attempted.insert(account_id);
-                    continue;
-                }
+                ) => continue,
                 Err(error) => return Err(error),
             };
-            attempted.insert(account_id.clone());
-            let probe_lease = AuthManagerLease::profile(lease);
-            let Some(snapshots) = probe(probe_lease).await.filter(|items| !items.is_empty()) else {
+            let Some(snapshots) = probe(AuthManagerLease::profile(lease))
+                .await
+                .filter(|items| !items.is_empty())
+            else {
                 continue;
             };
             let _ = self.record_rate_limits(account_id, Utc::now().timestamp(), snapshots);
@@ -378,6 +357,7 @@ impl SharedProfileAuthRouter {
         &self,
         router: &ProfileAuthRouter,
         excluded_account_ids: &HashSet<AccountId>,
+        limits: Option<TurnRoutingLimits>,
     ) -> Result<ProbeSelectionState, ProfileAuthRouterError> {
         router.reload_at_turn_boundary().await?;
         let registry = router.registry_snapshot()?;
@@ -409,85 +389,317 @@ impl SharedProfileAuthRouter {
             .lock()
             .map_err(|_| router_state_error())?
             .clone();
+        let now = Utc::now().timestamp();
+        let activity = limits
+            .map(|limits| {
+                SharedTurnAdmission::lock(&router.inner.root_home)?.activity(
+                    &registry,
+                    now,
+                    limits.usage_threshold_percent,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
         Ok(ProbeSelectionState {
             registry,
             current_account_id,
             authenticated_accounts,
+            activity,
             cache,
-            now: Utc::now().timestamp(),
+            now,
         })
     }
 
-    fn finish_probed_selection(
+    fn finish_selection(
         &self,
         router: &ProfileAuthRouter,
         state: ProbeSelectionState,
         disposition: SelectionStateDisposition,
-        max_accounts: Option<usize>,
-        usage_threshold_percent: Option<u8>,
+        require_auto_selection: bool,
+        routing: AccountRoutingConstraints<'_>,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
-        let assigned_accounts = self.assigned_accounts_snapshot(&state.registry)?;
-        let running_turns = router.active_lease_counts()?;
-        let lease = router.lease_for_turn_with_authenticated_accounts_and_constraints(
-            &state.cache,
-            codex_account_selection::SelectionRequest {
-                current_account_id: state.current_account_id.as_ref(),
-                pinned_account_id: None,
-                authenticated_accounts: &state.authenticated_accounts,
-                relevant_limit_id: None,
-                now: state.now,
-                max_limit_age_seconds: MAX_LIMIT_AGE_SECONDS,
-            },
-            codex_account_selection::SelectionConstraints {
-                assigned_account_ids: max_accounts.map(|_| &assigned_accounts),
-                running_turns: max_accounts.map(|_| &running_turns),
-                max_accounts,
-                usage_threshold_percent,
-            },
-        )?;
-        if matches!(disposition, SelectionStateDisposition::Commit) {
-            let mut selected = self
-                .inner
-                .selected_account
-                .lock()
-                .map_err(|_| router_state_error())?;
-            selected.account_id = Some(lease.account_id().clone());
-            selected.observed_default_account_id = state.registry.default_account_id;
+        let mut pool = self
+            .inner
+            .assigned_accounts
+            .lock()
+            .map_err(|_| router_state_error())?;
+        let cache = self
+            .inner
+            .limit_cache
+            .lock()
+            .map_err(|_| router_state_error())?;
+        let now = Utc::now().timestamp();
+        let registry = &state.registry;
+        let process_pin = router.inner.process_pin.as_ref();
+        if require_auto_selection && (process_pin.is_some() || !registry.auto_selection.enabled) {
+            return Ok(None);
         }
-        if max_accounts.is_some() {
-            self.record_assigned_account(lease.account_id())?;
+        let admission = routing
+            .limits
+            .map(|_| SharedTurnAdmission::lock(&router.inner.root_home))
+            .transpose()?;
+        let mut activity = admission
+            .as_ref()
+            .zip(routing.limits)
+            .map(|(admission, limits)| {
+                admission.activity(registry, now, limits.usage_threshold_percent)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let mut assigned = HashSet::new();
+        if let Some(limits) = routing.limits {
+            activity.limited.extend(
+                activity
+                    .running
+                    .keys()
+                    .filter(|account_id| {
+                        cache.usage_above_threshold(
+                            account_id,
+                            None,
+                            now,
+                            MAX_LIMIT_AGE_SECONDS,
+                            limits.usage_threshold_percent,
+                        )
+                    })
+                    .cloned(),
+            );
+            if process_pin.is_none() && registry.auto_selection.enabled {
+                let mut candidates = registry.enabled_by_priority();
+                candidates.sort_by_key(|account| !activity.running.contains_key(&account.id));
+                assigned.extend(
+                    candidates
+                        .into_iter()
+                        .filter(|account| {
+                            state.authenticated_accounts.contains(&account.id)
+                                && supports_automatic_selection(account.auth_mode)
+                                && match cache.automatic_capacity(
+                                    account,
+                                    None,
+                                    now,
+                                    MAX_LIMIT_AGE_SECONDS,
+                                ) {
+                                    AutomaticCapacity::Included | AutomaticCapacity::Credits => {
+                                        pool.contains(&account.id)
+                                            || activity.running.contains_key(&account.id)
+                                    }
+                                    AutomaticCapacity::Unknown(_) => {
+                                        activity.running.contains_key(&account.id)
+                                    }
+                                    AutomaticCapacity::Reached(_) => false,
+                                }
+                        })
+                        .take(limits.max_accounts)
+                        .map(|account| account.id.clone()),
+                );
+            }
+        }
+        let fixed_account_id = process_pin.or(routing.assigned_account_id).or_else(|| {
+            (!registry.auto_selection.enabled)
+                .then_some(registry.default_account_id.as_ref())
+                .flatten()
+        });
+        if let Some(account_id) = fixed_account_id {
+            let lease = router.lease(registry, account_id)?;
+            let automatic_capacity = registry
+                .accounts
+                .iter()
+                .find(|account| {
+                    process_pin.is_none()
+                        && registry.auto_selection.enabled
+                        && routing.limits.is_some()
+                        && &account.id == account_id
+                        && supports_automatic_selection(account.auth_mode)
+                })
+                .map(|account| cache.automatic_capacity(account, None, now, MAX_LIMIT_AGE_SECONDS));
+            if !matches!(automatic_capacity, Some(AutomaticCapacity::Reached(_))) {
+                let lease = match admission.as_ref().zip(routing.limits) {
+                    Some((admission, limits)) => {
+                        if activity.limited.contains(account_id) {
+                            return Err(ProfileAuthRouterError::Selection(
+                                SelectionError::TurnCapacityInUse,
+                            ));
+                        }
+                        let lease = admission.register_turn(lease)?;
+                        if matches!(
+                            automatic_capacity,
+                            Some(AutomaticCapacity::Included | AutomaticCapacity::Credits)
+                        ) && assigned.len() < limits.max_accounts
+                        {
+                            assigned.insert(account_id.clone());
+                            *pool = assigned;
+                        }
+                        lease
+                    }
+                    None => lease,
+                };
+                if process_pin.is_none()
+                    && routing.assigned_account_id.is_none()
+                    && matches!(disposition, SelectionStateDisposition::Commit)
+                {
+                    self.update_selected_account(registry, lease.account_id())?;
+                }
+                return Ok(Some(lease));
+            }
+        } else if !registry.auto_selection.enabled {
+            return Err(ProfileAuthRouterError::UnknownAccount);
+        }
+
+        let available_accounts = state
+            .authenticated_accounts
+            .difference(&activity.limited)
+            .cloned()
+            .collect();
+        let request = SelectionRequest {
+            current_account_id: routing
+                .assigned_account_id
+                .or(state.current_account_id.as_ref()),
+            pinned_account_id: None,
+            authenticated_accounts: &available_accounts,
+            relevant_limit_id: None,
+            now,
+            max_limit_age_seconds: MAX_LIMIT_AGE_SECONDS,
+        };
+        let constraints = match routing.limits {
+            Some(limits) => SelectionConstraints {
+                assigned_account_ids: Some(&assigned),
+                running_turns: Some(&activity.running),
+                max_accounts: Some(limits.max_accounts),
+                usage_threshold_percent: None,
+            },
+            None => SelectionConstraints::default(),
+        };
+        let result = router.lease_for_turn_with_authenticated_accounts_and_constraints(
+            &cache,
+            request.clone(),
+            constraints,
+        );
+        let mut lease = match result {
+            Err(ProfileAuthRouterError::Selection(SelectionError::NoEligibleAccount {
+                ..
+            })) if require_auto_selection => return Ok(None),
+            Err(
+                error @ ProfileAuthRouterError::Selection(SelectionError::NoEligibleAccount {
+                    ..
+                }),
+            ) if routing.limits.is_some() => {
+                if routing
+                    .limits
+                    .is_some_and(|limits| assigned.len() == limits.max_accounts)
+                    && !assigned.is_empty()
+                    && assigned.is_subset(&activity.limited)
+                {
+                    return Err(ProfileAuthRouterError::Selection(
+                        SelectionError::TurnCapacityInUse,
+                    ));
+                }
+                let without_usage_cap = SelectionRequest {
+                    authenticated_accounts: &state.authenticated_accounts,
+                    ..request
+                };
+                if codex_account_selection::select_account_with_constraints(
+                    registry,
+                    &cache,
+                    without_usage_cap,
+                    constraints,
+                )
+                .is_ok()
+                {
+                    return Err(ProfileAuthRouterError::Selection(
+                        SelectionError::TurnCapacityInUse,
+                    ));
+                }
+                return Err(error);
+            }
+            result => result?,
+        };
+        if let Some(admission) = admission {
+            lease = admission.register_turn(lease)?;
+            assigned.insert(lease.account_id().clone());
+            *pool = assigned;
+        }
+        if matches!(disposition, SelectionStateDisposition::Commit) {
+            self.update_selected_account(registry, lease.account_id())?;
         }
         Ok(Some(lease))
     }
 
-    fn finish_probed_selection_or_none(
+    fn update_selected_account(
         &self,
-        router: &ProfileAuthRouter,
-        state: ProbeSelectionState,
-        disposition: SelectionStateDisposition,
-        return_none_when_exhausted: bool,
-        max_accounts: Option<usize>,
-        usage_threshold_percent: Option<u8>,
-    ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
-        match self.finish_probed_selection(
-            router,
-            state,
-            disposition,
-            max_accounts,
-            usage_threshold_percent,
-        ) {
-            Err(ProfileAuthRouterError::Selection(SelectionError::NoEligibleAccount {
-                ..
-            })) if return_none_when_exhausted => Ok(None),
-            result => result,
-        }
+        registry: &AccountRegistry,
+        account_id: &AccountId,
+    ) -> Result<(), ProfileAuthRouterError> {
+        let mut selected = self
+            .inner
+            .selected_account
+            .lock()
+            .map_err(|_| router_state_error())?;
+        selected.account_id = Some(account_id.clone());
+        selected.observed_default_account_id = registry.default_account_id.clone();
+        Ok(())
     }
 }
 
 fn next_probe_target(
+    router: &ProfileAuthRouter,
     state: &ProbeSelectionState,
     attempted: &HashSet<AccountId>,
+    routing: AccountRoutingConstraints<'_>,
+    require_auto_selection: bool,
 ) -> Option<AccountId> {
+    let process_pin = router.inner.process_pin.as_ref();
+    if require_auto_selection && (process_pin.is_some() || !state.registry.auto_selection.enabled) {
+        return None;
+    }
+    let fixed_account_id = process_pin.or(routing.assigned_account_id).or_else(|| {
+        (!state.registry.auto_selection.enabled)
+            .then_some(state.registry.default_account_id.as_ref())
+            .flatten()
+    });
+    if let Some(account_id) = fixed_account_id
+        && let Some(account) = state
+            .registry
+            .accounts
+            .iter()
+            .find(|account| &account.id == account_id)
+    {
+        let capacity =
+            state
+                .cache
+                .automatic_capacity(account, None, state.now, MAX_LIMIT_AGE_SECONDS);
+        if process_pin.is_some()
+            || !state.registry.auto_selection.enabled
+            || routing.limits.is_none()
+            || !matches!(capacity, AutomaticCapacity::Reached(_))
+        {
+            return (routing.limits.is_some()
+                && account.enabled
+                && state.authenticated_accounts.contains(account_id)
+                && supports_automatic_selection(account.auth_mode)
+                && !attempted.contains(account_id)
+                && !state.activity.limited.contains(account_id)
+                && (state.activity.running.contains_key(account_id)
+                    || (process_pin.is_none() && state.registry.auto_selection.enabled))
+                && matches!(capacity, AutomaticCapacity::Unknown(_)))
+            .then(|| account_id.clone());
+        }
+    }
+    if !state.registry.auto_selection.enabled || process_pin.is_some() {
+        return None;
+    }
+
+    let can_start = |account_id: &AccountId| {
+        !state.activity.limited.contains(account_id)
+            && !routing.limits.is_some_and(|limits| {
+                state.activity.running.contains_key(account_id)
+                    && state.cache.usage_above_threshold(
+                        account_id,
+                        None,
+                        state.now,
+                        MAX_LIMIT_AGE_SECONDS,
+                        limits.usage_threshold_percent,
+                    )
+            })
+    };
     let mut highest_eligible_priority = None;
     if let Some(current_id) = state.current_account_id.as_ref()
         && let Some(current) = state
@@ -498,6 +710,7 @@ fn next_probe_target(
         && current.enabled
         && state.authenticated_accounts.contains(current_id)
         && supports_automatic_selection(current.auth_mode)
+        && can_start(current_id)
     {
         match state.cache.eligibility(
             current_id,
@@ -517,6 +730,7 @@ fn next_probe_target(
         if Some(&account.id) == state.current_account_id.as_ref()
             || !state.authenticated_accounts.contains(&account.id)
             || !supports_automatic_selection(account.auth_mode)
+            || !can_start(&account.id)
         {
             continue;
         }
