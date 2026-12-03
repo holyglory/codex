@@ -162,19 +162,6 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
             limits(/*used_percent*/ 100.0),
         )
         .expect("rejection replaces the same-second availability probe");
-    let next_turn = shared
-        .lease_for_turn_with_external_auth_and_assignment(
-            RouterExternalAuthState::default(),
-            Some(&account_a.id),
-            /*max_accounts*/ 1,
-            /*usage_threshold_percent*/ 90,
-        )
-        .await
-        .expect("route a new turn for the previously assigned chat")
-        .expect("configured profile router");
-    assert_eq!(next_turn.account_id(), &account_b.id);
-    drop(next_turn);
-
     let mut excluded = HashSet::from([account_a.id.clone()]);
     let second = shared
         .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
@@ -189,6 +176,19 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
         .expect("eligible failover profile");
     assert_eq!(second.account_id(), &account_b.id);
     assert!(second.automatic_switched());
+
+    let next_turn = shared
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&account_a.id),
+            /*max_accounts*/ 1,
+            /*usage_threshold_percent*/ 90,
+        )
+        .await
+        .expect("route a new turn for the previously assigned chat")
+        .expect("configured profile router");
+    assert_eq!(next_turn.account_id(), &account_b.id);
+    drop(next_turn);
 
     excluded.insert(account_b.id.clone());
     let third = shared
