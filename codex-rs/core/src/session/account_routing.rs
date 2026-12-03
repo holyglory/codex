@@ -191,19 +191,20 @@ impl Session {
         previous: &Arc<TurnContext>,
         next: &Arc<TurnContext>,
     ) -> Result<()> {
-        let mut active = self.active_turn.lock().await;
-        let task = active
-            .as_mut()
-            .and_then(|turn| turn.task.as_mut())
-            .ok_or(CodexErr::TurnAborted)?;
-        if !Arc::ptr_eq(&task.turn_context, previous)
-            || previous.sub_id != next.sub_id
-            || task.cancellation_token.is_cancelled()
         {
-            return Err(CodexErr::TurnAborted);
+            let mut active = self.active_turn.lock().await;
+            let task = active
+                .as_mut()
+                .and_then(|turn| turn.task.as_mut())
+                .ok_or(CodexErr::TurnAborted)?;
+            if !Arc::ptr_eq(&task.turn_context, previous)
+                || previous.sub_id != next.sub_id
+                || task.cancellation_token.is_cancelled()
+            {
+                return Err(CodexErr::TurnAborted);
+            }
+            task.turn_context = Arc::clone(next);
         }
-        task.turn_context = Arc::clone(next);
-        drop(active);
         previous.release_account_turn();
         if let Some(lease) = next.extension_data.get::<AuthManagerLease>()
             && let Some(account_id) = lease.account_id()
