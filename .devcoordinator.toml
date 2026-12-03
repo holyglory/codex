@@ -139,7 +139,7 @@ timeout_seconds = 9600
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 PYTHONDONTWRITEBYTECODE = "1"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/multi4-release-target"
-V8_HANDOFF_DIR = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target/multi4-local/v8-handoff"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/account-routing-multi5-v8"
 [[test.multi5-local-package.check]]
 name = "build-exact-local-package"
 tier = "release"

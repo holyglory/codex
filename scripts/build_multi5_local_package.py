@@ -136,12 +136,12 @@ def main() -> None:
         ":(top,exclude).devcoordinator",
     ):
         raise RuntimeError("source must be clean except for governed coordinator files")
-    if PACKAGE_ROOT.exists():
+    if PACKAGE_ROOT.exists() and any(PACKAGE_ROOT.iterdir()):
         raise RuntimeError("preserve existing output; choose a fresh release source")
 
     package = PACKAGE_ROOT / "package"
     archive = PACKAGE_ROOT / f"codex-package-{TARGET}.tar.gz"
-    PACKAGE_ROOT.mkdir(parents=True)
+    PACKAGE_ROOT.mkdir(parents=True, exist_ok=True)
     environment = {
         **os.environ,
         "CARGO_TARGET_DIR": str(CARGO_TARGET),
