@@ -834,6 +834,8 @@ impl std::fmt::Display for RetryLimitReachedError {
     }
 }
 
+pub const ADD_CREDITS_LIMIT_PROMO: &str = "Add credits to continue";
+
 #[derive(Debug)]
 pub struct UsageLimitReachedError {
     pub plan_type: Option<PlanType>,

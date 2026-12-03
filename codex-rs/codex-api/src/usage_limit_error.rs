@@ -3,6 +3,7 @@
 use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::auth::PlanType;
+use codex_protocol::error::ADD_CREDITS_LIMIT_PROMO;
 use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::protocol::RateLimitReachedType;
 use http::HeaderMap;
@@ -16,7 +17,6 @@ use crate::responses_headers::json_headers_to_http_headers;
 
 pub(crate) const ACTIVE_LIMIT_HEADER: &str = "x-codex-active-limit";
 const USAGE_LIMIT_REACHED: &str = "usage_limit_reached";
-const ADD_CREDITS_PROMO: &str = "Add credits to continue";
 
 #[derive(Deserialize)]
 struct UsageLimitMetadata {
@@ -104,7 +104,7 @@ pub(crate) fn parse_usage_limit_reached(
         promo_message: headers
             .as_ref()
             .and_then(parse_promo_message)
-            .or_else(|| legacy_add_credits_limit.then(|| ADD_CREDITS_PROMO.to_owned())),
+            .or_else(|| legacy_add_credits_limit.then(|| ADD_CREDITS_LIMIT_PROMO.to_owned())),
         rate_limit_reached_type,
     })
 }

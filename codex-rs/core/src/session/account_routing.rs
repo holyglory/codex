@@ -8,6 +8,7 @@ use codex_login::AuthManagerLease;
 use codex_login::CodexAuth;
 use codex_login::RouterExternalAuthState;
 use codex_login::SharedProfileAuthRouter;
+use codex_protocol::error::ADD_CREDITS_LIMIT_PROMO;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::error::UsageLimitReachedError;
@@ -29,27 +30,52 @@ struct TurnModelClient(ModelClient);
 #[derive(Default)]
 struct RejectedProfiles(std::sync::Mutex<HashSet<AccountId>>);
 
+enum ProfileUsageLimit {
+    Codex,
+    ReserveFallback,
+}
+
 /// Account switching is limited to the main Codex quota. Specific model limits,
 /// workspace spend caps and credit depletion retain their normal recovery path.
 pub(super) fn is_profile_usage_limit(error: &UsageLimitReachedError) -> bool {
-    let limits = error.rate_limits.as_deref();
-    error
+    profile_usage_limit(error).is_some()
+}
+
+fn profile_usage_limit(error: &UsageLimitReachedError) -> Option<ProfileUsageLimit> {
+    if error
         .rate_limit_reached_type
-        .is_none_or(|kind| kind == RateLimitReachedType::RateLimitReached)
-        && limits.is_none_or(|limits| {
-            limits
-                .rate_limit_reached_type
-                .is_none_or(|kind| kind == RateLimitReachedType::RateLimitReached)
-                && limits.spend_control_reached != Some(true)
-                && limits
-                    .limit_id
-                    .as_deref()
-                    .is_none_or(|id| id.eq_ignore_ascii_case("codex"))
-                && limits
-                    .limit_name
-                    .as_deref()
-                    .is_none_or(|name| name.eq_ignore_ascii_case("codex"))
-        })
+        .is_some_and(|kind| kind != RateLimitReachedType::RateLimitReached)
+    {
+        return None;
+    }
+    let Some(limits) = error.rate_limits.as_deref() else {
+        return Some(ProfileUsageLimit::Codex);
+    };
+    if limits.spend_control_reached == Some(true)
+        || limits
+            .rate_limit_reached_type
+            .is_some_and(|kind| kind != RateLimitReachedType::RateLimitReached)
+    {
+        return None;
+    }
+    let id = limits.limit_id.as_deref();
+    let name = limits.limit_name.as_deref();
+    let codex_id = id.is_none_or(|id| id.eq_ignore_ascii_case("codex"));
+    let codex_name = name.is_none_or(|name| name.eq_ignore_ascii_case("codex"));
+    if codex_id && codex_name {
+        return Some(ProfileUsageLimit::Codex);
+    }
+    // Reserve is the fallback for exhausted ordinary usage. The ordinary add-credits
+    // prompt is the account-level rejection signal even when the reserve bucket is active.
+    let reserve_id = id.is_some_and(|id| {
+        id.eq_ignore_ascii_case("gpt_reserve") || id.eq_ignore_ascii_case("gpt-reserve")
+    });
+    let reserve_name = name.is_some_and(|name| name.eq_ignore_ascii_case("gpt-reserve"));
+    (error.promo_message.as_deref() == Some(ADD_CREDITS_LIMIT_PROMO)
+        && error.resets_at.is_none()
+        && (codex_id || reserve_id)
+        && (codex_name || reserve_name))
+        .then_some(ProfileUsageLimit::ReserveFallback)
 }
 
 fn managed_chatgpt_profile_id(lease: &AuthManagerLease) -> Option<&AccountId> {
@@ -136,9 +162,9 @@ impl Session {
             self.record_rate_limits_info(limit.clone()).await;
             self.send_token_count_event(turn).await;
         }
-        if !is_profile_usage_limit(error) {
+        let Some(limit) = profile_usage_limit(error) else {
             return;
-        }
+        };
         let Some(lease) = turn.extension_data.get::<AuthManagerLease>() else {
             return;
         };
@@ -152,22 +178,23 @@ impl Session {
         else {
             return;
         };
-        let mut snapshot = error
-            .rate_limits
-            .as_deref()
-            .cloned()
-            .unwrap_or(RateLimitSnapshot {
-                limit_id: None,
-                limit_name: None,
-                normal_model_slug: None,
-                primary: None,
-                secondary: None,
-                credits: None,
-                individual_limit: None,
-                spend_control_reached: None,
-                plan_type: error.plan_type.clone().map(Into::into),
-                rate_limit_reached_type: None,
-            });
+        let mut snapshot = match limit {
+            ProfileUsageLimit::Codex => error.rate_limits.as_deref().cloned(),
+            // Record the rejection against the main quota without copying reserve measurements.
+            ProfileUsageLimit::ReserveFallback => None,
+        }
+        .unwrap_or(RateLimitSnapshot {
+            limit_id: None,
+            limit_name: None,
+            normal_model_slug: None,
+            primary: None,
+            secondary: None,
+            credits: None,
+            individual_limit: None,
+            spend_control_reached: None,
+            plan_type: error.plan_type.clone().map(Into::into),
+            rate_limit_reached_type: None,
+        });
         snapshot.rate_limit_reached_type = Some(
             error
                 .rate_limit_reached_type

@@ -41,6 +41,7 @@ enum LimitPhase {
 enum AddCreditsLimit {
     StructuredPromo,
     LegacyStreamMessage,
+    ReserveFallback,
 }
 
 #[test_case::test_case(LimitPhase::Sampling; "sampling")]
@@ -65,6 +66,7 @@ async fn streamed_workspace_spend_limit_keeps_the_current_account() -> Result<()
 
 #[test_case::test_case(AddCreditsLimit::StructuredPromo; "structured promo")]
 #[test_case::test_case(AddCreditsLimit::LegacyStreamMessage; "legacy stream message")]
+#[test_case::test_case(AddCreditsLimit::ReserveFallback; "reserve fallback")]
 #[tokio::test]
 async fn add_credits_limit_resumes_pending_turn_after_tool_call(
     limit: AddCreditsLimit,
@@ -81,6 +83,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
         LimitPhase::AddCreditsAfterTool(limit) => Some(limit),
         _ => None,
     };
+    let reserve_fallback = matches!(add_credits_limit, Some(AddCreditsLimit::ReserveFallback));
     let seed_prior_turn = pre_turn || stream_after_prior_turn;
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
@@ -96,6 +99,8 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
             "model_auto_compact_token_limit = 100000\nmodel_post_turn_compact_threshold_percent = 0"
         } else if post_turn_goal {
             "model_auto_compact_token_limit = 100000\nmodel_post_turn_compact_threshold_percent = 1"
+        } else if reserve_fallback {
+            "tools.update_plan.enabled = true\naccount_routing.max_accounts = 2"
         } else if add_credits_limit.is_some() {
             "tools.update_plan.enabled = true"
         } else {
@@ -160,11 +165,21 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                         ]));
                     }
                     return match limit {
-                        AddCreditsLimit::StructuredPromo => ResponseTemplate::new(/*s*/ 429)
-                            .insert_header("x-codex-promo-message", "Add credits to continue")
-                            .set_body_json(json!({
-                                "error": {"type": "usage_limit_reached", "plan_type": "pro"}
-                            })),
+                        AddCreditsLimit::StructuredPromo | AddCreditsLimit::ReserveFallback => {
+                            let response = ResponseTemplate::new(/*s*/ 429)
+                                .insert_header("x-codex-promo-message", "Add credits to continue")
+                                .set_body_json(json!({
+                                    "error": {"type": "usage_limit_reached", "plan_type": "pro"}
+                                }));
+                            if reserve_fallback {
+                                response
+                                    .insert_header("x-codex-active-limit", "gpt-reserve")
+                                    .insert_header("x-gpt-reserve-limit-name", "gpt-reserve")
+                                    .insert_header("x-gpt-reserve-primary-used-percent", "97")
+                            } else {
+                                response
+                            }
+                        }
                         AddCreditsLimit::LegacyStreamMessage => responses::sse_response(
                             responses::sse(vec![json!({
                                 "type": "response.failed",
@@ -262,7 +277,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
             0
         } else if pre_turn || post_turn_goal {
             3
-        } else if add_credits_limit.is_some() {
+        } else if add_credits_limit.is_some() && !reserve_fallback {
             1
         } else {
             2
@@ -391,9 +406,11 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
             resumed.function_call_output_text(PLAN_CALL_ID).as_deref(),
             Some("Plan updated")
         );
-        server.verify().await;
-        app_server.shutdown_gracefully().await?;
-        return Ok(());
+        if !reserve_fallback {
+            server.verify().await;
+            app_server.shutdown_gracefully().await?;
+            return Ok(());
+        }
     }
     if post_turn_goal {
         let continued: TurnCompletedNotification = timeout(
@@ -425,13 +442,29 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
         app_server.shutdown_gracefully().await?;
         return Ok(());
     }
+    // A new chat with room for both profiles must still skip the rejected,
+    // higher-priority profile even though its earlier probe allowed a turn.
+    let next_thread_id = if reserve_fallback {
+        app_server
+            .start_thread(ThreadStartParams::default())
+            .await?
+            .thread
+            .id
+    } else {
+        thread.id
+    };
     let TurnStartResponse { turn: next_turn } = app_server
         .request(|request_id| ClientRequest::TurnStart {
             request_id,
             params: TurnStartParams {
-                thread_id: thread.id.clone(),
+                thread_id: next_thread_id.clone(),
                 input: vec![UserInput::Text {
-                    text: "Keep working in this chat".into(),
+                    text: if reserve_fallback {
+                        "Start a new chat after the usage rejection"
+                    } else {
+                        "Keep working in this chat"
+                    }
+                    .into(),
                     text_elements: Vec::new(),
                 }],
                 ..Default::default()
@@ -451,7 +484,12 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
             &next_completed.turn.status,
             &next_completed.turn.error
         ),
-        (&thread.id, &next_turn.id, &TurnStatus::Completed, &None)
+        (
+            &next_thread_id,
+            &next_turn.id,
+            &TurnStatus::Completed,
+            &None
+        )
     );
     assert!(
         !app_server
@@ -471,6 +509,8 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let expected = if pre_turn {
         vec!["alpha", "alpha", "beta", "beta", "beta"]
+    } else if reserve_fallback {
+        vec!["alpha", "alpha", "beta", "beta"]
     } else if stream_after_prior_turn {
         let sampling = requests
             .iter()
