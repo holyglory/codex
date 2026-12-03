@@ -9,7 +9,7 @@ import time
 
 from local_deploy_owner import digest, peer
 from local_deploy_rpc import read_installed_account_routing
-from qualify_local_delivery import authoritative_source_sha256
+from qualify_local_delivery import authoritative_source_sha256, governed_worktree_id
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
@@ -45,6 +45,9 @@ def wait_for_serving_receipt(path, package_sha):
 
 
 def main():
+    worktree = governed_worktree_id()
+    run = os.environ["DEVCOORDINATOR_RUN_ID"]
+    check = os.environ["DEVCOORDINATOR_CHECK_NAME"]
     home = Path(os.environ["CODEXMULTI_ROUTING_LIVE_HOME"])
     socket = home / "app-server-control/app-server-control.sock"
     plan = json.loads((ROOT / "codex-rs/target/multi5-local-plan.json").read_text())
@@ -103,9 +106,6 @@ def main():
         socket, home, serving, proof["version"], max_accounts
     )
     source = authoritative_source_sha256(ROOT)
-    run = os.environ["DEVCOORDINATOR_RUN_ID"]
-    check = os.environ["DEVCOORDINATOR_CHECK_NAME"]
-    worktree = os.environ["DEVCOORDINATOR_WORKTREE_ID"]
     OUTPUT.mkdir(parents=True, exist_ok=True)
     file = "codex"
     shutil.copy2(Path(proof["package_dir"]) / "bin/codex", OUTPUT / file)

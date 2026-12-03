@@ -20,6 +20,17 @@ QUALIFIER = Path(__file__).with_name("qualify_local_delivery.py")
 
 
 class ServingReceiptWaitTests(unittest.TestCase):
+    def test_delivery_uses_declared_worktree_when_executor_exports_only_run_and_check(
+        self,
+    ):
+        from qualify_local_delivery import governed_worktree_id
+
+        worktree = "w0123456789abcdef"
+        with patch.dict(
+            os.environ, {"CODEX_MULTI_NATIVE_WORKTREE_ID": worktree}, clear=True
+        ):
+            self.assertEqual(governed_worktree_id(), worktree)
+
     def test_immutable_package_match_requires_package_and_executable_digests(self):
         from local_deploy_owner import digest, immutable_package_matches, package_digest
 

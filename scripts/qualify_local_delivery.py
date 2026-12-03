@@ -28,6 +28,17 @@ WORKTREE_PATTERN = re.compile(r"w[0-9a-f]{16}")
 MAX_PROOF_AGE_MS = 15 * 60 * 1000
 
 
+def governed_worktree_id(explicit=None):
+    value = (
+        explicit
+        or os.environ.get("DEVCOORDINATOR_WORKTREE_ID")
+        or os.environ.get("CODEX_MULTI_NATIVE_WORKTREE_ID")
+    )
+    if not value or not WORKTREE_PATTERN.fullmatch(value):
+        raise RuntimeError("worktree-identity-missing")
+    return value
+
+
 def load_json(path, label):
     try:
         return json.loads(Path(path).read_text())
@@ -259,15 +270,9 @@ def qualify(args):
     # serving-verified event.
     if checked_at_ms < verify_started:
         raise RuntimeError("sparse-proof-freshness-mismatch")
-    worktree_id = (
-        args.worktree_id
-        or os.environ.get("DEVCOORDINATOR_WORKTREE_ID")
-        or os.environ.get("CODEX_MULTI_NATIVE_WORKTREE_ID")
-    )
+    worktree_id = governed_worktree_id(args.worktree_id)
     run_id = args.run_id or os.environ.get("DEVCOORDINATOR_RUN_ID")
     check = args.check or os.environ.get("DEVCOORDINATOR_CHECK_NAME")
-    if not worktree_id or not WORKTREE_PATTERN.fullmatch(worktree_id):
-        raise RuntimeError("worktree-identity-missing")
     if not run_id or not RUN_PATTERN.fullmatch(run_id) or not check:
         raise RuntimeError("governed-check-identity-missing")
     artifact = args.artifact

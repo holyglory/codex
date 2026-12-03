@@ -185,6 +185,8 @@ RUSTUP_TOOLCHAIN = "1.95.0"
 RUSTY_V8_ARCHIVE = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target/multi4-local/v8-handoff/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
 RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target/multi4-local/v8-handoff/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 CODEXMULTI_ROUTING_LIVE_HOME = "/home/holyglory/.codex"
+# The release checkout's registered ID is part of the retained executable URL.
+CODEX_MULTI_NATIVE_WORKTREE_ID = "wefda431786ffbc67"
 INSTA_UPDATE = "no"
 [[test.live-account-routing.check]]
 name = "installed-message-round-trips"
