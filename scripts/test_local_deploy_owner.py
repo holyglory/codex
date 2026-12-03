@@ -20,6 +20,67 @@ QUALIFIER = Path(__file__).with_name("qualify_local_delivery.py")
 
 
 class ServingReceiptWaitTests(unittest.TestCase):
+    def test_immutable_package_match_requires_package_and_executable_digests(self):
+        from local_deploy_owner import digest, immutable_package_matches, package_digest
+
+        with tempfile.TemporaryDirectory(
+            prefix="immutable-package-", dir="/tmp"
+        ) as temporary:
+            package = Path(temporary)
+            (package / "bin").mkdir()
+            executable = package / "bin/codex"
+            executable.write_bytes(b"candidate")
+            (package / "codex-package.json").write_text('{"entrypoint":"bin/codex"}\n')
+            package_sha = package_digest(package)
+            executable_sha = digest(executable)
+            self.assertTrue(
+                immutable_package_matches(package, package_sha, executable_sha)
+            )
+            (package / "codex-package.json").write_text(
+                '{"entrypoint":"bin/codex","changed":true}\n'
+            )
+            self.assertFalse(
+                immutable_package_matches(package, package_sha, executable_sha)
+            )
+
+    def test_wait_for_managed_child_accepts_a_slow_matching_child(self):
+        import local_deploy_owner
+
+        observed = {
+            "pid": 42,
+            "uid": os.getuid(),
+            "startTicks": "7",
+            "executableSha256": "candidate",
+            "managed": True,
+            "cgroup": "owner-cgroup",
+            "noNewPrivileges": 0,
+        }
+        owner = object.__new__(local_deploy_owner.Owner)
+        owner.endpoint = Path("/tmp/slow-cold-start.sock")
+        owner.plan = {
+            "ownerUid": os.getuid(),
+            "executableSha256": "candidate",
+        }
+        owner.startup_pidfd = None
+        pidfd = Mock()
+        pidfd.fileno.return_value = 4
+
+        def fake_identity(pid):
+            if pid == os.getpid():
+                return {"cgroup": "owner-cgroup"}
+            return observed
+
+        with (
+            patch.object(local_deploy_owner, "peer", return_value=observed),
+            patch.object(local_deploy_owner, "identity", side_effect=fake_identity),
+            patch.object(owner, "managed_identity") as managed_identity,
+            patch.object(owner, "_candidate_pidfd", return_value=pidfd),
+            patch.object(local_deploy_owner.time, "monotonic", return_value=1),
+        ):
+            self.assertEqual(owner._wait_for_managed_child(), observed)
+        managed_identity.assert_called_once_with(observed)
+        self.assertIs(owner.startup_pidfd, pidfd)
+
     def test_waits_through_missing_and_incomplete_receipts_for_the_same_package(self):
         from verify_local_account_routing import wait_for_serving_receipt
 
