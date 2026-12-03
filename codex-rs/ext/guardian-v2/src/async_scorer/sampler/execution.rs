@@ -157,6 +157,7 @@ impl SamplingExecution {
                 | ApiError::ContextWindowExceeded
                 | ApiError::ResponseIncomplete(_)
                 | ApiError::QuotaExceeded
+                | ApiError::UsageLimitReached(_)
                 | ApiError::UsageNotIncluded
                 | ApiError::SessionBudgetExceeded
                 | ApiError::RateLimit(_)

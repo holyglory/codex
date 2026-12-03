@@ -7,7 +7,11 @@ use crate::common::ResponseEvent;
 use bytes::Bytes;
 use codex_client::StreamResponse;
 use codex_http_client::RetryAfter;
+use codex_protocol::auth::KnownPlan;
+use codex_protocol::auth::PlanType;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::RateLimitReachedType;
 use futures::StreamExt;
 use futures::stream;
 use http::HeaderMap;
@@ -15,6 +19,84 @@ use http::StatusCode;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::time::Duration;
+
+#[tokio::test(start_paused = true)]
+async fn managed_usage_limit_terminates_stream_with_provider_metadata() {
+    let error = json!({
+        "type": "rate_limit_error",
+        "code": "usage_limit_reached",
+        "plan_type": "pro",
+        "resets_at": 2000000000,
+        "limit_window_minutes": 300,
+        "headers": {"x-codex-primary-used-percent": "100", "retry-after": "300"}
+    });
+    for failure in [
+        json!({"type": "error", "error": error}),
+        json!({"type": "response.failed", "response": {"error": error}}),
+    ] {
+        let bytes = stream::iter([Ok(Bytes::from(format!("data: {failure}\n\n")))])
+            .chain(stream::pending());
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-codex-rate-limit-reached-type", "rate_limit_reached"),
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-reset-at", "2000000000"),
+        ] {
+            headers.insert(name, http::HeaderValue::from_static(value));
+        }
+        let mut stream = spawn_response_stream(
+            StreamResponse {
+                status: StatusCode::OK,
+                headers,
+                bytes: Box::pin(bytes),
+            },
+            Duration::from_secs(60),
+            /*telemetry*/ None,
+            /*turn_state*/ None,
+        );
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(ResponseEvent::RateLimits(_))) => {}
+                Some(Err(error)) => break map_api_error(error),
+                event => panic!("expected a terminal usage-limit error, got {event:?}"),
+            }
+        };
+        let CodexErrorDetails::UsageLimitReached(limit) = error.details() else {
+            panic!("expected a structured usage-limit error, got {error:?}");
+        };
+        let primary = limit
+            .rate_limits
+            .as_ref()
+            .and_then(|snapshot| snapshot.primary.as_ref())
+            .expect("primary header window");
+        assert_eq!(
+            (
+                limit.plan_type.as_ref(),
+                limit.resets_at.as_ref().map(chrono::DateTime::timestamp),
+                limit.limit_window_minutes,
+                limit.rate_limit_reached_type,
+                primary.used_percent,
+                primary.window_minutes,
+                primary.resets_at,
+            ),
+            (
+                Some(&PlanType::Known(KnownPlan::Pro)),
+                Some(2_000_000_000),
+                Some(300),
+                Some(RateLimitReachedType::RateLimitReached),
+                100.0,
+                Some(300),
+                Some(2_000_000_000),
+            )
+        );
+        assert_eq!(
+            error.to_codex_protocol_error(),
+            CodexErrorInfo::UsageLimitExceeded
+        );
+        assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
+        assert!(stream.next().await.is_none());
+    }
+}
 
 #[test]
 fn audio_validation_codes_map_to_non_retryable_audio_input_errors_on_all_transports() {

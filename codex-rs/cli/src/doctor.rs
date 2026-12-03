@@ -2515,6 +2515,7 @@ fn websocket_error_detail(err: &ApiError) -> String {
         | ApiError::WebsocketMessageTooLarge
         | ApiError::ContextWindowExceeded
         | ApiError::QuotaExceeded
+        | ApiError::UsageLimitReached(_)
         | ApiError::UsageNotIncluded
         | ApiError::SessionBudgetExceeded
         | ApiError::FlexUnavailable

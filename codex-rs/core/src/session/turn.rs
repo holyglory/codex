@@ -43,6 +43,7 @@ use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
 use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
+use crate::session::account_routing::is_profile_usage_limit;
 use crate::session::daemon_recovery::RecordedTurnInput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -704,7 +705,8 @@ pub(crate) async fn run_turn(
         .await;
         // Keep profile probing out of the common turn future's inline storage.
         if let Err(error) = &sampling_request_result
-            && matches!(error.details(), CodexErrorDetails::UsageLimitReached(_))
+            && let CodexErrorDetails::UsageLimitReached(limit) = error.details()
+            && is_profile_usage_limit(limit)
             && !response_started
             && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context))
                 .or_cancel(&cancellation_token)
@@ -2101,11 +2103,7 @@ async fn run_sampling_request(
                     return Err(err);
                 }
                 CodexErrorDetails::UsageLimitReached(e) => {
-                    let rate_limits = e.rate_limits.clone();
-                    if let Some(rate_limits) = rate_limits {
-                        sess.update_rate_limits(&turn_context, *rate_limits).await;
-                    }
-                    sess.record_usage_limit_rejection(&turn_context, e);
+                    sess.record_usage_limit_rejection(&turn_context, e).await;
                     return Err(err);
                 }
                 CodexErrorDetails::SessionBudgetExceeded

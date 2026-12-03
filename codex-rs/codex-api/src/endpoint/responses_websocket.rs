@@ -1400,6 +1400,38 @@ mod tests {
     }
 
     #[test]
+    fn managed_usage_limit_preserves_websocket_window_with_or_without_status() {
+        for status in [None, Some(429)] {
+            let mut payload = json!({
+                "type": "error",
+                "error": {
+                    "code": "usage_limit_reached",
+                    "limit_window_minutes": 300
+                }
+            });
+            if let Some(status) = status {
+                payload["status"] = json!(status);
+            }
+            let payload = payload.to_string();
+            let wrapped = parse_wrapped_websocket_error_event(&payload).expect("websocket error");
+            let api_error = map_wrapped_websocket_error_event(wrapped, payload.clone())
+                .unwrap_or_else(|| {
+                    let event = serde_json::from_str(&payload).expect("Responses stream event");
+                    process_responses_event(event)
+                        .expect_err("usage limit terminates the stream")
+                        .into_api_error()
+                });
+            let error = crate::api_bridge::map_api_error(api_error);
+            let codex_protocol::error::CodexErrorDetails::UsageLimitReached(limit) =
+                error.details()
+            else {
+                panic!("expected usage limit, got {error:?}");
+            };
+            assert_eq!(limit.limit_window_minutes, Some(300));
+        }
+    }
+
+    #[test]
     fn parse_wrapped_websocket_error_event_ignores_non_error_payloads() {
         let payload = json!({
             "type": "response.created",

@@ -1,4 +1,5 @@
 use super::*;
+use crate::usage_limit_error::ACTIVE_LIMIT_HEADER;
 use base64::Engine;
 use codex_http_client::RetryAfter;
 use codex_protocol::protocol::CodexErrorInfo;
@@ -610,6 +611,53 @@ fn map_api_error_distinguishes_http_quota_errors_from_rate_limits() {
         }));
 
         assert_eq!(err.to_codex_protocol_error(), expected, "{error}");
+    }
+}
+
+#[test]
+fn managed_usage_limit_accepts_http_code_and_rejects_conflicting_labels() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    for (status, error, expected_window) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"code": "usage_limit_reached", "limit_window_minutes": 300}),
+            Some(300),
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"type": "organization_spend_limit_exceeded", "code": "usage_limit_reached"}),
+            None,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"type": "usage_limit_reached", "code": "project_spend_limit_exceeded"}),
+            None,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"type": "usage_limit_reached", "code": "policy_capacity_unavailable"}),
+            None,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            json!({"code": "usage_limit_reached"}),
+            None,
+        ),
+    ] {
+        let err = map_api_error(ApiError::Transport(TransportError::Http {
+            retry_after: None,
+            status,
+            url: None,
+            headers: None,
+            body: Some(json!({"error": error}).to_string()),
+        }));
+        let window = match err.details() {
+            CodexErrorDetails::UsageLimitReached(limit) => Some(limit.limit_window_minutes),
+            _ => None,
+        };
+        assert_eq!(window, expected_window.map(Some), "{status} {error}");
     }
 }
 

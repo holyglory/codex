@@ -8,6 +8,7 @@ use crate::error::ApiError;
 use crate::error::parse_terminal_provider_error;
 use crate::guardian_assessment::parse_guardian_assessment;
 use crate::rate_limits::parse_all_rate_limits;
+use crate::responses_headers::json_headers_to_http_headers;
 use crate::safety_buffering::treatment_from_headers;
 use crate::telemetry::SseTelemetry;
 use codex_client::ByteStream;
@@ -20,6 +21,7 @@ use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnModerationMetadataEvent;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
+use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -96,6 +98,7 @@ pub fn spawn_response_stream(
             idle_timeout,
             telemetry,
             safety_buffering_treatment,
+            Some(&stream_response.headers),
         )
         .await;
     });
@@ -400,11 +403,39 @@ fn reasoning_removals(response: &Value) -> Option<BTreeMap<ReasoningRemovalReaso
 pub fn process_responses_event(
     event: ResponsesStreamEvent,
 ) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
+    process_responses_event_with_headers(event, /*stream_headers*/ None)
+}
+
+fn process_responses_event_with_headers(
+    event: ResponsesStreamEvent,
+    stream_headers: Option<&HeaderMap>,
+) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
+    let response_error_headers = || {
+        let mut headers = stream_headers.cloned();
+        for event_headers in [
+            event.headers.as_ref(),
+            event
+                .response
+                .as_ref()
+                .and_then(|response| response.get("headers")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        {
+            headers
+                .get_or_insert_default()
+                .extend(json_headers_to_http_headers(event_headers));
+        }
+        headers
+    };
     match event.kind.as_str() {
         "error" => {
-            if let Some(error) =
-                parse_terminal_provider_error(event.error.as_ref(), /*status*/ None)
-            {
+            if let Some(error) = parse_terminal_provider_error(
+                event.error.as_ref(),
+                /*status*/ None,
+                response_error_headers().as_ref(),
+            ) {
                 return Err(ResponsesEventError::Api(error));
             }
         }
@@ -469,8 +500,10 @@ pub fn process_responses_event(
             }
         }
         "response.failed" => {
+            let headers = response_error_headers();
             return Err(ResponsesEventError::Api(parse_failed_response(
                 event.response,
+                headers.as_ref(),
             )));
         }
         "response.completed" | "response.incomplete" => {
@@ -633,6 +666,7 @@ pub async fn process_sse(
         idle_timeout,
         telemetry,
         SafetyBufferingTreatment::default(),
+        /*stream_headers*/ None,
     )
     .await;
 }
@@ -643,6 +677,7 @@ async fn process_sse_with_treatment(
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn SseTelemetry>>,
     safety_buffering_treatment: SafetyBufferingTreatment,
+    stream_headers: Option<&HeaderMap>,
 ) {
     let mut stream = stream.eventsource();
     let mut response_error: Option<ApiError> = None;
@@ -722,7 +757,7 @@ async fn process_sse_with_treatment(
             }
         }
 
-        match process_responses_event(event) {
+        match process_responses_event_with_headers(event, stream_headers) {
             Ok(Some(event)) => {
                 let is_completed = matches!(event, ResponseEvent::Completed { .. });
                 if tx_event.send(Ok(event)).await.is_err() {
@@ -739,6 +774,7 @@ async fn process_sse_with_treatment(
                     error,
                     ApiError::FlexUnavailable
                         | ApiError::ContextWindowExceeded
+                        | ApiError::UsageLimitReached(_)
                         | ApiError::InvalidRequest { .. }
                         | ApiError::SessionBudgetExceeded
                         | ApiError::InferenceHookDenied { .. }

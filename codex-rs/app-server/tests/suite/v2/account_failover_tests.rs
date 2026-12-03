@@ -30,6 +30,8 @@ enum LimitPhase {
     Sampling,
     PreTurn,
     PostTurnGoal,
+    StreamAfterPriorTurn,
+    StreamWorkspaceSpendCap,
 }
 
 #[test_case::test_case(LimitPhase::Sampling; "sampling")]
@@ -39,8 +41,25 @@ enum LimitPhase {
 async fn weekly_limit_continues_the_same_chat_turn_on_another_account(
     phase: LimitPhase,
 ) -> Result<()> {
+    exercise_account_limit(phase).await
+}
+
+#[tokio::test]
+async fn streamed_five_hour_limit_continues_the_same_chat_turn_on_another_account() -> Result<()> {
+    exercise_account_limit(LimitPhase::StreamAfterPriorTurn).await
+}
+
+#[tokio::test]
+async fn streamed_workspace_spend_limit_keeps_the_current_account() -> Result<()> {
+    exercise_account_limit(LimitPhase::StreamWorkspaceSpendCap).await
+}
+
+async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
     let pre_turn = matches!(phase, LimitPhase::PreTurn);
     let post_turn_goal = matches!(phase, LimitPhase::PostTurnGoal);
+    let stream_after_prior_turn = matches!(phase, LimitPhase::StreamAfterPriorTurn);
+    let workspace_spend_cap = matches!(phase, LimitPhase::StreamWorkspaceSpendCap);
+    let seed_prior_turn = pre_turn || stream_after_prior_turn;
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
     write_managed_chatgpt_profiles(home.path(), &[("alpha", 1001), ("beta", 1000)])?;
@@ -71,7 +90,7 @@ async fn weekly_limit_continues_the_same_chat_turn_on_another_account(
             "plan_type": "pro",
             "rate_limit": {
                 "allowed": true, "limit_reached": false,
-                "primary_window": {"used_percent": 10, "limit_window_seconds": 18000,
+                "primary_window": {"used_percent": if stream_after_prior_turn { 98 } else { 10 }, "limit_window_seconds": 18000,
                     "reset_after_seconds": 3600, "reset_at": 2000000000},
                 "secondary_window": {"used_percent": 10, "limit_window_seconds": 604800,
                     "reset_after_seconds": 3600, "reset_at": 2000000000}
@@ -98,11 +117,37 @@ async fn weekly_limit_continues_the_same_chat_turn_on_another_account(
                         responses::ev_completed_with_tokens("progress", /*total_tokens*/ 200_000),
                     ]));
                 }
-                if pre_turn && index == 0 {
+                if seed_prior_turn && index == 0 {
                     return responses::sse_response(responses::sse(vec![
-                        responses::ev_assistant_message("seed", "Before compaction"),
-                        responses::ev_completed_with_tokens("seed", /*total_tokens*/ 200_000),
+                        responses::ev_assistant_message("seed", "Initial work finished"),
+                        responses::ev_completed_with_tokens("seed", if pre_turn { 200_000 } else { 31 }),
                     ]));
+                }
+                if stream_after_prior_turn || workspace_spend_cap {
+                    let reached_type = if workspace_spend_cap {
+                        "workspace_member_usage_limit_reached"
+                    } else {
+                        "rate_limit_reached"
+                    };
+                    return responses::sse_response(responses::sse(vec![json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": "depleted-account",
+                            "error": {
+                                "type": "rate_limit_error",
+                                "code": "usage_limit_reached",
+                                "plan_type": "pro",
+                                "resets_at": 2000000000,
+                                "limit_window_minutes": 300,
+                                "headers": {
+                                    "x-codex-rate-limit-reached-type": reached_type,
+                                    "x-codex-primary-used-percent": "100",
+                                    "x-codex-primary-window-minutes": "300",
+                                    "x-codex-primary-reset-at": "2000000000"
+                                }
+                            }
+                        }
+                    })]));
                 }
                 ResponseTemplate::new(/*s*/ 429).set_body_json(json!({
                     "error": {"type": "usage_limit_reached", "plan_type": "pro",
@@ -110,7 +155,7 @@ async fn weekly_limit_continues_the_same_chat_turn_on_another_account(
                 }))
             }
         })
-        .expect(/*r*/ if post_turn_goal { 3 } else if pre_turn { 2 } else { 1 })
+        .expect(/*r*/ if post_turn_goal { 3 } else if seed_prior_turn { 2 } else { 1 })
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -151,21 +196,31 @@ async fn weekly_limit_continues_the_same_chat_turn_on_another_account(
                 ]))
             }
         })
-        .expect(/*r*/ if pre_turn || post_turn_goal { 3 } else { 2 })
+        .expect(/*r*/ if workspace_spend_cap {
+            0
+        } else if pre_turn || post_turn_goal {
+            3
+        } else {
+            2
+        })
         .mount(&server)
         .await;
 
     let mut app_server = TestAppServer::builder()
         .with_codex_home(home.path())
         .without_managed_config()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("CODEX_API_KEY", None),
+            ("CODEX_ACCESS_TOKEN", None),
+        ])
         .build_initialized()
         .await?;
     let thread = app_server
         .start_thread(ThreadStartParams::default())
         .await?
         .thread;
-    if pre_turn {
+    if seed_prior_turn {
         let _: TurnStartResponse = app_server
             .request(|request_id| ClientRequest::TurnStart {
                 request_id,
@@ -201,6 +256,24 @@ async fn weekly_limit_continues_the_same_chat_turn_on_another_account(
         app_server.read_notification("turn/completed"),
     )
     .await??;
+    if workspace_spend_cap {
+        assert_eq!(
+            (
+                &completed.thread_id,
+                &completed.turn.id,
+                &completed.turn.status
+            ),
+            (&thread.id, &turn.id, &TurnStatus::Failed)
+        );
+        let error = completed.turn.error.expect("workspace spend rejection");
+        assert!(
+            error.message.contains("spend cap"),
+            "expected the workspace spend-cap message, got {error:?}"
+        );
+        server.verify().await;
+        app_server.shutdown_gracefully().await?;
+        return Ok(());
+    }
     assert_eq!(
         (
             &completed.thread_id,
@@ -302,6 +375,16 @@ async fn weekly_limit_continues_the_same_chat_turn_on_another_account(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let expected = if pre_turn {
         vec!["alpha", "alpha", "beta", "beta", "beta"]
+    } else if stream_after_prior_turn {
+        let sampling = requests
+            .iter()
+            .filter(|request| request.url.path() == "/v1/responses")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sampling[1].body_json::<serde_json::Value>()?["input"],
+            sampling[2].body_json::<serde_json::Value>()?["input"]
+        );
+        vec!["alpha", "alpha", "beta", "beta"]
     } else {
         vec!["alpha", "beta", "beta"]
     };

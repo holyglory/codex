@@ -5,6 +5,7 @@ use crate::client::ModelClient;
 use crate::config::Config;
 use codex_account_registry::AccountId;
 use codex_login::AuthManagerLease;
+use codex_login::CodexAuth;
 use codex_login::RouterExternalAuthState;
 use codex_login::SharedProfileAuthRouter;
 use codex_protocol::error::CodexErr;
@@ -27,6 +28,38 @@ struct TurnModelClient(ModelClient);
 
 #[derive(Default)]
 struct RejectedProfiles(std::sync::Mutex<HashSet<AccountId>>);
+
+/// Account switching is limited to the main Codex quota. Specific model limits,
+/// workspace spend caps and credit depletion retain their normal recovery path.
+pub(super) fn is_profile_usage_limit(error: &UsageLimitReachedError) -> bool {
+    let limits = error.rate_limits.as_deref();
+    error
+        .rate_limit_reached_type
+        .is_none_or(|kind| kind == RateLimitReachedType::RateLimitReached)
+        && limits.is_none_or(|limits| {
+            limits
+                .rate_limit_reached_type
+                .is_none_or(|kind| kind == RateLimitReachedType::RateLimitReached)
+                && limits.spend_control_reached != Some(true)
+                && limits
+                    .limit_id
+                    .as_deref()
+                    .is_none_or(|id| id.eq_ignore_ascii_case("codex"))
+                && limits
+                    .limit_name
+                    .as_deref()
+                    .is_none_or(|name| name.eq_ignore_ascii_case("codex"))
+        })
+}
+
+fn managed_chatgpt_profile_id(lease: &AuthManagerLease) -> Option<&AccountId> {
+    let account_id = lease.account_id()?;
+    matches!(
+        lease.auth_manager().auth_cached(),
+        Some(CodexAuth::Chatgpt(_))
+    )
+    .then_some(account_id)
+}
 
 /// Identify explicit provider credentials that must retain their upstream owner.
 pub fn router_external_auth_state(config: &Config) -> RouterExternalAuthState {
@@ -94,15 +127,22 @@ impl Session {
         self.record_rate_limits_info(new_rate_limits).await;
     }
 
-    pub(super) fn record_usage_limit_rejection(
+    pub(super) async fn record_usage_limit_rejection(
         &self,
         turn: &TurnContext,
         error: &UsageLimitReachedError,
     ) {
+        if let Some(limit) = error.rate_limits.as_deref() {
+            self.record_rate_limits_info(limit.clone()).await;
+            self.send_token_count_event(turn).await;
+        }
+        if !is_profile_usage_limit(error) {
+            return;
+        }
         let Some(lease) = turn.extension_data.get::<AuthManagerLease>() else {
             return;
         };
-        let Some(account_id) = lease.account_id() else {
+        let Some(account_id) = managed_chatgpt_profile_id(lease.as_ref()) else {
             return;
         };
         let Some(router) = self
@@ -145,7 +185,7 @@ impl Session {
 
     pub(super) async fn failover_turn_auth(&self, turn: &TurnContext) -> Option<TurnContext> {
         let lease = turn.extension_data.get::<AuthManagerLease>()?;
-        let account_id = lease.account_id()?;
+        let account_id = managed_chatgpt_profile_id(lease.as_ref())?;
         let rejected = {
             let rejected = turn.extension_data.get_or_init(RejectedProfiles::default);
             let mut rejected = rejected

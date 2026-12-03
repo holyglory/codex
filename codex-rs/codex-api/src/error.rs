@@ -1,8 +1,11 @@
 use crate::rate_limits::RateLimitError;
+use crate::usage_limit_error::parse_usage_limit_reached;
 use codex_client::TransportError;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::ResponseIncompleteError;
+use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::protocol::MisalignmentErrorDetails;
+use http::HeaderMap;
 use http::StatusCode;
 use serde_json::Value;
 use thiserror::Error;
@@ -25,6 +28,8 @@ pub enum ApiError {
     ContextWindowExceeded,
     #[error("quota exceeded")]
     QuotaExceeded,
+    #[error("usage limit reached")]
+    UsageLimitReached(Box<UsageLimitReachedError>),
     #[error("usage not included")]
     UsageNotIncluded,
     #[error("session budget exceeded")]
@@ -92,8 +97,14 @@ impl From<RateLimitError> for ApiError {
 pub(crate) fn parse_terminal_provider_error(
     error: Option<&Value>,
     status: Option<StatusCode>,
+    headers: Option<&HeaderMap>,
 ) -> Option<ApiError> {
     let error = error?;
+    if matches!(status, None | Some(StatusCode::TOO_MANY_REQUESTS))
+        && let Some(usage_limit) = parse_usage_limit_reached(error, headers)
+    {
+        return Some(ApiError::UsageLimitReached(Box::new(usage_limit)));
+    }
     let code = error.get("code")?.as_str()?;
     let message = error
         .get("message")

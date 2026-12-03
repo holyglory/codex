@@ -6,6 +6,7 @@ use crate::error::parse_terminal_provider_error;
 use crate::responses_headers::json_headers_to_http_headers;
 use codex_http_client::RetryAfter;
 use codex_protocol::protocol::MisalignmentErrorDetails;
+use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -23,13 +24,16 @@ struct Error {
     misalignment: Option<Value>,
 }
 
-pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
+pub(super) fn parse_failed_response(
+    response: Option<Value>,
+    headers: Option<&HeaderMap>,
+) -> ApiError {
     let error = response.as_ref().and_then(|response| response.get("error"));
     let retry_after_header = error
         .and_then(|error| error.get("headers"))
         .and_then(Value::as_object)
         .and_then(|headers| RetryAfter::from_headers(&json_headers_to_http_headers(headers)));
-    if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
+    if let Some(error) = parse_terminal_provider_error(error, /*status*/ None, headers) {
         return error;
     }
     let Some(error) = error.and_then(|error| serde_json::from_value::<Error>(error.clone()).ok())
