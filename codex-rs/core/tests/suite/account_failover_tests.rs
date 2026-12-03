@@ -524,6 +524,57 @@ async fn inline_compaction_failover_preserves_completed_tools_and_rebuilds_tool_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_chat_retains_the_profile_selected_by_usage_failover() -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home(&server).await?;
+    let mock = responses::mount_response_sequence(
+        &server,
+        vec![
+            usage_rejection(),
+            responses::sse_response(responses::sse(vec![
+                responses::ev_assistant_message("initial", "Using the backup account"),
+                responses::ev_completed("initial"),
+            ])),
+            responses::sse_response(responses::sse(vec![
+                responses::ev_assistant_message("resumed", "Still using the backup account"),
+                responses::ev_completed("resumed"),
+            ])),
+        ],
+    )
+    .await;
+    let mut builder = failover_builder(home, &server);
+    let initial = builder.build_with_auto_env(&server).await?;
+    let events = turn_events(&initial, "Start a chat").await?;
+    assert!(
+        error_summaries(&events).is_empty(),
+        "{:?}",
+        error_summaries(&events)
+    );
+
+    // Both profiles again appear available to the freshly constructed router, with A higher
+    // priority. The persisted assignment from the first process should still route to B.
+    let resumed = builder.restart_with_auto_env(&server, &initial).await?;
+    let events = turn_events(&resumed, "Continue this chat").await?;
+    assert!(
+        error_summaries(&events).is_empty(),
+        "{:?}",
+        error_summaries(&events)
+    );
+    let requests = mock.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.header("authorization"))
+            .collect::<Vec<_>>(),
+        ["a", "b", "b"]
+            .map(|alias| Some(format!("Bearer {alias}-access")))
+            .to_vec(),
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_turn_compaction_failover_preserves_the_completed_answer_and_next_turn() -> Result<()>
 {
     core_test_support::skip_if_no_network!(Ok(()));

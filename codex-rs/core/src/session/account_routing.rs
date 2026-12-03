@@ -15,14 +15,13 @@ use codex_protocol::protocol::RateLimitSnapshot;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+mod thread_assignment;
+
 #[derive(Default)]
 pub(super) struct TurnAuth {
     pub(super) lease: Option<AuthManagerLease>,
     error: Option<String>,
 }
-
-#[derive(Clone, Debug)]
-struct ThreadAccountAssignment(AccountId);
 
 struct TurnModelClient(ModelClient);
 
@@ -184,9 +183,6 @@ impl Session {
             )
             .await
             .ok()??;
-        self.services
-            .thread_extension_data
-            .insert(ThreadAccountAssignment(lease.account_id().clone()));
         Some(turn.with_auth_lease(self, AuthManagerLease::profile(lease)))
     }
 
@@ -207,6 +203,21 @@ impl Session {
             return Err(CodexErr::TurnAborted);
         }
         task.turn_context = Arc::clone(next);
+        drop(active);
+        previous.release_account_turn();
+        if let Some(lease) = next.extension_data.get::<AuthManagerLease>()
+            && let Some(account_id) = lease.account_id()
+        {
+            let previous_lease = previous.extension_data.get::<AuthManagerLease>();
+            self.save_thread_account_assignment(
+                &next.config,
+                previous_lease
+                    .as_deref()
+                    .and_then(AuthManagerLease::account_id),
+                account_id,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -236,15 +247,28 @@ impl Session {
         };
         let mut external = router_external_auth_state(config);
         external.header_or_host |= self.services.model_client.runtime_auth_is_owned();
-        let assigned_account_id = self
-            .services
-            .thread_extension_data
-            .get::<ThreadAccountAssignment>()
-            .map(|assignment| assignment.0.clone());
+        let assigned_account_id = if config.process_account.is_some() || external.header_or_host {
+            None
+        } else {
+            match self.thread_account_assignment(config).await {
+                Ok(assignment) => assignment,
+                Err(error) => {
+                    if matches!(router.router_if_configured().await, Ok(None)) {
+                        return TurnAuth::default();
+                    }
+                    return TurnAuth {
+                        lease: None,
+                        error: Some(error.to_string()),
+                    };
+                }
+            }
+        };
         let result = match mode {
-            TurnContextBuildMode::StartupPrewarm => {
+            TurnContextBuildMode::StartupPrewarm
+            | TurnContextBuildMode::ContextOnly
+            | TurnContextBuildMode::RealtimeConnection => {
                 router
-                    .lease_for_startup_prewarm_with_external_auth_and_probe(external, probe)
+                    .lease_for_profile_preview(external, assigned_account_id.as_ref(), probe)
                     .await
             }
             TurnContextBuildMode::Full | TurnContextBuildMode::InjectItems => {
@@ -260,17 +284,31 @@ impl Session {
             }
         };
         match result {
-            Ok(lease) => {
-                let lease = lease.map(|lease| {
-                    if matches!(mode, TurnContextBuildMode::Full) && assigned_account_id.is_none() {
-                        self.services
-                            .thread_extension_data
-                            .insert(ThreadAccountAssignment(lease.account_id().clone()));
-                    }
-                    AuthManagerLease::profile(lease)
-                });
-                TurnAuth { lease, error: None }
+            Ok(Some(lease)) => {
+                if matches!(
+                    mode,
+                    TurnContextBuildMode::Full | TurnContextBuildMode::RealtimeConnection
+                ) && config.process_account.is_none()
+                    && assigned_account_id.as_ref() != Some(lease.account_id())
+                    && let Err(error) = self
+                        .save_thread_account_assignment(
+                            config,
+                            assigned_account_id.as_ref(),
+                            lease.account_id(),
+                        )
+                        .await
+                {
+                    return TurnAuth {
+                        lease: None,
+                        error: Some(error.to_string()),
+                    };
+                }
+                TurnAuth {
+                    lease: Some(AuthManagerLease::profile(lease)),
+                    error: None,
+                }
             }
+            Ok(None) => TurnAuth::default(),
             Err(error) => TurnAuth {
                 lease: None,
                 error: Some(error.safe_message()),
@@ -280,6 +318,12 @@ impl Session {
 }
 
 impl TurnContext {
+    pub(crate) fn release_account_turn(&self) {
+        if let Some(lease) = self.extension_data.get::<AuthManagerLease>() {
+            lease.release_turn();
+        }
+    }
+
     pub(super) fn with_auth_lease(&self, session: &Session, lease: AuthManagerLease) -> Self {
         let turn = self.with_auth_manager(Arc::clone(lease.auth_manager()));
         turn.install_turn_auth(

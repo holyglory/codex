@@ -532,6 +532,8 @@ impl RealtimeHandoffState {
 
 #[allow(dead_code)]
 struct ConversationState {
+    // Keep the selected profile credentials leased through call teardown and reconnects.
+    _model_client: ModelClient,
     session_id: Option<String>,
     sub_id: String,
     audio_tx: Sender<RealtimeAudioFrame>,
@@ -822,7 +824,7 @@ impl RealtimeConversationManager {
             let task = existing_call::attach(existing_call::ExistingCallAttachment {
                 attachment_cancellation: attachment_control.token.clone(),
                 client,
-                model_client,
+                model_client: model_client.clone(),
                 auth_context,
                 http_client_factory,
                 sideband_base_url,
@@ -870,6 +872,7 @@ impl RealtimeConversationManager {
         };
 
         let conversation = ConversationState {
+            _model_client: model_client,
             session_id,
             sub_id: sub_id.to_owned(),
             audio_tx,
@@ -1478,7 +1481,7 @@ async fn prepare_realtime_start(
         .model_client
         .validate_required_cyber_access_program(/*programs*/ None)?;
     let provider = sess.provider().await;
-    let auth_turn = sess.new_default_turn().await;
+    let auth_turn = sess.new_realtime_auth_turn().await;
     let model_client = auth_turn.model_client(sess)?;
     let auth_manager = model_client
         .auth_manager()

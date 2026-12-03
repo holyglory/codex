@@ -419,6 +419,12 @@ pub(super) enum TurnContextBuildMode {
     /// Used for execution and initial context creation.
     Full,
 
+    /// Builds model and skill context for inspection or history reconstruction.
+    ContextOnly,
+
+    /// Resolves the credentials for a live voice connection and its delegated turns.
+    RealtimeConnection,
+
     /// Prepares startup resources with normal skill discovery, without updating
     /// shared model/multi-agent metadata.
     StartupPrewarm,
@@ -1376,7 +1382,9 @@ impl Session {
             )
             .await;
         let multi_agent_version = match build_mode {
-            TurnContextBuildMode::Full => {
+            TurnContextBuildMode::Full
+            | TurnContextBuildMode::ContextOnly
+            | TurnContextBuildMode::RealtimeConnection => {
                 // Only execution and initial context creation publish model metadata.
                 self.services
                     .thread_extension_data
@@ -1571,7 +1579,13 @@ impl Session {
 
     /// Builds a context without starting work or changing the current environments.
     pub(crate) async fn new_default_turn(&self) -> Arc<TurnContext> {
-        self.new_default_turn_for(TurnContextBuildMode::Full).await
+        self.new_default_turn_for(TurnContextBuildMode::ContextOnly)
+            .await
+    }
+
+    pub(crate) async fn new_realtime_auth_turn(&self) -> Arc<TurnContext> {
+        self.new_default_turn_for(TurnContextBuildMode::RealtimeConnection)
+            .await
     }
 
     /// Captures current recording settings without discovering skills.

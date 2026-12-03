@@ -769,6 +769,7 @@ impl Session {
                 task.outcome_handoff,
             )
         };
+        turn_context.release_account_turn();
         turn_context
             .turn_metadata_state
             .cancel_git_enrichment_task();
@@ -1103,6 +1104,7 @@ impl Session {
         task.handle.abort();
         // Aborting schedules destruction; join before freezing the turn's timing.
         let _ = task.handle.await;
+        task.turn_context.release_account_turn();
 
         if let Err(error) = self
             .record_pending_initial_input(
