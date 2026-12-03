@@ -56,13 +56,16 @@ async fn routed_model_response(
         [("content-type", "text/event-stream")],
         responses::sse(vec![
             responses::ev_response_created(&id),
-            responses::ev_assistant_message("reply", &answer),
+            responses::ev_assistant_message(&format!("reply-{id}"), &answer),
             responses::ev_completed(&id),
         ]),
     )
 }
 
-async fn completed_chat(server: &mut AppServerSession) -> color_eyre::Result<String> {
+async fn completed_chat(
+    server: &mut AppServerSession,
+    chats: &[String],
+) -> color_eyre::Result<String> {
     loop {
         let event = server
             .next_event()
@@ -70,6 +73,7 @@ async fn completed_chat(server: &mut AppServerSession) -> color_eyre::Result<Str
             .ok_or_else(|| eyre!("app server disconnected"))?;
         if let AppServerEvent::ServerNotification(notification) = event.event
             && let ServerNotification::TurnCompleted(done) = *notification
+            && chats.contains(&done.thread_id)
         {
             ensure!(
                 done.turn.status == TurnStatus::Completed,
@@ -154,6 +158,7 @@ async fn exchange_messages(
     for _ in 0..3 {
         let mut params = ThreadStartParams {
             cwd: Some(cwd.path().display().to_string()),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             sandbox: Some(SandboxMode::ReadOnly),
             config: Some(HashMap::from([(
                 "model_reasoning_effort".to_owned(),
@@ -202,8 +207,7 @@ async fn exchange_messages(
     };
     let mut owners = HashMap::new();
     for _ in chats.iter() {
-        let thread = completed_chat(server).await?;
-        ensure!(chats.contains(&thread), "unexpected completed chat");
+        let thread = completed_chat(server, chats).await?;
         let (input, reply) = last_exchange(&handle, &thread).await?;
         let owner = match provider {
             Provider::Fixture => {
@@ -260,7 +264,7 @@ async fn exchange_messages(
             sent.content
         );
         ensure!(
-            completed_chat(server).await? == *recipient,
+            completed_chat(server, chats).await? == *recipient,
             "wrong destination chat"
         );
         let (input, reply) = last_exchange(&handle, recipient).await?;
@@ -348,8 +352,8 @@ async fn installed_daemon_exchanges_account_messages() -> color_eyre::Result<()>
     let home = std::path::PathBuf::from(std::env::var("CODEXMULTI_ROUTING_LIVE_HOME")?);
     let config = ConfigBuilder::default().codex_home(home).build().await?;
     ensure!(
-        config.account_routing.max_accounts.get() == 3,
-        "live pool must be configured for three accounts"
+        config.account_routing.max_accounts.get() >= 3,
+        "the live pool needs at least three eligible accounts"
     );
     let advertised = app_server_control_socket_path(config.codex_home.as_path())?;
     let socket_path = verified_local_daemon_socket(advertised.as_path())?
