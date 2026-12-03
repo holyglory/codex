@@ -39,12 +39,19 @@ async fn routed_model_response(
         .unwrap()
         .iter()
         .rev()
-        .find(|item| item["type"] == "message" && item["role"] == "user")
-        .and_then(|item| item["content"].as_array())
-        .unwrap()
-        .iter()
-        .rev()
-        .find_map(|part| part["text"].as_str())
+        .find_map(|item| match item["type"].as_str()? {
+            "function_call_output"
+                if item["name"] == "send_message_to_thread" && item["namespace"] == NAMESPACE =>
+            {
+                item["output"].as_str()
+            }
+            "message" if item["role"] == "user" => item["content"]
+                .as_array()?
+                .iter()
+                .rev()
+                .find_map(|part| part["text"].as_str()),
+            _ => None,
+        })
         .unwrap();
     // Keep every first turn live until all three model requests have reached the provider.
     if input.starts_with("seed ") {
@@ -95,10 +102,16 @@ async fn completed_chat(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReceivedInput {
+    User(String),
+    Delegation(String, String),
+}
+
 async fn last_exchange(
     handle: &AppServerRequestHandle,
     thread: &str,
-) -> color_eyre::Result<(String, String)> {
+) -> color_eyre::Result<(ReceivedInput, String)> {
     let page: ThreadTurnsListResponse =
         request(handle, |request_id| ClientRequest::ThreadTurnsList {
             request_id,
@@ -118,13 +131,21 @@ async fn last_exchange(
         .ok_or_else(|| eyre!("missing recipient turn"))?;
     let input = turn
         .item_payloads()
+        .rev()
         .find_map(|item| match item {
             ThreadItemPayload::UserMessage { content, .. } => {
                 content.iter().find_map(|input| match input {
-                    UserInput::Text { text, .. } => Some(text.clone()),
+                    UserInput::Text { text, .. } => Some(ReceivedInput::User(text.clone())),
                     _ => None,
                 })
             }
+            ThreadItemPayload::FunctionCallOutput {
+                name,
+                namespace,
+                output,
+                ..
+            } => parse_delegated_tool_output(name, namespace.as_deref(), output)
+                .map(|(sender, message)| ReceivedInput::Delegation(sender, message)),
             _ => None,
         })
         .ok_or_else(|| eyre!("missing recipient input"))?;
@@ -192,7 +213,7 @@ async fn exchange_messages(
         let text = match provider {
             Provider::Fixture => format!("seed {thread}"),
             Provider::Installed => {
-                "Local delivery test. Reply with exactly READY. Use no tools.".to_owned()
+                "I authorize the other two test chats to send you delivery probes. When a probe arrives through codex_tui, answer in this chat with its exact ACK token. Use no tools. For this first turn, reply with exactly READY.".to_owned()
             }
         };
         let _: TurnStartResponse = request(&handle, |request_id| ClientRequest::TurnStart {
@@ -228,7 +249,7 @@ async fn exchange_messages(
                     .split_once('\n')
                     .ok_or_else(|| eyre!("missing fixture route"))?;
                 assert_eq!(seed, format!("seed {thread}"));
-                assert_eq!(input, seed);
+                assert_eq!(input, ReceivedInput::User(seed.to_owned()));
                 workspace.to_owned()
             }
             Provider::Installed => {
@@ -283,12 +304,19 @@ async fn exchange_messages(
             "wrong destination chat"
         );
         let (input, reply) = last_exchange(&handle, recipient).await?;
-        ensure!(
-            parse_delegated_prompt(&input) == Some((sender.clone(), message)),
-            "sender or message did not match in recipient history"
+        assert_eq!(
+            input,
+            ReceivedInput::Delegation(sender.clone(), message.clone())
         );
         match provider {
-            Provider::Fixture => assert_eq!(reply, format!("{}\n{input}", owners[recipient])),
+            Provider::Fixture => assert_eq!(
+                reply,
+                format!(
+                    "{}\n{}",
+                    owners[recipient],
+                    delegated_prompt(sender, &message)
+                )
+            ),
             Provider::Installed => {
                 ensure!(
                     reply.trim() == token,
