@@ -16,7 +16,8 @@ PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
 OUTPUT = ROOT / "codex-rs/target/routing-delivery"
 TARGET = "holyglory-local-daemon"
 ARTIFACT = "routing-local-executable"
-SERVING_RECEIPT_TIMEOUT = 300
+# A cold daemon may need time to install the package and open the operator's store.
+SERVING_RECEIPT_TIMEOUT = 20 * 60
 
 
 def wait_for_serving_receipt(path, package_sha):

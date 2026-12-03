@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,7 +12,7 @@ from local_deploy_owner import peer
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
 SOCKET = Path("/home/holyglory/.codex/app-server-control/app-server-control.sock")
-STATE = Path("/mnt/build-storage/codex/state/local-multi5-live")
+STATE_ROOT = Path("/mnt/build-storage/codex/state")
 
 
 def digest(path: Path) -> str:
@@ -27,8 +28,12 @@ commit = subprocess.check_output(
 ).strip()
 if commit != proof["source_commit"] or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
     raise RuntimeError("package proof source changed")
-if STATE.exists():
-    raise RuntimeError("preserve prior activation evidence")
+run_id = os.environ["DEVCOORDINATOR_RUN_ID"]
+if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", run_id):
+    raise RuntimeError("invalid activation-plan run identifier")
+state = STATE_ROOT / f"local-multi5-live-{run_id}"
+if state.exists():
+    raise RuntimeError("this plan already has activation evidence")
 old = peer(SOCKET)
 if not old or old["uid"] != 1000 or old["noNewPrivileges"] != 0:
     raise RuntimeError("serving peer does not match the local daemon owner")
@@ -48,7 +53,7 @@ plan = {
     "executableSha256": proof["executable_sha256"],
     "sourceCommit": commit,
     "version": proof["version"],
-    "state": str(STATE),
+    "state": str(state),
     "codexHome": "/home/holyglory/.codex",
     "ownerHome": "/home/holyglory",
     "ownerUid": 1000,
