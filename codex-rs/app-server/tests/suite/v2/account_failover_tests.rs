@@ -25,6 +25,8 @@ use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
+const PLAN_CALL_ID: &str = "plan-before-depletion";
+
 #[derive(Clone, Copy)]
 enum LimitPhase {
     Sampling,
@@ -32,6 +34,13 @@ enum LimitPhase {
     PostTurnGoal,
     StreamAfterPriorTurn,
     StreamWorkspaceSpendCap,
+    AddCreditsAfterTool(AddCreditsLimit),
+}
+
+#[derive(Clone, Copy)]
+enum AddCreditsLimit {
+    StructuredPromo,
+    LegacyStreamMessage,
 }
 
 #[test_case::test_case(LimitPhase::Sampling; "sampling")]
@@ -54,11 +63,24 @@ async fn streamed_workspace_spend_limit_keeps_the_current_account() -> Result<()
     exercise_account_limit(LimitPhase::StreamWorkspaceSpendCap).await
 }
 
+#[test_case::test_case(AddCreditsLimit::StructuredPromo; "structured promo")]
+#[test_case::test_case(AddCreditsLimit::LegacyStreamMessage; "legacy stream message")]
+#[tokio::test]
+async fn add_credits_limit_resumes_pending_turn_after_tool_call(
+    limit: AddCreditsLimit,
+) -> Result<()> {
+    exercise_account_limit(LimitPhase::AddCreditsAfterTool(limit)).await
+}
+
 async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
     let pre_turn = matches!(phase, LimitPhase::PreTurn);
     let post_turn_goal = matches!(phase, LimitPhase::PostTurnGoal);
     let stream_after_prior_turn = matches!(phase, LimitPhase::StreamAfterPriorTurn);
     let workspace_spend_cap = matches!(phase, LimitPhase::StreamWorkspaceSpendCap);
+    let add_credits_limit = match phase {
+        LimitPhase::AddCreditsAfterTool(limit) => Some(limit),
+        _ => None,
+    };
     let seed_prior_turn = pre_turn || stream_after_prior_turn;
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
@@ -74,6 +96,8 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
             "model_auto_compact_token_limit = 100000\nmodel_post_turn_compact_threshold_percent = 0"
         } else if post_turn_goal {
             "model_auto_compact_token_limit = 100000\nmodel_post_turn_compact_threshold_percent = 1"
+        } else if add_credits_limit.is_some() {
+            "tools.update_plan.enabled = true"
         } else {
             ""
         })
@@ -123,6 +147,38 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                         responses::ev_completed_with_tokens("seed", if pre_turn { 200_000 } else { 31 }),
                     ]));
                 }
+                if let Some(limit) = add_credits_limit {
+                    if index == 0 {
+                        return responses::sse_response(responses::sse(vec![
+                            responses::ev_response_created("plan-response"),
+                            responses::ev_function_call(
+                                PLAN_CALL_ID,
+                                "update_plan",
+                                r#"{"plan":[{"step":"Preserve this work","status":"completed"}]}"#,
+                            ),
+                            responses::ev_completed("plan-response"),
+                        ]));
+                    }
+                    return match limit {
+                        AddCreditsLimit::StructuredPromo => ResponseTemplate::new(/*s*/ 429)
+                            .insert_header("x-codex-promo-message", "Add credits to continue")
+                            .set_body_json(json!({
+                                "error": {"type": "usage_limit_reached", "plan_type": "pro"}
+                            })),
+                        AddCreditsLimit::LegacyStreamMessage => responses::sse_response(
+                            responses::sse(vec![json!({
+                                "type": "response.failed",
+                                "response": {
+                                    "id": "depleted-account",
+                                    "error": {
+                                        "type": "rate_limit_error",
+                                        "message": "You've hit your usage limit. Add credits to continue, or try again later."
+                                    }
+                                }
+                            })]),
+                        ),
+                    };
+                }
                 if stream_after_prior_turn || workspace_spend_cap {
                     let reached_type = if workspace_spend_cap {
                         "workspace_member_usage_limit_reached"
@@ -155,7 +211,13 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                 }))
             }
         })
-        .expect(/*r*/ if post_turn_goal { 3 } else if seed_prior_turn { 2 } else { 1 })
+        .expect(/*r*/ if post_turn_goal {
+            3
+        } else if seed_prior_turn || add_credits_limit.is_some() {
+            2
+        } else {
+            1
+        })
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -200,6 +262,8 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
             0
         } else if pre_turn || post_turn_goal {
             3
+        } else if add_credits_limit.is_some() {
+            1
         } else {
             2
         })
@@ -299,6 +363,38 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
             .iter()
             .any(|method| method == "error")
     );
+    if add_credits_limit.is_some() {
+        let requests = responses::received_responses_requests(&server).await;
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.header("authorization"))
+                .collect::<Vec<_>>(),
+            [
+                "Bearer alpha-access",
+                "Bearer alpha-access",
+                "Bearer beta-access"
+            ]
+            .map(|owner| Some(owner.to_owned()))
+        );
+        let resumed = &requests[2];
+        assert_eq!(resumed.input(), requests[1].input());
+        assert_eq!(
+            resumed
+                .inputs_of_type("function_call_output")
+                .iter()
+                .filter(|item| item["call_id"] == PLAN_CALL_ID)
+                .count(),
+            1
+        );
+        assert_eq!(
+            resumed.function_call_output_text(PLAN_CALL_ID).as_deref(),
+            Some("Plan updated")
+        );
+        server.verify().await;
+        app_server.shutdown_gracefully().await?;
+        return Ok(());
+    }
     if post_turn_goal {
         let continued: TurnCompletedNotification = timeout(
             Duration::from_secs(/*secs*/ 30),

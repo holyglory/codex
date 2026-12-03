@@ -1,4 +1,4 @@
-//! Converts structured account usage rejections from HTTP and Responses streams.
+//! Converts account usage rejections from HTTP and Responses streams.
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -16,6 +16,7 @@ use crate::responses_headers::json_headers_to_http_headers;
 
 pub(crate) const ACTIVE_LIMIT_HEADER: &str = "x-codex-active-limit";
 const USAGE_LIMIT_REACHED: &str = "usage_limit_reached";
+const ADD_CREDITS_PROMO: &str = "Add credits to continue";
 
 #[derive(Deserialize)]
 struct UsageLimitMetadata {
@@ -31,22 +32,31 @@ pub(crate) fn parse_usage_limit_reached(
     let error_type = error.get("type").filter(|value| !value.is_null());
     let code = error.get("code").filter(|value| !value.is_null());
     let labels = [error_type, code];
-    if !labels
+    let has_usage_limit_label = labels
         .iter()
-        .any(|label| label.and_then(Value::as_str) == Some(USAGE_LIMIT_REACHED))
-        || !labels.into_iter().flatten().all(|label| {
-            matches!(
-                label.as_str(),
-                Some(
-                    "" | "error"
-                        | "rate_limit_error"
-                        | "rate_limit_exceeded"
-                        | "rate_limit_reached"
-                        | USAGE_LIMIT_REACHED
-                )
+        .any(|label| label.and_then(Value::as_str) == Some(USAGE_LIMIT_REACHED));
+    let legacy_add_credits_limit = matches!(
+        error.get("message").and_then(Value::as_str).map(str::trim),
+        Some(
+            "You've hit your usage limit. Add credits to continue, or try again later."
+                | "You’ve hit your usage limit. Add credits to continue, or try again later."
+        )
+    );
+    if !has_usage_limit_label && !legacy_add_credits_limit {
+        return None;
+    }
+    if !labels.into_iter().flatten().all(|label| {
+        matches!(
+            label.as_str(),
+            Some(
+                "" | "error"
+                    | "rate_limit_error"
+                    | "rate_limit_exceeded"
+                    | "rate_limit_reached"
+                    | USAGE_LIMIT_REACHED
             )
-        })
-    {
+        )
+    }) {
         // A specific conflicting code or type can identify a policy, billing, or capacity failure.
         return None;
     }
@@ -91,7 +101,10 @@ pub(crate) fn parse_usage_limit_reached(
             .and_then(Value::as_u64)
             .and_then(|minutes| u16::try_from(minutes).ok()),
         rate_limits,
-        promo_message: headers.as_ref().and_then(parse_promo_message),
+        promo_message: headers
+            .as_ref()
+            .and_then(parse_promo_message)
+            .or_else(|| legacy_add_credits_limit.then(|| ADD_CREDITS_PROMO.to_owned())),
         rate_limit_reached_type,
     })
 }

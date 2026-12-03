@@ -20,6 +20,73 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::time::Duration;
 
+#[test]
+fn managed_usage_limit_recognizes_exact_add_credits_message_at_provider_boundary() {
+    let standard_message =
+        "You’ve hit your usage limit. Add credits to continue, or try again later.";
+    let legacy_message =
+        "You've hit your usage limit. Add credits to continue, or try again later.";
+    for (provider_error, expected) in [
+        (
+            json!({
+                "type": "usage_limit_reached",
+                "headers": {"x-codex-promo-message": "Add credits to continue"}
+            }),
+            Some(standard_message),
+        ),
+        (json!({"message": legacy_message}), Some(standard_message)),
+        (
+            json!({"code": "rate_limit_exceeded", "message": standard_message}),
+            Some(standard_message),
+        ),
+        (
+            json!({"code": "content_policy_violation", "message": legacy_message}),
+            None,
+        ),
+        (
+            json!({"type": "organization_spend_limit_exceeded", "message": legacy_message}),
+            None,
+        ),
+        (
+            json!({"code": "model_not_found", "message": legacy_message}),
+            None,
+        ),
+        (
+            json!({"message": format!("{legacy_message} Request denied.")}),
+            None,
+        ),
+    ] {
+        let http_error = |status| {
+            map_api_error(crate::error::ApiError::Transport(
+                crate::TransportError::Http {
+                    status,
+                    url: None,
+                    headers: None,
+                    body: Some(json!({"error": provider_error}).to_string()),
+                    retry_after: None,
+                },
+            ))
+        };
+        let event = serde_json::from_value(json!({
+            "type": "response.failed",
+            "response": {"error": provider_error},
+        }))
+        .unwrap();
+        let streamed = map_api_error(process_responses_event(event).unwrap_err().into_api_error());
+        for error in [http_error(StatusCode::TOO_MANY_REQUESTS), streamed] {
+            let actual = match error.details() {
+                CodexErrorDetails::UsageLimitReached(limit) => Some(limit.to_string()),
+                _ => None,
+            };
+            assert_eq!(actual.as_deref(), expected, "{provider_error}");
+        }
+        assert!(!matches!(
+            http_error(StatusCode::FORBIDDEN).details(),
+            CodexErrorDetails::UsageLimitReached(_)
+        ));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn managed_usage_limit_terminates_stream_with_provider_metadata() {
     let error = json!({
