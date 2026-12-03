@@ -1,4 +1,4 @@
-"""Prepare an identity-bound plan for the governed local 0.170.0+multi.4 activation."""
+"""Prepare an identity-bound plan for the governed local 0.170.0+multi.5 activation."""
 
 import hashlib
 import json
@@ -8,9 +8,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_ROOT = ROOT / "codex-rs/target/multi4-local"
+PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
 SOCKET = Path("/home/holyglory/.codex/app-server-control/app-server-control.sock")
-STATE = Path("/mnt/build-storage/codex/state/local-multi4-live")
+STATE = Path("/mnt/build-storage/codex/state/local-multi5-live")
 
 
 def digest(path: Path) -> str:
@@ -23,8 +23,8 @@ from local_deploy_owner import peer
 
 
 proof = json.loads((PACKAGE_ROOT / "package-proof.json").read_text())
-if proof["version"] != "0.170.0+multi.4":
-    raise RuntimeError("package proof is not 0.170.0+multi.4")
+if proof["version"] != "0.170.0+multi.5":
+    raise RuntimeError("package proof is not 0.170.0+multi.5")
 commit = subprocess.check_output(
     ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
 ).strip()
@@ -33,8 +33,18 @@ if commit != proof["source_commit"] or re.fullmatch(r"[0-9a-f]{40}", commit) is 
 if STATE.exists():
     raise RuntimeError("preserve prior activation evidence")
 old = peer(SOCKET)
-if old["uid"] != 1000 or not old["managed"] or old["noNewPrivileges"] != 0:
-    raise RuntimeError("serving peer is not the verified managed owner")
+if not old or old["uid"] != 1000 or old["noNewPrivileges"] != 0:
+    raise RuntimeError("serving peer does not match the local daemon owner")
+policy = "canonical-matching-managed"
+if not old["managed"]:
+    # Desktop may have reconnected to the standalone package after the previous handover.
+    # Only replace the exact executable currently selected for this operator.
+    installed = Path("/home/holyglory/.codex/packages/standalone/current/bin/codex")
+    if digest(installed) != old["executableSha256"]:
+        raise RuntimeError(
+            "live unmanaged peer differs from the selected standalone release"
+        )
+    policy = "force-matching-unmanaged"
 plan = {
     "package": proof["package_dir"],
     "packageSha256": proof["package_sha256"],
@@ -48,11 +58,11 @@ plan = {
     "verificationCwd": str(ROOT),
     "verification": "rpc-only",
     "requireSparseBindings": False,
-    "restartPolicy": "canonical-matching-managed",
+    "restartPolicy": policy,
     "drainSeconds": 30,
     "old": old,
 }
-output = ROOT / "codex-rs/target/multi4-local-plan.json"
+output = ROOT / "codex-rs/target/multi5-local-plan.json"
 if output.exists():
     raise RuntimeError("preserve prior activation plan")
 output.write_text(json.dumps(plan, indent=2) + "\n")

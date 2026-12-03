@@ -96,3 +96,88 @@ name = "stdio-history"
 tier = "release"
 timeout_seconds = 10600
 command = ["just", "test", "--locked", "-p", "codex-cli", "--test", "thread_tools"]
+
+[test.account-routing]
+timeout_seconds = 10800
+[test.account-routing.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target"
+RUSTUP_TOOLCHAIN = "1.95.0"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target/multi4-local/v8-handoff/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target/multi4-local/v8-handoff/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+INSTA_UPDATE = "no"
+[[test.account-routing.check]]
+name = "three-account-messaging"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-tui", "--lib", "-E", "test(three_accounts_exchange_messages_in_both_directions)", "--retries", "0"]
+[[test.account-routing.check]]
+name = "profile-selection-and-admission"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-login", "-p", "codex-account-selection", "--retries", "0"]
+[[test.account-routing.check]]
+name = "resume-failover-and-desktop"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(weekly_limit_continues) | test(send_to_dot) | test(thread_resume_account_check)", "--retries", "0"]
+[[test.account-routing.check]]
+name = "core-account-routing"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-core", "--lib", "-E", "test(account_routing)", "--retries", "0"]
+
+[[test.account-routing.check]]
+name = "restarted-chat-assignment"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-core", "--test", "all", "-E", "test(restarted_chat_retains_the_profile_selected_by_usage_failover)", "--retries", "0"]
+
+[test.multi5-local-package]
+timeout_seconds = 9600
+[test.multi5-local-package.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+PYTHONDONTWRITEBYTECODE = "1"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/multi4-release-target"
+V8_HANDOFF_DIR = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target/multi4-local/v8-handoff"
+[[test.multi5-local-package.check]]
+name = "build-exact-local-package"
+tier = "release"
+timeout_seconds = 9000
+command = ["python3", "scripts/build_multi5_local_package.py"]
+retained_artifacts = [{name = "multi5-package-proof", path = "codex-rs/target/multi5-local", max_bytes = 1073741824}]
+[[test.multi5-local-package.check]]
+name = "identity-bound-activation-plan"
+tier = "release"
+requires = ["build-exact-local-package"]
+timeout_seconds = 90
+command = ["python3", "scripts/prepare_local_multi5_plan.py"]
+
+[deployment.local-activation-multi5]
+source = ["worktree"]
+components = ["owner"]
+public = false
+[deployment.local-activation-multi5.component.owner]
+type = "process"
+allow_new_privileges = true
+command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/multi5-local-plan.json"]
+port = false
+route = false
+persistent_paths = ["codex-rs/target/multi5-local-plan.json"]
+
+[test.live-account-routing]
+timeout_seconds = 6600
+[test.live-account-routing.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target"
+RUSTUP_TOOLCHAIN = "1.95.0"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target/multi4-local/v8-handoff/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target/multi4-local/v8-handoff/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+CODEXMULTI_ROUTING_LIVE_HOME = "/home/holyglory/.codex"
+INSTA_UPDATE = "no"
+[[test.live-account-routing.check]]
+name = "installed-message-round-trips"
+tier = "release"
+timeout_seconds = 6300
+command = ["python3", "scripts/verify_local_account_routing.py"]
+retained_artifacts = [{name = "routing-local-executable", path = "codex-rs/target/routing-delivery", max_bytes = 536870912}]
