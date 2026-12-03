@@ -8,7 +8,7 @@ import subprocess
 import time
 
 from local_deploy_owner import digest, peer
-from local_deploy_rpc import Rpc
+from local_deploy_rpc import read_installed_account_routing
 from qualify_local_delivery import authoritative_source_sha256
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +16,31 @@ PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
 OUTPUT = ROOT / "codex-rs/target/routing-delivery"
 TARGET = "holyglory-local-daemon"
 ARTIFACT = "routing-local-executable"
+SERVING_RECEIPT_TIMEOUT = 300
+
+
+def wait_for_serving_receipt(path, package_sha):
+    deadline = time.monotonic() + SERVING_RECEIPT_TIMEOUT
+    while True:
+        try:
+            receipt = json.loads(path.read_text())
+        except FileNotFoundError:
+            pass
+        else:
+            if receipt["packageSha256"] != package_sha:
+                raise RuntimeError("serving receipt belongs to a different package")
+            if receipt["result"] == "passed":
+                return receipt
+            if receipt["result"] != "incomplete":
+                raise RuntimeError(
+                    "the deployment owner did not verify the serving daemon"
+                )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                "timed out waiting for the deployment owner's serving receipt"
+            )
+        time.sleep(min(1, remaining))
 
 
 def main():
@@ -25,15 +50,13 @@ def main():
     if home != Path(plan["codexHome"]):
         raise RuntimeError("local verification home does not match the activation plan")
     proof = json.loads((PACKAGE_ROOT / "package-proof.json").read_text())
-    state = Path(plan["state"])
-    receipt = json.loads((state / "receipt.json").read_text())
-    serving = peer(socket)
+    max_accounts = plan["accountRoutingMaxAccounts"]
     if (
-        receipt["result"] != "passed"
-        or not serving
-        or serving != receipt["serving"]
-        or serving["executableSha256"] != proof["executable_sha256"]
-        or receipt["packageSha256"] != proof["package_sha256"]
+        type(max_accounts) is not int
+        or max_accounts != 5
+        or plan["version"] != proof["version"]
+        or plan["packageSha256"] != proof["package_sha256"]
+        or plan["executableSha256"] != proof["executable_sha256"]
         or plan["sourceCommit"] != proof["source_commit"]
         or subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
@@ -41,40 +64,20 @@ def main():
         != proof["source_commit"]
     ):
         raise RuntimeError(
-            "live owner, package, and source must match the verified handover"
+            "the source and five-account activation plan must match the package"
         )
-
-    rpc = Rpc(socket)
-    try:
-        info = rpc.call(
-            "initialize",
-            {
-                "clientInfo": {"name": "local_routing_verification", "version": "1"},
-                "capabilities": {"experimentalApi": True},
-            },
-        )
-        rpc.send({"method": "initialized", "params": {}})
-        if Path(info["codexHome"]) != home or proof["version"] not in info["userAgent"]:
-            raise RuntimeError("wrong server for the live routing check")
-        config = rpc.call("config/read", {"includeLayers": False})["config"]
-        if (config.get("account_routing") or {}).get("max_accounts") != 3:
-            write = rpc.call(
-                "config/value/write",
-                {
-                    "keyPath": "account_routing.max_accounts",
-                    "value": 3,
-                    "mergeStrategy": "replace",
-                },
-            )
-            if write["status"] != "ok":
-                raise RuntimeError("the account pool setting is overridden")
-        effective = rpc.call("config/read", {"includeLayers": False})["config"][
-            "account_routing"
-        ]
-        if effective["max_accounts"] != 3:
-            raise RuntimeError("the daemon did not read back the three-account setting")
-    finally:
-        rpc.connection.close()
+    receipt = wait_for_serving_receipt(
+        Path(plan["state"]) / "receipt.json", plan["packageSha256"]
+    )
+    serving = receipt["serving"]
+    if (
+        serving["executableSha256"] != proof["executable_sha256"]
+        or peer(socket) != serving
+    ):
+        raise RuntimeError("the live peer does not match the verified handover")
+    read_installed_account_routing(
+        socket, home, serving, proof["version"], max_accounts
+    )
 
     subprocess.run(
         [
@@ -95,10 +98,9 @@ def main():
         cwd=ROOT,
         check=True,
     )
-    if peer(socket) != serving:
-        raise RuntimeError(
-            "the serving executable changed during the live messaging check"
-        )
+    read_installed_account_routing(
+        socket, home, serving, proof["version"], max_accounts
+    )
     source = authoritative_source_sha256(ROOT)
     run = os.environ["DEVCOORDINATOR_RUN_ID"]
     check = os.environ["DEVCOORDINATOR_CHECK_NAME"]
@@ -119,7 +121,7 @@ def main():
                 "id": "local-account-routing",
                 "scope": "product",
                 "state": "real_e2e",
-                "expected_result": "Three concurrent local chats use three distinct eligible profiles and retain their assignments across subsequent turns.",
+                "expected_result": "The installed daemon applies the five-account pool. Three concurrent local chats use distinct eligible profiles and retain their assignments across subsequent turns.",
                 "evidence_refs": [evidence],
             },
             {
@@ -145,7 +147,8 @@ def main():
     for name, value in [("completion", completion), ("delivery", verification)]:
         (OUTPUT / f"{name}.json").write_text(json.dumps(value, indent=2) + "\n")
     print(
-        f"{proof['version']}: three profiles, six delivered messages and acknowledgements"
+        f"{proof['version']} verified a pool of {max_accounts} accounts, three profiles, "
+        "and six delivered messages with acknowledgements"
     )
 
 

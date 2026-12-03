@@ -12,9 +12,10 @@ import struct
 import sys
 import time
 
-from local_deploy_owner import save
+from local_deploy_owner import connected_peer, save
 
 HEADLINE_READY_TIMEOUT = 15
+ACCOUNT_POOL_KEY = "account_routing.max_accounts"
 
 
 class RpcError(RuntimeError):
@@ -350,10 +351,19 @@ def report_results(output):
 
 
 class Rpc:
-    def __init__(self, endpoint):
+    def __init__(self, endpoint, expected_peer=None):
         self.connection = socket.socket(socket.AF_UNIX)
         self.connection.settimeout(30)
-        self.connection.connect(str(endpoint))
+        try:
+            self.connection.connect(str(endpoint))
+            if (
+                expected_peer is not None
+                and connected_peer(self.connection) != expected_peer
+            ):
+                raise RuntimeError("rpc-endpoint-identity-mismatch")
+        except Exception:
+            self.connection.close()
+            raise
         self.buffer = b""
         key = base64.b64encode(os.urandom(16)).decode()
         self.connection.sendall(
@@ -475,9 +485,149 @@ class Rpc:
                 return value["result"]
 
 
+def account_pool_size(config):
+    routing = config.get("account_routing")
+    return routing.get("max_accounts") if isinstance(routing, dict) else None
+
+
+def account_pool_layers(response):
+    layers = response.get("layers")
+    if not isinstance(layers, list):
+        raise RuntimeError("account-routing-config-layers-unavailable")
+    return [layer for layer in layers if layer.get("disabledReason") is None]
+
+
+def account_pool_user_layer(layers, user_file):
+    for layer in layers:
+        name = layer["name"]
+        if name["type"] == "user":
+            if (
+                name.get("profile") is not None
+                or Path(name["file"]).resolve() != user_file.resolve()
+            ):
+                raise RuntimeError("account-routing-user-config-path-mismatch")
+            return layer
+    return None
+
+
+def effective_account_pool_size(layers):
+    # Config layers arrive highest precedence first. An older daemon can report
+    # the merged TOML layers even when its typed config omits the new key.
+    for layer in layers:
+        config = layer["config"]
+        if "account_routing" not in config:
+            continue
+        routing = config["account_routing"]
+        if not isinstance(routing, dict):
+            return None
+        if "max_accounts" in routing:
+            return routing["max_accounts"]
+    return None
+
+
+def initialize_routing_rpc(rpc, home, client, version=None):
+    info = rpc.call(
+        "initialize",
+        {
+            "clientInfo": {"name": client, "version": "1"},
+            "capabilities": {"experimentalApi": True},
+        },
+    )
+    rpc.send({"method": "initialized", "params": {}})
+    if Path(info["codexHome"]).resolve() != home.resolve() or (
+        version is not None and version not in info["userAgent"]
+    ):
+        raise RuntimeError("account-routing-rpc-identity-mismatch")
+
+
+def configure_account_routing(endpoint, home, expected_peer, max_accounts):
+    if not integer(max_accounts) or max_accounts == 0:
+        raise RuntimeError("account-routing-plan-limit-invalid")
+    user_file = home / "config.toml"
+    rpc = Rpc(endpoint, expected_peer=expected_peer)
+    try:
+        initialize_routing_rpc(rpc, home, "local_deploy_owner")
+        for attempt in range(3):
+            response = rpc.call("config/read", {"includeLayers": True})
+            layers = account_pool_layers(response)
+            user_layer = account_pool_user_layer(layers, user_file)
+            if user_layer and account_pool_size(user_layer["config"]) == max_accounts:
+                break
+            params = {
+                "keyPath": ACCOUNT_POOL_KEY,
+                "value": max_accounts,
+                "mergeStrategy": "replace",
+                "filePath": str(user_file),
+            }
+            if user_layer is not None:
+                version = user_layer.get("version")
+                if not isinstance(version, str) or not version:
+                    raise RuntimeError(
+                        "account-routing-user-config-version-unavailable"
+                    )
+                params["expectedVersion"] = version
+            try:
+                result = rpc.call("config/value/write", params)
+            except RpcError as error:
+                if (
+                    attempt < 2
+                    and isinstance(error.data, dict)
+                    and error.data.get("config_write_error_code")
+                    == "configVersionConflict"
+                ):
+                    continue
+                raise
+            if (
+                result["status"] != "ok"
+                or Path(result["filePath"]).resolve() != user_file.resolve()
+            ):
+                raise RuntimeError("account-routing-config-write-not-effective")
+            response = rpc.call("config/read", {"includeLayers": True})
+            layers = account_pool_layers(response)
+            user_layer = account_pool_user_layer(layers, user_file)
+            break
+        saved = account_pool_size(user_layer["config"]) if user_layer else None
+        effective = account_pool_size(response["config"])
+        if effective is None:
+            effective = effective_account_pool_size(layers)
+        if any(
+            type(value) is not int or value != max_accounts
+            for value in (saved, effective)
+        ):
+            raise RuntimeError("account-routing-config-readback-mismatch")
+    finally:
+        rpc.connection.close()
+
+
+def verify_account_routing(rpc, max_accounts):
+    effective = account_pool_size(
+        rpc.call("config/read", {"includeLayers": False})["config"]
+    )
+    if type(effective) is not int or effective != max_accounts:
+        raise RuntimeError("serving-account-routing-limit-mismatch")
+    return effective
+
+
+def read_installed_account_routing(
+    endpoint, home, expected_peer, version, max_accounts
+):
+    rpc = Rpc(endpoint, expected_peer=expected_peer)
+    try:
+        initialize_routing_rpc(rpc, home, "local_routing_verification", version)
+        return verify_account_routing(rpc, max_accounts)
+    finally:
+        rpc.connection.close()
+
+
 def verify(plan):
     endpoint = Path(plan["codexHome"]) / "app-server-control/app-server-control.sock"
-    rpc = Rpc(endpoint)
+    expected_peer = None
+    if "accountRoutingMaxAccounts" in plan:
+        receipt = json.loads((Path(plan["state"]) / "receipt.json").read_text())
+        expected_peer = receipt["serving"]
+        if expected_peer["executableSha256"] != plan["executableSha256"]:
+            raise RuntimeError("serving-account-routing-identity-mismatch")
+    rpc = Rpc(endpoint, expected_peer=expected_peer)
     try:
         verify_connection(rpc, plan)
     finally:
@@ -498,6 +648,9 @@ def verify_connection(rpc, plan):
         initialized["codexHome"]
     ) != Path(plan["codexHome"]):
         raise RuntimeError("initialize-identity-mismatch")
+    max_accounts = None
+    if "accountRoutingMaxAccounts" in plan:
+        max_accounts = verify_account_routing(rpc, plan["accountRoutingMaxAccounts"])
     capability = initialized.get("multiAccount")
     if (
         not isinstance(capability, dict)
@@ -731,6 +884,8 @@ def verify_connection(rpc, plan):
         "usageToolRequested": False,
         "checkedAtMs": int(time.time() * 1000),
     }
+    if max_accounts is not None:
+        proof["accountRoutingMaxAccounts"] = max_accounts
     if plan.get("verification") == "model-tools":
         if account.get("account") is None:
             raise RuntimeError("preserved-account-login-unavailable")

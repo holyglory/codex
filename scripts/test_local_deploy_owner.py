@@ -12,11 +12,46 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 RESTRICT = "import ctypes; assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0; "
 OWNER = Path(__file__).with_name("local_deploy_owner.py")
 QUALIFIER = Path(__file__).with_name("qualify_local_delivery.py")
+
+
+class ServingReceiptWaitTests(unittest.TestCase):
+    def test_waits_through_missing_and_incomplete_receipts_for_the_same_package(self):
+        from verify_local_account_routing import wait_for_serving_receipt
+
+        passed = {
+            "result": "passed",
+            "packageSha256": "expected",
+            "serving": {"pid": 42},
+        }
+        path = Mock()
+        path.read_text.side_effect = [
+            FileNotFoundError(),
+            json.dumps({"result": "incomplete", "packageSha256": "expected"}),
+            json.dumps(passed),
+        ]
+        with patch("verify_local_account_routing.time") as clock:
+            clock.monotonic.side_effect = [0, 1, 2]
+            self.assertEqual(wait_for_serving_receipt(path, "expected"), passed)
+        self.assertEqual(clock.sleep.call_count, 2)
+
+    def test_wait_fails_after_the_serving_receipt_deadline(self):
+        from verify_local_account_routing import (
+            SERVING_RECEIPT_TIMEOUT,
+            wait_for_serving_receipt,
+        )
+
+        path = Mock()
+        path.read_text.side_effect = FileNotFoundError()
+        with patch("verify_local_account_routing.time") as clock:
+            clock.monotonic.side_effect = [0, SERVING_RECEIPT_TIMEOUT]
+            with self.assertRaisesRegex(RuntimeError, "timed out waiting"):
+                wait_for_serving_receipt(path, "expected")
+        clock.sleep.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux /proc and NoNewPrivs contract")
@@ -89,6 +124,7 @@ class PrivilegeRefusalTests(unittest.TestCase):
                             "executableSha256": digest(binary),
                             "ownerUid": os.getuid(),
                             "ownerHome": str(root),
+                            "accountRoutingMaxAccounts": 5,
                             "codexHome": str(home),
                             "restartPolicy": "force-matching-unmanaged",
                             "old": before,
@@ -163,7 +199,7 @@ class PostDeploymentQualificationTests(unittest.TestCase):
         return server
 
     def make_fixture(self, root, server, checked_at_ms=None):
-        from local_deploy_owner import digest, identity, package_digest
+        from local_deploy_owner import identity, package_digest
 
         package_root = root / "package-root"
         package = package_root / "package"

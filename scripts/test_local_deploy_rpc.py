@@ -14,11 +14,16 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from local_deploy_owner import digest
 from local_deploy_rehearsal import PRESERVED_FILES
-from local_deploy_rpc import verify
+from local_deploy_rpc import (
+    RpcError,
+    configure_account_routing,
+    read_installed_account_routing,
+    verify,
+)
 import prepare_local_usage_package as usage_package
 
 
@@ -683,6 +688,121 @@ class Peer:
             pass
         except Exception as error:
             self.error = error
+
+
+class LocalDeployAccountRoutingTests(unittest.TestCase):
+    def test_owner_retries_a_version_conflict_and_reads_the_older_daemon_layers(self):
+        home = Path("/fixture/codex")
+        endpoint = home / "socket"
+        user_file = str(home / "config.toml")
+        peer = {"pid": 123}
+        rpc = Mock()
+
+        def old_config(version, max_accounts, threshold):
+            return {
+                "config": {},
+                "layers": [
+                    {
+                        "name": {"type": "user", "file": user_file, "profile": None},
+                        "version": version,
+                        "config": {
+                            "account_routing": {
+                                "max_accounts": max_accounts,
+                                "usage_threshold_percent": threshold,
+                            }
+                        },
+                    }
+                ],
+            }
+
+        rpc.call.side_effect = [
+            {"codexHome": str(home)},
+            old_config("first", 3, 92),
+            RpcError(
+                "config/value/write",
+                {
+                    "code": -32600,
+                    "data": {"config_write_error_code": "configVersionConflict"},
+                },
+            ),
+            old_config("second", 3, 87),
+            {"status": "ok", "filePath": user_file},
+            old_config("third", 5, 87),
+        ]
+        with patch("local_deploy_rpc.Rpc", return_value=rpc) as connector:
+            configure_account_routing(endpoint, home, peer, 5)
+        connector.assert_called_once_with(endpoint, expected_peer=peer)
+        writes = [
+            request
+            for request in rpc.call.call_args_list
+            if request.args[0] == "config/value/write"
+        ]
+        self.assertEqual(
+            writes,
+            [
+                call(
+                    "config/value/write",
+                    {
+                        "keyPath": "account_routing.max_accounts",
+                        "value": 5,
+                        "mergeStrategy": "replace",
+                        "filePath": user_file,
+                        "expectedVersion": version,
+                    },
+                )
+                for version in ("first", "second")
+            ],
+        )
+        rpc.connection.close.assert_called_once()
+
+    def test_owner_refuses_conflicting_effective_layer_even_if_user_value_matches(self):
+        home = Path("/fixture/codex")
+        rpc = Mock()
+        rpc.call.side_effect = [
+            {"codexHome": str(home)},
+            {
+                "config": {},
+                "layers": [
+                    {
+                        "name": {"type": "sessionFlags"},
+                        "config": {"account_routing": {"max_accounts": 3}},
+                    },
+                    {
+                        "name": {"type": "user", "file": str(home / "config.toml")},
+                        "version": "current",
+                        "config": {"account_routing": {"max_accounts": 5}},
+                    },
+                ],
+            },
+        ]
+        with patch("local_deploy_rpc.Rpc", return_value=rpc):
+            with self.assertRaisesRegex(RuntimeError, "config-readback-mismatch"):
+                configure_account_routing(home / "socket", home, {"pid": 123}, 5)
+        self.assertEqual(
+            [request.args[0] for request in rpc.call.call_args_list],
+            ["initialize", "config/read"],
+        )
+
+    def test_installed_config_check_is_read_only(self):
+        home = Path("/fixture/codex")
+        version = "0.170.0+multi.5"
+        rpc = Mock()
+        rpc.call.side_effect = [
+            {"codexHome": str(home), "userAgent": f"fixture/{version}"},
+            {"config": {"account_routing": {"max_accounts": 5}}},
+        ]
+        with patch("local_deploy_rpc.Rpc", return_value=rpc):
+            self.assertEqual(
+                read_installed_account_routing(
+                    home / "socket", home, {"pid": 123}, version, 5
+                ),
+                5,
+            )
+        self.assertEqual(
+            [request.args[0] for request in rpc.call.call_args_list],
+            ["initialize", "config/read"],
+        )
+        rpc.call.assert_called_with("config/read", {"includeLayers": False})
 
 
 class LocalDeployRpcTests(unittest.TestCase):

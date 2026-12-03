@@ -68,6 +68,16 @@ def identity(pid):
     }
 
 
+def connected_peer(connection):
+    pid, uid, _ = struct.unpack(
+        "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )
+    result = identity(pid)
+    if result["uid"] != uid:
+        raise RuntimeError("peer-identity-changed")
+    return result
+
+
 def peer(path):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(2)
@@ -75,13 +85,7 @@ def peer(path):
             connection.connect(str(path))
         except (FileNotFoundError, ConnectionRefusedError):
             return None
-        pid, uid, _ = struct.unpack(
-            "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-        )
-    result = identity(pid)
-    if result["uid"] != uid:
-        raise RuntimeError("peer-identity-changed")
-    return result
+        return connected_peer(connection)
 
 
 def exited(pidfd, seconds=None):
@@ -317,6 +321,16 @@ class Owner:
                 raise RuntimeError("serving-no-new-privileges-must-be-zero")
             if identity(os.getpid())["noNewPrivileges"] != 0:
                 raise RuntimeError("owner-no-new-privileges-must-be-zero")
+            if "accountRoutingMaxAccounts" in self.plan:
+                from local_deploy_rpc import read_installed_account_routing
+
+                read_installed_account_routing(
+                    self.endpoint,
+                    self.task_codex_home,
+                    observed,
+                    self.plan["version"],
+                    self.plan["accountRoutingMaxAccounts"],
+                )
             root = self.task_codex_home / "packages/standalone"
             select_release(root, self.selected)
             self.event("candidate-already-serving", serving=observed)
@@ -354,6 +368,18 @@ class Owner:
         # selected release or signalling the existing server.
         if identity(os.getpid())["noNewPrivileges"] != 0:
             raise RuntimeError("owner-no-new-privileges-must-be-zero")
+        if "accountRoutingMaxAccounts" in self.plan:
+            if not observed or observed["uid"] != self.plan["ownerUid"]:
+                raise RuntimeError("account-routing-config-requires-verified-old-owner")
+            from local_deploy_rpc import configure_account_routing
+
+            max_accounts = self.plan["accountRoutingMaxAccounts"]
+            configure_account_routing(
+                self.endpoint, self.task_codex_home, observed, max_accounts
+            )
+            self.event("account-routing-configured", maxAccounts=max_accounts)
+            if peer(self.endpoint) != observed:
+                raise RuntimeError("old-owner-changed-during-routing-config")
         # Select before drain: Desktop can only respawn the reviewed package.
         root = self.task_codex_home / "packages/standalone"
         select_release(root, self.selected)

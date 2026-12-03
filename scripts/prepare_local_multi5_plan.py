@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import sys
+
+from local_deploy_owner import peer
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = ROOT / "codex-rs/target/multi5-local"
@@ -16,10 +17,6 @@ STATE = Path("/mnt/build-storage/codex/state/local-multi5-live")
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-sys.path.insert(0, str(ROOT / "scripts"))
-from local_deploy_owner import peer
 
 
 proof = json.loads((PACKAGE_ROOT / "package-proof.json").read_text())
@@ -55,6 +52,7 @@ plan = {
     "codexHome": "/home/holyglory/.codex",
     "ownerHome": "/home/holyglory",
     "ownerUid": 1000,
+    "accountRoutingMaxAccounts": 5,
     "verificationCwd": str(ROOT),
     "verification": "rpc-only",
     "requireSparseBindings": False,
