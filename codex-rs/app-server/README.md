@@ -37,6 +37,60 @@ across account switches. Resume and revert preserve that distinction; forks are 
 Scoped requests skip candidates whose rollout header cannot be read. API-key
 logins see all local history. Direct access by thread ID remains available.
 
+## Reading local threads from an MCP client
+
+`codex app-server thread-tools` provides `list_threads`, `read_thread`, and
+`wait_threads` over standard input and output. Run it on the computer that
+stores the threads. It connects to that user's running Codex app server.
+Register the bridge locally when the MCP client runs on the same computer.
+
+```sh
+codex mcp add codex_local_threads -- codex app-server thread-tools
+```
+
+An MCP client on another computer can use an existing SSH connection.
+
+```sh
+codex mcp add codex_local_threads -- ssh -T my-server codex app-server thread-tools
+```
+
+The default view follows the local app server's current-account history
+rules. To share threads across the operator's configured accounts, append
+`--allow-other-accounts` to the server command. The reader must also set
+`includeOtherAccounts: true` on each cross-account request. The bridge
+uses the local app server's sign-in and issues read-only history requests.
+For clients that offer a choice of computers, select the connected computer
+with access to this bridge.
+
+Use `list_threads` for active history and `list_archived_threads` for archived
+history. Both accept `searchTerm` and return a `nextCursor` for the next page.
+Pass a returned ID as `threadId` in `read_thread`.
+A one-turn read is enough to check the latest exchange. For an immediate status
+check, call `wait_threads` with `{"targets":[{"threadId":"<thread-id>"}],"timeoutMs":0}`.
+
+## Sending a local thread reference to a Desktop Dot
+
+In the CodexMulti TUI, open the source chat and run `/send-to-dot <dot-thread-id> [instruction]`.
+For a remote host, use the source computer's `hostId` from Desktop's Codex history.
+
+```text
+/send-to-dot --source-host remote-ssh-discovered:my-server <dot-thread-id> Read the last completed turn.
+```
+
+The command uses the selected thread's connected Desktop messaging tool
+(`codex_app.send_message_to_thread`). The Dot receives the source Codex thread
+ID, the optional host ID, and the instruction. Desktop handles the destination
+with its own sign-in. The Dot can use Desktop's `read_thread` with that source
+reference, or locate the exact ID with `list_threads` in Codex history when the
+host was omitted. The source computer must be reachable for a live read.
+When the user asks Dot to send a follow-up to the source chat, that same
+thread ID and host ID address the return message in Desktop.
+Desktop publishes those history tools in its native tool catalog. To check the
+messaging connection separately, request `mcpServerStatus/list` with the source
+`threadId` and `serverName` set to `codex_app`.
+If delivery is unconfirmed after a disconnect, inspect the Dot conversation
+before resending.
+
 # Streaming thread search (experimental)
 
 `thread/search` continues to return a single paginated response. Clients that initialize

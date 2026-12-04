@@ -76,6 +76,7 @@ use codex_app_server_protocol::ClientNotification;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::InitializeParams;
+use codex_app_server_protocol::InitializeResponse;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::RequestId;
@@ -339,6 +340,7 @@ impl InProcessClientSender {
 pub struct InProcessClientHandle {
     client: InProcessClientSender,
     thread_permissions_reader: ThreadPermissionsReader,
+    initialize_response: Option<InitializeResponse>,
     event_rx: mpsc::Receiver<InProcessServerEvent>,
     runtime_handle: tokio::task::JoinHandle<()>,
     #[cfg(test)]
@@ -348,6 +350,11 @@ pub struct InProcessClientHandle {
 impl InProcessClientHandle {
     pub fn thread_permissions_reader(&self) -> ThreadPermissionsReader {
         self.thread_permissions_reader.clone()
+    }
+
+    /// Metadata advertised by the completed initialize handshake.
+    pub fn initialize_response(&self) -> Option<&InitializeResponse> {
+        self.initialize_response.as_ref()
     }
 
     /// Sends a typed client request into the in-process runtime.
@@ -449,7 +456,7 @@ pub async fn start(mut args: InProcessStartArgs) -> IoResult<InProcessClientHand
     }
     let initialize = args.initialize.clone();
     // Keep embedded startup state off callers' stacks, which are smaller on Windows.
-    let client = Box::pin(start_uninitialized(args)).await?;
+    let mut client = Box::pin(start_uninitialized(args)).await?;
 
     let initialize_response = client
         .request(ClientRequest::Initialize {
@@ -457,12 +464,25 @@ pub async fn start(mut args: InProcessStartArgs) -> IoResult<InProcessClientHand
             params: initialize,
         })
         .await?;
-    if let Err(error) = initialize_response {
-        let _ = client.shutdown().await;
-        return Err(IoError::new(
-            ErrorKind::InvalidData,
-            format!("in-process initialize failed: {}", error.message),
-        ));
+    let response = match initialize_response {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = client.shutdown().await;
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                format!("in-process initialize failed: {}", error.message),
+            ));
+        }
+    };
+    match serde_json::from_value(response) {
+        Ok(response) => client.initialize_response = Some(response),
+        Err(error) => {
+            let _ = client.shutdown().await;
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                format!("invalid in-process initialize response: {error}"),
+            ));
+        }
     }
     let (processed_tx, processed_rx) = oneshot::channel();
     let initialized_result = async {
@@ -940,6 +960,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
     Ok(InProcessClientHandle {
         client: InProcessClientSender { client_tx },
         thread_permissions_reader,
+        initialize_response: None,
         event_rx,
         runtime_handle,
         #[cfg(test)]
@@ -1041,6 +1062,17 @@ mod tests {
     #[tokio::test]
     async fn in_process_start_initializes_and_handles_typed_v2_request() {
         let client = start_test_client(SessionSource::Cli).await;
+        assert_eq!(
+            client
+                .initialize_response()
+                .and_then(|response| response.multi_account.as_ref()),
+            Some(&codex_app_server_protocol::MultiAccountCapability {
+                version: 2,
+                supports_managed_login: true,
+                supports_auto_selection: true,
+                supports_credit_usage: true,
+            })
+        );
         let response = client
             .request(ClientRequest::ConfigRequirementsRead {
                 request_id: RequestId::Integer(1),
@@ -1196,6 +1228,7 @@ mod tests {
         let client = InProcessClientHandle {
             client: InProcessClientSender { client_tx },
             thread_permissions_reader: ThreadPermissionsReader::default(),
+            initialize_response: None,
             event_rx,
             runtime_handle,
             _test_codex_home: None,

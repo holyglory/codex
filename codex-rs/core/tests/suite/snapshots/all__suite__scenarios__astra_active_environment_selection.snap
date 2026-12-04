@@ -6,8 +6,8 @@ Scenario: Astra sees two environments with different permissions. Only the secon
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=7aafbac510cab352):
-        - namespace/functions; hash=ebc92fe078f78ade
+00:additional_tools/developer (3; hash=9573f61438585be6):
+        - namespace/functions; hash=27f913c6c88b95aa
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -94,25 +94,29 @@ Scenario: Astra sees two environments with different permissions. Only the secon
     Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort and d... so, set `fork_turns` to `"none"`.</multi_agent_role> [hash=d5928243dc643bcc]
 04:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
-05:message/user:
-    <environment_context>
-      <environments>
-        <environment id="environment-a" primary="true">
-          <cwd><CWD></cwd>
-          <shell><HOST_SHELL></shell>
-          <network access="restricted" />
-          <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed...ntry></file_system></permission_profile></filesystem> [hash=63cf3068a193704d]
-        </environment>
-        <environment id="environment-b" primary="false">
-          <cwd><CWD 2></cwd>
-          <shell><HOST_SHELL></shell>
-          <network access="enabled" />
-          <filesystem><workspace_roots><root><CWD 2></root></workspace_roots><permission_profile type="manag...ntry></file_system></permission_profile></filesystem> [hash=0c8916c7f2106891]
-        </environment>
-      </environments>
-      <current_date><CURRENT_DATE></current_date>
-      <timezone><HOST_TIMEZONE></timezone>
-    </environment_context>
+05:message/user[2]:
+    [01] <usage_work_boundary>
+        A usage-work attribution boundary is missing. Resolve this boundary once before continuing. If authorita...changes, never per operation, retry, or context step. [hash=aa003ca356869e81]
+        Options: continue, select, new, clear, unknown.
+        </usage_work_boundary>
+    [02] <environment_context>
+          <environments>
+            <environment id="environment-a" primary="true">
+              <cwd><CWD></cwd>
+              <shell><HOST_SHELL></shell>
+              <network access="restricted" />
+              <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed...ntry></file_system></permission_profile></filesystem> [hash=63cf3068a193704d]
+            </environment>
+            <environment id="environment-b" primary="false">
+              <cwd><CWD 2></cwd>
+              <shell><HOST_SHELL></shell>
+              <network access="enabled" />
+              <filesystem><workspace_roots><root><CWD 2></root></workspace_roots><permission_profile type="manag...ntry></file_system></permission_profile></filesystem> [hash=0c8916c7f2106891]
+            </environment>
+          </environments>
+          <current_date><CURRENT_DATE></current_date>
+          <timezone><HOST_TIMEZONE></timezone>
+        </environment_context>
 06:message/user:
     Ask before continuing in the other workspace.
 07:configuration_update:reasoning={"effort":"low"}

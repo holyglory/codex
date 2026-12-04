@@ -15,8 +15,9 @@ Scenario: A Node REPL invocation waits for two independent Guardian reviews. The
         - mcp__node_repl
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Run the JavaScript invocation with two reviewed inner actions.
 -- request 2 (turn) --
@@ -166,8 +167,9 @@ Scenario: A Node REPL invocation waits for two independent Guardian reviews. The
         - mcp__node_repl
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Run the JavaScript invocation with two reviewed inner actions.
 04:function_call/mcp__node_repl.js:{"code":"await browser.doEarlierAction()","seed":true}

@@ -15,6 +15,10 @@ use serde_json::json;
 #[tokio::test]
 async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conversation()
 -> Result<()> {
+    crate::boxed_future!(reconnect_daemon_command_center_scenario()).await
+}
+
+async fn reconnect_daemon_command_center_scenario() -> Result<()> {
     use super::super::agents_overview::AGENTS_OVERVIEW_VIEW_ID;
     use codex_app_server_protocol::Thread;
     use codex_app_server_protocol::ThreadStatus;

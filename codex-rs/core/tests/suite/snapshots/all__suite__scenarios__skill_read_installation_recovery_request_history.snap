@@ -6,8 +6,8 @@ Scenario: Astra reads Cloud instructions, discovers an omitted deployment instal
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=8f90f1c7f4fce935):
-        - namespace/functions; hash=3eb85b1b397a4861
+00:additional_tools/developer (3; hash=be5d5a70b24b39d9):
+        - namespace/functions; hash=dbe0ac6c2a422651
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -30,8 +30,9 @@ Scenario: Astra reads Cloud instructions, discovers an omitted deployment instal
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Read the review and deployment instructions, find all deployment installations, then read the instructions from env-04.
 07:configuration_update:reasoning={"effort":"low"}

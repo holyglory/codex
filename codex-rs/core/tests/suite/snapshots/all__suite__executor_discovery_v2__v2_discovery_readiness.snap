@@ -54,17 +54,21 @@ Scenario: Readiness waits for prewarm; unchanged turns reuse inventory or errors
         Deferred tool namespaces:
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <environment_context>
-      <environments>
-        <environment id="preparing-executor">
-          <cwd><CWD></cwd>
-          <status>starting</status>
-        </environment>
-      </environments>
-      <current_date><CURRENT_DATE></current_date>
-      <timezone><HOST_TIMEZONE></timezone>
-    </environment_context>
+02:message/user[2]:
+    [01] <usage_work_boundary>
+        A usage-work attribution boundary is missing. Resolve this boundary once before continuing. If authorita...changes, never per operation, retry, or context step. [hash=aa003ca356869e81]
+        Options: continue, select, new, clear, unknown.
+        </usage_work_boundary>
+    [02] <environment_context>
+          <environments>
+            <environment id="preparing-executor">
+              <cwd><CWD></cwd>
+              <status>starting</status>
+            </environment>
+          </environments>
+          <current_date><CURRENT_DATE></current_date>
+          <timezone><HOST_TIMEZONE></timezone>
+        </environment_context>
 03:message/user:
     Inspect the environment's available skills once it is ready.
 -- request 2 (turn) --

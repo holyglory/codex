@@ -6,8 +6,8 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=2c5684dede3a1a9c):
-        - namespace/functions; hash=c0e72eb3b93fb0da
+00:additional_tools/developer (2; hash=16d7426506b07918):
+        - namespace/functions; hash=f7529e15c3c63342
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -41,8 +41,9 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
     <MULTI_AGENT_ROLE>
 05:message/developer:
     <MULTI_AGENT_MODE>
-06:message/user:
-    <ENVIRONMENT_CONTEXT>
+06:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 07:message/user:
     Give me both results.
 -- request 2 (turn) --
@@ -60,8 +61,8 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
 ## Window 2 (after request 3: input diverged at item 13)
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=2c5684dede3a1a9c):
-        - namespace/functions; hash=c0e72eb3b93fb0da
+00:additional_tools/developer (2; hash=16d7426506b07918):
+        - namespace/functions; hash=f7529e15c3c63342
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -95,8 +96,9 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
     <MULTI_AGENT_ROLE>
 05:message/developer:
     <MULTI_AGENT_MODE>
-06:message/user:
-    <ENVIRONMENT_CONTEXT>
+06:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 07:message/user:
     Give me both results.
 08:message/assistant:

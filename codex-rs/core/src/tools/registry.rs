@@ -1127,6 +1127,11 @@ impl ToolRegistry {
         notify_tool_finish_if_unclaimed(&invocation, call_state.as_deref(), lifecycle_outcome)
             .await;
 
+        let status = if success {
+            ExecutionStatus::Completed
+        } else {
+            ExecutionStatus::Failed
+        };
         match result {
             Ok(result) if result.result.was_aborted() => {
                 dispatch_trace.record_result(&invocation, &result, ExecutionStatus::Aborted);
@@ -1139,7 +1144,10 @@ impl ToolRegistry {
                             "PostToolUse hook blocked the tool result".to_string()
                         });
                         let err = FunctionCallError::RespondToModel(message);
-                        dispatch_trace.record_failed(&err);
+                        // The hook rejects delivery of the result after the
+                        // tool has already completed; preserve that observed
+                        // execution outcome in usage capture.
+                        dispatch_trace.record_result(&invocation, &result, status);
                         return Err(err);
                     }
                     if let Some(feedback_message) = outcome.feedback_message {
@@ -1153,11 +1161,6 @@ impl ToolRegistry {
                     }
                 }
                 tool.on_tool_result_accepted(&invocation, result.result.as_ref());
-                let status = if success {
-                    ExecutionStatus::Completed
-                } else {
-                    ExecutionStatus::Failed
-                };
                 dispatch_trace.record_result(&invocation, &result, status);
                 Ok(result)
             }

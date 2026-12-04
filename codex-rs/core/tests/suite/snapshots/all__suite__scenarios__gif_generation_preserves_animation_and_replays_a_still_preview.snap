@@ -16,11 +16,16 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=97553b6375920580):
-        - namespace/functions; hash=aca887ef399aebba
+00:additional_tools/developer (3; hash=802759e77c5e86e4):
+        - namespace/functions; hash=7fb03dfe82ee4f1c
           - function/exec_command
           - function/write_stdin
           - function/request_user_input
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
         - namespace/image_gen: Tools in the image_gen namespace.; hash=7f9a214246396279
@@ -34,8 +39,9 @@ Settings:
         Deferred tool namespaces:
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Generate a two-frame GIF of a pixel alternating red and blue.
 -- request 2 (turn) --

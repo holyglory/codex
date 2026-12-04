@@ -6,8 +6,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (1; hash=ebe8da72443f764e):
-        - namespace/functions; hash=21ab6fa72d590f2c
+00:additional_tools/developer (1; hash=ed8dfe2e8bc96a8a):
+        - namespace/functions; hash=b5147fd3679ea51c
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -19,8 +19,9 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
         Deferred tool namespaces:
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Initial eager catalog: echo.
 -- request 2 (turn) --
@@ -55,8 +56,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 2 (after request 4: settings changed (model))
 -- request 5 (turn) --
-00:additional_tools/developer (1; hash=ebe8da72443f764e):
-        - namespace/functions; hash=21ab6fa72d590f2c
+00:additional_tools/developer (1; hash=ed8dfe2e8bc96a8a):
+        - namespace/functions; hash=b5147fd3679ea51c
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -68,8 +69,9 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
         Deferred tool namespaces:
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Initial eager catalog: echo.
 05:message/developer:
@@ -171,8 +173,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 3 (after request 10: settings changed (model))
 -- request 11 (turn) --
-00:additional_tools/developer (1; hash=ebe8da72443f764e):
-        - namespace/functions; hash=21ab6fa72d590f2c
+00:additional_tools/developer (1; hash=ed8dfe2e8bc96a8a):
+        - namespace/functions; hash=b5147fd3679ea51c
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -184,8 +186,9 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
         Deferred tool namespaces:
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Initial eager catalog: echo.
 05:message/developer:
@@ -297,8 +300,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 4 (after request 11: settings changed (model))
 -- request 12 (turn) --
-00:additional_tools/developer (1; hash=ebe8da72443f764e):
-        - namespace/functions; hash=21ab6fa72d590f2c
+00:additional_tools/developer (1; hash=ed8dfe2e8bc96a8a):
+        - namespace/functions; hash=b5147fd3679ea51c
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -310,8 +313,9 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
         Deferred tool namespaces:
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Initial eager catalog: echo.
 05:message/developer:
@@ -431,8 +435,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 5 (after request 13: input diverged at item 00)
 -- request 14 (turn) --
-00:additional_tools/developer (1; hash=20c3cb0b60f0cef5):
-        - namespace/functions; hash=9eca0b2ac343e1bb
+00:additional_tools/developer (1; hash=f77fdd9828a9eceb):
+        - namespace/functions; hash=150ac594a7451de5
           - custom/exec
           - function/wait
           - function/request_user_input
