@@ -9,6 +9,10 @@ use crate::error::parse_terminal_provider_error;
 use crate::guardian_assessment::parse_guardian_assessment;
 use crate::rate_limits::parse_all_rate_limits;
 use crate::responses_headers::json_headers_to_http_headers;
+use crate::responses_outcome::ResponsesOutcome;
+use crate::responses_outcome::ResponsesOutcomeObserver;
+use crate::responses_outcome::request_id_from_event_headers;
+use crate::responses_outcome::request_id_from_headers;
 use crate::safety_buffering::treatment_from_headers;
 use crate::telemetry::SseTelemetry;
 use codex_client::ByteStream;
@@ -22,6 +26,7 @@ use codex_protocol::protocol::TurnModerationMetadataEvent;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use http::HeaderMap;
+use http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -40,11 +45,12 @@ const OPENAI_MODEL_HEADER: &str = "openai-model";
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
 
-pub fn spawn_response_stream(
+pub(crate) fn spawn_response_stream(
     stream_response: StreamResponse,
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn SseTelemetry>>,
     turn_state: Option<Arc<OnceLock<String>>>,
+    outcome_observer: Option<ResponsesOutcomeObserver>,
 ) -> ResponseStream {
     let rate_limit_snapshots = parse_all_rate_limits(&stream_response.headers);
     let models_etag = stream_response
@@ -99,6 +105,7 @@ pub fn spawn_response_stream(
             telemetry,
             safety_buffering_treatment,
             Some(&stream_response.headers),
+            outcome_observer.map(|observer| (observer, stream_response.status)),
         )
         .await;
     });
@@ -193,6 +200,19 @@ where
 impl ResponsesStreamEvent {
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+
+    pub(crate) fn error_request_id(&self) -> Option<String> {
+        let response = self.response.as_ref();
+        [
+            response.and_then(|response| response.get("error")?.get("headers")),
+            self.error.as_ref().and_then(|error| error.get("headers")),
+            response.and_then(|response| response.get("headers")),
+            self.headers.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(request_id_from_event_headers)
     }
 
     /// Returns the effective model reported by the server, if present.
@@ -667,6 +687,7 @@ pub async fn process_sse(
         telemetry,
         SafetyBufferingTreatment::default(),
         /*stream_headers*/ None,
+        /*outcome_observer*/ None,
     )
     .await;
 }
@@ -678,9 +699,10 @@ async fn process_sse_with_treatment(
     telemetry: Option<Arc<dyn SseTelemetry>>,
     safety_buffering_treatment: SafetyBufferingTreatment,
     stream_headers: Option<&HeaderMap>,
+    outcome_observer: Option<(ResponsesOutcomeObserver, StatusCode)>,
 ) {
     let mut stream = stream.eventsource();
-    let mut response_error: Option<ApiError> = None;
+    let mut response_error: Option<(ApiError, Option<ResponsesOutcome>)> = None;
     let mut last_server_model: Option<String> = None;
 
     loop {
@@ -707,9 +729,16 @@ async fn process_sse_with_treatment(
                 return;
             }
             Ok(None) => {
-                let error = response_error.unwrap_or(ApiError::Stream(
-                    "stream closed before response.completed".into(),
-                ));
+                let error = if let Some((error, outcome)) = response_error {
+                    if let Some((observer, _)) = outcome_observer.as_ref()
+                        && let Some(outcome) = outcome
+                    {
+                        observer(outcome);
+                    }
+                    error
+                } else {
+                    ApiError::Stream("stream closed before response.completed".into())
+                };
                 let _ = tx_event.send(Err(error)).await;
                 return;
             }
@@ -757,9 +786,23 @@ async fn process_sse_with_treatment(
             }
         }
 
+        let is_success = event.kind() == "response.completed";
+        let failure = outcome_observer.as_ref().and_then(|(_, status)| {
+            matches!(
+                event.kind(),
+                "error" | "response.failed" | "response.incomplete"
+            )
+            .then(|| (*status, event.error_request_id()))
+        });
         match process_responses_event_with_headers(event, stream_headers) {
             Ok(Some(event)) => {
                 let is_completed = matches!(event, ResponseEvent::Completed { .. });
+                if is_completed
+                    && is_success
+                    && let Some((observer, _)) = outcome_observer.as_ref()
+                {
+                    observer(ResponsesOutcome::Other);
+                }
                 if tx_event.send(Ok(event)).await.is_err() {
                     return;
                 }
@@ -770,6 +813,14 @@ async fn process_sse_with_treatment(
             Ok(None) => {}
             Err(error) => {
                 let error = error.into_api_error();
+                let outcome = failure.map(|(status, event_request_id)| {
+                    ResponsesOutcome::from_stream_failure(
+                        &error,
+                        Some(status),
+                        event_request_id
+                            .or_else(|| stream_headers.and_then(request_id_from_headers)),
+                    )
+                });
                 if matches!(
                     error,
                     ApiError::FlexUnavailable
@@ -782,10 +833,15 @@ async fn process_sse_with_treatment(
                         | ApiError::ContentPolicyViolation { .. }
                         | ApiError::ResponseIncomplete(_)
                 ) {
+                    if let Some((observer, _)) = outcome_observer.as_ref()
+                        && let Some(outcome) = outcome
+                    {
+                        observer(outcome);
+                    }
                     let _ = tx_event.send(Err(error)).await;
                     return;
                 }
-                response_error = Some(error);
+                response_error = Some((error, outcome));
             }
         };
     }
@@ -1690,6 +1746,7 @@ mod tests {
             idle_timeout(),
             /*telemetry*/ None,
             /*turn_state*/ None,
+            /*outcome_observer*/ None,
         );
         assert_eq!(stream.upstream_request_id.as_deref(), Some("req-1"));
         let event = stream
@@ -1730,6 +1787,7 @@ mod tests {
             idle_timeout(),
             /*telemetry*/ None,
             /*turn_state*/ None,
+            /*outcome_observer*/ None,
         );
         let mut events = Vec::new();
         while let Some(event) = stream.rx_event.recv().await {

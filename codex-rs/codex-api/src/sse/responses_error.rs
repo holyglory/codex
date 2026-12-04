@@ -2,6 +2,7 @@
 //! Only rate-limit codes derive retry delays from plaintext messages.
 
 use crate::error::ApiError;
+use crate::error::SERVER_OVERLOADED_CODE;
 use crate::error::parse_terminal_provider_error;
 use crate::responses_headers::json_headers_to_http_headers;
 use codex_http_client::RetryAfter;
@@ -90,7 +91,7 @@ pub(super) fn parse_failed_response(
         Some("policy_capacity_unavailable") => ApiError::PolicyCapacityUnavailable {
             retry_after: retry_after_header,
         },
-        Some("server_is_overloaded") => ApiError::ServerOverloaded {
+        Some(SERVER_OVERLOADED_CODE) => ApiError::ServerOverloaded {
             retry_after: retry_after_header,
         },
         Some("rate_limit_exceeded" | "slow_down") => {

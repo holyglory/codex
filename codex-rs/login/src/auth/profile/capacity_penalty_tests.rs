@@ -1,0 +1,102 @@
+use super::*;
+use codex_protocol::ThreadId;
+use pretty_assertions::assert_eq;
+use tempfile::tempdir;
+
+#[test]
+fn three_consecutive_rejections_persist_a_four_hour_penalty() {
+    let home = tempdir().expect("home");
+    let account_id = AccountId::generate();
+    let thread_id = ThreadId::from_u128(1);
+    let store = CapacityPenaltyStore::new(home.path());
+
+    assert_eq!(
+        store
+            .record(
+                thread_id,
+                &account_id,
+                ModelCapacityOutcome::AtCapacity,
+                100
+            )
+            .expect("first rejection"),
+        ModelCapacityObservation {
+            consecutive: 1,
+            penalty_count: 0,
+            penalty_applied: false,
+            next_expiry_at: None,
+        }
+    );
+    assert_eq!(
+        store
+            .record(
+                thread_id,
+                &account_id,
+                ModelCapacityOutcome::AtCapacity,
+                101
+            )
+            .expect("second rejection"),
+        ModelCapacityObservation {
+            consecutive: 2,
+            penalty_count: 0,
+            penalty_applied: false,
+            next_expiry_at: None,
+        }
+    );
+    let applied = store
+        .record(
+            thread_id,
+            &account_id,
+            ModelCapacityOutcome::AtCapacity,
+            102,
+        )
+        .expect("third rejection");
+    assert_eq!(applied.consecutive, 3);
+    assert_eq!(applied.penalty_count, 1);
+    assert!(applied.penalty_applied);
+    assert_eq!(applied.next_expiry_at, Some(102 + PENALTY_DURATION_SECONDS));
+
+    let reopened = CapacityPenaltyStore::new(home.path());
+    assert_eq!(
+        reopened
+            .active_penalty_counts(102)
+            .expect("persisted penalty"),
+        HashMap::from([(account_id.clone(), 1)])
+    );
+    assert!(
+        reopened
+            .active_penalty_counts(102 + PENALTY_DURATION_SECONDS)
+            .expect("expired penalty")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_non_capacity_result_breaks_the_streak_without_removing_penalties() {
+    let home = tempdir().expect("home");
+    let account_id = AccountId::generate();
+    let thread_id = ThreadId::from_u128(2);
+    let store = CapacityPenaltyStore::new(home.path());
+
+    for now in [10, 11] {
+        store
+            .record(
+                thread_id,
+                &account_id,
+                ModelCapacityOutcome::AtCapacity,
+                now,
+            )
+            .expect("rejection");
+    }
+    let reset = store
+        .record(thread_id, &account_id, ModelCapacityOutcome::Other, 12)
+        .expect("successful result");
+    assert_eq!(reset.consecutive, 0);
+    assert_eq!(reset.penalty_count, 0);
+    assert!(!reset.penalty_applied);
+    assert_eq!(reset.next_expiry_at, None);
+
+    let next = store
+        .record(thread_id, &account_id, ModelCapacityOutcome::AtCapacity, 13)
+        .expect("new streak");
+    assert_eq!(next.consecutive, 1);
+}

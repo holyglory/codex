@@ -4,6 +4,7 @@ use super::process_responses_event;
 use super::spawn_response_stream;
 use crate::api_bridge::map_api_error;
 use crate::common::ResponseEvent;
+use crate::responses_outcome::ResponsesOutcome;
 use bytes::Bytes;
 use codex_client::StreamResponse;
 use codex_http_client::RetryAfter;
@@ -18,6 +19,7 @@ use http::HeaderMap;
 use http::StatusCode;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
@@ -120,6 +122,7 @@ async fn managed_usage_limit_terminates_stream_with_provider_metadata() {
             Duration::from_secs(60),
             /*telemetry*/ None,
             /*turn_state*/ None,
+            /*outcome_observer*/ None,
         );
         let error = loop {
             match stream.next().await {
@@ -293,6 +296,7 @@ async fn terminal_failure_with_retry_header_ends_stream_immediately() {
                 "data: {failure}\n\ndata: {completed}\n\n"
             )))])
             .chain(stream::pending());
+            let (outcome_tx, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
             let mut stream = spawn_response_stream(
                 StreamResponse {
                     status: StatusCode::OK,
@@ -302,6 +306,9 @@ async fn terminal_failure_with_retry_header_ends_stream_immediately() {
                 Duration::from_secs(60),
                 /*telemetry*/ None,
                 /*turn_state*/ None,
+                Some(Arc::new(move |outcome| {
+                    outcome_tx.send(outcome).expect("observe terminal outcome");
+                })),
             );
             let error = loop {
                 match stream.next().await {
@@ -318,6 +325,8 @@ async fn terminal_failure_with_retry_header_ends_stream_immediately() {
                 (expected.clone(), None)
             );
             assert!(stream.next().await.is_none());
+            assert!(matches!(outcomes.try_recv(), Ok(ResponsesOutcome::Other)));
+            assert!(outcomes.try_recv().is_err());
         }
     }
 }

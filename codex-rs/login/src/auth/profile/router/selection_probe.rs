@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 
@@ -34,6 +35,7 @@ struct ProbeSelectionState {
     authenticated_accounts: HashSet<AccountId>,
     activity: TurnActivity,
     cache: AccountLimitCache,
+    penalty_counts: HashMap<AccountId, usize>,
     now: i64,
 }
 
@@ -390,6 +392,7 @@ impl SharedProfileAuthRouter {
             .map_err(|_| router_state_error())?
             .clone();
         let now = Utc::now().timestamp();
+        let penalty_counts = self.inner.capacity_penalties.active_penalty_counts(now)?;
         let activity = limits
             .map(|limits| {
                 SharedTurnAdmission::lock(&router.inner.root_home)?.activity(
@@ -406,6 +409,7 @@ impl SharedProfileAuthRouter {
             authenticated_accounts,
             activity,
             cache,
+            penalty_counts,
             now,
         })
     }
@@ -493,7 +497,10 @@ impl SharedProfileAuthRouter {
                 );
             }
         }
-        let fixed_account_id = process_pin.or(routing.assigned_account_id).or_else(|| {
+        let assigned_account_id = routing
+            .assigned_account_id
+            .filter(|account_id| !state.penalty_counts.contains_key(*account_id));
+        let fixed_account_id = process_pin.or(assigned_account_id).or_else(|| {
             (!registry.auto_selection.enabled)
                 .then_some(registry.default_account_id.as_ref())
                 .flatten()
@@ -563,6 +570,7 @@ impl SharedProfileAuthRouter {
             Some(limits) => SelectionConstraints {
                 assigned_account_ids: Some(&assigned),
                 running_turns: Some(&activity.running),
+                penalty_counts: Some(&state.penalty_counts),
                 max_accounts: Some(limits.max_accounts),
                 usage_threshold_percent: None,
             },
@@ -650,7 +658,10 @@ fn next_probe_target(
     if require_auto_selection && (process_pin.is_some() || !state.registry.auto_selection.enabled) {
         return None;
     }
-    let fixed_account_id = process_pin.or(routing.assigned_account_id).or_else(|| {
+    let assigned_account_id = routing
+        .assigned_account_id
+        .filter(|account_id| !state.penalty_counts.contains_key(*account_id));
+    let fixed_account_id = process_pin.or(assigned_account_id).or_else(|| {
         (!state.registry.auto_selection.enabled)
             .then_some(state.registry.default_account_id.as_ref())
             .flatten()

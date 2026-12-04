@@ -35,6 +35,8 @@ use std::sync::atomic::Ordering;
 
 #[path = "client_account_routing.rs"]
 mod account_routing;
+#[path = "client_model_capacity.rs"]
+mod model_capacity;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
 
@@ -85,6 +87,8 @@ use codex_otel::current_span_w3c_trace_context;
 use codex_protocol::ItemIdGenerator;
 use codex_protocol::ResponseItemId;
 use codex_protocol::auth::AuthMode;
+use model_capacity::HttpCapacityTelemetry;
+use model_capacity::StreamOrigin;
 
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
@@ -303,6 +307,7 @@ impl RequestRouteTelemetry {
 pub struct ModelClient {
     state: Arc<ModelClientState>,
     _auth_lease: Option<Arc<codex_login::AuthManagerLease>>,
+    model_capacity_router: Option<Arc<codex_login::SharedProfileAuthRouter>>,
     agent_identity_policy: AgentIdentityAuthPolicy,
     prompt_cache_key_policy: PromptCacheKey,
     session_id_override: Option<String>,
@@ -643,6 +648,7 @@ impl ModelClient {
             }),
             agent_identity_policy,
             _auth_lease: None,
+            model_capacity_router: None,
             prompt_cache_key_policy: PromptCacheKey::default(),
             session_id_override: None,
             codex_responses_headers: None,
@@ -2098,6 +2104,17 @@ impl ResponsesHttpExecutor<'_> {
             );
             let mut observers = crate::model_request::telemetry(&interceptors);
             observers.push(request_telemetry);
+            let capacity_observer = self.client.model_capacity_observer(
+                client_setup.auth.as_ref(),
+                responses_metadata,
+                &model_info.slug,
+            );
+            if let Some(observer) = capacity_observer.as_ref() {
+                observers.push(Arc::new(HttpCapacityTelemetry {
+                    observer: Arc::clone(observer),
+                    retry: client_setup.api_provider.retry.to_policy(),
+                }));
+            }
             let request_telemetry = Arc::new(crate::model_request::RequestTelemetrySet(observers));
             let inference_trace_attempt = inference_trace.start_attempt();
             inference_trace_attempt.add_request_headers(&mut options.extra_headers);
@@ -2113,7 +2130,10 @@ impl ResponsesHttpExecutor<'_> {
                 client_setup.api_provider,
                 client_setup.api_auth,
             )
-            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+            .with_telemetry(Some(request_telemetry), Some(sse_telemetry))
+            .with_outcome_observer(
+                capacity_observer.map(|observer| observer.stream_observer(StreamOrigin::Sse)),
+            );
             let stream_result = client.stream_request(request, options).await;
 
             match stream_result {
@@ -2270,6 +2290,17 @@ impl ModelClientSession {
                 session_telemetry.clone()
             } else {
                 session_telemetry_for_request(session_telemetry, &request)
+            };
+            let capacity_observer = if warmup {
+                None
+            } else {
+                self.client
+                    .model_capacity_observer(
+                        client_setup.auth.as_ref(),
+                        responses_metadata,
+                        &model_info.slug,
+                    )
+                    .map(|observer| observer.stream_observer(StreamOrigin::Websocket))
             };
             match self
                 .websocket_connection(WebsocketConnectParams {
@@ -2476,6 +2507,7 @@ impl ModelClientSession {
                     Some(Arc::new(crate::model_request::RequestTelemetrySet(
                         crate::model_request::telemetry(&interceptors),
                     ))),
+                    capacity_observer,
                 )
                 .await;
             if let Some(original_item_ids) = original_item_ids {

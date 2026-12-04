@@ -7,7 +7,11 @@ impl ModelClient {
     }
 
     /// Retain one profile owner for every request and connection in this client.
-    pub(crate) fn for_auth_lease(&self, lease: Arc<AuthManagerLease>) -> Result<Self> {
+    pub(crate) fn for_auth_lease(
+        &self,
+        lease: Arc<AuthManagerLease>,
+        model_capacity_router: Option<Arc<codex_login::SharedProfileAuthRouter>>,
+    ) -> Result<Self> {
         let manager = Arc::clone(lease.auth_manager());
         if self
             .auth_manager()
@@ -15,6 +19,7 @@ impl ModelClient {
         {
             return Ok(Self {
                 _auth_lease: Some(lease),
+                model_capacity_router,
                 ..self.clone()
             });
         }
@@ -36,6 +41,7 @@ impl ModelClient {
         {
             return Ok(Self {
                 _auth_lease: Some(lease),
+                model_capacity_router,
                 ..client.clone()
             });
         }
@@ -91,6 +97,7 @@ impl ModelClient {
         *cached = Some(client.clone());
         Ok(Self {
             _auth_lease: Some(lease),
+            model_capacity_router,
             ..client
         })
     }

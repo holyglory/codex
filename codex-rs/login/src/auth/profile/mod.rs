@@ -48,6 +48,8 @@ pub use pending::PendingProfileLoginError;
 pub use router::AccountLease;
 pub use router::AuthManagerLease;
 pub use router::ExternalAuthConflictSource;
+pub use router::ModelCapacityObservation;
+pub use router::ModelCapacityOutcome;
 pub use router::ProfileAuthRouter;
 pub use router::ProfileAuthRouterConfig;
 pub use router::ProfileAuthRouterError;

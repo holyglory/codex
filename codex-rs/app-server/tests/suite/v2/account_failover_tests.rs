@@ -4,7 +4,9 @@ use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::write_managed_chatgpt_profiles;
+use codex_account_registry::RegistryStore;
 use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::TurnCompletedNotification;
@@ -16,6 +18,8 @@ use codex_features::Feature;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -72,6 +76,269 @@ async fn add_credits_limit_resumes_pending_turn_after_tool_call(
     limit: AddCreditsLimit,
 ) -> Result<()> {
     exercise_account_limit(LimitPhase::AddCreditsAfterTool(limit)).await
+}
+
+#[derive(Clone, Copy)]
+enum CapacityTransport {
+    Http,
+    Sse,
+}
+
+#[test_case::test_case(CapacityTransport::Http; "http retries")]
+#[test_case::test_case(CapacityTransport::Sse; "sse retries")]
+#[tokio::test]
+async fn the_next_turn_uses_another_account_after_three_model_capacity_rejections(
+    transport: CapacityTransport,
+) -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let home = TempDir::new()?;
+    write_managed_chatgpt_profiles(home.path(), &[("alpha", 1001), ("beta", 1000)])?;
+    let registry = RegistryStore::new(home.path()).read()?;
+    let alpha = &registry.accounts[0].id;
+    MockResponsesConfig::new(&server.uri())
+        .with_provider_name("OpenAI")
+        .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
+        .with_root_config(&format!(
+            "cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"\naccount_routing.max_accounts = 2",
+            server.uri()
+        ))
+        .disable_feature(Feature::UseAgentIdentity)
+        .disable_feature(Feature::EnableRequestCompression)
+        .write(home.path())?;
+
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/usage"))
+        .respond_with(ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "allowed": true, "limit_reached": false,
+                "primary_window": {"used_percent": 10, "limit_window_seconds": 18000,
+                    "reset_after_seconds": 3600, "reset_at": 2000000000},
+                "secondary_window": {"used_percent": 10, "limit_window_seconds": 604800,
+                    "reset_after_seconds": 3600, "reset_at": 2000000000}
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer alpha-access"))
+        .respond_with({
+            let requests = AtomicUsize::new(0);
+            move |_: &wiremock::Request| {
+                let index = requests.fetch_add(1, Ordering::SeqCst);
+                // This successful response must clear the first two rejections.
+                if index == 2 {
+                    return responses::sse_response(responses::sse(vec![
+                        responses::ev_assistant_message("seed", "Prior answer from Alpha"),
+                        responses::ev_completed("seed"),
+                    ]));
+                }
+                let request_id = format!("req-model-capacity-{index}");
+                let mut error = json!({
+                    "code": "server_is_overloaded",
+                    "message": "private provider message"
+                });
+                match transport {
+                    CapacityTransport::Http => {
+                        let reply = ResponseTemplate::new(/*s*/ 503)
+                            .insert_header("x-request-id", request_id.as_str())
+                            .set_body_json(json!({ "error": error }));
+                        if index < 5 {
+                            reply.insert_header("retry-after", "0")
+                        } else {
+                            reply
+                        }
+                    }
+                    CapacityTransport::Sse => {
+                        error["headers"] = json!({"X-Oai-Request-Id": request_id});
+                        if index < 5 {
+                            error["headers"]["Retry-After"] = json!("0");
+                        }
+                        responses::sse_response(responses::sse(vec![json!({
+                            "type": "response.failed",
+                            "response": {"error": error}
+                        })]))
+                    }
+                }
+            }
+        })
+        .expect(6)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer beta-access"))
+        .respond_with(responses::sse_response(responses::sse(vec![
+            responses::ev_assistant_message("beta", "The same chat continued on Beta"),
+            responses::ev_completed("beta"),
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let retry_config = match transport {
+        CapacityTransport::Http => "model_providers.mock_provider.request_max_retries=2",
+        CapacityTransport::Sse => "model_providers.mock_provider.stream_max_retries=2",
+    };
+    let mut app_server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("CODEX_API_KEY", None),
+            ("CODEX_ACCESS_TOKEN", None),
+        ])
+        .with_args(&["-c", retry_config])
+        .with_json_logging("warn,codex_core::client::model_capacity=info")
+        .build_initialized()
+        .await?;
+    let thread_id = app_server
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread
+        .id;
+    let mut turn_ids = Vec::new();
+    for (input, expected_error, agent_message) in [
+        (
+            "Seed conversation history",
+            None,
+            Some("Prior answer from Alpha"),
+        ),
+        (
+            "Ask the overloaded model",
+            Some(CodexErrorInfo::ServerOverloaded),
+            None,
+        ),
+        (
+            "Continue on the available account",
+            None,
+            Some("The same chat continued on Beta"),
+        ),
+    ] {
+        let TurnStartResponse { turn } = app_server
+            .request(|request_id| ClientRequest::TurnStart {
+                request_id,
+                params: TurnStartParams {
+                    thread_id: thread_id.clone(),
+                    input: vec![UserInput::Text {
+                        text: input.into(),
+                        text_elements: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+            })
+            .await?;
+        let completed: TurnCompletedNotification = timeout(
+            Duration::from_secs(/*secs*/ 30),
+            app_server.read_notification("turn/completed"),
+        )
+        .await??;
+        assert_eq!(
+            (&completed.thread_id, &completed.turn.id),
+            (&thread_id, &turn.id)
+        );
+        assert_eq!(
+            completed.turn.status,
+            if expected_error.is_some() {
+                TurnStatus::Failed
+            } else {
+                TurnStatus::Completed
+            }
+        );
+        assert_eq!(
+            completed
+                .turn
+                .error
+                .and_then(|error| error.codex_error_info),
+            expected_error
+        );
+        let messages = completed
+            .turn
+            .items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                ThreadItemPayload::AgentMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, agent_message.into_iter().collect::<Vec<_>>());
+        turn_ids.push(turn.id);
+    }
+
+    let requests = responses::received_responses_requests(&server).await;
+    assert_eq!(requests.len(), 7);
+    let continued = &requests[6];
+    assert_eq!(
+        continued.header("authorization").as_deref(),
+        Some("Bearer beta-access")
+    );
+    assert_eq!(
+        continued.header("chatgpt-account-id").as_deref(),
+        Some("beta-workspace")
+    );
+    assert!(continued.body_contains_text("Seed conversation history"));
+    assert!(continued.body_contains_text("Prior answer from Alpha"));
+    assert!(continued.body_contains_text("Continue on the available account"));
+
+    let (origin, http_status, retry_disposition) = match transport {
+        CapacityTransport::Http => ("http_response", 503, "http_retry"),
+        CapacityTransport::Sse => ("sse_event", 200, "handed_to_sampling_retry_policy"),
+    };
+    for (index, consecutive) in [(0, 1), (1, 2), (3, 1), (4, 2), (5, 3)] {
+        let request_id = format!("req-model-capacity-{index}");
+        let log = app_server
+            .wait_for_matching_json_log_event(
+                "model capacity rejection",
+                |event| {
+                    event["fields"]["event.name"] == "codex.model_capacity_rejection"
+                        && event["fields"]["provider_request_id"] == request_id
+                },
+                Duration::from_secs(/*secs*/ 10),
+            )
+            .await?;
+        let fields = &log["fields"];
+        let penalty_applied = index == 5;
+        assert_eq!(fields["consecutive"], consecutive);
+        assert_eq!(fields["penalty_applied"], penalty_applied);
+        assert_eq!(fields["penalty_count"], if penalty_applied { 1 } else { 0 });
+        assert_eq!(fields["penalty_expires_at"].is_number(), penalty_applied);
+        assert_eq!(
+            fields["retry_disposition"],
+            if penalty_applied {
+                "terminal_without_retry_advice"
+            } else {
+                retry_disposition
+            }
+        );
+        assert_eq!(fields["retry_after_ms"].is_number(), !penalty_applied);
+        assert_eq!(fields["local_account_id"], alpha.as_str());
+        assert_eq!(fields["http_status"], http_status);
+        assert_eq!(fields["origin"], origin);
+        assert_eq!(fields["model"], "mock-model");
+        assert_eq!(fields["error.kind"], "server_overloaded");
+        assert_eq!(fields["thread_id"], thread_id.as_str());
+        assert_eq!(fields["turn_id"], turn_ids[usize::from(index > 2)].as_str());
+        assert_eq!(
+            fields["attempt"],
+            match transport {
+                CapacityTransport::Http => index % 3 + 1,
+                CapacityTransport::Sse => 1,
+            }
+        );
+        assert!(fields["request_id"].is_string());
+        for value in [
+            "alpha-access",
+            "alpha-workspace",
+            "private provider message",
+            "Seed conversation history",
+        ] {
+            assert!(!log.to_string().contains(value));
+        }
+    }
+    server.verify().await;
+    app_server.shutdown_gracefully().await?;
+    Ok(())
 }
 
 async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {

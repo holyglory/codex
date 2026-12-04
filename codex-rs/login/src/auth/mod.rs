@@ -44,6 +44,8 @@ pub use profile::ManagedAccountPriorityMutation;
 pub use profile::ManagedAccountSnapshot;
 pub use profile::ManagedAccountSummary;
 pub use profile::ManagedAccountUpdate;
+pub use profile::ModelCapacityObservation;
+pub use profile::ModelCapacityOutcome;
 pub use profile::PendingProfileLogin;
 pub use profile::PendingProfileLoginError;
 pub use profile::ProfileAuthCommitError;

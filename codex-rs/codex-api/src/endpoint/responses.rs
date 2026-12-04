@@ -8,6 +8,7 @@ use crate::requests::Compression;
 use crate::requests::headers::build_session_headers;
 use crate::requests::headers::insert_header;
 use crate::requests::headers::subagent_header;
+use crate::responses_outcome::ResponsesOutcomeObserver;
 use crate::sse::spawn_response_stream;
 use crate::telemetry::SseTelemetry;
 use codex_client::EncodedJsonBody;
@@ -26,6 +27,7 @@ use tracing::instrument;
 pub struct ResponsesClient<T: HttpTransport> {
     session: EndpointSession<T>,
     sse_telemetry: Option<Arc<dyn SseTelemetry>>,
+    outcome_observer: Option<ResponsesOutcomeObserver>,
 }
 
 #[derive(Default)]
@@ -43,6 +45,7 @@ impl<T: HttpTransport> ResponsesClient<T> {
         Self {
             session: EndpointSession::new(transport, provider, auth),
             sse_telemetry: None,
+            outcome_observer: None,
         }
     }
 
@@ -54,7 +57,13 @@ impl<T: HttpTransport> ResponsesClient<T> {
         Self {
             session: self.session.with_request_telemetry(request),
             sse_telemetry: sse,
+            outcome_observer: self.outcome_observer,
         }
+    }
+
+    pub fn with_outcome_observer(mut self, observer: Option<ResponsesOutcomeObserver>) -> Self {
+        self.outcome_observer = observer;
+        self
     }
 
     #[instrument(
@@ -154,6 +163,7 @@ impl<T: HttpTransport> ResponsesClient<T> {
             self.session.provider().stream_idle_timeout,
             self.sse_telemetry.clone(),
             turn_state,
+            self.outcome_observer.clone(),
         ))
     }
 }

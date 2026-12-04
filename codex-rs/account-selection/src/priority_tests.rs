@@ -228,6 +228,7 @@ fn least_busy_selection_stays_within_the_assigned_pool() {
         SelectionConstraints {
             assigned_account_ids: Some(&assigned),
             running_turns: Some(&running),
+            penalty_counts: None,
             max_accounts: Some(3),
             usage_threshold_percent: Some(90),
         },
@@ -262,6 +263,7 @@ fn thresholded_account_with_running_turn_is_skipped() {
         SelectionConstraints {
             assigned_account_ids: None,
             running_turns: Some(&running),
+            penalty_counts: None,
             max_accounts: None,
             usage_threshold_percent: Some(90),
         },
@@ -293,6 +295,39 @@ fn a_busy_current_account_does_not_override_a_less_busy_peer() {
         SelectionConstraints {
             assigned_account_ids: None,
             running_turns: Some(&running),
+            penalty_counts: None,
+            max_accounts: None,
+            usage_threshold_percent: None,
+        },
+    )
+    .expect("selection");
+    assert_eq!(selection.account_id, peer.id);
+}
+
+#[test]
+fn lower_penalty_precedes_priority() {
+    let current = account("current", /*priority*/ 1_000);
+    let peer = account("peer", /*priority*/ 1);
+    let mut registry = AccountRegistry::default();
+    registry.auto_selection.enabled = true;
+    registry.add_account(current.clone()).expect("add current");
+    registry.add_account(peer.clone()).expect("add peer");
+    let authenticated = HashSet::from([current.id.clone(), peer.id.clone()]);
+    let mut cache = AccountLimitCache::default();
+    for candidate in [&current, &peer] {
+        cache
+            .update(candidate.id.clone(), 1_000, vec![snapshot("codex", 10.0)])
+            .expect("cache limits");
+    }
+    let penalties = HashMap::from([(current.id.clone(), 1)]);
+    let selection = select_account_with_constraints(
+        &registry,
+        &cache,
+        request(Some(&current.id), None, &authenticated),
+        SelectionConstraints {
+            assigned_account_ids: None,
+            running_turns: None,
+            penalty_counts: Some(&penalties),
             max_accounts: None,
             usage_threshold_percent: None,
         },

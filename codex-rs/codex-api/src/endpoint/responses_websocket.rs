@@ -14,6 +14,8 @@ use crate::error::ApiError;
 use crate::provider::Provider;
 use crate::rate_limits::parse_rate_limit_event;
 use crate::responses_headers::json_headers_to_http_headers;
+use crate::responses_outcome::ResponsesOutcome;
+use crate::responses_outcome::ResponsesOutcomeObserver;
 use crate::safety_buffering::treatment_from_headers;
 use crate::sse::ResponsesStreamEvent;
 use crate::sse::process_responses_event;
@@ -297,6 +299,7 @@ impl ResponsesWebsocketConnection {
             connection_reused,
             turn_state,
             /*request_telemetry*/ None,
+            /*outcome_observer*/ None,
         )
         .await
     }
@@ -315,6 +318,7 @@ impl ResponsesWebsocketConnection {
         connection_reused: bool,
         turn_state: Option<Arc<OnceLock<String>>>,
         request_telemetry: Option<Arc<dyn RequestTelemetry>>,
+        outcome_observer: Option<ResponsesOutcomeObserver>,
     ) -> Result<ResponseStream, ApiError> {
         let (tx_event, rx_event) =
             mpsc::channel::<std::result::Result<ResponseEvent, ApiError>>(1600);
@@ -414,6 +418,7 @@ impl ResponsesWebsocketConnection {
                         idle_timeout,
                         telemetry,
                         request_telemetry,
+                        outcome_observer.as_ref(),
                         turn_state.as_deref(),
                         &timing_log_context,
                         interrupt.clone(),
@@ -853,6 +858,7 @@ async fn run_websocket_response_stream(
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
     request_telemetry: Option<Arc<dyn RequestTelemetry>>,
+    outcome_observer: Option<&ResponsesOutcomeObserver>,
     turn_state: Option<&OnceLock<String>>,
     timing_log_context: &ResponsesWebsocketTimingLogContext,
     interrupt: impl Future<Output = ResponseInterrupt> + Clone + Unpin,
@@ -944,6 +950,21 @@ async fn run_websocket_response_stream(
                     && let Some(error) =
                         map_wrapped_websocket_error_event(wrapped_error, text.to_string())
                 {
+                    // Retryable wrapper errors describe socket limits or stale continuation.
+                    // An HTTP-status wrapper carries the provider's actual generation rejection.
+                    if let Some(observer) = outcome_observer
+                        && interruption.is_none()
+                        && matches!(&error, ApiError::Transport(TransportError::Http { .. }))
+                    {
+                        observer(ResponsesOutcome::from_stream_failure(
+                            &error,
+                            /*status*/ None,
+                            event
+                                .as_ref()
+                                .ok()
+                                .and_then(ResponsesStreamEvent::error_request_id),
+                        ));
+                    }
                     return Err(error);
                 }
 
@@ -1017,14 +1038,29 @@ async fn run_websocket_response_stream(
                     continue;
                 }
                 let model = event.response_model();
+                let observer = outcome_observer.filter(|_| interruption.is_none());
+                let is_success = event.kind() == "response.completed";
+                let failure = observer.and_then(|_| {
+                    matches!(
+                        event.kind(),
+                        "error" | "response.failed" | "response.incomplete"
+                    )
+                    .then(|| event.error_request_id())
+                });
                 // Preserve terminal usage before any accompanying notification can block.
-                let event = match process_responses_event(event) {
-                    Ok(Some(event @ ResponseEvent::Completed { .. })) => {
-                        *completion = Some(event);
-                        Ok(None)
-                    }
-                    event => event,
-                };
+                let event =
+                    match process_responses_event(event).map_err(|error| error.into_api_error()) {
+                        Ok(Some(event @ ResponseEvent::Completed { .. })) => {
+                            if let Some(observer) = observer
+                                && is_success
+                            {
+                                observer(ResponsesOutcome::Other);
+                            }
+                            *completion = Some(event);
+                            Ok(None)
+                        }
+                        event => event,
+                    };
                 if let Some(model) = model
                     && last_server_model.as_deref() != Some(model.as_str())
                 {
@@ -1045,7 +1081,14 @@ async fn run_websocket_response_stream(
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        return Err(error.into_api_error());
+                        if let Some(observer) = observer
+                            && let Some(request_id) = failure
+                        {
+                            observer(ResponsesOutcome::from_stream_failure(
+                                &error, /*status*/ None, request_id,
+                            ));
+                        }
+                        return Err(error);
                     }
                 }
                 if completion.is_some() {
@@ -1313,6 +1356,12 @@ mod tests {
             .expect("expected websocket error payload to be parsed");
         let api_error = map_wrapped_websocket_error_event(wrapped_error, payload)
             .expect("expected websocket error payload to map to ApiError");
+        assert!(matches!(
+            ResponsesOutcome::from_stream_failure(
+                &api_error, /*status*/ None, /*provider_request_id*/ None,
+            ),
+            ResponsesOutcome::Other
+        ));
 
         let ApiError::Transport(TransportError::Http {
             status,
@@ -1354,20 +1403,30 @@ mod tests {
         ] {
             let payload = json!({
                 "type": "error",
-                "status": 429,
-                "error": {"code": "rate_limit_exceeded", "headers": error_headers},
-                "headers": {"retry-after": "12"}
+                "status": 503,
+                "error": {"code": "server_is_overloaded", "headers": error_headers},
+                "headers": {"retry-after": "12", "x-oai-request-id": "req-ws-capacity"}
             })
             .to_string();
             let wrapped = parse_wrapped_websocket_error_event(&payload).unwrap();
-            let Some(ApiError::Transport(TransportError::Http { retry_after, .. })) =
-                map_wrapped_websocket_error_event(wrapped, payload)
+            let error = map_wrapped_websocket_error_event(wrapped, payload).expect("wrapped error");
+            let ResponsesOutcome::ServerOverloaded {
+                status,
+                retry_after,
+                provider_request_id,
+            } = ResponsesOutcome::from_stream_failure(
+                &error, /*status*/ None, /*provider_request_id*/ None,
+            )
             else {
-                panic!("expected a websocket HTTP error");
+                panic!("expected an ordinary websocket overload");
             };
             assert_eq!(
-                retry_after,
-                RetryAfter::from_delay(Duration::from_secs(expected_seconds))
+                (status, retry_after, provider_request_id.as_deref()),
+                (
+                    Some(StatusCode::SERVICE_UNAVAILABLE),
+                    RetryAfter::from_delay(Duration::from_secs(expected_seconds)),
+                    Some("req-ws-capacity"),
+                )
             );
         }
     }

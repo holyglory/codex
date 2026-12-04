@@ -408,11 +408,13 @@ impl TurnContext {
     pub(super) fn install_turn_auth(&self, session: &Session, mut auth: TurnAuth) {
         if let Some(lease) = auth.lease.as_ref() {
             let lease = Arc::new(lease.clone());
-            match session
-                .services
-                .model_client
-                .for_auth_lease(Arc::clone(&lease))
-            {
+            match session.services.model_client.for_auth_lease(
+                Arc::clone(&lease),
+                session
+                    .services
+                    .thread_extension_data
+                    .get::<SharedProfileAuthRouter>(),
+            ) {
                 Ok(client) => {
                     self.extension_data.insert(TurnModelClient(client));
                     self.extension_data.insert_arc(lease);

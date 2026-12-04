@@ -209,3 +209,28 @@ tier = "release"
 timeout_seconds = 6300
 command = ["python3", "scripts/verify_local_account_routing.py"]
 retained_artifacts = [{name = "routing-local-executable", path = "codex-rs/target/routing-delivery", max_bytes = 536870912}]
+
+[test.multi6-capacity]
+timeout_seconds = 10800
+[test.multi6-capacity.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/multi1-cost-correction/codex-rs/target"
+RUSTUP_TOOLCHAIN = "1.95.0"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/account-routing-multi6-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/account-routing-multi6-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+INSTA_UPDATE = "no"
+[[test.multi6-capacity.check]]
+name = "penalty-selection-and-persistence"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-account-selection", "-p", "codex-login", "--retries", "0"]
+[[test.multi6-capacity.check]]
+name = "capacity-telemetry-parsers"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-api", "--lib", "--retries", "0"]
+[[test.multi6-capacity.check]]
+name = "capacity-failover-and-observability"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(the_next_turn_uses_another_account_after_three_model_capacity_rejections)", "--retries", "0"]

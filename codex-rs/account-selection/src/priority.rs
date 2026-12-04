@@ -62,7 +62,7 @@ pub(super) fn select_by_priority<'a>(
         })
         .collect::<Vec<_>>();
     let mut current = None;
-    let (selected, included, reset, running) = candidates
+    let (selected, penalty, included, reset, running) = candidates
         .iter()
         .filter(|(account, capacity)| match capacity {
             AutomaticCapacity::Included => true,
@@ -74,6 +74,10 @@ pub(super) fn select_by_priority<'a>(
         })
         .map(|(account, capacity)| {
             let account = *account;
+            let penalty = constraints
+                .penalty_counts
+                .and_then(|counts| counts.get(&account.id).copied())
+                .unwrap_or_default();
             let included = *capacity == AutomaticCapacity::Included;
             let running = constraints
                 .running_turns
@@ -115,12 +119,13 @@ pub(super) fn select_by_priority<'a>(
                         .min()
                 });
             if request.current_account_id == Some(&account.id) {
-                current = Some((account, included, reset, running));
+                current = Some((account, penalty, included, reset, running));
             }
-            (account, included, reset, running)
+            (account, penalty, included, reset, running)
         })
-        .max_by_key(|(account, included, reset, running)| {
+        .max_by_key(|(account, penalty, included, reset, running)| {
             (
+                Reverse(*penalty),
                 account.priority,
                 *included,
                 Reverse(*running),
@@ -129,7 +134,9 @@ pub(super) fn select_by_priority<'a>(
                 Reverse(&account.id),
             )
         })?;
-    if let Some((current, current_included, Some(current_reset), current_running)) = current
+    if let Some((current, current_penalty, current_included, Some(current_reset), current_running)) =
+        current
+        && current_penalty == penalty
         && current.priority == selected.priority
         && current_included == included
         && current_running <= running

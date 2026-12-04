@@ -10,6 +10,8 @@ use http::StatusCode;
 use serde_json::Value;
 use thiserror::Error;
 
+pub(crate) const SERVER_OVERLOADED_CODE: &str = "server_is_overloaded";
+
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error(transparent)]

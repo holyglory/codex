@@ -369,6 +369,7 @@ pub struct SelectionRequest<'a> {
 pub struct SelectionConstraints<'a> {
     pub assigned_account_ids: Option<&'a HashSet<AccountId>>,
     pub running_turns: Option<&'a HashMap<AccountId, usize>>,
+    pub penalty_counts: Option<&'a HashMap<AccountId, usize>>,
     pub max_accounts: Option<usize>,
     pub usage_threshold_percent: Option<u8>,
 }

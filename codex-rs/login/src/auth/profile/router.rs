@@ -29,9 +29,13 @@ use thiserror::Error;
 use tokio::sync::RwLock as AsyncRwLock;
 use tokio::sync::Semaphore;
 
+mod capacity_penalty;
 mod selection_probe;
 mod turn_admission;
 
+use self::capacity_penalty::CapacityPenaltyStore;
+pub use self::capacity_penalty::ModelCapacityObservation;
+pub use self::capacity_penalty::ModelCapacityOutcome;
 use self::turn_admission::SharedTurnAdmission;
 use self::turn_admission::TurnRegistration;
 use self::turn_admission::TurnUsageObservation;
@@ -207,6 +211,7 @@ struct SharedRouterInner {
     selected_account: Mutex<SelectedAccountState>,
     assigned_accounts: Mutex<HashSet<AccountId>>,
     selection_probe_lock: Semaphore,
+    capacity_penalties: CapacityPenaltyStore,
 }
 
 #[derive(Default)]
@@ -245,6 +250,7 @@ impl SharedProfileAuthRouter {
                 selected_account: Mutex::new(SelectedAccountState::default()),
                 assigned_accounts: Mutex::new(HashSet::new()),
                 selection_probe_lock: Semaphore::new(1),
+                capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
             }),
         }
     }
@@ -265,6 +271,7 @@ impl SharedProfileAuthRouter {
                 selected_account: Mutex::new(SelectedAccountState::default()),
                 assigned_accounts: Mutex::new(HashSet::new()),
                 selection_probe_lock: Semaphore::new(1),
+                capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
             }),
         }
     }
@@ -286,6 +293,7 @@ impl SharedProfileAuthRouter {
                 selected_account: Mutex::new(SelectedAccountState::default()),
                 assigned_accounts: Mutex::new(HashSet::new()),
                 selection_probe_lock: Semaphore::new(1),
+                capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
             }),
         }
     }
@@ -461,6 +469,20 @@ impl SharedProfileAuthRouter {
             }),
         )
         .await
+    }
+
+    /// Records a provider model-capacity result for one chat and account.
+    pub fn record_model_capacity_outcome(
+        &self,
+        thread_id: codex_protocol::ThreadId,
+        account_id: &AccountId,
+        outcome: ModelCapacityOutcome,
+        now: i64,
+    ) -> Result<ModelCapacityObservation, ProfileAuthRouterError> {
+        self.inner
+            .capacity_penalties
+            .record(thread_id, account_id, outcome, now)
+            .map_err(ProfileAuthRouterError::Authentication)
     }
 
     pub fn record_rate_limits(
