@@ -10,10 +10,12 @@ pub(crate) mod provider;
 pub(crate) mod rate_limits;
 pub(crate) mod requests;
 mod responses_headers;
+mod responses_outcome;
 pub(crate) mod safety_buffering;
 pub(crate) mod search;
 pub(crate) mod sse;
 pub(crate) mod telemetry;
+mod usage_limit_error;
 
 /// Path of the Responses endpoint, relative to a provider's base URL.
 pub const RESPONSES_PATH: &str = "/responses";
@@ -103,6 +105,8 @@ pub use crate::provider::Provider;
 pub use crate::provider::RetryConfig;
 pub use crate::provider::is_azure_responses_provider;
 pub use crate::requests::Compression;
+pub use crate::responses_outcome::ResponsesOutcome;
+pub use crate::responses_outcome::ResponsesOutcomeObserver;
 pub use crate::search::AllowedCaller;
 pub use crate::search::ApproximateLocation;
 pub use crate::search::ClickOperation;

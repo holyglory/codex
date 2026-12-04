@@ -4,18 +4,170 @@ use super::process_responses_event;
 use super::spawn_response_stream;
 use crate::api_bridge::map_api_error;
 use crate::common::ResponseEvent;
+use crate::responses_outcome::ResponsesOutcome;
 use bytes::Bytes;
 use codex_client::StreamResponse;
 use codex_http_client::RetryAfter;
+use codex_protocol::auth::KnownPlan;
+use codex_protocol::auth::PlanType;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::SpendLimitScope;
 use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::RateLimitReachedType;
 use futures::StreamExt;
 use futures::stream;
 use http::HeaderMap;
 use http::StatusCode;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
+
+#[test]
+fn managed_usage_limit_recognizes_exact_add_credits_message_at_provider_boundary() {
+    let standard_message =
+        "You’ve hit your usage limit. Add credits to continue, or try again later.";
+    let legacy_message =
+        "You've hit your usage limit. Add credits to continue, or try again later.";
+    for (provider_error, expected) in [
+        (
+            json!({
+                "type": "usage_limit_reached",
+                "headers": {"x-codex-promo-message": "Add credits to continue"}
+            }),
+            Some(standard_message),
+        ),
+        (json!({"message": legacy_message}), Some(standard_message)),
+        (
+            json!({"code": "rate_limit_exceeded", "message": standard_message}),
+            Some(standard_message),
+        ),
+        (
+            json!({"code": "content_policy_violation", "message": legacy_message}),
+            None,
+        ),
+        (
+            json!({"type": "organization_spend_limit_exceeded", "message": legacy_message}),
+            None,
+        ),
+        (
+            json!({"code": "model_not_found", "message": legacy_message}),
+            None,
+        ),
+        (
+            json!({"message": format!("{legacy_message} Request denied.")}),
+            None,
+        ),
+    ] {
+        let http_error = |status| {
+            map_api_error(crate::error::ApiError::Transport(
+                crate::TransportError::Http {
+                    status,
+                    url: None,
+                    headers: None,
+                    body: Some(json!({"error": provider_error}).to_string()),
+                    retry_after: None,
+                },
+            ))
+        };
+        let event = serde_json::from_value(json!({
+            "type": "response.failed",
+            "response": {"error": provider_error},
+        }))
+        .unwrap();
+        let streamed = map_api_error(process_responses_event(event).unwrap_err().into_api_error());
+        for error in [http_error(StatusCode::TOO_MANY_REQUESTS), streamed] {
+            let actual = match error.details() {
+                CodexErrorDetails::UsageLimitReached(limit) => Some(limit.to_string()),
+                _ => None,
+            };
+            assert_eq!(actual.as_deref(), expected, "{provider_error}");
+        }
+        assert!(!matches!(
+            http_error(StatusCode::FORBIDDEN).details(),
+            CodexErrorDetails::UsageLimitReached(_)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_usage_limit_terminates_stream_with_provider_metadata() {
+    let error = json!({
+        "type": "rate_limit_error",
+        "code": "usage_limit_reached",
+        "plan_type": "pro",
+        "resets_at": 2000000000,
+        "limit_window_minutes": 300,
+        "headers": {"x-codex-primary-used-percent": "100", "retry-after": "300"}
+    });
+    for failure in [
+        json!({"type": "error", "error": error}),
+        json!({"type": "response.failed", "response": {"error": error}}),
+    ] {
+        let bytes = stream::iter([Ok(Bytes::from(format!("data: {failure}\n\n")))])
+            .chain(stream::pending());
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-codex-rate-limit-reached-type", "rate_limit_reached"),
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-reset-at", "2000000000"),
+        ] {
+            headers.insert(name, http::HeaderValue::from_static(value));
+        }
+        let mut stream = spawn_response_stream(
+            StreamResponse {
+                status: StatusCode::OK,
+                headers,
+                bytes: Box::pin(bytes),
+            },
+            Duration::from_secs(60),
+            /*telemetry*/ None,
+            /*turn_state*/ None,
+            /*outcome_observer*/ None,
+        );
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(ResponseEvent::RateLimits(_))) => {}
+                Some(Err(error)) => break map_api_error(error),
+                event => panic!("expected a terminal usage-limit error, got {event:?}"),
+            }
+        };
+        let CodexErrorDetails::UsageLimitReached(limit) = error.details() else {
+            panic!("expected a structured usage-limit error, got {error:?}");
+        };
+        let primary = limit
+            .rate_limits
+            .as_ref()
+            .and_then(|snapshot| snapshot.primary.as_ref())
+            .expect("primary header window");
+        assert_eq!(
+            (
+                limit.plan_type.as_ref(),
+                limit.resets_at.as_ref().map(chrono::DateTime::timestamp),
+                limit.limit_window_minutes,
+                limit.rate_limit_reached_type,
+                primary.used_percent,
+                primary.window_minutes,
+                primary.resets_at,
+            ),
+            (
+                Some(&PlanType::Known(KnownPlan::Pro)),
+                Some(2_000_000_000),
+                Some(300),
+                Some(RateLimitReachedType::RateLimitReached),
+                100.0,
+                Some(300),
+                Some(2_000_000_000),
+            )
+        );
+        assert_eq!(
+            error.to_codex_protocol_error(),
+            CodexErrorInfo::UsageLimitExceeded
+        );
+        assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
+        assert!(stream.next().await.is_none());
+    }
+}
 
 #[test]
 fn audio_validation_codes_map_to_non_retryable_audio_input_errors_on_all_transports() {
@@ -157,6 +309,7 @@ async fn terminal_failure_with_retry_header_ends_stream_immediately() {
                 "data: {failure}\n\ndata: {completed}\n\n"
             )))])
             .chain(stream::pending());
+            let (outcome_tx, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
             let mut stream = spawn_response_stream(
                 StreamResponse {
                     status: StatusCode::OK,
@@ -166,6 +319,9 @@ async fn terminal_failure_with_retry_header_ends_stream_immediately() {
                 Duration::from_secs(60),
                 /*telemetry*/ None,
                 /*turn_state*/ None,
+                Some(Arc::new(move |outcome| {
+                    outcome_tx.send(outcome).expect("observe terminal outcome");
+                })),
             );
             let error = loop {
                 match stream.next().await {
@@ -182,6 +338,8 @@ async fn terminal_failure_with_retry_header_ends_stream_immediately() {
                 (expected.clone(), None)
             );
             assert!(stream.next().await.is_none());
+            assert!(matches!(outcomes.try_recv(), Ok(ResponsesOutcome::Other)));
+            assert!(outcomes.try_recv().is_err());
         }
     }
 }
@@ -313,6 +471,7 @@ async fn keep_open_error(event: serde_json::Value) -> crate::ApiError {
         Duration::from_secs(60),
         /*telemetry*/ None,
         /*turn_state*/ None,
+        /*outcome_observer*/ None,
     );
     let started = tokio::time::Instant::now();
     let error = loop {

@@ -1811,6 +1811,11 @@ impl Session {
                 extension_metrics::from_session_telemetry(session_telemetry.clone());
             let workspace_routing =
                 thread_extension_data.get_or_init(|| config.workspace_routing_context());
+            crate::usage_capture::seed_thread(
+                &thread_extension_data,
+                thread_id,
+                session_configuration.parent_thread_id,
+            );
             for contributor in extensions.thread_lifecycle_contributors() {
                 contributor
                     .on_thread_start(codex_extension_api::ThreadStartInput {
@@ -1846,12 +1851,11 @@ impl Session {
             let mut account = crate::rollout_budget::ThreadBudgetAccount::Shared(Arc::clone(
                 &local_agent_runtime.rollout_budget,
             ));
-            if startup_error.is_none() && matches!(&agent_runtime, AgentRuntimeServices::Controller) {
-                if let Some(native) = agent_control.native_rollout_budget() {
+            if startup_error.is_none() && matches!(&agent_runtime, AgentRuntimeServices::Controller)
+                && let Some(native) = agent_control.native_rollout_budget() {
                     local_agent_runtime.rollout_budget = Arc::clone(&native);
                     account = crate::rollout_budget::ThreadBudgetAccount::Native(native);
                 }
-            }
             let budget_policy = crate::rollout_budget::ThreadBudgetPolicy::new(
                 account,
             )

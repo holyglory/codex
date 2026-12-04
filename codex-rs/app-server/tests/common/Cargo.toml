@@ -15,6 +15,7 @@ workspace = true
 anyhow = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+codex-account-registry = { workspace = true }
 codex-app-server-protocol = { workspace = true }
 codex-config = { workspace = true }
 codex-core = { workspace = true }

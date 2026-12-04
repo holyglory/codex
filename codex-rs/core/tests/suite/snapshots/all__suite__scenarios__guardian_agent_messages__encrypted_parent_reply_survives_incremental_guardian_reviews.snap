@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_guardian_agent_messages_tests.rs
+assertion_line: 265
 expression: snapshot
 ---
 Scenario: An encrypted parent reply is delivered as a native agent message. Both Guardian reviews contain it exactly once, in order, as agent evidence. Ciphertext and decisions are mocked; this scenario verifies transport, not backend decryption or authorization outcomes.
@@ -14,8 +15,9 @@ Scenario: An encrypted parent reply is delivered as a native agent message. Both
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Check the change after the parent confirms the exact action.
 -- request 2 (turn) --
@@ -105,8 +107,9 @@ Scenario: An encrypted parent reply is delivered as a native agent message. Both
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Check the change after the parent confirms the exact action.
 06:message/assistant:
@@ -225,8 +228,9 @@ Scenario: An encrypted parent reply is delivered as a native agent message. Both
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Check the change after the parent confirms the exact action.
 06:message/assistant:

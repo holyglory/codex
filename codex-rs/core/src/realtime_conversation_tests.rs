@@ -238,7 +238,8 @@ async fn natural_close_finishes_before_successor_and_ignores_old_identity() {
     use tokio::sync::oneshot;
     use tokio_util::sync::CancellationToken;
 
-    let (sess, _turn, events) = crate::session::tests::make_session_and_context_with_rx().await;
+    let (sess, turn, events) = crate::session::tests::make_session_and_context_with_rx().await;
+    let model_client = turn.model_client(&sess).unwrap();
     let old_identity = Arc::new(AtomicBool::new(true));
     let stop_token = CancellationToken::new();
     let input_stop = stop_token.clone();
@@ -263,6 +264,7 @@ async fn natural_close_finishes_before_successor_and_ignores_old_identity() {
         event_parser: RealtimeEventParser::V1,
     };
     let connection = |identity, input_task, stop_token, session: &str| ConversationState {
+        _model_client: model_client.clone(),
         session_id: Some(session.to_owned()),
         sub_id: session.to_owned(),
         audio_tx: bounded(1).0,

@@ -664,12 +664,15 @@ impl UnifiedExecProcessManager {
         let deadline = start
             .checked_add(wait)
             .ok_or_else(|| UnifiedExecError::process_failed("timeout_ms is too large".into()))?;
-        let collected_output = Self::collect_output_until_deadline(
-            process.output_handles(),
-            Some(context.session.subscribe_elicitation_pause_state()),
-            deadline,
-        )
-        .await;
+        // An already-exited command has no background exit watcher. Collect and
+        // publish its terminal event before waiting for unrelated prompts; otherwise
+        // a caller waiting for that event can never resolve the remaining prompt.
+        // Tool-result delivery still waits for elicitations below.
+        let pause_state =
+            process_stored.then(|| context.session.subscribe_elicitation_pause_state());
+        let collected_output =
+            Self::collect_output_until_deadline(process.output_handles(), pause_state, deadline)
+                .await;
         if let Some(completion) = completion.as_mut()
             && !process.has_exited()
         {
@@ -856,6 +859,15 @@ impl UnifiedExecProcessManager {
                 })?;
             (None, exit_code)
         };
+
+        if !process_stored {
+            context
+                .session
+                .services
+                .elicitations
+                .wait_until_clear()
+                .await;
+        }
 
         let response = ExecCommandToolOutput {
             event_call_id: context.call_id.clone(),

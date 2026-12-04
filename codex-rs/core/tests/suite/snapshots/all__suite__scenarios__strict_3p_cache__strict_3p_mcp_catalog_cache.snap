@@ -39,8 +39,9 @@ Settings:
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     List and call the tools provided by the environment MCP server.
 07:configuration_update:reasoning={"effort":"low"}

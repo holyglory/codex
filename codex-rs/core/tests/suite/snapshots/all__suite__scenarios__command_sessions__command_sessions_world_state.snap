@@ -6,8 +6,8 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=08fdf601acba9636):
-        - namespace/functions; hash=81846de5bc4e7474
+00:additional_tools/developer (3; hash=42b40e5e02bac492):
+        - namespace/functions; hash=3e0826985717dec4
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -33,8 +33,9 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Start the command and print only its output.
 07:configuration_update:reasoning={"effort":"low"}
@@ -57,8 +58,8 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 
 ## Window 2 (after request 3: settings changed (model))
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=08fdf601acba9636):
-        - namespace/functions; hash=81846de5bc4e7474
+00:additional_tools/developer (3; hash=42b40e5e02bac492):
+        - namespace/functions; hash=3e0826985717dec4
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -84,8 +85,9 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Start the command and print only its output.
 07:configuration_update:reasoning={"effort":"low"}
@@ -111,8 +113,8 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     </command_sessions>
 13:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-14:additional_tools/developer (1; hash=2a7a524a5c95d741):
-        - namespace/functions; hash=429e5891e0f9c86b
+14:additional_tools/developer (1; hash=7ae7a6cc64c953ff):
+        - namespace/functions; hash=f92b7f1d0232e6c5
           - custom/exec
 15:message/developer:
     <model_instructions>
@@ -126,8 +128,8 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 
 ## Window 3 (after request 5: input diverged at item 00, settings changed (model))
 -- request 6 (turn) --
-00:additional_tools/developer (3; hash=d5796ee97b1e1527):
-        - namespace/functions; hash=f6f779209c4af0f3
+00:additional_tools/developer (3; hash=faee6d03f6f7e6cd):
+        - namespace/functions; hash=b89685d8a9e238a9
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -170,8 +172,8 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
     </command_sessions>
 11:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-12:additional_tools/developer (1; hash=fd836d9e37127de2):
-        - namespace/functions; hash=04341bdad1d8e6f6
+12:additional_tools/developer (1; hash=c95ec6e56cd712ae):
+        - namespace/functions; hash=3076e75c745c3366
           - custom/exec
 13:message/developer:
     <model_instructions>
@@ -226,5 +228,7 @@ Scenario: A Code Mode script drops its command handle. WorldState retains it whi
 26:message/user:
     <ENVIRONMENT_CONTEXT>
 27:message/user:
+    <USAGE_WORK_BOUNDARY>
+28:message/user:
     Check command sessions after restarting.
-28:configuration_update:reasoning={"effort":"low"}
+29:configuration_update:reasoning={"effort":"low"}

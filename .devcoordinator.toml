@@ -1,0 +1,195 @@
+schema = 2
+[test.pricing-focused]
+timeout_seconds = 14400
+[test.pricing-focused.env]
+RUSTUP_TOOLCHAIN = "1.99.1"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8"
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target"
+PYTHONDONTWRITEBYTECODE = "1"
+INSTA_UPDATE = "no"
+[[test.pricing-focused.check]]
+name = "pricing-and-response-contracts"
+tier = "release"
+timeout_seconds = 14000
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-usage", "-p", "codex-api", "-E", "package(codex-usage) | package(codex-api)"]
+[[test.pricing-focused.check]]
+name = "capture-inheritance-and-public-rpc"
+tier = "release"
+requires = ["pricing-and-response-contracts"]
+timeout_seconds = 14000
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-E", "test(local_usage) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(recovery_preserves_durable_turn_attribution)"]
+[test.pricing-workspace]
+timeout_seconds = 28800
+[test.pricing-workspace.env]
+RUSTUP_TOOLCHAIN = "1.99.1"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8"
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target"
+PYTHONDONTWRITEBYTECODE = "1"
+INSTA_UPDATE = "no"
+[[test.pricing-workspace.check]]
+name = "complete-frozen-workspace"
+tier = "release"
+timeout_seconds = 27600
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4"]
+
+[test.local-thread-bridge]
+timeout_seconds = 10800
+[test.local-thread-bridge.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+INSTA_UPDATE = "no"
+[[test.local-thread-bridge.check]]
+name = "tui-handoff"
+tier = "release"
+timeout_seconds = 10600
+command = ["just", "test", "--locked", "-p", "codex-tui", "--lib", "-E", "test(send_to_dot) | test(dynamic_tools::tests::)"]
+[[test.local-thread-bridge.check]]
+name = "app-server-routing"
+tier = "release"
+timeout_seconds = 10600
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(send_to_dot) | test(thread_resume_account_check) | test(initialize_probe_does_not_override_originator)"]
+[[test.local-thread-bridge.check]]
+name = "stdio-history"
+tier = "release"
+timeout_seconds = 10600
+command = ["just", "test", "--locked", "-p", "codex-cli", "--test", "thread_tools"]
+
+[test.account-routing]
+timeout_seconds = 10800
+[test.account-routing.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target"
+RUSTUP_TOOLCHAIN = "1.99.1"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+INSTA_UPDATE = "no"
+[[test.account-routing.check]]
+name = "three-account-messaging"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-tui", "--lib", "-E", "test(three_accounts_exchange_messages_in_both_directions)", "--retries", "0"]
+[[test.account-routing.check]]
+name = "profile-selection-and-admission"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-login", "-p", "codex-account-selection", "--retries", "0"]
+[[test.account-routing.check]]
+name = "resume-failover-and-desktop"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(weekly_limit_continues) | test(streamed_five_hour_limit_continues) | test(add_credits_limit_resumes) | test(streamed_workspace_spend_limit_keeps) | test(send_to_dot) | test(thread_resume_account_check)", "--retries", "0"]
+[[test.account-routing.check]]
+name = "streamed-account-exhaustion"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-api", "-p", "codex-protocol", "--no-tests=fail", "--retries", "0"]
+[[test.account-routing.check]]
+name = "core-account-routing"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-core", "--lib", "-E", "test(account_routing)", "--retries", "0"]
+
+[[test.account-routing.check]]
+name = "chat-failover-and-restart"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-core", "--test", "all", "--no-tests=fail", "-E", "test(suite::account_profiles::failover::)", "--retries", "0"]
+
+[test.multi1-v8]
+timeout_seconds = 7500
+[test.multi1-v8.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+TARGET = "x86_64-unknown-linux-gnu"
+BAZEL_PLATFORM = "linux_x86_64"
+BAZEL_CONFIG = "ci"
+SOURCE_VERSION = "0.173.0+multi.1"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8"
+[[test.multi1-v8.check]]
+name = "build-native-v8-pair"
+tier = "release"
+timeout_seconds = 7200
+command = ["bash", ".github/scripts/downstream-unix-native.sh", "source-v8"]
+
+[test.multi1-local-package]
+timeout_seconds = 9600
+[test.multi1-local-package.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CODEX_REPO_ROOT = "."
+PYTHONDONTWRITEBYTECODE = "1"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-release-target"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8"
+[[test.multi1-local-package.check]]
+name = "local-handover-settings"
+tier = "release"
+timeout_seconds = 180
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_local_deploy_*.py"]
+[[test.multi1-local-package.check]]
+name = "build-exact-local-package"
+tier = "release"
+timeout_seconds = 9000
+command = ["python3", "scripts/build_multi1_local_package.py"]
+retained_artifacts = [{name = "multi1-package-proof", path = "codex-rs/target/multi1-local", max_bytes = 1073741824}]
+[[test.multi1-local-package.check]]
+name = "identity-bound-activation-plan"
+tier = "release"
+requires = ["build-exact-local-package", "local-handover-settings"]
+timeout_seconds = 90
+command = ["python3", "scripts/prepare_local_multi1_plan.py"]
+
+[deployment.local-activation-multi1]
+source = ["worktree"]
+components = ["owner"]
+public = false
+[deployment.local-activation-multi1.component.owner]
+type = "process"
+allow_new_privileges = true
+command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/multi1-local-plan.json"]
+port = false
+route = false
+persistent_paths = ["codex-rs/target/multi1-local-plan.json"]
+
+[test.live-account-routing]
+timeout_seconds = 6600
+[test.live-account-routing.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target"
+RUSTUP_TOOLCHAIN = "1.99.1"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+CODEXMULTI_ROUTING_LIVE_HOME = "/home/holyglory/.codex"
+INSTA_UPDATE = "no"
+[[test.live-account-routing.check]]
+name = "installed-message-round-trips"
+tier = "release"
+timeout_seconds = 6300
+command = ["python3", "scripts/verify_local_account_routing.py"]
+retained_artifacts = [{name = "routing-local-executable", path = "codex-rs/target/routing-delivery", max_bytes = 536870912}]
+
+[test.multi1-capacity]
+timeout_seconds = 10800
+[test.multi1-capacity.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target"
+RUSTUP_TOOLCHAIN = "1.99.1"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+INSTA_UPDATE = "no"
+[[test.multi1-capacity.check]]
+name = "penalty-selection-and-persistence"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-account-selection", "-p", "codex-login", "--retries", "0"]
+[[test.multi1-capacity.check]]
+name = "capacity-telemetry-parsers"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-api", "--lib", "--retries", "0"]
+[[test.multi1-capacity.check]]
+name = "capacity-failover-and-observability"
+tier = "release"
+timeout_seconds = 10000
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(the_next_turn_uses_another_account_after_three_model_capacity_rejections)", "--retries", "0"]

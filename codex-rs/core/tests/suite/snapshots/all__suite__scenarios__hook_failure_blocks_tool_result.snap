@@ -15,8 +15,9 @@ Scenario: A required PostToolUse check fails; onFailure:block withholds the comp
         - mcp__rmcp: Use these tools to exercise the rmcp test server.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     call the echo tool
 -- request 2 (turn) --

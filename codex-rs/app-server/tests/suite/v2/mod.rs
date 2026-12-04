@@ -1,4 +1,7 @@
 mod account;
+#[path = "account_failover_tests.rs"]
+mod account_failover;
+mod account_profiles;
 #[path = "account_system_proxy_tests.rs"]
 mod account_system_proxy;
 
@@ -86,6 +89,8 @@ mod host_skills;
 mod https_mock;
 mod imagegen_extension;
 mod initialize;
+mod local_usage;
+mod local_usage_sparse;
 mod luna_reserve;
 mod marketplace_add;
 mod marketplace_remove;
@@ -145,6 +150,7 @@ mod safety_check_downgrade;
 #[cfg(not(target_os = "windows"))]
 mod selected_capability_stack;
 mod selected_environment;
+mod send_to_dot;
 mod server_diagnostics;
 #[cfg(not(target_os = "windows"))]
 mod session_end;

@@ -503,7 +503,7 @@ impl Session {
                     break;
                 }
                 let Some(requirements) = session
-                    .on_task_finished(Arc::clone(&ctx_for_finish), task_result)
+                    .on_task_finished(Arc::clone(&ctx_for_finish), &done_clone, task_result)
                     .await
                 else {
                     break;
@@ -781,6 +781,7 @@ impl Session {
     pub(crate) async fn on_task_finished(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
+        task_done: &Arc<Notify>,
         task_result: SessionTaskResult,
     ) -> Option<McpStartupRequirements> {
         let (regular_output, abort, task_error) = match task_result {
@@ -800,10 +801,21 @@ impl Session {
             && !self.work_budget().is_exhausted();
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
-        let (turn_state, unadmitted_task, initial_input, outcome_handoff, sampling_interrupted) = {
+        let (
+            turn_context,
+            turn_state,
+            unadmitted_task,
+            initial_input,
+            outcome_handoff,
+            sampling_interrupted,
+        ) = {
             let mut active = self.active_turn.lock().await;
             let active_turn = active.as_mut()?;
-            if !Arc::ptr_eq(&active_turn.task.as_ref()?.turn_context, &turn_context) {
+            let task = active_turn.task.as_ref()?;
+            // Account failover replaces the context, while `done` identifies this admission.
+            if !Arc::ptr_eq(&task.done, task_done)
+                || task.turn_context.sub_id != turn_context.sub_id
+            {
                 return None;
             }
             let sampling_interrupted = active_turn
@@ -822,6 +834,7 @@ impl Session {
             task.handle.detach();
             active_turn.finishing = Some(finishing);
             (
+                Arc::clone(&task.turn_context),
                 Arc::clone(&active_turn.turn_state),
                 (task._agent_execution_guard.is_none() && task.pending_initial_input.is_some())
                     .then_some(task.task),
@@ -830,6 +843,7 @@ impl Session {
                 sampling_interrupted,
             )
         };
+        turn_context.release_account_turn();
         turn_context
             .turn_metadata_state
             .cancel_git_enrichment_task();
@@ -1242,6 +1256,8 @@ impl Session {
                 .turn_timing_state
                 .invalidate_critical_path(&[reason]);
         }
+
+        task.turn_context.release_account_turn();
 
         if let Err(error) = self
             .record_pending_initial_input(

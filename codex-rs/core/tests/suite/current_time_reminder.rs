@@ -202,8 +202,13 @@ async fn environment_context_time_follows_config(
         .zip([FIRST_TIME_UNIX_SECONDS, next_day, next_day + 3_600])
         .enumerate()
     {
-        assert!(request.has_content_kinds(&["environments.environment_context"]));
+        assert!(request.has_content_kinds(&[
+            "usage_work.boundary_prompt",
+            "environments.environment_context"
+        ]));
         let text = request.message_input_texts("user").join("\n");
+        assert_eq!(text.matches("<usage_work_boundary>").count(), 1);
+        assert_eq!(text.matches("</usage_work_boundary>").count(), 1);
         assert_eq!(
             text.matches("<environment_context>").count(),
             if include_time { index.min(1) + 1 } else { 1 }

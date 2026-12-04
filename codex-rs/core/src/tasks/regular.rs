@@ -152,10 +152,19 @@ impl RegularTask {
                 turn.id = %ctx.sub_id,
             );
             loop {
+                let current_context = sess
+                    .turn_context_for_sub_id(&ctx.sub_id)
+                    .await
+                    .ok_or(codex_protocol::error::CodexErr::TurnAborted)?;
+                if cancellation_token.is_cancelled()
+                    || !Arc::ptr_eq(&current_context.turn_timing_state, &ctx.turn_timing_state)
+                {
+                    return Err(codex_protocol::error::CodexErr::TurnAborted);
+                }
                 // Leave stack room for nested event persistence while the turn is polled.
                 let last_agent_message = Box::pin(run_turn(
                     Arc::clone(&sess),
-                    Arc::clone(&ctx),
+                    current_context,
                     next_input,
                     &mut mcp_startup_requirements,
                     prewarmed_client_session.take(),

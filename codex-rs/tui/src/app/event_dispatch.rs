@@ -1756,6 +1756,30 @@ impl App {
             AppEvent::OpenDesktopThread { thread_id } => {
                 self.open_desktop_thread(thread_id);
             }
+            AppEvent::SendToDot {
+                source_thread_id,
+                args,
+            } => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud {
+                    self.chat_widget.add_error_message(
+                        "Open the local Codex chat on its owning computer to use /send-to-dot.".to_owned(),
+                    );
+                    return Ok(AppRunControl::Continue);
+                }
+                let request_handle = app_server.request_handle();
+                let app_event_tx = self.app_event_tx.clone();
+                tokio::spawn(async move {
+                    let result = crate::send_to_dot::send_to_dot(&request_handle, source_thread_id, args).await;
+                    app_event_tx.send(AppEvent::SendToDotCompleted { result });
+                });
+            }
+            AppEvent::SendToDotCompleted { result } => match result {
+                Ok(()) => self.chat_widget.add_info_message(
+                    "Sent the local thread reference to the Desktop Dot.".to_string(),
+                    None,
+                ),
+                Err(error) => self.chat_widget.add_error_message(error),
+            },
             AppEvent::PetSelected { pet_id } => {
                 self.handle_pet_selected(tui, pet_id);
             }
@@ -2440,6 +2464,59 @@ impl App {
                 );
                 self.overlay = Some(Overlay::Analytics(view));
                 tui.frame_requester().schedule_frame();
+            }
+            AppEvent::OpenAccountProfiles { request } => {
+                self.chat_widget.open_account_profiles_request(request);
+            }
+            AppEvent::RefreshAccountProfiles {
+                request_id,
+                request,
+            } => {
+                self.refresh_account_profiles(app_server, request_id, request);
+            }
+            AppEvent::AccountProfilesLoaded {
+                request_id,
+                request,
+                result,
+            } => {
+                self.chat_widget
+                    .finish_account_profiles_request(request_id, request, result);
+            }
+            AppEvent::ShowAccountProfileActions { profile } => {
+                self.chat_widget.show_account_actions(profile);
+            }
+            AppEvent::OpenAccountAliasPrompt { value, error } => {
+                self.chat_widget.show_account_alias_prompt(value, error);
+            }
+            AppEvent::OpenAccountLoginChoice { alias } => {
+                self.chat_widget.show_account_login_choice(alias);
+            }
+            AppEvent::OpenAccountAliasEditor {
+                profile,
+                value,
+                error,
+            } => {
+                self.chat_widget
+                    .show_account_alias_editor(profile, value, error);
+            }
+            AppEvent::OpenAccountPriorityEditor {
+                profile,
+                value,
+                error,
+            } => {
+                self.chat_widget
+                    .show_account_priority_editor(profile, value, error);
+            }
+            AppEvent::OpenAccountNoteEditor {
+                profile,
+                value,
+                error,
+            } => {
+                self.chat_widget
+                    .show_account_note_editor(profile, value, error);
+            }
+            AppEvent::OpenAccountRemoveConfirmation { profile } => {
+                self.chat_widget.show_account_remove_confirmation(profile);
             }
             AppEvent::OpenRateLimitResetCredits => {
                 let request_id = self.chat_widget.show_rate_limit_reset_loading_popup();

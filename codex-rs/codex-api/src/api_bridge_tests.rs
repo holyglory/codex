@@ -1,4 +1,6 @@
 use super::*;
+use crate::responses_outcome::ResponsesOutcome;
+use crate::usage_limit_error::ACTIVE_LIMIT_HEADER;
 use base64::Engine;
 use codex_http_client::RetryAfter;
 use codex_protocol::protocol::CodexErrorInfo;
@@ -22,10 +24,23 @@ async fn http_policy_capacity_preserves_retry_advice_and_terminal_behavior() {
         ("server_is_overloaded", CodexErrorInfo::ServerOverloaded),
     ] {
         for advice in [RetryAfter::from_delay(Duration::from_secs(3)), None] {
-            let error = map_api_error(ApiError::Transport(TransportError::Http {
+            let transport_error = TransportError::Http {
                 status: http::StatusCode::SERVICE_UNAVAILABLE,
                 url: None,
-                headers: None,
+                headers: Some(http::HeaderMap::from_iter([
+                    (
+                        http::header::AUTHORIZATION,
+                        http::HeaderValue::from_static("Bearer fixture"),
+                    ),
+                    (
+                        http::HeaderName::from_static("x-request-id"),
+                        http::HeaderValue::from_static("Bearer invalid-id"),
+                    ),
+                    (
+                        http::HeaderName::from_static("x-oai-request-id"),
+                        http::HeaderValue::from_static("req-capacity"),
+                    ),
+                ])),
                 body: Some(
                     serde_json::json!({"error": {
                         "code": code, "type": "service_unavailable_error",
@@ -33,7 +48,32 @@ async fn http_policy_capacity_preserves_retry_advice_and_terminal_behavior() {
                     .to_string(),
                 ),
                 retry_after: advice,
-            }));
+            };
+            match ResponsesOutcome::from_http_rejection(&transport_error) {
+                Some(ResponsesOutcome::Other) => {
+                    assert_eq!(expected, CodexErrorInfo::PolicyCapacityUnavailable)
+                }
+                Some(ResponsesOutcome::ServerOverloaded {
+                    status,
+                    retry_after,
+                    provider_request_id,
+                }) => assert_eq!(
+                    (
+                        expected.clone(),
+                        status,
+                        retry_after,
+                        provider_request_id.as_deref()
+                    ),
+                    (
+                        CodexErrorInfo::ServerOverloaded,
+                        Some(http::StatusCode::SERVICE_UNAVAILABLE),
+                        advice,
+                        Some("req-capacity")
+                    ),
+                ),
+                None => panic!("expected a provider outcome"),
+            }
+            let error = map_api_error(ApiError::Transport(transport_error));
             assert_eq!(
                 (
                     error.to_codex_protocol_error(),
@@ -127,13 +167,21 @@ async fn http_retry_deadline_survives_mapping_and_respects_terminal_errors() {
         (429, "usage_limit_reached", false),
         (400, "cyber_policy", false),
     ] {
-        let error = map_api_error(ApiError::Transport(TransportError::Http {
+        let transport_error = TransportError::Http {
             status: http::StatusCode::from_u16(status).unwrap(),
             url: None,
             headers: None,
             body: Some(serde_json::json!({"error": {"type": code, "code": code, "message": "sensitive upstream detail"}}).to_string()),
             retry_after: Some(advice),
-        }));
+        };
+        assert_eq!(
+            matches!(
+                ResponsesOutcome::from_http_rejection(&transport_error),
+                Some(ResponsesOutcome::Other)
+            ),
+            status != 503,
+        );
+        let error = map_api_error(ApiError::Transport(transport_error));
         assert_eq!(
             (error.retry_after(), error.server_retry_delay()),
             (Some(advice), Some(Duration::from_secs(6))),
@@ -639,6 +687,53 @@ fn map_api_error_distinguishes_http_quota_errors_from_rate_limits() {
         }));
 
         assert_eq!(err.to_codex_protocol_error(), expected, "{error}");
+    }
+}
+
+#[test]
+fn managed_usage_limit_accepts_http_code_and_rejects_conflicting_labels() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    for (status, error, expected_window) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"code": "usage_limit_reached", "limit_window_minutes": 300}),
+            Some(300),
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"type": "organization_spend_limit_exceeded", "code": "usage_limit_reached"}),
+            None,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"type": "usage_limit_reached", "code": "project_spend_limit_exceeded"}),
+            None,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"type": "usage_limit_reached", "code": "policy_capacity_unavailable"}),
+            None,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            json!({"code": "usage_limit_reached"}),
+            None,
+        ),
+    ] {
+        let err = map_api_error(ApiError::Transport(TransportError::Http {
+            retry_after: None,
+            status,
+            url: None,
+            headers: None,
+            body: Some(json!({"error": error}).to_string()),
+        }));
+        let window = match err.details() {
+            CodexErrorDetails::UsageLimitReached(limit) => Some(limit.limit_window_minutes),
+            _ => None,
+        };
+        assert_eq!(window, expected_window.map(Some), "{status} {error}");
     }
 }
 

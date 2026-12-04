@@ -657,6 +657,7 @@ impl App {
         } else if self.rate_limit_refresh_state.has_pending_recovery() {
             chat_widget.hold_rate_limit_recovery();
         }
+        chat_widget.set_account_profiles_capability(self.chat_widget.account_profiles_capability());
         if chat_widget.status_account_display() == self.chat_widget.status_account_display()
             && chat_widget.has_chatgpt_account() == self.chat_widget.has_chatgpt_account()
         {

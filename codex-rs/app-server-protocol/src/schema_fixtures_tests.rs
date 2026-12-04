@@ -46,10 +46,10 @@ fn stable_precomputed_exports_match_schema_fixtures() -> Result<()> {
     let schema_root = schema_root()?;
     let exports = decode_precomputed_exports(/*experimental_api*/ false)?;
 
-    assert_eq!(
-        exports.typescript,
-        collect_export_files_recursive(&schema_root.join("typescript"))?
-    );
+    assert_typescript_export_trees_match(
+        &exports.typescript,
+        &collect_export_files_recursive(&schema_root.join("typescript"))?,
+    )?;
     assert_eq!(
         exports.json_schema,
         collect_export_files_recursive(&schema_root.join("json"))?
@@ -80,10 +80,10 @@ fn experimental_precomputed_exports_match_generated() -> Result<()> {
     generate_json_with_experimental(&json_dir, /*experimental_api*/ true)?;
 
     let exports = decode_precomputed_exports(/*experimental_api*/ true)?;
-    assert_eq!(
-        exports.typescript,
-        collect_export_files_recursive(&typescript_dir)?
-    );
+    assert_typescript_export_trees_match(
+        &exports.typescript,
+        &collect_export_files_recursive(&typescript_dir)?,
+    )?;
     assert_json_export_trees_match(
         &exports.json_schema,
         &collect_export_files_recursive(&json_dir)?,
@@ -116,6 +116,21 @@ fn assert_schema_fixtures_match_generated(
 
     let generated_tree = read_tree(temp_dir.path(), label)?;
     assert_schema_trees_match(label, &fixture_tree, &generated_tree)
+}
+
+fn assert_typescript_export_trees_match(
+    expected: &BTreeMap<String, String>,
+    actual: &BTreeMap<String, String>,
+) -> Result<()> {
+    // Compare file sets and then individual files. Pretty-printing the entire
+    // export map can hide a real mismatch behind a quadratic character diff.
+    let as_tree = |files: &BTreeMap<String, String>| {
+        files
+            .iter()
+            .map(|(path, content)| (PathBuf::from(path), content.as_bytes().to_vec()))
+            .collect()
+    };
+    assert_schema_trees_match("TypeScript exports", &as_tree(expected), &as_tree(actual))
 }
 
 fn assert_json_export_trees_match(

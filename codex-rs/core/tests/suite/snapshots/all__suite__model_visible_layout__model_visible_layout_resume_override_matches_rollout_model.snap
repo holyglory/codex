@@ -11,8 +11,9 @@ Scenario: First post-resume turn where pre-turn override sets model to rollout m
 01:message/developer[2]:
     [01] <SKILLS_INSTRUCTIONS>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     seed resume history
 
@@ -23,8 +24,9 @@ Scenario: First post-resume turn where pre-turn override sets model to rollout m
 01:message/developer[2]:
     [01] <SKILLS_INSTRUCTIONS>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     seed resume history
 04:message/assistant:
@@ -32,4 +34,6 @@ Scenario: First post-resume turn where pre-turn override sets model to rollout m
 05:message/user:
     <ENVIRONMENT_CONTEXT>
 06:message/user:
+    <USAGE_WORK_BOUNDARY>
+07:message/user:
     first resumed turn after model override

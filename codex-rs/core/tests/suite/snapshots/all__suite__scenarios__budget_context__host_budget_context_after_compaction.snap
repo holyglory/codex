@@ -6,8 +6,8 @@ Scenario: Core renders the host's roster with native World State cadence. Compac
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=a7c46a0959d54866):
-        - namespace/functions; hash=81846de5bc4e7474
+00:additional_tools/developer (3; hash=61053120666c2fca):
+        - namespace/functions; hash=3e0826985717dec4
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -29,17 +29,18 @@ Scenario: Core renders the host's roster with native World State cadence. Compac
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <environment_context>
-      <cwd><CWD></cwd>
-      <shell><HOST_SHELL></shell>
-      <current_date><CURRENT_DATE></current_date>
-      <timezone><HOST_TIMEZONE></timezone>
-      <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="disabled"><...e="unrestricted" /></permission_profile></filesystem> [hash=d40b2f45cb028888]
-      <subagents>
-        <agent name="/root/release" />
-      </subagents>
-    </environment_context>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <environment_context>
+          <cwd><CWD></cwd>
+          <shell><HOST_SHELL></shell>
+          <current_date><CURRENT_DATE></current_date>
+          <timezone><HOST_TIMEZONE></timezone>
+          <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="disabled"><...e="unrestricted" /></permission_profile></filesystem> [hash=d40b2f45cb028888]
+          <subagents>
+            <agent name="/root/release" />
+          </subagents>
+        </environment_context>
 06:message/user:
     Start planning the release.
 07:message/developer:
@@ -62,8 +63,8 @@ Scenario: Core renders the host's roster with native World State cadence. Compac
 
 ## Window 2 (after request 4: input diverged at item 02)
 -- request 5 (turn) --
-00:additional_tools/developer (3; hash=a7c46a0959d54866):
-        - namespace/functions; hash=81846de5bc4e7474
+00:additional_tools/developer (3; hash=61053120666c2fca):
+        - namespace/functions; hash=3e0826985717dec4
           - custom/exec
           - function/wait
           - function/request_user_input

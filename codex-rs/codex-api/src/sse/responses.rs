@@ -6,8 +6,14 @@ use crate::common::ResponseStream;
 use crate::common::SafetyBuffering;
 use crate::common::SafetyBufferingTreatment;
 use crate::error::ApiError;
+use crate::error::parse_terminal_provider_error;
 use crate::guardian_assessment::parse_guardian_assessment;
 use crate::rate_limits::parse_all_rate_limits;
+use crate::responses_headers::json_headers_to_http_headers;
+use crate::responses_outcome::ResponsesOutcome;
+use crate::responses_outcome::ResponsesOutcomeObserver;
+use crate::responses_outcome::request_id_from_event_headers;
+use crate::responses_outcome::request_id_from_headers;
 use crate::safety_buffering::treatment_from_headers;
 use crate::telemetry::SseTelemetry;
 use codex_client::ByteStream;
@@ -20,6 +26,8 @@ use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnModerationMetadataEvent;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
+use http::HeaderMap;
+use http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -38,11 +46,12 @@ const OPENAI_MODEL_HEADER: &str = "openai-model";
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
 
-pub fn spawn_response_stream(
+pub(crate) fn spawn_response_stream(
     stream_response: StreamResponse,
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn SseTelemetry>>,
     turn_state: Option<Arc<OnceLock<String>>>,
+    outcome_observer: Option<ResponsesOutcomeObserver>,
 ) -> ResponseStream {
     let rate_limit_snapshots = parse_all_rate_limits(&stream_response.headers);
     let models_etag = stream_response
@@ -96,6 +105,8 @@ pub fn spawn_response_stream(
             idle_timeout,
             telemetry,
             safety_buffering_treatment,
+            Some(&stream_response.headers),
+            outcome_observer.map(|observer| (observer, stream_response.status)),
         )
         .await;
     });
@@ -190,6 +201,19 @@ where
 impl ResponsesStreamEvent {
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+
+    pub(crate) fn error_request_id(&self) -> Option<String> {
+        let response = self.response.as_ref();
+        [
+            response.and_then(|response| response.get("error")?.get("headers")),
+            self.error.as_ref().and_then(|error| error.get("headers")),
+            response.and_then(|response| response.get("headers")),
+            self.headers.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(request_id_from_event_headers)
     }
 
     /// Returns the effective model reported by the server, if present.
@@ -400,9 +424,41 @@ fn reasoning_removals(response: &Value) -> Option<BTreeMap<ReasoningRemovalReaso
 pub fn process_responses_event(
     event: ResponsesStreamEvent,
 ) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
+    process_responses_event_with_headers(event, /*stream_headers*/ None)
+}
+
+fn process_responses_event_with_headers(
+    event: ResponsesStreamEvent,
+    stream_headers: Option<&HeaderMap>,
+) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
+    let response_error_headers = || {
+        let mut headers = stream_headers.cloned();
+        for event_headers in [
+            event.headers.as_ref(),
+            event
+                .response
+                .as_ref()
+                .and_then(|response| response.get("headers")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        {
+            headers
+                .get_or_insert_default()
+                .extend(json_headers_to_http_headers(event_headers));
+        }
+        headers
+    };
     match event.kind.as_str() {
         "error" => {
-            if let Some(error) = parse_error_event(event.error.as_ref(), event.headers.as_ref()) {
+            if let Some(error) = parse_terminal_provider_error(
+                event.error.as_ref(),
+                /*status*/ None,
+                response_error_headers().as_ref(),
+            )
+            .or_else(|| parse_error_event(event.error.as_ref(), event.headers.as_ref()))
+            {
                 return Err(ResponsesEventError::Api(error));
             }
         }
@@ -467,8 +523,10 @@ pub fn process_responses_event(
             }
         }
         "response.failed" => {
+            let headers = response_error_headers();
             return Err(ResponsesEventError::Api(parse_failed_response(
                 event.response,
+                headers.as_ref(),
             )));
         }
         "response.completed" | "response.incomplete" => {
@@ -516,14 +574,45 @@ pub fn process_responses_event(
             }
             if let Some(resp_val) = event.response {
                 let reasoning_removals = reasoning_removals(&resp_val);
-                let metadata = resp_val
+                let raw_usage = resp_val
                     .get("usage")
-                    .filter(|usage| !usage.is_null())
+                    .filter(|value| !value.is_null())
                     .cloned();
+                let observed = ["model", "service_tier"]
+                    .into_iter()
+                    .filter_map(|key| {
+                        resp_val
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(|value| (key.to_string(), Value::String(value.to_string())))
+                    })
+                    .collect::<serde_json::Map<_, _>>();
                 match serde_json::from_value::<ResponseCompleted>(resp_val) {
                     Ok(mut resp) => {
-                        if let Some(metadata) = metadata {
-                            resp.usage_metadata.get_or_insert_default().metadata = Some(metadata);
+                        if raw_usage.is_some() || resp.usage_metadata.is_some() {
+                            let explicit = resp.usage_metadata.get_or_insert_default();
+                            match explicit.metadata.as_mut() {
+                                None => {
+                                    explicit.metadata =
+                                        raw_usage.or_else(|| Some(serde_json::json!({})))
+                                }
+                                Some(Value::Object(fields)) => {
+                                    if let Some(Value::Object(raw)) = raw_usage {
+                                        for (key, value) in raw {
+                                            fields.entry(key).or_insert(value);
+                                        }
+                                    }
+                                }
+                                Some(_) => {}
+                            }
+                            if !observed.is_empty()
+                                && let Some(Value::Object(fields)) = explicit.metadata.as_mut()
+                            {
+                                fields.insert(
+                                    "codex_observed_response".into(),
+                                    Value::Object(observed),
+                                );
+                            }
                         }
                         return Ok(Some(ResponseEvent::Completed {
                             response_id: resp.id,
@@ -600,6 +689,8 @@ pub async fn process_sse(
         idle_timeout,
         telemetry,
         SafetyBufferingTreatment::default(),
+        /*stream_headers*/ None,
+        /*outcome_observer*/ None,
     )
     .await;
 }
@@ -610,6 +701,8 @@ async fn process_sse_with_treatment(
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn SseTelemetry>>,
     safety_buffering_treatment: SafetyBufferingTreatment,
+    stream_headers: Option<&HeaderMap>,
+    outcome_observer: Option<(ResponsesOutcomeObserver, StatusCode)>,
 ) {
     let mut stream = stream.eventsource();
     let mut last_server_model: Option<String> = None;
@@ -686,9 +779,23 @@ async fn process_sse_with_treatment(
             }
         }
 
-        match process_responses_event(event) {
+        let is_success = event.kind() == "response.completed";
+        let failure = outcome_observer.as_ref().and_then(|(_, status)| {
+            matches!(
+                event.kind(),
+                "error" | "response.failed" | "response.incomplete"
+            )
+            .then(|| (*status, event.error_request_id()))
+        });
+        match process_responses_event_with_headers(event, stream_headers) {
             Ok(Some(event)) => {
                 let is_completed = matches!(event, ResponseEvent::Completed { .. });
+                if is_completed
+                    && is_success
+                    && let Some((observer, _)) = outcome_observer.as_ref()
+                {
+                    observer(ResponsesOutcome::Other);
+                }
                 if tx_event.send(Ok(event)).await.is_err() {
                     return;
                 }
@@ -698,7 +805,21 @@ async fn process_sse_with_treatment(
             }
             Ok(None) => {}
             Err(error) => {
-                let _ = tx_event.send(Err(error.into_api_error())).await;
+                let error = error.into_api_error();
+                let outcome = failure.map(|(status, event_request_id)| {
+                    ResponsesOutcome::from_stream_failure(
+                        &error,
+                        Some(status),
+                        event_request_id
+                            .or_else(|| stream_headers.and_then(request_id_from_headers)),
+                    )
+                });
+                if let Some((observer, _)) = outcome_observer.as_ref()
+                    && let Some(outcome) = outcome
+                {
+                    observer(outcome);
+                }
+                let _ = tx_event.send(Err(error)).await;
                 return;
             }
         };
@@ -1658,6 +1779,7 @@ mod tests {
             idle_timeout(),
             /*telemetry*/ None,
             /*turn_state*/ None,
+            /*outcome_observer*/ None,
         );
         assert_eq!(stream.upstream_request_id.as_deref(), Some("req-1"));
         let event = stream
@@ -1698,6 +1820,7 @@ mod tests {
             idle_timeout(),
             /*telemetry*/ None,
             /*turn_state*/ None,
+            /*outcome_observer*/ None,
         );
         let mut events = Vec::new();
         while let Some(event) = stream.rx_event.recv().await {
