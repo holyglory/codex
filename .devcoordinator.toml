@@ -81,7 +81,7 @@ command = ["just", "test", "--locked", "-p", "codex-login", "-p", "codex-account
 name = "resume-failover-and-desktop"
 tier = "release"
 timeout_seconds = 10000
-command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(weekly_limit_continues) | test(streamed_five_hour_limit_continues) | test(add_credits_limit_resumes) | test(streamed_workspace_spend_limit_keeps) | test(send_to_dot) | test(thread_resume_account_check)", "--retries", "0"]
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(weekly_limit_continues) | test(streamed_five_hour_limit_continues) | test(add_credits_limit_resumes) | test(premium_metadata_rejection) | test(busy_assignment_and_usage_rejection) | test(streamed_workspace_spend_limit_keeps) | test(the_next_turn_uses_another_account_after_three_model_capacity_rejections) | test(send_to_dot) | test(thread_resume_account_check)", "--retries", "0"]
 [[test.account-routing.check]]
 name = "streamed-account-exhaustion"
 tier = "release"

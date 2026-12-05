@@ -995,17 +995,66 @@ async fn usage_limit_failover_respects_pins_manual_external_unknown_and_exhauste
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
-    for partial in [false, true] {
+    for (case, expect_failover) in [
+        ("codex", true),
+        ("codex-partial", false),
+        ("premium", true),
+        ("premium-prior-account", true),
+        ("premium-partial", false),
+        ("premium-window", false),
+        ("premium-reset-conflict", false),
+        ("premium-workspace-limit", false),
+        ("premium-superseded-main", false),
+    ] {
         let probes = responses::start_mock_server().await;
-        let home = failover_home(&probes).await?;
+        let prior_account_only = case == "premium-prior-account";
+        let home = if prior_account_only {
+            failover_home_with_aliases(&probes, &["a", "b", "c"]).await?
+        } else {
+            failover_home(&probes).await?
+        };
         let mut rejection = Vec::new();
-        if partial {
+        let mut error = usage_error();
+        let mut headers = json!({
+            "x-codex-secondary-used-percent": "100",
+            "x-codex-secondary-window-minutes": "10080",
+            "x-codex-secondary-reset-at": "2000000000",
+        });
+        if case.starts_with("premium") {
+            let mut main = json!({
+                "type": "codex.rate_limits",
+                "metered_limit_name": "codex",
+                "rate_limits": {
+                    "primary": {"used_percent": 100, "window_minutes": 10080, "reset_at": 2000000000}
+                },
+            });
+            rejection.push(main.clone());
+            headers = json!({"x-codex-active-limit": "premium"});
+            match case {
+                "premium" => rejection.push(json!({
+                    "type": "codex.rate_limits",
+                    "credits": {"has_credits": false, "unlimited": false},
+                })),
+                "premium-window" => headers["x-premium-primary-used-percent"] = json!("100"),
+                "premium-reset-conflict" => error["resets_at"] = json!(2000000001),
+                "premium-workspace-limit" => {
+                    headers["x-codex-rate-limit-reached-type"] =
+                        json!("workspace_member_usage_limit_reached");
+                }
+                "premium-superseded-main" => {
+                    main["rate_limits"]["primary"]["used_percent"] = json!(99);
+                    rejection.push(main);
+                }
+                _ => {}
+            }
+        }
+        if case.ends_with("-partial") {
             rejection.push(responses::ev_message_item_added("partial", ""));
             rejection.push(responses::ev_output_text_delta("Already visible"));
         }
-        rejection.push(json!({"type":"error", "status":429, "error":usage_error(),
-            "headers":{"x-codex-secondary-used-percent":"100", "x-codex-secondary-window-minutes":"10080",
-                "x-codex-secondary-reset-at":"2000000000"}}));
+        let rejection_error =
+            json!({"type": "error", "status": 429, "error": error, "headers": headers});
+        rejection.push(rejection_error.clone());
         let mut connections = vec![vec![
             vec![
                 responses::ev_response_created("prewarm"),
@@ -1013,7 +1062,10 @@ async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<(
             ],
             rejection,
         ]];
-        if !partial {
+        if prior_account_only {
+            connections.push(vec![vec![rejection_error]]);
+        }
+        if expect_failover {
             connections.push(vec![vec![
                 responses::ev_response_created("backup"),
                 responses::ev_assistant_message("backup-message", "continued"),
@@ -1029,11 +1081,15 @@ async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<(
             events
                 .iter()
                 .any(|event| matches!(event, EventMsg::Error(_))),
-            partial,
-            "partial={partial}: observed errors: {:?}",
+            !expect_failover || prior_account_only,
+            "{case}: observed errors: {:?}",
             error_summaries(&events)
         );
-        let expected = if partial { vec!["a"] } else { vec!["a", "b"] };
+        let expected = if expect_failover {
+            vec!["a", "b"]
+        } else {
+            vec!["a"]
+        };
         assert_eq!(
             server
                 .handshakes()
@@ -1045,7 +1101,7 @@ async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<(
                 .map(|alias| Some(format!("Bearer {alias}-access")))
                 .collect::<Vec<_>>()
         );
-        if !partial {
+        if expect_failover {
             assert_eq!(
                 server.connections()[1][0].body_json()["previous_response_id"],
                 Value::Null

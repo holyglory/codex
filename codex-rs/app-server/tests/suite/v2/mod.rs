@@ -1,4 +1,6 @@
 mod account;
+#[path = "account_admission_tests.rs"]
+mod account_admission;
 #[path = "account_failover_tests.rs"]
 mod account_failover;
 mod account_profiles;

@@ -1,6 +1,5 @@
 //! Keeps required compaction and its continuing turn on the same authentication owner.
 
-use super::account_routing::is_profile_usage_limit;
 use super::session::Session;
 use super::step_context::StepContext;
 use super::turn_context::TurnContext;
@@ -24,8 +23,7 @@ impl Session {
         let CodexErrorDetails::UsageLimitReached(error) = error.details() else {
             return Ok(None);
         };
-        self.record_usage_limit_rejection(turn, error).await;
-        if !is_profile_usage_limit(error)
+        if !self.record_usage_limit_rejection(turn, error).await
             || response_started
             || !matches!(metadata.trigger(), CompactionTrigger::Auto)
             || !matches!(

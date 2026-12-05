@@ -50,7 +50,6 @@ use crate::session::InputQueueEntry;
 use crate::session::PreviousTurnSettings;
 use crate::session::SubmittedAdditionalContext;
 use crate::session::TurnInput;
-use crate::session::account_routing::is_profile_usage_limit;
 use crate::session::daemon_recovery::RecordedTurnInput;
 use crate::session::sampling_interrupt::SamplingInterrupt;
 use crate::session::session::Session;
@@ -743,7 +742,9 @@ pub(crate) async fn run_turn(
         // Keep profile probing out of the common turn future's inline storage.
         if let Err(error) = &sampling_request_result
             && let CodexErrorDetails::UsageLimitReached(limit) = error.details()
-            && is_profile_usage_limit(limit)
+            && sess
+                .record_usage_limit_rejection(&turn_context, limit)
+                .await
             && !response_started
             && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context))
                 .or_cancel(&cancellation_token)
@@ -2314,11 +2315,9 @@ async fn run_sampling_request(
                     sess.set_total_tokens_full(&turn_context).await;
                     return Err(err);
                 }
-                CodexErrorDetails::UsageLimitReached(e) => {
-                    sess.record_usage_limit_rejection(&turn_context, e).await;
+                CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::Fatal(_) => {
                     return Err(err);
                 }
-                CodexErrorDetails::Fatal(_) => return Err(err),
                 _ if is_terminal_sampling_outcome(&err) => return Err(err),
                 _ => err,
             },

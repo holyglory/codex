@@ -3,8 +3,10 @@ use super::turn_context::TurnContext;
 use super::turn_context::TurnContextBuildMode;
 use crate::client::ModelClient;
 use crate::config::Config;
+use arc_swap::ArcSwapOption;
 use codex_account_registry::AccountId;
 use codex_login::AuthManagerLease;
+use codex_login::AuthOwner;
 use codex_login::CodexAuth;
 use codex_login::RouterExternalAuthState;
 use codex_login::SharedProfileAuthRouter;
@@ -14,10 +16,13 @@ use codex_protocol::error::Result;
 use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::protocol::RateLimitReachedType;
 use codex_protocol::protocol::RateLimitSnapshot;
+use codex_protocol::protocol::RateLimitWindow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 mod thread_assignment;
+
+const WEEKLY_WINDOW_MINUTES: u16 = 7 * 24 * 60;
 
 #[derive(Default)]
 pub(super) struct TurnAuth {
@@ -25,23 +30,28 @@ pub(super) struct TurnAuth {
     error: Option<String>,
 }
 
-struct TurnModelClient(ModelClient);
+struct TurnModelClient {
+    client: ModelClient,
+    owner: AuthOwner,
+    main_rate_limits: ArcSwapOption<RateLimitSnapshot>,
+}
 
 #[derive(Default)]
 struct RejectedProfiles(std::sync::Mutex<HashSet<AccountId>>);
 
-enum ProfileUsageLimit {
+enum ProfileUsageLimit<'a> {
     Codex,
     ReserveFallback,
+    ObservedWeekly(&'a RateLimitSnapshot),
 }
 
 /// Account switching is limited to the main Codex quota. Specific model limits,
 /// workspace spend caps and credit depletion retain their normal recovery path.
-pub(super) fn is_profile_usage_limit(error: &UsageLimitReachedError) -> bool {
-    profile_usage_limit(error).is_some()
-}
-
-fn profile_usage_limit(error: &UsageLimitReachedError) -> Option<ProfileUsageLimit> {
+fn profile_usage_limit<'a>(
+    error: &UsageLimitReachedError,
+    main_rate_limits: Option<&'a RateLimitSnapshot>,
+    now: i64,
+) -> Option<ProfileUsageLimit<'a>> {
     if error
         .rate_limit_reached_type
         .is_some_and(|kind| kind != RateLimitReachedType::RateLimitReached)
@@ -65,6 +75,26 @@ fn profile_usage_limit(error: &UsageLimitReachedError) -> Option<ProfileUsageLim
     if codex_id && codex_name {
         return Some(ProfileUsageLimit::Codex);
     }
+    // The active premium ID can be metadata on a rejection of the main weekly quota.
+    // Require the current owner's stream observation and an exact future reset match.
+    if id.is_some_and(|id| id.eq_ignore_ascii_case("premium"))
+        && name.is_none()
+        && limits.normal_model_slug.is_none()
+        && limits.primary.is_none()
+        && limits.secondary.is_none()
+        && limits.individual_limit.is_none()
+        && limits.spend_control_reached.is_none()
+        && error.promo_message.is_none()
+        && error
+            .limit_window_minutes
+            .is_none_or(|minutes| minutes == WEEKLY_WINDOW_MINUTES)
+        && let Some(reset) = error.resets_at.as_ref().map(chrono::DateTime::timestamp)
+        && reset > now
+        && let Some(main_rate_limits) = main_rate_limits
+        && confirms_weekly_codex_limit(main_rate_limits, reset)
+    {
+        return Some(ProfileUsageLimit::ObservedWeekly(main_rate_limits));
+    }
     // Reserve is the fallback for exhausted ordinary usage. The ordinary add-credits
     // prompt is the account-level rejection signal even when the reserve bucket is active.
     let reserve_id = id.is_some_and(|id| {
@@ -76,6 +106,35 @@ fn profile_usage_limit(error: &UsageLimitReachedError) -> Option<ProfileUsageLim
         && (codex_id || reserve_id)
         && (codex_name || reserve_name))
         .then_some(ProfileUsageLimit::ReserveFallback)
+}
+
+fn confirms_weekly_codex_limit(limits: &RateLimitSnapshot, reset: i64) -> bool {
+    if limits
+        .limit_name
+        .as_deref()
+        .is_some_and(|name| !name.eq_ignore_ascii_case("codex"))
+        || limits.normal_model_slug.is_some()
+        || limits.individual_limit.is_some()
+        || limits.spend_control_reached == Some(true)
+        || limits
+            .rate_limit_reached_type
+            .is_some_and(|kind| kind != RateLimitReachedType::RateLimitReached)
+    {
+        return false;
+    }
+    let mut weekly_windows = [limits.primary.as_ref(), limits.secondary.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter(|window| is_weekly_window(window));
+    weekly_windows.next().is_some_and(|window| {
+        window.used_percent.is_finite()
+            && window.used_percent >= 100.0
+            && window.resets_at == Some(reset)
+    }) && weekly_windows.next().is_none()
+}
+
+fn is_weekly_window(window: &RateLimitWindow) -> bool {
+    window.window_minutes == Some(i64::from(WEEKLY_WINDOW_MINUTES))
 }
 
 fn managed_chatgpt_profile_id(lease: &AuthManagerLease) -> Option<&AccountId> {
@@ -130,13 +189,27 @@ impl Session {
     ) {
         // SSE emits a default snapshot even when the response has no limit headers.
         // Missing headers must neither erase a probe nor refresh its observation time.
-        let has_capacity_observation = new_rate_limits.primary.is_some()
+        let has_quota_observation = new_rate_limits.primary.is_some()
             || new_rate_limits.secondary.is_some()
-            || new_rate_limits.credits.is_some()
             || new_rate_limits.individual_limit.is_some()
             || new_rate_limits.spend_control_reached.is_some()
             || new_rate_limits.rate_limit_reached_type.is_some();
-        if has_capacity_observation
+        if (has_quota_observation
+            || new_rate_limits.limit_name.is_some()
+            || new_rate_limits.normal_model_slug.is_some())
+            && new_rate_limits
+                .limit_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case("codex"))
+            && let Some(client) = turn_context.extension_data.get::<TurnModelClient>()
+            && client.owner.is_current()
+        {
+            // A stream observation can supersede an admission probe in the same second.
+            client
+                .main_rate_limits
+                .store(Some(Arc::new(new_rate_limits.clone())));
+        }
+        if (has_quota_observation || new_rate_limits.credits.is_some())
             && let Some(router) = self
                 .services
                 .thread_extension_data
@@ -157,31 +230,46 @@ impl Session {
         &self,
         turn: &TurnContext,
         error: &UsageLimitReachedError,
-    ) {
+    ) -> bool {
         if let Some(limit) = error.rate_limits.as_deref() {
             self.record_rate_limits_info(limit.clone()).await;
             self.send_token_count_event(turn).await;
         }
-        let Some(limit) = profile_usage_limit(error) else {
-            return;
-        };
         let Some(lease) = turn.extension_data.get::<AuthManagerLease>() else {
-            return;
+            return false;
         };
         let Some(account_id) = managed_chatgpt_profile_id(lease.as_ref()) else {
-            return;
+            return false;
         };
         let Some(router) = self
             .services
             .thread_extension_data
             .get::<SharedProfileAuthRouter>()
         else {
-            return;
+            return false;
+        };
+        let observed_at = chrono::Utc::now().timestamp();
+        let main_rate_limits = turn
+            .extension_data
+            .get::<TurnModelClient>()
+            .filter(|client| client.owner.is_current())
+            .and_then(|client| client.main_rate_limits.load_full());
+        let Some(limit) = profile_usage_limit(error, main_rate_limits.as_deref(), observed_at)
+        else {
+            return false;
         };
         let mut snapshot = match limit {
             ProfileUsageLimit::Codex => error.rate_limits.as_deref().cloned(),
             // Record the rejection against the main quota without copying reserve measurements.
             ProfileUsageLimit::ReserveFallback => None,
+            ProfileUsageLimit::ObservedWeekly(observed) => {
+                // Only the matching window was confirmed by this rejection.
+                let mut snapshot = observed.clone();
+                snapshot.primary = snapshot.primary.filter(is_weekly_window);
+                snapshot.secondary = snapshot.secondary.filter(is_weekly_window);
+                snapshot.credits = None;
+                Some(snapshot)
+            }
         }
         .unwrap_or(RateLimitSnapshot {
             limit_id: None,
@@ -203,11 +291,8 @@ impl Session {
         );
         // A rejection supersedes a preflight observation, including one from this same second.
         // Do not fabricate percentages or refresh unrelated buckets from the rejected request.
-        let _ = router.record_usage_limit_rejection(
-            account_id.clone(),
-            chrono::Utc::now().timestamp(),
-            snapshot,
-        );
+        let _ = router.record_usage_limit_rejection(account_id.clone(), observed_at, snapshot);
+        true
     }
 
     pub(super) async fn failover_turn_auth(&self, turn: &TurnContext) -> Option<TurnContext> {
@@ -417,7 +502,11 @@ impl TurnContext {
                     .get::<SharedProfileAuthRouter>(),
             ) {
                 Ok(client) => {
-                    self.extension_data.insert(TurnModelClient(client));
+                    self.extension_data.insert(TurnModelClient {
+                        client,
+                        owner: lease.auth_manager().auth_owner(),
+                        main_rate_limits: ArcSwapOption::empty(),
+                    });
                     self.extension_data.insert_arc(lease);
                 }
                 Err(_) => auth.error = Some("account profile authentication is unavailable".into()),
@@ -440,7 +529,7 @@ impl TurnContext {
         }
         Ok(self.extension_data.get::<TurnModelClient>().map_or_else(
             || session.services.model_client.clone(),
-            |client| client.0.clone(),
+            |client| client.client.clone(),
         ))
     }
 

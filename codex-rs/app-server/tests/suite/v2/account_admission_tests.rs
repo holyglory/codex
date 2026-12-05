@@ -1,0 +1,195 @@
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::Result;
+use app_test_support::MockResponsesConfig;
+use app_test_support::TestAppServer;
+use app_test_support::write_managed_chatgpt_profiles;
+use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::DynamicToolFunctionSpec;
+use codex_app_server_protocol::DynamicToolSpec;
+use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadStartParams;
+use codex_app_server_protocol::TurnCompletedNotification;
+use codex_app_server_protocol::TurnStartParams;
+use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::UserInput;
+use codex_features::Feature;
+use core_test_support::responses;
+use pretty_assertions::assert_eq;
+use serde_json::Value;
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::time::timeout;
+use wiremock::Mock;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::method;
+use wiremock::matchers::path;
+
+#[tokio::test]
+async fn busy_assignment_and_usage_rejection_continue_the_same_chat() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let home = TempDir::new()?;
+    write_managed_chatgpt_profiles(home.path(), &[("alpha", 3), ("beta", 2), ("gamma", 1)])?;
+    MockResponsesConfig::new(&server.uri())
+        .with_provider_name("OpenAI")
+        .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
+        .with_root_config(&format!(
+            "cli_auth_credentials_store = \"file\"\naccount_routing.max_accounts = 2\nchatgpt_base_url = \"{}/backend-api\"",
+            server.uri()
+        ))
+        .disable_feature(Feature::UseAgentIdentity)
+        .disable_feature(Feature::EnableRequestCompression)
+        .write(home.path())?;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/usage"))
+        .respond_with(|request: &wiremock::Request| {
+            let used = if request.headers["authorization"] == "Bearer alpha-access" {
+                95
+            } else {
+                10
+            };
+            ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
+                "plan_type": "pro",
+                "rate_limit": {"allowed": true, "limit_reached": false,
+                    "primary_window": {"used_percent": used, "limit_window_seconds": 18000,
+                        "reset_after_seconds": 3600, "reset_at": 2000000000}}
+            }))
+        })
+        .mount(&server)
+        .await;
+    let alpha_requests = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(move |request: &wiremock::Request| {
+            let owner = request.headers["authorization"].to_str().unwrap();
+            if owner == "Bearer beta-access" {
+                return ResponseTemplate::new(/*s*/ 429)
+                    .insert_header("x-codex-promo-message", "Add credits to continue")
+                    .set_body_json(json!({"error":{"type":"usage_limit_reached"}}));
+            }
+            let event = if owner == "Bearer alpha-access"
+                && alpha_requests.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                responses::ev_function_call("hold-alpha", "wait_for_client", "{}")
+            } else {
+                responses::ev_assistant_message("answer", "Done")
+            };
+            responses::sse_response(responses::sse(vec![event, responses::ev_completed("done")]))
+        })
+        .mount(&server)
+        .await;
+
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("CODEX_API_KEY", None),
+            ("CODEX_ACCESS_TOKEN", None),
+        ])
+        .build_initialized()
+        .await?;
+    let chat = app
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread
+        .id;
+    let turn = |thread_id: &str, text: &str| TurnStartParams {
+        thread_id: thread_id.to_owned(),
+        input: vec![UserInput::Text {
+            text: text.to_owned(),
+            text_elements: vec![],
+        }],
+        ..Default::default()
+    };
+    let seed = app
+        .start_turn_and_wait_for_completion(turn(&chat, "First message"))
+        .await?;
+    assert_eq!(seed.turn.status, TurnStatus::Completed);
+
+    // Keep an actual turn open on Alpha while the original chat sends another message.
+    let other = app
+        .start_thread(ThreadStartParams {
+            dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                name: "wait_for_client".to_owned(),
+                description: "Wait for the client".to_owned(),
+                input_schema: json!({"type":"object","properties":{}}),
+                defer_loading: false,
+            })]),
+            ..Default::default()
+        })
+        .await?
+        .thread
+        .id;
+    let held: TurnStartResponse = app
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: turn(&other, "Wait for client input"),
+        })
+        .await?;
+    let ServerRequest::DynamicToolCall { request_id, params } = timeout(
+        Duration::from_secs(/*secs*/ 30),
+        app.read_stream_until_request_message(),
+    )
+    .await??
+    else {
+        anyhow::bail!("expected the second chat to wait for client input")
+    };
+    assert_eq!(
+        (&params.thread_id, &params.turn_id),
+        (&other, &held.turn.id)
+    );
+
+    let continued = app
+        .start_turn_and_wait_for_completion(turn(&chat, "Continue this chat"))
+        .await?;
+    assert_eq!(
+        (
+            &continued.thread_id,
+            &continued.turn.status,
+            &continued.turn.error
+        ),
+        (&chat, &TurnStatus::Completed, &None)
+    );
+    app.send_response(request_id, json!({"success":true,"contentItems":[]}))
+        .await?;
+    let released: TurnCompletedNotification = app.read_notification("turn/completed").await?;
+    assert_eq!(
+        (&released.turn.id, &released.turn.status),
+        (&held.turn.id, &TurnStatus::Completed)
+    );
+    let next = app
+        .start_turn_and_wait_for_completion(turn(&chat, "Next message"))
+        .await?;
+    assert_eq!(next.turn.status, TurnStatus::Completed);
+
+    let requests = server.received_requests().await.expect("captured requests");
+    let model: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/responses")
+        .collect();
+    let owners: Vec<_> = model
+        .iter()
+        .map(|r| r.headers["authorization"].to_str())
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        owners,
+        [
+            "Bearer alpha-access",
+            "Bearer alpha-access",
+            "Bearer beta-access",
+            "Bearer gamma-access",
+            "Bearer alpha-access",
+            "Bearer gamma-access"
+        ]
+    );
+    assert_eq!(
+        model[2].body_json::<Value>()?["input"],
+        model[3].body_json::<Value>()?["input"]
+    );
+    app.shutdown_gracefully().await?;
+    Ok(())
+}

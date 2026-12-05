@@ -46,6 +46,8 @@ enum AddCreditsLimit {
     StructuredPromo,
     LegacyStreamMessage,
     ReserveFallback,
+    PremiumWithExhaustedWeeklyQuota,
+    PremiumWithAvailableWeeklyQuota,
 }
 
 #[test_case::test_case(LimitPhase::Sampling; "sampling")]
@@ -73,6 +75,15 @@ async fn streamed_workspace_spend_limit_keeps_the_current_account() -> Result<()
 #[test_case::test_case(AddCreditsLimit::ReserveFallback; "reserve fallback")]
 #[tokio::test]
 async fn add_credits_limit_resumes_pending_turn_after_tool_call(
+    limit: AddCreditsLimit,
+) -> Result<()> {
+    exercise_account_limit(LimitPhase::AddCreditsAfterTool(limit)).await
+}
+
+#[test_case::test_case(AddCreditsLimit::PremiumWithExhaustedWeeklyQuota; "main quota exhausted")]
+#[test_case::test_case(AddCreditsLimit::PremiumWithAvailableWeeklyQuota; "main quota available")]
+#[tokio::test]
+async fn premium_metadata_rejection_uses_the_accounts_observed_main_quota(
     limit: AddCreditsLimit,
 ) -> Result<()> {
     exercise_account_limit(LimitPhase::AddCreditsAfterTool(limit)).await
@@ -351,6 +362,10 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
         _ => None,
     };
     let reserve_fallback = matches!(add_credits_limit, Some(AddCreditsLimit::ReserveFallback));
+    let premium_only = matches!(
+        add_credits_limit,
+        Some(AddCreditsLimit::PremiumWithAvailableWeeklyQuota)
+    );
     let seed_prior_turn = pre_turn || stream_after_prior_turn;
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
@@ -421,7 +436,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                 }
                 if let Some(limit) = add_credits_limit {
                     if index == 0 {
-                        return responses::sse_response(responses::sse(vec![
+                        let response = responses::sse_response(responses::sse(vec![
                             responses::ev_response_created("plan-response"),
                             responses::ev_function_call(
                                 PLAN_CALL_ID,
@@ -430,8 +445,23 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                             ),
                             responses::ev_completed("plan-response"),
                         ]));
+                        return match limit {
+                            AddCreditsLimit::PremiumWithExhaustedWeeklyQuota | AddCreditsLimit::PremiumWithAvailableWeeklyQuota => response
+                                .insert_header("x-codex-primary-used-percent", if premium_only { "10" } else { "100" })
+                                .insert_header("x-codex-primary-window-minutes", "10080")
+                                .insert_header("x-codex-primary-reset-at", "2000000000"),
+                            AddCreditsLimit::StructuredPromo | AddCreditsLimit::LegacyStreamMessage | AddCreditsLimit::ReserveFallback => response,
+                        };
                     }
                     return match limit {
+                        AddCreditsLimit::PremiumWithExhaustedWeeklyQuota | AddCreditsLimit::PremiumWithAvailableWeeklyQuota =>
+                            ResponseTemplate::new(/*s*/ 429)
+                                .insert_header("x-codex-active-limit", "premium")
+                                .insert_header("x-codex-credits-has-credits", "false")
+                                .insert_header("x-codex-credits-unlimited", "false")
+                                .set_body_json(json!({
+                                    "error": {"type": "usage_limit_reached", "plan_type": "prolite", "resets_at": 2000000000}
+                                })),
                         AddCreditsLimit::StructuredPromo | AddCreditsLimit::ReserveFallback => {
                             let response = ResponseTemplate::new(/*s*/ 429)
                                 .insert_header("x-codex-promo-message", "Add credits to continue")
@@ -540,7 +570,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                 ]))
             }
         })
-        .expect(/*r*/ if workspace_spend_cap {
+        .expect(/*r*/ if workspace_spend_cap || premium_only {
             0
         } else if pre_turn || post_turn_goal {
             3
@@ -602,7 +632,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
         app_server.read_notification("turn/completed"),
     )
     .await??;
-    if workspace_spend_cap {
+    if workspace_spend_cap || premium_only {
         assert_eq!(
             (
                 &completed.thread_id,
@@ -611,10 +641,15 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
             ),
             (&thread.id, &turn.id, &TurnStatus::Failed)
         );
-        let error = completed.turn.error.expect("workspace spend rejection");
+        let error = completed.turn.error.expect("terminal usage rejection");
+        let expected = if workspace_spend_cap {
+            "spend cap"
+        } else {
+            "usage limit"
+        };
         assert!(
-            error.message.contains("spend cap"),
-            "expected the workspace spend-cap message, got {error:?}"
+            error.message.contains(expected),
+            "expected {expected}, got {error:?}"
         );
         server.verify().await;
         app_server.shutdown_gracefully().await?;
