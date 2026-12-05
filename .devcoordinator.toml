@@ -256,7 +256,8 @@ CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-release-target-x64-musl"
 CODEX_MUSL_CACHE = "/mnt/build-storage/codex/rebase173-musl-cache"
 CODEX_MUSL_ZIG = "/mnt/build-storage/codex/state/codex-musl-tools-zig-0.14.0/zig-linux-x86_64-0.14.0/zig"
 CODEX_NATIVE_STRIP = "/usr/bin/llvm-strip-21"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8-1103a8f647c3-x64-musl"
+# The native packager verifies this producer's locked inputs against the candidate.
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi2-v8-c59d21750d-x64-musl"
 
 [[test.multi2-native-x64.check]]
 name = "compile-native-package"

@@ -590,8 +590,18 @@ async fn configured_local_coordinator_mcp_calls_register_only_healthy_bound_work
         })
         .build(&server)
         .await?;
+    let startup = wait_for_event(&fixture.codex, |event| {
+        matches!(event, EventMsg::McpStartupComplete(_))
+    })
+    .await;
+    let EventMsg::McpStartupComplete(startup) = startup else {
+        unreachable!("event guard guarantees the MCP startup summary");
+    };
     for name in ["devcoordinator2", "devcoordinator"] {
-        wait_for_mcp_server(&fixture.codex, name).await?;
+        assert!(
+            startup.ready.iter().any(|server| server == name),
+            "expected {name} to be ready: {startup:?}"
+        );
     }
     let thread_id = fixture.session_configured.thread_id;
     fixture
