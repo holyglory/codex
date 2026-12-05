@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import select
 import shutil
 import signal
@@ -31,15 +32,21 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def package_digest(root):
+def package_digest(root, *, allow_daemon_alias=False):
+    root = Path(root)
     entries = []
-    for path in sorted(Path(root).rglob("*")):
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
         if path.is_symlink():
+            if (
+                allow_daemon_alias
+                and relative == Path("codex")
+                and path.readlink() == Path("bin/codex")
+            ):
+                continue
             raise RuntimeError("package-symlink-not-supported")
         if path.is_file():
-            entries.append(
-                [str(path.relative_to(root)), path.stat().st_mode & 0o777, digest(path)]
-            )
+            entries.append([str(relative), path.stat().st_mode & 0o777, digest(path)])
     return hashlib.sha256(
         json.dumps(entries, separators=(",", ":")).encode()
     ).hexdigest()
@@ -50,7 +57,7 @@ def immutable_package_matches(root, package_sha256, executable_sha256):
     try:
         return (
             root.is_dir()
-            and package_digest(root) == package_sha256
+            and package_digest(root, allow_daemon_alias=True) == package_sha256
             and digest(root / "bin/codex") == executable_sha256
         )
     except OSError:
@@ -143,6 +150,7 @@ class Owner:
         self.rollback_peer = None
         self.selected = None
         self.fixture_children = []
+        self.nofile_limit = None
 
     def event(self, phase, **fields):
         self.receipt["phase"] = phase
@@ -329,6 +337,12 @@ class Owner:
             raise RuntimeError("canonical-managed-identity-mismatch")
         return observed
 
+    def serving_nofile(self, observed):
+        limits = resource.prlimit(observed["pid"], resource.RLIMIT_NOFILE)
+        if peer(self.endpoint) != observed:
+            raise RuntimeError("serving-peer-changed-during-nofile-check")
+        return limits
+
     def verify_serving(self, observed, mode):
         if (
             observed["uid"] != self.plan["ownerUid"]
@@ -340,6 +354,11 @@ class Owner:
         self.receipt["serving"] = observed
         self.receipt["ownershipMode"] = mode
         try:
+            if self.nofile_limit is not None:
+                soft, hard = self.serving_nofile(observed)
+                self.receipt["servingNofile"] = {"soft": soft, "hard": hard}
+                if (soft, hard) != (self.nofile_limit, self.nofile_limit):
+                    raise RuntimeError("serving-nofile-limit-mismatch")
             self.command(
                 "verify-rpc",
                 [
@@ -363,6 +382,11 @@ class Owner:
         raise RuntimeError("serving-child-exited")
 
     def activate(self):
+        raise_nofile = self.plan.get("raiseNofileToHardLimit", False)
+        if not isinstance(raise_nofile, bool):
+            raise RuntimeError("raise-nofile-to-hard-limit-must-be-boolean")
+        if raise_nofile:
+            _, self.nofile_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
         if self.plan["restartPolicy"] == "force-matching-unmanaged" and (
             self.plan.get("captureOldIdentity")
             or (not self.plan.get("old") and not self.plan.get("fixture"))
@@ -385,10 +409,47 @@ class Owner:
             if digest(reference) != self.plan["oldExecutableSha256"]:
                 raise RuntimeError("fixture-old-binary-changed")
             observed = expected = self.fixture_server(reference)
-        if observed and (
+        matching_candidate = observed is not None and (
             observed["uid"] == self.plan["ownerUid"]
             and observed["executableSha256"] == self.plan["executableSha256"]
+        )
+        if self.plan["restartPolicy"] == "adopt-restarted-desktop":
+            # Desktop may win the socket after the old peer exits. Adopt only
+            # the replacement named by a new plan for that exact process.
+            if (
+                not raise_nofile
+                or not matching_candidate
+                or self.plan.get("captureOldIdentity")
+                or self.plan.get("old") != observed
+                or observed["managed"]
+                or observed["noNewPrivileges"] != 0
+                or identity(os.getpid())["noNewPrivileges"] != 0
+            ):
+                raise RuntimeError("desktop-nofile-requires-pinned-replacement")
+            with os.fdopen(os.pidfd_open(observed["pid"]), "rb") as descriptor:
+                soft, hard = self.serving_nofile(observed)
+                if exited(descriptor.fileno(), 0):
+                    raise RuntimeError("desktop-peer-exited-before-nofile-update")
+                if soft != hard:
+                    resource.prlimit(
+                        observed["pid"], resource.RLIMIT_NOFILE, (hard, hard)
+                    )
+                if self.serving_nofile(observed) != (hard, hard):
+                    raise RuntimeError("serving-nofile-limit-mismatch")
+            self.nofile_limit = hard
+            self.event(
+                "desktop-nofile-verified", previousSoft=soft, soft=hard, hard=hard
+            )
+        nofile_restart = (
+            matching_candidate
+            and raise_nofile
+            and self.serving_nofile(observed) != (self.nofile_limit, self.nofile_limit)
+        )
+        if nofile_restart and (
+            not self.plan.get("old") or self.plan.get("captureOldIdentity")
         ):
+            raise RuntimeError("nofile-restart-requires-explicit-old-identity")
+        if matching_candidate and not nofile_restart:
             if observed["noNewPrivileges"] != 0:
                 raise RuntimeError("serving-no-new-privileges-must-be-zero")
             if identity(os.getpid())["noNewPrivileges"] != 0:
@@ -440,6 +501,16 @@ class Owner:
         # selected release or signalling the existing server.
         if identity(os.getpid())["noNewPrivileges"] != 0:
             raise RuntimeError("owner-no-new-privileges-must-be-zero")
+        if self.nofile_limit is not None:
+            # The native daemon and any updater it starts inherit these limits.
+            resource.setrlimit(
+                resource.RLIMIT_NOFILE, (self.nofile_limit, self.nofile_limit)
+            )
+            self.event(
+                "owner-nofile-raised",
+                soft=self.nofile_limit,
+                hard=self.nofile_limit,
+            )
         if "accountRoutingMaxAccounts" in self.plan:
             if not observed or observed["uid"] != self.plan["ownerUid"]:
                 raise RuntimeError("account-routing-config-requires-verified-old-owner")

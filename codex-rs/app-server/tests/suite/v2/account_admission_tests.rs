@@ -10,6 +10,8 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::DynamicToolFunctionSpec;
 use codex_app_server_protocol::DynamicToolSpec;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStartParams;
@@ -82,16 +84,18 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat() -> Result<
         .mount(&server)
         .await;
 
-    let mut app = TestAppServer::builder()
-        .with_codex_home(home.path())
-        .without_managed_config()
-        .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
-            ("CODEX_API_KEY", None),
-            ("CODEX_ACCESS_TOKEN", None),
-        ])
-        .build_initialized()
-        .await?;
+    let start_app = || {
+        TestAppServer::builder()
+            .with_codex_home(home.path())
+            .without_managed_config()
+            .with_env_overrides(&[
+                ("OPENAI_API_KEY", None),
+                ("CODEX_API_KEY", None),
+                ("CODEX_ACCESS_TOKEN", None),
+            ])
+            .build_initialized()
+    };
+    let mut app = start_app().await?;
     let chat = app
         .start_thread(ThreadStartParams::default())
         .await?
@@ -109,6 +113,9 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat() -> Result<
         .start_turn_and_wait_for_completion(turn(&chat, "First message"))
         .await?;
     assert_eq!(seed.turn.status, TurnStatus::Completed);
+    app.shutdown_gracefully().await?;
+    drop(app);
+    let mut app = start_app().await?;
 
     // Keep an actual turn open on Alpha while the original chat sends another message.
     let other = app
@@ -143,6 +150,25 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat() -> Result<
         (&other, &held.turn.id)
     );
 
+    let reopened: ThreadResumeResponse = app
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: chat.clone(),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(reopened.thread.id, chat);
+    assert_eq!(
+        reopened
+            .thread
+            .turns
+            .iter()
+            .map(|turn| &turn.id)
+            .collect::<Vec<_>>(),
+        [&seed.turn.id]
+    );
     let continued = app
         .start_turn_and_wait_for_completion(turn(&chat, "Continue this chat"))
         .await?;

@@ -536,10 +536,72 @@ fn restart_applies_saved_updater_preference() -> Result<()> {
 
 #[test]
 fn unmanaged_app_server_does_not_launch_updater() -> Result<()> {
-    let mut daemon = TestDaemon::new()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        for (inherited_soft, inherited_hard, expected_soft) in [
+            (1024, 8192, 4096),
+            (1024, 2048, 2048),
+            (512, 8192, 512),
+            (2048, 8192, 2048),
+            (6144, 8192, 6144),
+        ] {
+            let mut daemon = TestDaemon::new()?;
+            let mut command = daemon.command();
+            let inherited_limit = libc::rlimit {
+                rlim_cur: inherited_soft,
+                rlim_max: inherited_hard,
+            };
+            // SAFETY: The hook uses only a child-local resource limit syscall.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const inherited_limit) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            assert_unmanaged_app_server(&mut daemon, &mut command)?;
+
+            let child = daemon
+                .unmanaged
+                .as_ref()
+                .context("missing app-server child")?;
+            let pid = libc::pid_t::try_from(child.id())?;
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: A null new limit queries the child without changing its limits.
+            let result = unsafe {
+                libc::prlimit(
+                    pid,
+                    libc::RLIMIT_NOFILE,
+                    /*new_limit*/ std::ptr::null(),
+                    &raw mut limit,
+                )
+            };
+            ensure!(result == 0, "prlimit: {}", std::io::Error::last_os_error());
+            assert_eq!(
+                (limit.rlim_cur, limit.rlim_max),
+                (expected_soft, inherited_hard),
+                "inherited soft limit {inherited_soft}",
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut daemon = TestDaemon::new()?;
+        let mut command = daemon.command();
+        assert_unmanaged_app_server(&mut daemon, &mut command)?;
+    }
+    Ok(())
+}
+
+fn assert_unmanaged_app_server(daemon: &mut TestDaemon, command: &mut Command) -> Result<()> {
     daemon.unmanaged = Some(
-        daemon
-            .command()
+        command
             .args(["app-server", "--listen", "unix://"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

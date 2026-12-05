@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import resource
 import select
 import signal
 import shutil
@@ -48,6 +49,18 @@ class ServingReceiptWaitTests(unittest.TestCase):
                 immutable_package_matches(package, package_sha, executable_sha)
             )
             self.assertFalse(immutable_package_matches(package, package_sha, "other"))
+            alias = package / "codex"
+            alias.symlink_to("bin/codex")
+            self.assertTrue(
+                immutable_package_matches(package, package_sha, executable_sha)
+            )
+            with self.assertRaisesRegex(RuntimeError, "package-symlink-not-supported"):
+                package_digest(package)
+            alias.unlink()
+            alias.symlink_to("codex-package.json")
+            with self.assertRaisesRegex(RuntimeError, "package-symlink-not-supported"):
+                immutable_package_matches(package, package_sha, executable_sha)
+            alias.unlink()
             (package / "codex-package.json").write_text(
                 '{"entrypoint":"bin/codex","changed":true}\n'
             )
@@ -305,6 +318,159 @@ class PostDeploymentQualificationTests(unittest.TestCase):
         self.assertTrue(select.select([server.stdout], [], [], 10)[0])
         self.assertEqual(server.stdout.readline(), b"ready\n")
         return server
+
+    def test_nofile_opt_in_checks_existing_and_replacement_peers(self):
+        import local_deploy_owner as launcher
+
+        inherited = resource.getrlimit(resource.RLIMIT_NOFILE)
+        hard = inherited[1]
+        if hard <= 1024:
+            self.skipTest("requires a hard descriptor limit above 1,024")
+        native_identity = launcher.identity
+        native_exited = launcher.exited
+
+        def fixture_identity(pid):
+            return {**native_identity(pid), "noNewPrivileges": 0}
+
+        cases = {
+            "adequate": None,
+            "replacement": None,
+            "external-low": None,
+            "adopt-desktop": None,
+            "adopt-wrong-process": "desktop-nofile-requires-pinned-replacement",
+            "wrong-pin": "old-endpoint-identity-mismatch",
+            "unpinned": "nofile-restart-requires-explicit-old-identity",
+        }
+        for case, refusal in cases.items():
+            with (
+                self.subTest(case=case),
+                tempfile.TemporaryDirectory(prefix="cxmp-nofile-", dir="/tmp") as temp,
+                patch.object(launcher, "identity", side_effect=fixture_identity),
+                patch.object(
+                    launcher,
+                    "exited",
+                    side_effect=lambda fd, seconds=None: (
+                        seconds is None or native_exited(fd, seconds)
+                    ),
+                ),
+            ):
+                root = Path(temp)
+                home = root / "home"
+                endpoint = home / "app-server-control/app-server-control.sock"
+                endpoint.parent.mkdir(parents=True)
+                package = root / "candidate"
+                binary = package / "bin/codex"
+                binary.parent.mkdir(parents=True)
+                shutil.copy2(sys.executable, binary)
+                (package / "codex-package.json").write_text(
+                    '{"entrypoint":"bin/codex","target":"test-linux"}'
+                )
+                children = []
+                owner = None
+                try:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
+                    old = self.start_server(endpoint)
+                    children.append(old)
+                    if case == "adequate":
+                        resource.prlimit(old.pid, resource.RLIMIT_NOFILE, (hard, hard))
+                    pinned = launcher.peer(endpoint)
+                    if case in {"wrong-pin", "adopt-wrong-process"}:
+                        pinned["startTicks"] = "wrong"
+                    plan = {
+                        "package": str(package),
+                        "packageSha256": launcher.package_digest(package),
+                        "executableSha256": launcher.digest(binary),
+                        "ownerUid": os.getuid(),
+                        "ownerHome": str(root),
+                        "codexHome": str(home),
+                        "state": str(root / "state"),
+                        "restartPolicy": "single-graceful-matching-unmanaged",
+                        "drainSeconds": 5,
+                        "raiseNofileToHardLimit": True,
+                    }
+                    if case in {"adopt-desktop", "adopt-wrong-process"}:
+                        plan["restartPolicy"] = "adopt-restarted-desktop"
+                    if case != "unpinned":
+                        plan["old"] = pinned
+                    plan_path = root / "plan.json"
+                    launcher.save(plan_path, plan)
+                    owner = launcher.Owner(plan_path)
+                    record_event = owner.event
+
+                    def start_replacement(_=None):
+                        self.assertEqual(old.poll(), -signal.SIGTERM)
+                        endpoint.unlink()
+                        replacement = self.start_server(endpoint)
+                        children.append(replacement)
+                        if case == "external-low":
+                            resource.prlimit(
+                                replacement.pid, resource.RLIMIT_NOFILE, (1024, hard)
+                            )
+                        return launcher.peer(endpoint)
+
+                    def record_and_launch_external(phase, **fields):
+                        record_event(phase, **fields)
+                        if phase == "old-exited" and case == "external-low":
+                            start_replacement()
+
+                    with (
+                        patch.object(owner, "command") as command,
+                        patch.object(
+                            owner, "event", side_effect=record_and_launch_external
+                        ),
+                        patch.object(
+                            owner,
+                            "start_canonical_daemon",
+                            side_effect=start_replacement,
+                        ) as launch,
+                    ):
+                        with self.assertRaisesRegex(
+                            RuntimeError, refusal or "serving-child-exited"
+                        ):
+                            owner.activate()
+                        if refusal:
+                            self.assertIsNone(old.poll())
+                            self.assertEqual(
+                                resource.prlimit(old.pid, resource.RLIMIT_NOFILE),
+                                (1024, hard),
+                            )
+                            launch.assert_not_called()
+                            command.assert_not_called()
+                            continue
+                        self.assertEqual(
+                            owner.receipt["serving"]["pid"], children[-1].pid
+                        )
+                        self.assertEqual(
+                            owner.receipt["servingNofile"],
+                            {
+                                "soft": 1024 if case == "external-low" else hard,
+                                "hard": hard,
+                            },
+                        )
+                        if case == "external-low":
+                            self.assertEqual(owner.receipt["result"], "failed")
+                            self.assertEqual(
+                                owner.receipt["events"][-1]["reason"],
+                                "serving-nofile-limit-mismatch",
+                            )
+                            launch.assert_not_called()
+                            command.assert_not_called()
+                        else:
+                            self.assertEqual(owner.receipt["result"], "passed")
+                            self.assertEqual(
+                                launch.call_count, int(case == "replacement")
+                            )
+                            command.assert_called_once()
+                finally:
+                    if owner is not None and hasattr(owner, "install_lock"):
+                        owner.install_lock.close()
+                    resource.setrlimit(resource.RLIMIT_NOFILE, inherited)
+                    for child in children:
+                        if child.poll() is None:
+                            child.terminate()
+                        child.wait(timeout=10)
+                        child.stdout.close()
+                        child.stderr.close()
 
     def make_fixture(self, root, server, checked_at_ms=None):
         from local_deploy_owner import identity, package_digest

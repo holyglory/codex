@@ -16,6 +16,7 @@ from local_deploy_owner import connected_peer, save
 
 HEADLINE_READY_TIMEOUT = 15
 ACCOUNT_POOL_KEY = "account_routing.max_accounts"
+DEFAULT_ACCOUNT_ROUTING_USAGE_THRESHOLD_PERCENT = 90
 
 
 class RpcError(RuntimeError):
@@ -599,22 +600,37 @@ def configure_account_routing(endpoint, home, expected_peer, max_accounts):
         rpc.connection.close()
 
 
-def verify_account_routing(rpc, max_accounts):
-    effective = account_pool_size(
-        rpc.call("config/read", {"includeLayers": False})["config"]
-    )
+def verify_account_routing(rpc, max_accounts, *, usage_threshold_percent=None):
+    config = rpc.call("config/read", {"includeLayers": False})["config"]
+    effective = account_pool_size(config)
     if type(effective) is not int or effective != max_accounts:
         raise RuntimeError("serving-account-routing-limit-mismatch")
+    if usage_threshold_percent is not None:
+        threshold = config["account_routing"].get("usage_threshold_percent")
+        if threshold is None:
+            # config/read returns merged TOML. The runtime applies this
+            # default when the optional setting is absent.
+            threshold = DEFAULT_ACCOUNT_ROUTING_USAGE_THRESHOLD_PERCENT
+        if type(threshold) is not int or threshold != usage_threshold_percent:
+            raise RuntimeError("serving-account-routing-threshold-mismatch")
     return effective
 
 
 def read_installed_account_routing(
-    endpoint, home, expected_peer, version, max_accounts
+    endpoint,
+    home,
+    expected_peer,
+    version,
+    max_accounts,
+    *,
+    usage_threshold_percent=None,
 ):
     rpc = Rpc(endpoint, expected_peer=expected_peer)
     try:
         initialize_routing_rpc(rpc, home, "local_routing_verification", version)
-        return verify_account_routing(rpc, max_accounts)
+        return verify_account_routing(
+            rpc, max_accounts, usage_threshold_percent=usage_threshold_percent
+        )
     finally:
         rpc.connection.close()
 

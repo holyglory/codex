@@ -794,7 +794,12 @@ class LocalDeployAccountRoutingTests(unittest.TestCase):
         with patch("local_deploy_rpc.Rpc", return_value=rpc):
             self.assertEqual(
                 read_installed_account_routing(
-                    home / "socket", home, {"pid": 123}, version, 5
+                    home / "socket",
+                    home,
+                    {"pid": 123},
+                    version,
+                    5,
+                    usage_threshold_percent=90,
                 ),
                 5,
             )
@@ -803,6 +808,36 @@ class LocalDeployAccountRoutingTests(unittest.TestCase):
             ["initialize", "config/read"],
         )
         rpc.call.assert_called_with("config/read", {"includeLayers": False})
+
+    def test_installed_config_check_rejects_a_threshold_override(self):
+        home = Path("/fixture/codex")
+        version = "0.173.0+multi.2"
+        rpc = Mock()
+        rpc.call.side_effect = [
+            {"codexHome": str(home), "userAgent": f"fixture/{version}"},
+            {
+                "config": {
+                    "account_routing": {
+                        "max_accounts": 5,
+                        "usage_threshold_percent": 85,
+                    }
+                }
+            },
+        ]
+        with (
+            patch("local_deploy_rpc.Rpc", return_value=rpc),
+            self.assertRaisesRegex(
+                RuntimeError, "serving-account-routing-threshold-mismatch"
+            ),
+        ):
+            read_installed_account_routing(
+                home / "socket",
+                home,
+                {"pid": 123},
+                version,
+                5,
+                usage_threshold_percent=90,
+            )
 
 
 class LocalDeployRpcTests(unittest.TestCase):

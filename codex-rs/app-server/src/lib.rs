@@ -131,8 +131,6 @@ mod gateway_oauth_notifications;
 mod image_url;
 pub mod in_process;
 mod log_write_warning;
-#[cfg(unix)]
-mod managed_daemon;
 mod mcp_refresh;
 mod message_processor;
 mod model_catalog;
@@ -154,6 +152,8 @@ mod thread_status;
 mod transport;
 mod turn_admission;
 mod turn_cost_worker;
+#[cfg(unix)]
+mod unix_socket_limits;
 mod user_verification;
 mod user_verification_response;
 
@@ -542,8 +542,6 @@ pub async fn run_main_with_transport_options(
     let _registered_core = codex_windows_sandbox::registered_core_requested();
     let managed_daemon = matches!(&transport, AppServerTransport::UnixSocket { .. })
         && runtime_options.managed_daemon;
-    #[cfg(unix)]
-    let nofile_limit_result = managed_daemon.then(managed_daemon::raise_nofile_limit);
     let loader_overrides = loader_overrides_with_test_user_config_file(
         loader_overrides,
         test_user_config_file_from_env(),
@@ -563,6 +561,25 @@ pub async fn run_main_with_transport_options(
         )
     })?;
     let codex_home = find_codex_home()?;
+    #[cfg(unix)]
+    let nofile_limit_result = match &transport {
+        AppServerTransport::UnixSocket { .. } if managed_daemon => {
+            Some(unix_socket_limits::NofileLimitPolicy::ManagedDaemon)
+        }
+        // Desktop can own the shared control socket without using the managed daemon lifecycle.
+        #[cfg(target_os = "linux")]
+        AppServerTransport::UnixSocket { socket_path }
+            if app_server_control_socket_path(&codex_home)
+                .is_ok_and(|control_socket| socket_path == &control_socket) =>
+        {
+            Some(unix_socket_limits::NofileLimitPolicy::DefaultControlSocket)
+        }
+        AppServerTransport::Stdio
+        | AppServerTransport::UnixSocket { .. }
+        | AppServerTransport::WebSocket { .. }
+        | AppServerTransport::Off => None,
+    }
+    .map(unix_socket_limits::raise_nofile_limit);
     let startup_cwd = std::env::current_dir().ok();
     let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
         arg0_paths.codex_self_exe.clone(),
@@ -794,7 +811,7 @@ pub async fn run_main_with_transport_options(
 
     #[cfg(unix)]
     if let Some(Err(err)) = nofile_limit_result {
-        warn!(%err, "failed to raise managed app-server file descriptor limit");
+        warn!(%err, "failed to raise Unix-socket app-server file descriptor limit");
     }
     for warning in &config_warnings {
         match &warning.details {
