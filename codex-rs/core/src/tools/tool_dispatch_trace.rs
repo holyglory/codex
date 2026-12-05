@@ -43,10 +43,7 @@ impl ToolDispatchTrace {
         status: ExecutionStatus,
     ) {
         if let Some(usage) = &self.usage {
-            // An Ok dispatch has a terminal result even when its model-visible
-            // wrapper marks the content unsuccessful; handler errors use
-            // record_failed and retain the failure outcome.
-            usage.finish(codex_usage::UsageOutcome::Completed);
+            usage.finish_tool_dispatch(&status);
         }
         if !self.context.is_enabled() {
             return;

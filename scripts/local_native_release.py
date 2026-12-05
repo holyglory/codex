@@ -28,6 +28,7 @@ from local_native_artifacts import (
     safe_extract,
     source_identity,
     verify_build,
+    verify_reminder_restart,
     write_json,
 )
 
@@ -223,6 +224,7 @@ def verify_target(args):
     output.mkdir(parents=True)
     safe_extract(incoming / f"codex-package-{args.target}.tar.gz", output / "package")
     package = output / "package"
+    executable_sha256 = file_info(package / "bin/codex")["sha256"]
     for relative in [
         *(f"bin/{name}" for name in BINARIES),
         "codex-resources/bwrap",
@@ -277,6 +279,10 @@ def verify_target(args):
     runner.run(
         "native-rg-version", [str(package / "codex-path/rg"), "--version"], timeout=60
     )
+    require(
+        file_info(package / "bin/codex")["sha256"] == executable_sha256,
+        "Native executable changed during verification",
+    )
     verify_build(incoming, args.manifest_sha256, root, args.commit, args.target)
     receipt = {
         "schema": 1,
@@ -294,6 +300,7 @@ def verify_target(args):
             ]
         },
         "build_manifest_sha256": args.manifest_sha256,
+        "executable_sha256": executable_sha256,
         "runtime_host": host,
         "checks": runner.checks,
         "producer": helpers,
@@ -354,6 +361,17 @@ def seal_target(args):
         check_logs(verified, receipt["checks"]) == REQUIRED_CHECKS,
         "Native acceptance checks are incomplete",
     )
+    reminder_proof = getattr(args, "reminder_proof", None)
+    if reminder_proof is not None:
+        identity = source_identity(root, args.commit)
+        reminder_evidence = verify_reminder_restart(
+            reminder_proof, identity, verified / "package/bin/codex"
+        )
+        require(
+            reminder_evidence["run_id"] == receipt["coordinator_run_id"]
+            and reminder_evidence["executable_sha256"] == receipt["executable_sha256"],
+            "Reminder and native verification must bind the same executable and run",
+        )
     require(not output.exists(), "Preserve the existing sealed handoff")
     output.mkdir(parents=True)
     shutil.copytree(verified / "logs", output / "logs")
@@ -402,6 +420,10 @@ def seal_target(args):
             )
         },
     }
+    if reminder_proof is not None:
+        sealed_reminder_proof = output / "reminder-restart.json"
+        write_json(sealed_reminder_proof, reminder_evidence)
+        native["reminder_restart_sha256"] = file_info(sealed_reminder_proof)["sha256"]
     write_json(output / "native-manifest.json", native)
     return file_info(output / "native-manifest.json")
 
@@ -458,6 +480,7 @@ def main():
         if phase == "seal":
             command.add_argument("--verification", type=Path, required=True)
             command.add_argument("--verification-sha256", required=True)
+            command.add_argument("--reminder-proof", type=Path)
         if phase == "fetch":
             command.add_argument("--asset-url", required=True)
             command.add_argument("--asset-sha256", required=True)

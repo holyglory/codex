@@ -1,4 +1,54 @@
 schema = 2
+[test.multi2-reminders]
+timeout_seconds = 14400
+[test.multi2-reminders.env]
+CODEX_REPO_ROOT = "."
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+INSTA_UPDATE = "no"
+[[test.multi2-reminders.check]]
+name = "reminders-and-previous-incident"
+tier = "release"
+timeout_seconds = 13800
+command = ["just", "test", "--locked", "-p", "codex-app-server", "-p", "codex-cli", "--test", "all", "--test", "app_server_daemon", "-E", "test(review_and_delivery_reminders_wake_only_their_owning_chat_after_restart) | test(websocket_wake_policy_requires_authenticated_control) | test(busy_assignment_and_usage_rejection_continue_the_same_chat) | test(weekly_limit_continues) | test(streamed_five_hour_limit_continues) | test(unmanaged_app_server_does_not_launch_updater) | test(setup_gcp_stops_the_credential_command_when_network_permission_is_revoked)", "--no-tests=fail", "--retries", "0"]
+[[test.multi2-reminders.check]]
+name = "explicit-work-and-delivery-health"
+tier = "release"
+timeout_seconds = 13800
+command = ["just", "test", "--locked", "-p", "codex-core", "--test", "all", "-E", "test(unified_exec_exports_declared_review_context_and_falls_back_when_unavailable) | test(configured_local_coordinator_mcp_calls_register_only_healthy_bound_work)", "--no-tests=fail", "--retries", "0"]
+[[test.multi2-reminders.check]]
+name = "alarm-storage-and-protocol"
+tier = "release"
+timeout_seconds = 13800
+command = ["just", "test", "--locked", "-p", "codex-state", "-p", "codex-event-subscriptions", "-p", "codex-app-server-protocol", "-E", "test(runtime::event_subscriptions::tests) | package(codex-event-subscriptions) | package(codex-app-server-protocol)", "--no-tests=fail", "--retries", "0"]
+[[test.multi2-reminders.check]]
+name = "local-update-owner"
+tier = "release"
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_local_deploy*.py"]
+
+[test.daemon-file-limits]
+timeout_seconds = 7200
+[test.daemon-file-limits.env]
+CODEX_REPO_ROOT = "."
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+INSTA_UPDATE = "no"
+[[test.daemon-file-limits.check]]
+name = "owner-restart"
+tier = "release"
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_local_deploy*.py"]
+[[test.daemon-file-limits.check]]
+name = "listener-and-resumed-turn"
+tier = "release"
+timeout_seconds = 7100
+command = ["just", "test", "--locked", "-p", "codex-cli", "-p", "codex-app-server", "--test", "app_server_daemon", "--test", "all", "-E", "test(unmanaged_app_server_does_not_launch_updater) | test(busy_assignment_and_usage_rejection_continue_the_same_chat) | test(setup_gcp_stops_the_credential_command_when_network_permission_is_revoked)", "--no-tests=fail", "--retries", "0"]
+
 [test.pricing-focused]
 timeout_seconds = 14400
 [test.pricing-focused.env]
@@ -193,3 +243,99 @@ name = "capacity-failover-and-observability"
 tier = "release"
 timeout_seconds = 10000
 command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(the_next_turn_uses_another_account_after_three_model_capacity_rejections)", "--retries", "0"]
+
+[test.multi2-native-x64]
+timeout_seconds = 11400
+[test.multi2-native-x64.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+PYTHONDONTWRITEBYTECODE = "1"
+TARGET = "x86_64-unknown-linux-musl"
+CODEX_NATIVE_RELEASE_DIR = "codex-rs/target/multi2-native"
+CODEX_RELEASE_REMINDER_PROOF = "codex-rs/target/multi2-native/verified/reminder-restart.json"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-release-target-x64-musl"
+CODEX_MUSL_CACHE = "/mnt/build-storage/codex/rebase173-musl-cache"
+CODEX_MUSL_ZIG = "/mnt/build-storage/codex/state/codex-musl-tools-zig-0.14.0/zig-linux-x86_64-0.14.0/zig"
+CODEX_NATIVE_STRIP = "/usr/bin/llvm-strip-21"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8-1103a8f647c3-x64-musl"
+
+[[test.multi2-native-x64.check]]
+name = "compile-native-package"
+tier = "release"
+timeout_seconds = 7800
+resources = [{kind = "directory", id = "codex-rs/target/multi2-native", access = "exclusive"}]
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "bash", "scripts/run_local_musl_release_stage.sh", "compile"]
+
+[[test.multi2-native-x64.check]]
+name = "verify-native-package"
+tier = "release"
+requires = ["compile-native-package"]
+timeout_seconds = 1500
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "bash", "scripts/run_local_musl_release_stage.sh", "verify"]
+
+[[test.multi2-native-x64.check]]
+name = "verify-packaged-reminder-restart"
+tier = "release"
+requires = ["verify-native-package"]
+timeout_seconds = 1800
+env = {CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target", RUSTUP_TOOLCHAIN = "1.99.1", RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz", RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"}
+command = ["python3", "scripts/local_musl_activation.py", "reminders", "--executable", "codex-rs/target/multi2-native/verified/package/bin/codex", "--output", "codex-rs/target/multi2-native/verified/reminder-restart.json"]
+
+[[test.multi2-native-x64.check]]
+name = "seal-native-package"
+tier = "release"
+requires = ["verify-packaged-reminder-restart"]
+timeout_seconds = 180
+command = ["bash", "scripts/run_local_musl_release_stage.sh", "seal"]
+retained_artifacts = [{name = "linux-x64-musl", path = "codex-rs/target/multi2-native/sealed", max_bytes = 1073741824}]
+
+[test.multi2-activation-plan]
+timeout_seconds = 150
+[[test.multi2-activation-plan.check]]
+name = "prepare-owner-handover"
+tier = "release"
+command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/multi2-native/sealed", "--plan", "codex-rs/target/multi2-local-plan.json"]
+
+[test.multi2-desktop-activation-plan]
+timeout_seconds = 150
+[[test.multi2-desktop-activation-plan.check]]
+name = "prepare-pinned-desktop-recovery"
+tier = "release"
+command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/multi2-native/sealed", "--plan", "codex-rs/target/multi2-desktop-plan.json", "--repair-desktop"]
+
+[deployment.local-activation-multi2]
+source = ["worktree"]
+components = ["owner"]
+public = false
+[deployment.local-activation-multi2.component.owner]
+type = "process"
+allow_new_privileges = true
+command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/multi2-local-plan.json"]
+port = false
+route = false
+persistent_paths = ["codex-rs/target/multi2-local-plan.json"]
+
+[deployment.local-activation-multi2-desktop]
+source = ["worktree"]
+components = ["owner"]
+public = false
+[deployment.local-activation-multi2-desktop.component.owner]
+type = "process"
+allow_new_privileges = true
+command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/multi2-desktop-plan.json"]
+port = false
+route = false
+persistent_paths = ["codex-rs/target/multi2-desktop-plan.json"]
+
+[test.multi2-live-qualification]
+timeout_seconds = 1900
+[test.multi2-live-qualification.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase173-target"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable173-multi1-v8/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+[[test.multi2-live-qualification.check]]
+name = "verify-installed-release"
+tier = "release"
+command = ["bash", "-ec", "plan=codex-rs/target/multi2-local-plan.json; if [[ -e codex-rs/target/multi2-desktop-plan.json ]]; then plan=codex-rs/target/multi2-desktop-plan.json; fi; exec python3 scripts/local_musl_activation.py qualify --plan \"$plan\" --artifact multi2-installed --output codex-rs/target/multi2-installed"]
+retained_artifacts = [{name = "multi2-installed", path = "codex-rs/target/multi2-installed", max_bytes = 1073741824}]

@@ -39,6 +39,7 @@ impl ThreadLifecycleContributor<Config> for CaptureLifecycle {
                     repository_id: None,
                     activity: Arc::default(),
                     tool_operations: Arc::default(),
+                    alarms: None,
                 });
                 let operation =
                     Operation::start(Arc::clone(&context), "thread_started", "thread_stopped");

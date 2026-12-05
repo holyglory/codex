@@ -62,6 +62,10 @@ use tracing::info;
 use tracing::warn;
 
 pub async fn interrupt(sess: &Arc<Session>) {
+    {
+        let _alarm_admission = sess.lock_alarm_admission().await;
+        sess.suspend_alarm_work().await;
+    }
     sess.interrupt_task(sess.active_turn.lock().await).await;
 }
 

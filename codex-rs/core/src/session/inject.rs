@@ -196,6 +196,18 @@ impl Session {
         .await;
     }
 
+    pub(crate) async fn record_alarm_conversation_item(
+        &self,
+        turn: &TurnContext,
+        model: &ModelInfo,
+        item: ResponseItemEnvelope,
+    ) -> std::io::Result<()> {
+        self.try_ensure_rollout_materialized(PersistContext::Standard)
+            .await?;
+        self.record_prepared_items(turn, model, vec![item], Vec::new(), /*realtime*/ None)
+            .await
+    }
+
     pub(crate) async fn record_realtime_session_chunk(
         &self,
         turn: &TurnContext,

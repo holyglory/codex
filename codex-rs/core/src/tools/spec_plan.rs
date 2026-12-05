@@ -7,6 +7,7 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::code_mode::execute_spec::create_code_mode_tool;
 use crate::tools::effective_tool_mode;
 use crate::tools::handlers::AccountManagementHandler;
+use crate::tools::handlers::AlarmHandler;
 use crate::tools::handlers::ApplyPatchHandler;
 use crate::tools::handlers::CodeModeExecuteHandler;
 use crate::tools::handlers::CodeModeWaitHandler;
@@ -112,6 +113,7 @@ const IMAGEGEN_TOOL_NAME: &str = "imagegen";
 #[derive(Clone, Copy)]
 struct CoreToolPlanContext<'a> {
     tool_policy: &'a codex_extension_api::ToolPolicy,
+    alarm_dispatch_available: bool,
     turn_context: &'a TurnContext,
     model_info: &'a ModelInfo,
     environments: &'a TurnEnvironmentSnapshot,
@@ -142,6 +144,9 @@ pub(crate) fn build_tool_router(
         .thread_extension_data
         .get::<crate::WaitForEnvironmentToolConfig>();
     let context = CoreToolPlanContext {
+        alarm_dispatch_available: session
+            .state_db()
+            .is_some_and(|db| db.event_subscriptions().service().is_running()),
         tool_policy: &session.tool_policy,
         turn_context,
         model_info,
@@ -309,6 +314,7 @@ pub(crate) fn build_core_tool_registry(
     let default_agent_type_description =
         crate::agent::role::spawn_tool_spec::build(&std::collections::BTreeMap::new());
     let context = CoreToolPlanContext {
+        alarm_dispatch_available: false,
         tool_policy: &Default::default(),
         turn_context,
         model_info,
@@ -1362,6 +1368,17 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         registry.add(UsageWorkHandler);
         registry.add(UsageWorkBoundaryHandler);
         registry.add(AccountManagementHandler);
+        if !turn_context.config.ephemeral && context.alarm_dispatch_available {
+            for name in [
+                "alarm_set",
+                "alarm_status",
+                "alarm_list",
+                "alarm_ack",
+                "alarm_cancel",
+            ] {
+                registry.add(AlarmHandler(name));
+            }
+        }
     }
     if features.enabled(Feature::SleepTool)
         && match turn_context.config.sleep_tool_mode {

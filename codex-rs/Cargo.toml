@@ -60,6 +60,7 @@ members = [
     "http-client",
     "http-headers-helper",
     "secrets",
+    "event-subscriptions",
     "exec",
     "file-system",
     "exec-server-protocol",
@@ -181,7 +182,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.173.0+multi.1"
+version = "0.173.0+multi.2"
 # Track the edition for all workspace crates in one place. Individual
 # crates can still override this value, but keeping it here means new
 # crates created with `cargo new -w ...` automatically inherit the 2024
@@ -246,6 +247,7 @@ codex-core-plugin-common = { path = "core-plugin-common" }
 codex-core-plugins = { path = "core-plugins" }
 codex-diagnostics = { path = "diagnostics" }
 codex-direct-tool-timing = { path = "direct-tool-timing" }
+codex-event-subscriptions = { path = "event-subscriptions" }
 codex-exec = { path = "exec" }
 codex-file-system = { path = "file-system" }
 codex-exec-server-protocol = { path = "exec-server-protocol" }

@@ -175,6 +175,9 @@ pub(crate) struct MessageProcessor {
     startup_warnings: StartupWarnings,
     models_refresh_worker: ModelsRefreshWorker,
     turn_cost_worker: Option<TurnCostWorker>,
+    alarm_dispatcher: Option<crate::alarm_dispatcher::AlarmDispatcher>,
+    websocket_alarm_control: bool,
+    coordinator_event_bridge: Option<crate::coordinator_event_bridge::CoordinatorEventBridge>,
     skills_watcher: Arc<SkillsWatcher>,
     account_processor: Arc<AccountRequestProcessor>,
     account_profile_processor: AccountProfileRequestProcessor,
@@ -657,6 +660,25 @@ impl MessageProcessor {
             rpc_transport,
             Arc::clone(&user_verification),
         );
+        let fs_watch_manager = FsWatchManager::new(outgoing.clone());
+        let alarm_store = state_db
+            .as_ref()
+            .filter(|_| {
+                matches!(&config.experimental_thread_store, ThreadStoreConfig::Local)
+                    && config.features.enabled(Feature::LocalAccountAndUsageTools)
+            })
+            .map(|state| state.event_subscriptions());
+        let alarm_dispatcher = alarm_store.map(|store| {
+            crate::alarm_dispatcher::AlarmDispatcher::spawn(store.clone(), thread_processor.clone())
+        });
+        let coordinator_event_bridge = alarm_store.map(|store| {
+            crate::coordinator_event_bridge::CoordinatorEventBridge::spawn(
+                Arc::new(store.clone()),
+                Arc::new(store.service()),
+                config.codex_home.clone(),
+                fs_watch_manager.file_watcher(),
+            )
+        });
         let external_agent_config_processor =
             ExternalAgentConfigRequestProcessor::new(ExternalAgentConfigRequestProcessorArgs {
                 outgoing: outgoing.clone(),
@@ -673,7 +695,7 @@ impl MessageProcessor {
             EnvironmentRequestProcessor::new(thread_manager.environment_manager());
         let fs_processor = FsRequestProcessor::new(
             Arc::clone(&environment_manager_for_requests),
-            FsWatchManager::new(outgoing.clone()),
+            fs_watch_manager,
         );
         let windows_sandbox_processor = WindowsSandboxRequestProcessor::new(
             outgoing.clone(),
@@ -692,6 +714,9 @@ impl MessageProcessor {
             },
             models_refresh_worker,
             turn_cost_worker,
+            alarm_dispatcher,
+            websocket_alarm_control: false,
+            coordinator_event_bridge,
             skills_watcher,
             account_processor,
             account_profile_processor,
@@ -719,6 +744,10 @@ impl MessageProcessor {
             windows_sandbox_processor,
             request_serialization_queues,
         }
+    }
+
+    pub(crate) fn allow_websocket_alarm_control(&mut self) {
+        self.websocket_alarm_control = true;
     }
 
     pub(crate) fn clear_runtime_references(&self) {
@@ -965,6 +994,14 @@ impl MessageProcessor {
         if let Some(worker) = &self.turn_cost_worker {
             worker.shutdown();
         }
+        if let Some(bridge) = &self.coordinator_event_bridge
+            && let Err(error) = bridge.shutdown().await
+        {
+            tracing::warn!(%error, "Coordinator alarm bridge did not exit cleanly");
+        }
+        if let Some(dispatcher) = &self.alarm_dispatcher {
+            dispatcher.stop();
+        }
         self.thread_processor.drain_background_tasks().await;
     }
 
@@ -977,6 +1014,12 @@ impl MessageProcessor {
     }
 
     pub(crate) async fn shutdown_threads(&self) {
+        if let Some(bridge) = &self.coordinator_event_bridge {
+            bridge.cancel();
+        }
+        if let Some(dispatcher) = &self.alarm_dispatcher {
+            dispatcher.stop();
+        }
         self.thread_processor.shutdown_threads().await;
     }
 
@@ -1324,6 +1367,24 @@ impl MessageProcessor {
             | ClientRequest::AccountAutoSelectionRead { .. }
             | ClientRequest::AccountAutoSelectionWrite { .. }) => {
                 self.handle_local_client_request(request).await
+            }
+            ClientRequest::EventSubscriptionWakePolicy { params, .. } => {
+                // Only protected operator connections may manage background wake grants.
+                use crate::transport::ConnectionOrigin;
+                let authorized_control = match session.origin {
+                    ConnectionOrigin::Stdio | ConnectionOrigin::InProcess => true,
+                    ConnectionOrigin::WebSocket => self.websocket_alarm_control,
+                    ConnectionOrigin::RemoteControl => false,
+                };
+                if !authorized_control {
+                    return Err(invalid_request(
+                        "alarm wake permissions require a local or authenticated WebSocket connection",
+                    ));
+                }
+                self.thread_processor
+                    .alarm_wake_policy(params)
+                    .await
+                    .map(|response| Some(response.into()))
             }
             ClientRequest::ConfigRead { params, .. } => self
                 .config_processor

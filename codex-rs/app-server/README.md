@@ -619,6 +619,39 @@ requested fork boundary.
 
 `thread/settings/update` returns success after Core accepts the update, including an unchanged selection. Rejections are returned as request errors. `thread/settings/updated` reports effective changes, including the ordered `environments` selection, and is not a per-request acknowledgment. Updating both scopes requires two separate requests; they are not atomic.
 
+# Durable reminder delivery
+
+Experimental clients use `eventSubscription/wakePolicy` to read or change how
+a persistent root thread receives reminders. Pass `threadId` to read its current
+`revision`, pending count, and saved permissions. To allow an idle thread to
+wake, send a `set` command with the returned revision and the reference for
+the user's authorization.
+
+```json
+{
+  "threadId": "<thread-id>",
+  "command": {
+    "action": "set",
+    "scope": { "type": "thread" },
+    "policy": "allowBackground",
+    "expectedRevision": 0,
+    "authorizationRef": "<user-grant-reference>"
+  }
+}
+```
+
+Use the `subscription` scope with a specific `subscriptionId` to grant a
+single alarm permission to wake the chat. The default `runningOnly` policy
+keeps a due reminder for the next admitted turn. Stop suspends earlier
+background grants until the user starts another turn. Pending reminders retain
+their original deadline across restarts.
+
+Coordinator supplies performance-review windows. A chat with a registered
+native route receives its review as a durable alarm. Delivery deadlines use
+`alarm_set` on the owning chat. A new delivery window uses a new deduplication
+key. Acknowledging an alarm records receipt by the chat. Coordinator records
+completed reviews and qualified deliveries separately.
+
 # Deprecated thread personality setting
 
 `thread/start`, `thread/resume`, `thread/settings/update`, and `turn/start` still

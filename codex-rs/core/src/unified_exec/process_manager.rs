@@ -144,7 +144,9 @@ pub(crate) fn exec_env_policy_from_shell_policy(
         codex_apply_patch::CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR.to_string(),
         PLUGIN_METRICS_OUTPUT_ENV_VAR.to_string(),
     ]);
+    exclude.extend(crate::project_work_context::WORK_CONTEXT_ENV_VARS.map(str::to_owned));
     let mut r#set = policy.r#set.clone();
+    crate::project_work_context::strip_work_context_env(&mut r#set);
     r#set.retain(|key, _| {
         ![
             CODEX_PERMISSION_PROFILE_ENV_VAR,
@@ -1495,7 +1497,8 @@ impl UnifiedExecProcessManager {
     ) -> Result<(UnifiedExecAttempt, Option<DeferredNetworkApproval>), UnifiedExecError> {
         let prepared = &request.prepared;
         let shell_environment_policy = prepared.turn_environment.shell_environment_policy();
-        let local_policy_env = create_env(shell_environment_policy, /*thread_id*/ None);
+        let mut local_policy_env = create_env(shell_environment_policy, /*thread_id*/ None);
+        crate::project_work_context::strip_work_context_env(&mut local_policy_env);
         let mut env = local_policy_env.clone();
         #[cfg(windows)]
         env.retain(|name, _| !name.eq_ignore_ascii_case(CODEX_THREAD_ID_ENV_VAR));
@@ -1505,12 +1508,14 @@ impl UnifiedExecProcessManager {
         );
         set_tool_call_id_env_var(&mut env, Some(&context.call_id));
         inject_session_env(&mut env, context.session.session_id());
+        crate::project_work_context::inject_shell_work_context(context, prepared, &mut env).await;
         inject_apply_patch_env(&mut env);
         let active_permission_profile = prepared.turn_environment.active_permission_profile();
         inject_permission_profile_env(&mut env, active_permission_profile.as_ref());
         let mut env = apply_unified_exec_env(env);
         strip_output_env(&mut env);
         let mut explicit_env_overrides = shell_environment_policy.r#set.clone();
+        crate::project_work_context::strip_work_context_env(&mut explicit_env_overrides);
         strip_output_env(&mut explicit_env_overrides);
         let exec_server_env_config = ExecServerEnvConfig {
             policy: exec_env_policy_from_shell_policy(shell_environment_policy),

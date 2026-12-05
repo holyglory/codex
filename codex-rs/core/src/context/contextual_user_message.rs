@@ -6,6 +6,7 @@ use codex_protocol::models::ResponseItem;
 use super::AdditionalContextUserFragment;
 use super::AgentMessageBoardNotification;
 use super::ContextualUserFragment;
+use super::DurableAlarmContext;
 use super::GuardianRetainedInstructions;
 use super::InternalModelContextFragment;
 use super::LegacyApplyPatchExecCommandWarning;
@@ -38,6 +39,7 @@ const CONTEXTUAL_USER_FRAGMENT_MATCHERS: &[fn(&str) -> bool] = &[
     LegacyApplyPatchExecCommandWarning::matches_text,
     LegacyModelMismatchWarning::matches_text,
     UsageWorkBoundaryPrompt::matches_text,
+    DurableAlarmContext::matches_text,
 ];
 
 /// Hidden runtime context is not user authorization. Explicit user goal edits are.

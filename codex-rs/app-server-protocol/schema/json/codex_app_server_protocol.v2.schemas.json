@@ -7987,6 +7987,176 @@
       "title": "ErrorNotification",
       "type": "object"
     },
+    "EventWakePolicy": {
+      "enum": [
+        "runningOnly",
+        "allowBackground"
+      ],
+      "type": "string"
+    },
+    "EventWakePolicyCommand": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "read"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "title": "ReadEventWakePolicyCommand",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "set"
+              ],
+              "type": "string"
+            },
+            "authorizationRef": {
+              "type": "string"
+            },
+            "expectedRevision": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "policy": {
+              "$ref": "#/definitions/EventWakePolicy"
+            },
+            "scope": {
+              "$ref": "#/definitions/EventWakeScope"
+            }
+          },
+          "required": [
+            "action",
+            "authorizationRef",
+            "expectedRevision",
+            "policy",
+            "scope"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EventWakePolicyEntry": {
+      "properties": {
+        "authorizationRef": {
+          "type": "string"
+        },
+        "policy": {
+          "$ref": "#/definitions/EventWakePolicy"
+        },
+        "scope": {
+          "$ref": "#/definitions/EventWakeScope"
+        },
+        "suspended": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "authorizationRef",
+        "policy",
+        "scope",
+        "suspended"
+      ],
+      "type": "object"
+    },
+    "EventWakeScope": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "enum": [
+                "thread"
+              ],
+              "title": "ThreadEventWakeScopeType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "ThreadEventWakeScope",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "subscriptionId": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "subscription"
+              ],
+              "title": "SubscriptionEventWakeScopeType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "subscriptionId",
+            "type"
+          ],
+          "title": "SubscriptionEventWakeScope",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "projectId": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "projectDelivery"
+              ],
+              "title": "ProjectDeliveryEventWakeScopeType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "projectId",
+            "target",
+            "type"
+          ],
+          "title": "ProjectDeliveryEventWakeScope",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "projectId": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "projectReview"
+              ],
+              "title": "ProjectReviewEventWakeScopeType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "projectId",
+            "type"
+          ],
+          "title": "ProjectReviewEventWakeScope",
+          "type": "object"
+        }
+      ]
+    },
     "ExperimentalFeature": {
       "properties": {
         "announcement": {

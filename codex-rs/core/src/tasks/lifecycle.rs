@@ -26,6 +26,23 @@ impl Session {
             .extension_data
             .insert(turn_context.session_telemetry.clone());
         let collaboration_mode = turn_context.collaboration_mode();
+        if phase == TurnStartPhase::BeforeTaskRegistration {
+            if turn_context
+                .turn_metadata_state
+                .current_turn_trigger()
+                .as_deref()
+                == Some(crate::session::durable_alarms::ALARM_TURN_TRIGGER)
+            {
+                turn_context.extension_data.insert(crate::DurableAlarmTurn);
+                self.services
+                    .thread_extension_data
+                    .insert(crate::DurableAlarmOnlyThread);
+            } else {
+                self.services
+                    .thread_extension_data
+                    .remove::<crate::DurableAlarmOnlyThread>();
+            }
+        }
         for contributor in self.services.extensions.turn_lifecycle_contributors() {
             if contributor.turn_start_phase(&self.services.thread_extension_data) != phase {
                 continue;

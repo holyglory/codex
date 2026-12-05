@@ -779,8 +779,13 @@ pub(crate) async fn record_pending_input(
             .await?;
         }
         TurnInput::ResponseItem(item) => {
-            sess.record_annotated_conversation_items(turn_context, model_info, vec![item])
-                .await;
+            if let Some(id) = sess.queued_alarm_id(&item.item) {
+                sess.commit_alarm_input(id, turn_context, model_info, item)
+                    .await?;
+            } else {
+                sess.record_annotated_conversation_items(turn_context, model_info, vec![item])
+                    .await;
+            }
         }
         TurnInput::FunctionCallOutput(item) => {
             sess.record_annotated_conversation_items(turn_context, model_info, vec![item.clone()])

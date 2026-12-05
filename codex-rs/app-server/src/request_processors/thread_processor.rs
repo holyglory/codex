@@ -11,6 +11,9 @@ mod resume_permit;
 mod workspace_switching;
 use resume_permit::ResumePermit;
 
+#[path = "thread_alarm.rs"]
+mod thread_alarm;
+
 #[path = "thread_resume_account.rs"]
 mod thread_resume_account;
 

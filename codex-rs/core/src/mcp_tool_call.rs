@@ -601,6 +601,16 @@ async fn handle_approved_mcp_tool_call(
                         Some(metadata),
                         prepared_call.is_host_owned_apps(),
                     );
+                    if let Some(work) = crate::project_work_context::mcp_work_context(
+                        sess,
+                        turn_context,
+                        &prepared_call,
+                    )
+                    .await
+                        && let Some(JsonValue::Object(meta)) = &mut request_meta
+                    {
+                        meta.insert("devcoordinator/work_context".into(), work);
+                    }
                     if let Some(recipient) = sess
                         .services
                         .thread_extension_data

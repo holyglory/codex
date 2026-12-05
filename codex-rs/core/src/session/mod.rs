@@ -263,6 +263,7 @@ mod compaction_replacement;
 mod config_refresh;
 pub(crate) mod context_window;
 mod daemon_recovery;
+pub(crate) mod durable_alarms;
 mod environment;
 mod executor_discovery;
 pub(crate) use executor_discovery::ExecutorDiscovery;
@@ -4144,6 +4145,9 @@ impl Session {
                     .get_or_insert_with(|| with_serialization_allowance(policy).token_budget());
             }
         }
+        let is_alarm = items
+            .iter()
+            .any(|envelope| self.queued_alarm_id(&envelope.item).is_some());
         let has_user_turn_boundary = items
             .iter()
             .any(|envelope| crate::context_manager::is_user_turn_boundary(&envelope.item));
@@ -4288,7 +4292,9 @@ impl Session {
                 .map(RolloutItem::EventMsg)
                 .chain(items.into_iter().map(RolloutItem::ResponseItem))
                 .collect::<Vec<_>>();
-            self.persist_rollout_items(&rollout_items).await;
+            if !self.persist_rollout_items(&rollout_items).await && is_alarm {
+                return Err(std::io::Error::other("could not save durable alarm input"));
+            }
             drop(settings_guard);
         }
         drop(realtime_settings_guard);

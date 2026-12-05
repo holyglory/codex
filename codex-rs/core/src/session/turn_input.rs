@@ -329,6 +329,33 @@ async fn handle_inner(
             .try_for_each(AdditionalContextEntry::validate)
             .map_err(|message| CodexErr::InvalidRequest(message.to_owned()))?;
     }
+    // A scheduled or delegated input may carry a pending reminder, but it does
+    // not restore the background permissions suspended by an earlier Stop.
+    let starts_user_alarm_work = matches!(&request.request.input,
+        SubmittedTurnInput::UserInput { content, .. } if !content.is_empty())
+        && request.request.start.parent_turn_id.is_none()
+        && matches!(
+            request.request.start.turn_trigger.as_deref(),
+            None | Some("user" | "composer" | "exec" | "realtime" | "page_prompt"),
+        );
+    let _alarm_admission = if request.request.start.turn_trigger.as_deref()
+        == Some(crate::session::durable_alarms::ALARM_TURN_TRIGGER)
+    {
+        let admission = session.lock_alarm_admission().await;
+        let SubmittedTurnInput::ResponseItem(item) = &request.request.input else {
+            return Ok(TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded,
+            });
+        };
+        if !session.permits_background_alarm(item).await? {
+            return Ok(TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded,
+            });
+        }
+        Some(admission)
+    } else {
+        None
+    };
     let result = match mode {
         TurnInputMode::StartOrSteer => {
             start_or_steer(session, request, submission_id, realtime_handoff_id).await
@@ -398,6 +425,9 @@ async fn handle_inner(
     ) = &result
     {
         tracing::Span::current().record("turn.id", turn_id);
+        if starts_user_alarm_work {
+            session.note_alarm_user_turn(turn_id).await;
+        }
     }
     result
 }

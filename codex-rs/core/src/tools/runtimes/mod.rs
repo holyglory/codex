@@ -346,7 +346,10 @@ pub(crate) fn maybe_wrap_shell_lc_with_snapshot(
         CODEX_PERMISSION_PROFILE_ENV_VAR,
         CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR,
         PLUGIN_METRICS_OUTPUT_ENV_VAR,
-    ] {
+    ]
+    .into_iter()
+    .chain(crate::project_work_context::WORK_CONTEXT_ENV_VARS)
+    {
         if let Some(value) = env.get(key) {
             override_env.insert(key.to_string(), value.clone());
         }
@@ -526,6 +529,7 @@ fn build_override_exports(
         .keys()
         .map(String::as_str)
         .chain(restore_even_when_absent.iter().copied())
+        .chain(crate::project_work_context::WORK_CONTEXT_ENV_VARS)
         .filter(|key| !is_non_inheritable_env_var(key))
         .filter(|key| is_valid_shell_variable_name(key))
         .collect::<Vec<_>>();

@@ -33,6 +33,7 @@ use futures::StreamExt;
 use hmac::Hmac;
 use hmac::Mac;
 use http::StatusCode;
+use pretty_assertions::assert_eq;
 use serde_json::json;
 use sha2::Sha256;
 use std::net::SocketAddr;
@@ -299,6 +300,99 @@ async fn websocket_transport_rejects_missing_and_invalid_capability_tokens() -> 
         .kill()
         .await
         .context("failed to stop websocket app-server process")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_wake_policy_requires_authenticated_control() -> Result<()> {
+    let server = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    for bearer_token in [None, Some("wake-policy-test-token")] {
+        let codex_home = TempDir::new()?;
+        create_config_toml(codex_home.path(), &server.uri(), "never")?;
+        let mut args = vec![
+            "-c".to_string(),
+            "features.local_account_and_usage_tools=true".to_string(),
+        ];
+        if let Some(token) = bearer_token {
+            let token_file = codex_home.path().join("app-server-token");
+            std::fs::write(&token_file, token)?;
+            args.extend([
+                "--ws-auth".to_string(),
+                "capability-token".to_string(),
+                "--ws-token-file".to_string(),
+                token_file.display().to_string(),
+            ]);
+        }
+        let (mut process, bind_addr) = spawn_websocket_server_with_env(
+            codex_home.path(),
+            "ws://127.0.0.1:0",
+            &args,
+            &[(codex_state::SQLITE_HOME_ENV, codex_home.path().as_os_str())],
+        )
+        .await?;
+        if bearer_token.is_some() {
+            assert_websocket_connect_rejected(bind_addr, /*bearer_token*/ None).await?;
+        }
+        let mut ws = connect_websocket_with_bearer(bind_addr, bearer_token).await?;
+        send_request(
+            &mut ws,
+            "initialize",
+            /*id*/ 1,
+            Some(json!({
+                "clientInfo": {"name": "ws_alarm_client", "version": "0.1.0"},
+                "capabilities": {"experimentalApi": true}
+            })),
+        )
+        .await?;
+        read_response_for_id(&mut ws, /*id*/ 1).await?;
+        let thread_id = start_thread(&mut ws, /*id*/ 2).await?;
+        let method = "eventSubscription/wakePolicy";
+        let authorization_ref = "explicit integration test grant";
+        send_request(
+            &mut ws,
+            method,
+            /*id*/ 3,
+            Some(json!({"threadId": thread_id, "command": {
+                "action": "set", "expectedRevision": 0,
+                "scope": {"type": "thread"}, "policy": "allowBackground",
+                "authorizationRef": authorization_ref,
+            }})),
+        )
+        .await?;
+
+        if bearer_token.is_some() {
+            let updated = read_response_for_id(&mut ws, /*id*/ 3).await?.result;
+            assert_eq!(
+                updated["data"],
+                json!([{
+                    "scope": {"type": "thread"}, "policy": "allowBackground",
+                    "authorizationRef": authorization_ref, "suspended": false,
+                }])
+            );
+            send_request(
+                &mut ws,
+                method,
+                /*id*/ 4,
+                Some(json!({"threadId": thread_id})),
+            )
+            .await?;
+            assert_eq!(
+                read_response_for_id(&mut ws, /*id*/ 4).await?.result,
+                updated
+            );
+        } else {
+            let error = read_error_for_id(&mut ws, /*id*/ 3).await?.error;
+            assert_eq!(error.code, -32600);
+            assert_eq!(
+                error.message,
+                "alarm wake permissions require a local or authenticated WebSocket connection"
+            );
+        }
+        process
+            .kill()
+            .await
+            .context("failed to stop websocket app-server process")?;
+    }
     Ok(())
 }
 

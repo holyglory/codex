@@ -618,6 +618,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadDeleteResponse,
     },
+    #[experimental("eventSubscription/wakePolicy")]
+    EventSubscriptionWakePolicy => "eventSubscription/wakePolicy" {
+        params: v2::EventSubscriptionWakePolicyParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::EventSubscriptionWakePolicyResponse,
+    },
     ThreadUnsubscribe => "thread/unsubscribe" {
         params: v2::ThreadUnsubscribeParams,
         serialization: thread_id(params.thread_id),

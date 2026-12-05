@@ -2,6 +2,7 @@
 
 mod activity;
 mod activity_taxonomy;
+mod alarms;
 mod approval;
 mod entities;
 mod lifecycle;
@@ -16,6 +17,8 @@ use crate::context::UsageWorkBoundaryPrompt;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolInvocation;
+use codex_event_subscriptions::AlarmWorkEvent;
+use codex_event_subscriptions::OperationOutcome;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionRegistry;
 use codex_protocol::ThreadId;
@@ -97,6 +100,7 @@ struct CaptureContext {
     repository_id: Option<String>,
     activity: Arc<activity::ActivityState>,
     tool_operations: Arc<Mutex<HashMap<String, String>>>,
+    alarms: Option<Arc<alarms::AlarmObservations>>,
 }
 
 impl CaptureContext {
@@ -187,6 +191,24 @@ impl TurnContext {
             repository_id: crate::usage_identity::repository_id(self.config.cwd.as_path()),
             activity: Arc::clone(&thread.context.activity),
             tool_operations: Arc::default(),
+            alarms: session
+                .state_db()
+                .filter(|state| {
+                    session.live_thread().is_some()
+                        && state.event_subscriptions().service().is_running()
+                        && self
+                            .config
+                            .features
+                            .enabled(codex_features::Feature::LocalAccountAndUsageTools)
+                })
+                .map(|state| {
+                    session.services.thread_extension_data.get_or_init(|| {
+                        alarms::AlarmObservations::spawn(
+                            state.event_subscriptions().clone(),
+                            session.thread_id,
+                        )
+                    })
+                }),
         });
         entities::repository_seen(&context);
         if let Ok(mut client) = self.model_client(session) {
@@ -220,6 +242,7 @@ impl TurnContext {
             repository_id: previous.context.repository_id.clone(),
             activity: Arc::clone(&previous.context.activity),
             tool_operations: Arc::clone(&previous.context.tool_operations),
+            alarms: previous.context.alarms.clone(),
         });
         if let Ok(mut client) = self.model_client(session) {
             client
@@ -248,6 +271,7 @@ pub(crate) struct Operation {
     finished: AtomicBool,
     drop_outcome: UsageOutcome,
     call_id: Option<String>,
+    counts_as_alarm_work: bool,
 }
 
 impl Operation {
@@ -272,10 +296,28 @@ impl Operation {
             finished: AtomicBool::new(false),
             drop_outcome: UsageOutcome::Cancelled,
             call_id: None,
+            counts_as_alarm_work: started_event == "model_request_started",
         }
     }
 
     fn publish_started(&self) {
+        if self.counts_as_alarm_work
+            && let Some(sink) = &self.context.alarms
+            && let (Some(operation), Ok(thread_id), Some(at_ms)) = (
+                self.record.operation_id.as_deref(),
+                ThreadId::from_string(&self.context.thread_id),
+                self.record.started_at_ms,
+            )
+        {
+            sink.work(
+                operation,
+                AlarmWorkEvent::Start {
+                    thread_id,
+                    eligible: true,
+                },
+                at_ms,
+            );
+        }
         entities::repository_attribution(&self.context, &self.record);
         self.context.sink.submit(self.record.clone());
     }
@@ -300,6 +342,17 @@ impl Operation {
             )
         };
         operation.record.tool = Some(bounded_label(&name));
+        operation.counts_as_alarm_work = !matches!(
+            invocation.tool_name.name.as_str(),
+            "sleep"
+                | "wait"
+                | "wait_for_environment"
+                | "wait_agent"
+                | "request_user_input"
+                | "request_user_input_async"
+                | "send_message_to_user_async"
+                | "execute"
+        );
         if invocation.call_id.len() <= 160 {
             let mut operations = turn
                 .context
@@ -319,6 +372,25 @@ impl Operation {
     }
 
     pub(crate) fn finish(&self, outcome: UsageOutcome) {
+        self.finish_with_alarm_outcome(outcome, /*alarm_outcome*/ None);
+    }
+
+    pub(crate) fn finish_tool_dispatch(&self, status: &codex_rollout_trace::ExecutionStatus) {
+        use codex_rollout_trace::ExecutionStatus;
+        let alarm_outcome = match status {
+            ExecutionStatus::Running | ExecutionStatus::Completed => OperationOutcome::Completed,
+            ExecutionStatus::Failed => OperationOutcome::Failed,
+            ExecutionStatus::Cancelled | ExecutionStatus::Aborted => OperationOutcome::Cancelled,
+        };
+        // Tool dispatch can have a terminal result even when the underlying tool failed.
+        self.finish_with_alarm_outcome(UsageOutcome::Completed, Some(alarm_outcome));
+    }
+
+    fn finish_with_alarm_outcome(
+        &self,
+        outcome: UsageOutcome,
+        alarm_outcome: Option<OperationOutcome>,
+    ) {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -334,6 +406,28 @@ impl Operation {
             record.id = format!("{id}:finished");
         }
         let observed_at_ms = now_ms();
+        if let Some(sink) = &self.context.alarms
+            && let Some(operation_id) = record.operation_id.as_deref()
+        {
+            if self.counts_as_alarm_work {
+                sink.work(operation_id, AlarmWorkEvent::Finish, observed_at_ms);
+            }
+            if let (Some(call_id), Some(tool_name)) = (&self.call_id, &record.tool) {
+                let alarm_outcome = alarm_outcome.unwrap_or(match outcome {
+                    UsageOutcome::Completed => OperationOutcome::Completed,
+                    UsageOutcome::Failed | UsageOutcome::Incomplete => OperationOutcome::Failed,
+                    UsageOutcome::Blocked => OperationOutcome::Denied,
+                    UsageOutcome::Cancelled => OperationOutcome::Cancelled,
+                });
+                sink.tool_result(
+                    operation_id,
+                    call_id,
+                    tool_name,
+                    alarm_outcome,
+                    observed_at_ms,
+                );
+            }
+        }
         record.observed_at = observed_at_ms.div_euclid(1_000);
         record.observed_at_ms = Some(observed_at_ms);
         record.ended_at = Some(record.observed_at);

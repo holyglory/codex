@@ -73,6 +73,18 @@ impl SessionTask for RegularTask {
         // not wait on startup prewarm resolution.
         let prewarmed_client_session = async {
             sess.emit_turn_started(&ctx, TaskKind::Regular).await;
+            if ctx
+                .extension_data
+                .get::<crate::DurableAlarmTurn>()
+                .is_none()
+                && sess
+                    .queue_due_alarm_at_turn_start(&ctx.sub_id)
+                    .or_cancel(&cancellation_token)
+                    .await
+                    .is_err()
+            {
+                return SessionStartupPrewarmResolution::Cancelled;
+            }
             sess.start_deferred_mcp_reprojection();
             // Regular-start contributors run once, after the task is visible and interruptible.
             let preparation = sess

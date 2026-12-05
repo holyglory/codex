@@ -556,6 +556,96 @@ async fn agent_metadata_is_only_sent_to_the_selected_plugin(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn configured_local_coordinator_mcp_calls_register_only_healthy_bound_work()
+-> anyhow::Result<()> {
+    use codex_core::UsageWorkAction;
+    use codex_core::coordinator_review_route_filter;
+
+    skip_if_wine_exec!(Ok(()), "requires a native stdio fixture executable");
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let original = cargo_bin("test_stdio_server")?;
+    let binaries = tempdir()?;
+    let coordinator = binaries
+        .path()
+        .join(format!("devcoordinator2{}", std::env::consts::EXE_SUFFIX,));
+    codex_utils_cargo_bin::copy_executable(&original, &coordinator)?;
+    let fixture = test_codex()
+        .with_config(move |config| {
+            for (name, binary) in [
+                ("devcoordinator2", coordinator),
+                ("devcoordinator", original),
+            ] {
+                insert_mcp_server(
+                    config,
+                    name,
+                    stdio_transport(
+                        binary.to_string_lossy().into_owned(),
+                        /*env*/ None,
+                        Vec::new(),
+                    ),
+                    TestMcpServerOptions::default(),
+                );
+            }
+        })
+        .build(&server)
+        .await?;
+    for name in ["devcoordinator2", "devcoordinator"] {
+        wait_for_mcp_server(&fixture.codex, name).await?;
+    }
+    let thread_id = fixture.session_configured.thread_id;
+    fixture
+        .thread_manager
+        .usage_work(
+            thread_id,
+            UsageWorkAction::Set {
+                native_project_id: "mcp-project".into(),
+                workstream_id: Some("mcp-review".into()),
+                outcome_id: Some("mcp-outcome".into()),
+                expected_revision: 0,
+            },
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let state = fixture.codex.state_db().context("test state database")?;
+    let store = state.event_subscriptions();
+    store.set_alarm_delivery_capable(/*capable*/ true);
+    let filter = coordinator_review_route_filter(thread_id);
+    for (name, call_id, available, registered) in [
+        ("devcoordinator2", "coordinator-fallback", false, false),
+        ("devcoordinator", "coordinator-name-only", true, false),
+        ("devcoordinator2", "coordinator-native", true, true),
+    ] {
+        store.set_alarm_delivery_available(available);
+        let meta = call_structured_tool(
+            &server,
+            &fixture,
+            name,
+            "sandbox_meta",
+            call_id,
+            TurnStartOptions::default(),
+        )
+        .await?;
+        let work = meta.get("devcoordinator/work_context");
+        if name == "devcoordinator2" {
+            let work = work.context("local Coordinator needs explicit work context")?;
+            assert_eq!(work["native_project_id"], "mcp-project");
+            assert_eq!(work["thread_id"], thread_id.to_string());
+            assert_eq!(work["workstream_id"], "mcp-review");
+            assert_eq!(work["outcome_id"], "mcp-outcome");
+            assert_eq!(work.get("alarm").is_some(), registered);
+        } else {
+            assert_eq!(work, None);
+        }
+        assert_eq!(
+            store.event_route_exists(thread_id, &filter).await?,
+            registered
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn openai_form_capability_is_advertised_to_mcp_servers() -> anyhow::Result<()> {
     assert_openai_form_capability_advertisement(/*expected*/ true).await
 }

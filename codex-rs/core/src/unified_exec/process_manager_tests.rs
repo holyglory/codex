@@ -158,6 +158,7 @@ fn exec_env_policy_excludes_non_inheritable_and_runtime_variables() {
                 "codex_plugin_metrics_output".to_string(),
                 "/stale/sidecar".to_string(),
             ),
+            ("codex_alarm_context".to_string(), "stale-alarm".to_string()),
             ("KEEP".to_string(), "value".to_string()),
         ]),
         ..Default::default()
@@ -173,6 +174,9 @@ fn exec_env_policy_excludes_non_inheritable_and_runtime_variables() {
                 CODEX_VERSION_ENV_VAR.to_string(),
                 codex_apply_patch::CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR.to_string(),
                 PLUGIN_METRICS_OUTPUT_ENV_VAR.to_string(),
+                "DEVCOORDINATOR_WORK_CONTEXT".to_string(),
+                "CODEX_ALARM_CONTEXT".to_string(),
+                "CODEX_ALARM_ACTIVATION".to_string(),
             ],
             r#set: HashMap::from([("KEEP".to_string(), "value".to_string())]),
             include_only: Vec::new(),

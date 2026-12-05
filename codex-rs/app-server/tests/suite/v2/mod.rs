@@ -6,6 +6,7 @@ mod account_failover;
 mod account_profiles;
 #[path = "account_system_proxy_tests.rs"]
 mod account_system_proxy;
+mod automatic_reminders;
 
 mod account_gcp;
 mod account_thread_usage;

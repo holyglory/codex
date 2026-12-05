@@ -14,6 +14,9 @@ import tomllib
 from local_release_tar import BoundedTarInfo
 
 TARGETS = {"x86_64-unknown-linux-musl": 62, "aarch64-unknown-linux-musl": 183}
+REMINDER_RESTART_TEST = (
+    "review_and_delivery_reminders_wake_only_their_owning_chat_after_restart"
+)
 MAX_BYTES = 32 * 1024**3
 MAX_FILES = 4096
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -43,6 +46,24 @@ def file_info(path):
 def load_json(path):
     require(path.stat().st_size <= 1024**2, "Receipt exceeds 1 MiB")
     return json.loads(path.read_text())
+
+
+def verify_reminder_restart(path, source, executable):
+    evidence = load_json(path)
+    expected = {
+        **source,
+        "status": "passed",
+        "test": REMINDER_RESTART_TEST,
+        "executable_sha256": file_info(executable)["sha256"],
+    }
+    require(
+        isinstance(evidence, dict)
+        and {key: evidence.get(key) for key in expected} == expected
+        and isinstance(evidence.get("run_id"), str)
+        and evidence["run_id"],
+        "Reminder restart evidence does not match the candidate executable",
+    )
+    return evidence
 
 
 def write_json(path, value):

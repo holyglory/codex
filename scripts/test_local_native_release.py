@@ -17,7 +17,6 @@ from unittest.mock import patch
 import local_native_artifacts as artifacts
 import local_native_release as release
 import local_native_transport as transport
-from release_identity import version
 
 
 class NativeReleaseTest(unittest.TestCase):
@@ -165,12 +164,12 @@ class NativeReleaseTest(unittest.TestCase):
         )
         return text
 
-    def verify(self):
+    def verify(self, **environment):
         with (
             self.native_environment(),
             patch.object(release, "helper_identity", return_value=self.producer),
             patch.object(release, "nextest_version", return_value="0.9.151"),
-            patch.dict(os.environ, {}, clear=True),
+            patch.dict(os.environ, environment, clear=True),
             patch.object(
                 release.Commands,
                 "run",
@@ -182,7 +181,8 @@ class NativeReleaseTest(unittest.TestCase):
         return result, run
 
     def test_verify_and_seal_same_release_artifact_without_compilation(self):
-        result, run = self.verify()
+        run_id = "t20261205T000000Z-a1"
+        result, run = self.verify(DEVCOORDINATOR_RUN_ID=run_id)
         self.assertEqual(run.call_count, 5)
         poc, regressions = [item.args[2] for item in run.call_args_list[:2]]
         self.assertEqual(
@@ -216,12 +216,22 @@ class NativeReleaseTest(unittest.TestCase):
                 "runtime_executed": True,
             },
         )
+        reminder_proof = self.base / "reminder-restart.json"
+        evidence = {
+            **artifacts.source_identity(self.root, self.commit),
+            "status": "passed",
+            "test": artifacts.REMINDER_RESTART_TEST,
+            "executable_sha256": receipt["executable_sha256"],
+            "run_id": run_id,
+        }
+        artifacts.write_json(reminder_proof, evidence)
         args = argparse.Namespace(
             **{
                 **vars(self.args),
                 "verification": self.args.output,
                 "verification_sha256": result["sha256"],
                 "output": self.base / "sealed",
+                "reminder_proof": reminder_proof,
             }
         )
         with patch.object(release, "helper_identity", return_value=self.producer):
@@ -238,9 +248,27 @@ class NativeReleaseTest(unittest.TestCase):
         self.assertTrue(native["runtime_executed"])
         self.assertEqual(native["status"], "success")
         self.assertEqual(
+            native["reminder_restart_sha256"],
+            artifacts.file_info(args.output / "reminder-restart.json")["sha256"],
+        )
+        self.assertEqual(
             artifacts.file_info(self.incoming / f"codex-package-{self.target}.tar.gz"),
             artifacts.file_info(args.output / f"codex-package-{self.target}.tar.gz"),
         )
+        observed_executable = self.args.output / "package/bin/codex"
+        observed_executable.write_bytes(b"another executable")
+        evidence["executable_sha256"] = artifacts.file_info(observed_executable)[
+            "sha256"
+        ]
+        args.reminder_proof = self.base / "different-executable.json"
+        artifacts.write_json(args.reminder_proof, evidence)
+        args.output = self.base / "seal-with-different-executable"
+        with (
+            patch.object(release, "helper_identity", return_value=self.producer),
+            self.assertRaisesRegex(ValueError, "must bind the same executable and run"),
+        ):
+            release.seal_target(args)
+        self.assertFalse(args.output.exists())
 
     @unittest.skipUnless(os.name == "posix", "Unix producer command streaming")
     def test_command_streams_large_output_and_preserves_failed_exit(self):
@@ -287,9 +315,9 @@ class NativeReleaseTest(unittest.TestCase):
         )
 
     def test_local_package_distinguishes_coordinator_and_product_changes(self):
-        rust_version, _ = version()
-        revision = rust_version.rsplit("+multi.", 1)[1]
-        filename = f"build_multi{revision}_local_package.py"
+        # This historical GNU wrapper deliberately accepts one product version.
+        rust_version = "0.173.0+multi.1"
+        filename = "build_multi1_local_package.py"
         builder = self.root / "scripts" / filename
         builder.parent.mkdir()
         builder.write_bytes(Path(__file__).with_name(filename).read_bytes())
@@ -320,7 +348,7 @@ class NativeReleaseTest(unittest.TestCase):
         evidence.mkdir(parents=True)
         (evidence / "result.json").write_text("{}")
         # Stop at the next guard before the compiler would start.
-        package_output = self.root / f"codex-rs/target/multi{revision}-local"
+        package_output = self.root / "codex-rs/target/multi1-local"
         package_output.mkdir(parents=True)
         (package_output / "existing-proof.json").write_text("{}")
 
@@ -336,6 +364,108 @@ class NativeReleaseTest(unittest.TestCase):
             "// Untracked product source\n"
         )
         self.assertIn("source must be clean", builder_error())
+
+    @unittest.skipUnless(
+        sys.platform == "linux", "activation reads Linux process limits"
+    )
+    def test_local_activation_uses_sealed_linux_archive_and_checks_its_digest(self):
+        import local_musl_activation as activation
+
+        source = artifacts.source_identity(self.root, self.commit)
+        sealed = self.base / "sealed"
+        sealed.mkdir()
+        archive = sealed / f"codex-package-{activation.TARGET}.tar.gz"
+        candidate_bytes = b"sealed executable"
+        metadata = json.dumps(
+            {"version": source["version"], "target": activation.TARGET}
+        ).encode()
+        with tarfile.open(archive, "w:gz") as stream:
+            for name, data in [
+                ("codex-package.json", metadata),
+                ("bin/codex", candidate_bytes),
+            ]:
+                member = tarfile.TarInfo(name)
+                member.mode = 0o755 if name == "bin/codex" else 0o644
+                member.size = len(data)
+                stream.addfile(member, io.BytesIO(data))
+        build = sealed / "build-manifest.json"
+        verified = sealed / "verification.json"
+        reminder_proof = sealed / "reminder-restart.json"
+        artifacts.write_json(build, source)
+        artifacts.write_json(verified, {**source, "status": "success"})
+        artifacts.write_json(
+            reminder_proof,
+            {
+                **source,
+                "status": "passed",
+                "test": artifacts.REMINDER_RESTART_TEST,
+                "executable_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
+                "run_id": "t20261205T000000Z-a1",
+            },
+        )
+        artifacts.write_json(
+            sealed / "native-manifest.json",
+            {
+                **source,
+                "target": activation.TARGET,
+                "status": "success",
+                "runtime_executed": True,
+                "archives": {archive.name: artifacts.file_info(archive)},
+                "build_manifest_sha256": artifacts.file_info(build)["sha256"],
+                "verification_sha256": artifacts.file_info(verified)["sha256"],
+                "reminder_restart_sha256": artifacts.file_info(reminder_proof)[
+                    "sha256"
+                ],
+            },
+        )
+        operator_home = self.base / "operator"
+        previous = operator_home / ".codex/packages/standalone/current/bin/codex"
+        previous.parent.mkdir(parents=True)
+        previous.write_bytes(b"installed executable")
+        old = {
+            "pid": 42,
+            "uid": os.getuid(),
+            "managed": False,
+            "noNewPrivileges": 0,
+            "executableSha256": artifacts.file_info(previous)["sha256"],
+        }
+        plan = self.base / "plan.json"
+        args = argparse.Namespace(sealed=sealed, plan=plan, repair_desktop=False)
+        with (
+            patch.object(activation, "ROOT", self.root),
+            patch.object(activation, "OWNER_HOME", operator_home),
+            patch.object(activation, "STATE_ROOT", self.base),
+            patch.object(activation, "peer", return_value=old),
+            patch.object(activation.resource, "prlimit", return_value=(1024, 524288)),
+        ):
+            activation.prepare(args, "t20261205T000000Z-a1")
+            value = artifacts.load_json(plan)
+            self.assertEqual(value["restartPolicy"], "force-matching-unmanaged")
+            self.assertEqual(value["accountRoutingMaxAccounts"], 5)
+            self.assertIs(value["raiseNofileToHardLimit"], True)
+            self.assertEqual(
+                value["executableSha256"], hashlib.sha256(candidate_bytes).hexdigest()
+            )
+            self.assertEqual(
+                (Path(value["package"]) / "bin/codex").read_bytes(), candidate_bytes
+            )
+            self.assertEqual(plan.stat().st_mode & 0o777, 0o600)
+            original_proof = reminder_proof.read_bytes()
+            reminder_proof.write_bytes(b"reminder evidence for a different package")
+            args.plan = self.base / "mismatched-reminder-plan.json"
+            with self.assertRaisesRegex(
+                ValueError, "Sealed archive or its evidence changed"
+            ):
+                activation.prepare(args, "t20261205T000000Z-a2")
+            self.assertFalse(args.plan.exists())
+            reminder_proof.write_bytes(original_proof)
+            archive.write_bytes(b"changed archive")
+            args.plan = self.base / "failed-plan.json"
+            with self.assertRaisesRegex(
+                ValueError, "Sealed archive or its evidence changed"
+            ):
+                activation.prepare(args, "t20261205T000000Z-a3")
+            self.assertFalse(args.plan.exists())
 
     def test_tamper_source_and_wrong_native_host_are_refused_before_execution(self):
         for mutation, message in [

@@ -46,6 +46,16 @@ impl ApprovalObservation {
         if record.operation_id.is_none() {
             record.coverage = Some("unlinked_operation".to_string());
         }
+        if let Some(sink) = &context.alarms
+            && let Some(operation_id) = record.operation_id.as_deref()
+            && let Some(at_ms) = record.started_at_ms
+        {
+            sink.work(
+                operation_id,
+                codex_event_subscriptions::AlarmWorkEvent::Wait,
+                at_ms,
+            );
+        }
         context.sink.submit(record.clone());
         Some(Self {
             context,
@@ -114,6 +124,27 @@ impl ApprovalObservation {
         let mut record = self.record.clone();
         record.id = record.id.replace(":requested", ":resolved");
         let now = super::now_ms();
+        if let Some(sink) = &self.context.alarms
+            && let Some(operation_id) = record.operation_id.as_deref()
+        {
+            use codex_event_subscriptions::OperationOutcome;
+            let terminal = match decision {
+                Some(UsageApprovalDecision::Denied | UsageApprovalDecision::NetworkDenied) => {
+                    Some(OperationOutcome::Denied)
+                }
+                Some(UsageApprovalDecision::TimedOut) => Some(OperationOutcome::TimedOut),
+                Some(UsageApprovalDecision::Cancelled) => Some(OperationOutcome::Cancelled),
+                _ => None,
+            };
+            if let Some(terminal) = terminal {
+                sink.approval_terminal(operation_id, terminal);
+            }
+            sink.work(
+                operation_id,
+                codex_event_subscriptions::AlarmWorkEvent::Resume,
+                now,
+            );
+        }
         record.observed_at = now.div_euclid(1_000);
         record.observed_at_ms = Some(now);
         record.ended_at = Some(record.observed_at);

@@ -17,6 +17,7 @@ fn context(home: &std::path::Path) -> Arc<CaptureContext> {
         repository_id: None,
         activity: Arc::default(),
         tool_operations: Arc::default(),
+        alarms: None,
     })
 }
 

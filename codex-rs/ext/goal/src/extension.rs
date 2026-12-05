@@ -178,6 +178,13 @@ where
 
     fn on_thread_idle<'a>(&'a self, input: ThreadIdleInput<'a>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
+            if input
+                .thread_store
+                .get::<codex_core::DurableAlarmOnlyThread>()
+                .is_some()
+            {
+                return;
+            }
             let Some(runtime) = goal_runtime_handle(input.thread_store) else {
                 return;
             };
@@ -236,6 +243,13 @@ where
 {
     fn on_turn_start<'a>(&'a self, input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
+            if input
+                .turn_store
+                .get::<codex_core::DurableAlarmTurn>()
+                .is_some()
+            {
+                return;
+            }
             let Some(runtime) = goal_runtime_handle(input.thread_store) else {
                 return;
             };
@@ -312,6 +326,13 @@ where
 
     fn on_turn_stop<'a>(&'a self, input: TurnStopInput<'a>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
+            if input
+                .turn_store
+                .get::<codex_core::DurableAlarmTurn>()
+                .is_some()
+            {
+                return;
+            }
             let Some(runtime) = goal_runtime_handle(input.thread_store) else {
                 return;
             };

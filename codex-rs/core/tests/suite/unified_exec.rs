@@ -1,6 +1,9 @@
 use codex_config::test_support::CloudConfigBundleFixture;
+use codex_core::COORDINATOR_ALARM_ACTIVATION_DIRECTORY;
 use codex_core::EnvironmentConfig;
 use codex_core::TurnInputRequest;
+use codex_core::UsageWorkAction;
+use codex_core::coordinator_review_route_filter;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_features::Feature;
 use codex_protocol::approvals::ExecApprovalKind;
@@ -622,6 +625,152 @@ async fn exec_command_uses_installed_environment_shell_policy_with_explicit_over
     assert_eq!(
         output.output.trim(),
         concat!("preserved:missing:missing:", env!("CARGO_PKG_VERSION")),
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_exec_exports_declared_review_context_and_falls_back_when_unavailable() -> Result<()>
+{
+    skip_if_no_network!(Ok(()));
+    let harness = TestCodexHarness::with_auto_env_builder(test_codex().with_config(|config| {
+        config.permissions.shell_environment_policy.r#set.extend([
+            ("DEVCOORDINATOR_WORK_CONTEXT".into(), "stale-work".into()),
+            ("CODEX_ALARM_CONTEXT".into(), "stale-alarm".into()),
+            ("CODEX_ALARM_ACTIVATION".into(), "stale-marker".into()),
+        ]);
+    }))
+    .await?;
+    let test = harness.test();
+    let thread_id = test.session_configured.thread_id;
+    let state = test.codex.state_db().context("test state database")?;
+    let store = state.event_subscriptions();
+    store.set_alarm_delivery_capable(/*capable*/ true);
+    let local = test
+        .codex
+        .environment_selections()
+        .await
+        .iter()
+        .all(|selection| selection.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID);
+    let activation_directory = test
+        .config
+        .codex_home
+        .join(COORDINATOR_ALARM_ACTIVATION_DIRECTORY);
+    let command = match core_test_support::test_target_os() {
+        core_test_support::TestTargetOs::Linux | core_test_support::TestTargetOs::MacOs => {
+            r#"printf '%s\n' "${DEVCOORDINATOR_WORK_CONTEXT:-unset}" "${CODEX_ALARM_CONTEXT:-unset}" "${CODEX_ALARM_ACTIVATION:-unset}""#
+        }
+        core_test_support::TestTargetOs::Windows => {
+            r#"'DEVCOORDINATOR_WORK_CONTEXT','CODEX_ALARM_CONTEXT','CODEX_ALARM_ACTIVATION' | ForEach-Object { if ($value = [Environment]::GetEnvironmentVariable($_)) { $value } else { 'unset' } }"#
+        }
+    };
+    for (phase, bound, available) in [
+        ("unbound", false, true),
+        ("native-marker", true, true),
+        ("fallback", true, false),
+        ("native-direct", true, true),
+        ("cleared", false, true),
+    ] {
+        if matches!(phase, "fallback" | "native-direct") {
+            store.set_alarm_delivery_available(available);
+        }
+        if phase == "native-direct" && local {
+            tokio::fs::remove_dir(activation_directory.as_path()).await?;
+            tokio::fs::write(activation_directory.as_path(), "blocked marker directory").await?;
+        }
+        let binding_action = match phase {
+            "native-marker" => Some(UsageWorkAction::Set {
+                native_project_id: "explicit-project".into(),
+                workstream_id: Some("review-workstream".into()),
+                outcome_id: Some("active-outcome".into()),
+                expected_revision: 0,
+            }),
+            "cleared" => Some(UsageWorkAction::Clear {
+                expected_revision: 1,
+            }),
+            _ => None,
+        };
+        if let Some(action) = binding_action {
+            test.thread_manager
+                .usage_work(thread_id, action)
+                .await
+                .map_err(anyhow::Error::msg)?;
+        }
+        let args = json!({"cmd": command, "login": false, "yield_time_ms": 5_000});
+        let call_id = format!("inspect-review-context-{phase}");
+        mount_sse_sequence(
+            harness.server(),
+            vec![
+                sse(vec![
+                    ev_response_created(&format!("exec-response-{phase}")),
+                    ev_function_call(&call_id, "exec_command", &args.to_string()),
+                    ev_completed(&format!("exec-response-{phase}")),
+                ]),
+                sse(vec![
+                    ev_assistant_message(&format!("exec-done-{phase}"), "done"),
+                    ev_completed(&format!("exec-final-{phase}")),
+                ]),
+            ],
+        )
+        .await;
+        let turn = test.submit_turn("inspect the review context");
+        if phase == "native-marker" && local {
+            let probe = async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !store.take_alarm_delivery_probe_request() {
+                        store.await_source_change().await;
+                    }
+                })
+                .await?;
+                assert!(!store.take_alarm_delivery_probe_request());
+                store.set_alarm_delivery_available(/*available*/ true);
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(turn, probe)?;
+        } else {
+            turn.await?;
+        }
+        assert!(!store.take_alarm_delivery_probe_request());
+        let output = parse_unified_exec_output(&harness.function_call_stdout(&call_id).await)?;
+        let lines = output.output.lines().collect::<Vec<_>>();
+        let [work, capability, activation] = lines.as_slice() else {
+            anyhow::bail!("expected three environment values for {phase}: {lines:?}");
+        };
+        if bound {
+            let mut work: serde_json::Map<String, Value> = serde_json::from_str(work)?;
+            assert!(work.remove("turn_id").is_some_and(|id| id.is_string()));
+            assert_eq!(
+                Value::Object(work),
+                json!({"version":1,"native_project_id":"explicit-project","thread_id":thread_id.to_string(),"workstream_id":"review-workstream","outcome_id":"active-outcome"}),
+            );
+        } else {
+            assert_eq!(*work, "unset");
+        }
+        if bound && available && local {
+            let capability: Value = serde_json::from_str(capability)?;
+            assert_eq!(capability["alarm_namespace"], "codex.review.v1");
+            assert_eq!(capability["capability_revision"], 1);
+            assert!(capability["lease_expires_at"].as_i64().is_some());
+            if phase == "native-marker" {
+                let expected = activation_directory.join(thread_id.to_string());
+                assert_eq!(std::path::Path::new(activation), expected.as_path());
+                assert!(
+                    !store
+                        .event_route_exists(thread_id, &coordinator_review_route_filter(thread_id))
+                        .await?
+                );
+            } else {
+                assert_eq!(*activation, "unset");
+            }
+        } else {
+            assert_eq!((*capability, *activation), ("unset", "unset"));
+        }
+    }
+    assert_eq!(
+        store
+            .event_route_exists(thread_id, &coordinator_review_route_filter(thread_id))
+            .await?,
+        local,
     );
     Ok(())
 }

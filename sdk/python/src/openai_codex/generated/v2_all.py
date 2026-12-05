@@ -1458,6 +1458,71 @@ class EnvironmentSkillsParams(BaseModel):
     ] = None
 
 
+class EventWakePolicy(Enum):
+    running_only = "runningOnly"
+    allow_background = "allowBackground"
+
+
+class ReadEventWakePolicyCommand(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    action: Literal["read"]
+
+
+class ThreadEventWakeScope(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["thread"], Field(title="ThreadEventWakeScopeType")]
+
+
+class SubscriptionEventWakeScope(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    subscription_id: Annotated[str, Field(alias="subscriptionId")]
+    type: Annotated[Literal["subscription"], Field(title="SubscriptionEventWakeScopeType")]
+
+
+class ProjectDeliveryEventWakeScope(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    project_id: Annotated[str, Field(alias="projectId")]
+    target: str
+    type: Annotated[Literal["projectDelivery"], Field(title="ProjectDeliveryEventWakeScopeType")]
+
+
+class ProjectReviewEventWakeScope(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    project_id: Annotated[str, Field(alias="projectId")]
+    type: Annotated[Literal["projectReview"], Field(title="ProjectReviewEventWakeScopeType")]
+
+
+class EventWakeScope(
+    RootModel[
+        ThreadEventWakeScope
+        | SubscriptionEventWakeScope
+        | ProjectDeliveryEventWakeScope
+        | ProjectReviewEventWakeScope
+    ]
+):
+    root: (
+        ThreadEventWakeScope
+        | SubscriptionEventWakeScope
+        | ProjectDeliveryEventWakeScope
+        | ProjectReviewEventWakeScope
+    )
+
+
 class ExperimentalFeatureEnablementSetParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9311,6 +9376,32 @@ class ContentItem(
         | FileIdContentItem1
         | OutputTextContentItem
     )
+
+
+class EventWakePolicyCommand1(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    action: Literal["set"]
+    authorization_ref: Annotated[str, Field(alias="authorizationRef")]
+    expected_revision: Annotated[int, Field(alias="expectedRevision")]
+    policy: EventWakePolicy
+    scope: EventWakeScope
+
+
+class EventWakePolicyCommand(RootModel[ReadEventWakePolicyCommand | EventWakePolicyCommand1]):
+    root: ReadEventWakePolicyCommand | EventWakePolicyCommand1
+
+
+class EventWakePolicyEntry(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    authorization_ref: Annotated[str, Field(alias="authorizationRef")]
+    policy: EventWakePolicy
+    scope: EventWakeScope
+    suspended: bool
 
 
 class ExperimentalFeature(BaseModel):

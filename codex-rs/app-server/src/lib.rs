@@ -113,10 +113,12 @@ mod startup_config;
 pub use startup_config::StartupConfigArgs;
 pub use startup_config::print_startup_config;
 
+mod alarm_dispatcher;
 mod config_manager;
 mod config_manager_service;
 mod connection_cleanup;
 mod connection_rpc_gate;
+mod coordinator_event_bridge;
 mod daemon_thread_recovery;
 mod dynamic_tools;
 mod effective_plugin_change;
@@ -860,7 +862,7 @@ pub async fn run_main_with_transport_options(
         runtime_options.install_shutdown_signal_handler && !single_client_mode;
     let mut app_server_client_name_rx = None;
 
-    match &transport {
+    let websocket_alarm_control = match &transport {
         AppServerTransport::Stdio => {
             let (stdio_client_name_tx, stdio_client_name_rx) = oneshot::channel::<String>();
             app_server_client_name_rx = Some(stdio_client_name_rx);
@@ -871,6 +873,7 @@ pub async fn run_main_with_transport_options(
             )
             .await?;
             transport_accept_handles.push(handle);
+            false
         }
         AppServerTransport::UnixSocket { socket_path } => {
             let accept_handle = start_control_socket_acceptor(
@@ -889,6 +892,7 @@ pub async fn run_main_with_transport_options(
             )
             .await?;
             transport_accept_handles.push(accept_handle);
+            true
         }
         AppServerTransport::WebSocket { bind_address } => {
             let accept_handle = start_websocket_acceptor(
@@ -900,9 +904,10 @@ pub async fn run_main_with_transport_options(
             )
             .await?;
             transport_accept_handles.push(accept_handle);
+            auth.config.is_some()
         }
-        AppServerTransport::Off => {}
-    }
+        AppServerTransport::Off => false,
+    };
     drop(unix_socket_startup_lock);
 
     let remote_control_enabled = remote_control_policy == RemoteControlPolicy::Allowed
@@ -1084,6 +1089,9 @@ pub async fn run_main_with_transport_options(
             )
             .then_some(plugin_startup_config),
         });
+        if websocket_alarm_control {
+            processor.allow_websocket_alarm_control();
+        }
         processor.remote_control_processor.daemon_settings_file = daemon_settings_file;
         let processor = Arc::new(processor);
         let mut thread_created_rx = processor.thread_created_receiver();
