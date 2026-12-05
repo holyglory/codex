@@ -157,6 +157,18 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
         .expect("select first profile")
         .expect("configured profile router");
     assert_eq!(first.account_id(), &account_a.id);
+    let first = AuthManagerLease::profile(first);
+    let sibling = shared
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&account_a.id),
+            /*max_accounts*/ 1,
+            /*usage_threshold_percent*/ 90,
+        )
+        .await
+        .expect("select first profile for another turn")
+        .expect("sibling lease");
+    let router = shared.require_router().await.expect("router");
 
     shared
         .record_usage_limit_rejection(
@@ -166,9 +178,58 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
         )
         .expect("rejection replaces the same-second availability probe");
     let mut excluded = HashSet::from([account_a.id.clone()]);
-    let second = shared
-        .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
+    assert!(
+        shared
+            .replace_rejected_turn_with_external_auth_and_probe(
+                RouterExternalAuthState::default(),
+                &first,
+                &excluded,
+                /*max_accounts*/ 1,
+                /*usage_threshold_percent*/ 90,
+                |_| async { panic!("the sibling still occupies the only profile slot") },
+            )
+            .await
+            .expect("replacement with full running pool")
+            .is_none()
+    );
+    assert_eq!(
+        router.running_turn_counts().expect("counts"),
+        HashMap::from([(account_a.id.clone(), 2)])
+    );
+    drop(sibling);
+
+    shared.remove_rate_limits(&account_b.id);
+    {
+        let probing = tokio::sync::Notify::new();
+        let replacement = shared.replace_rejected_turn_with_external_auth_and_probe(
             RouterExternalAuthState::default(),
+            &first,
+            &excluded,
+            /*max_accounts*/ 1,
+            /*usage_threshold_percent*/ 90,
+            |_| async {
+                probing.notify_one();
+                std::future::pending().await
+            },
+        );
+        tokio::pin!(replacement);
+        tokio::select! {
+            _ = &mut replacement => panic!("replacement should wait for the backup probe"),
+            () = probing.notified() => {}
+        }
+    }
+    assert_eq!(
+        router.running_turn_counts().expect("counts"),
+        HashMap::from([(account_a.id.clone(), 1)])
+    );
+    shared
+        .record_rate_limits(account_b.id.clone(), observed_at, vec![limits(10.0)])
+        .expect("restore backup availability");
+
+    let second = shared
+        .replace_rejected_turn_with_external_auth_and_probe(
+            RouterExternalAuthState::default(),
+            &first,
             &excluded,
             /*max_accounts*/ 1,
             /*usage_threshold_percent*/ 90,
@@ -179,6 +240,11 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
         .expect("eligible failover profile");
     assert_eq!(second.account_id(), &account_b.id);
     assert!(second.automatic_switched());
+    assert_eq!(first.account_id(), Some(&account_a.id));
+    assert_eq!(
+        router.running_turn_counts().expect("counts"),
+        HashMap::from([(account_b.id.clone(), 1)])
+    );
 
     let next_turn = shared
         .lease_for_turn_with_external_auth_and_assignment(
@@ -194,9 +260,11 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
     drop(next_turn);
 
     excluded.insert(account_b.id.clone());
+    let second = AuthManagerLease::profile(second);
     let third = shared
-        .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
+        .replace_rejected_turn_with_external_auth_and_probe(
             RouterExternalAuthState::default(),
+            &second,
             &excluded,
             /*max_accounts*/ 1,
             /*usage_threshold_percent*/ 90,
@@ -208,10 +276,12 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
     assert_eq!(third.account_id(), &account_c.id);
 
     excluded.insert(account_c.id.clone());
+    let third = AuthManagerLease::profile(third);
     assert!(
         shared
-            .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
+            .replace_rejected_turn_with_external_auth_and_probe(
                 RouterExternalAuthState::default(),
+                &third,
                 &excluded,
                 /*max_accounts*/ 1,
                 /*usage_threshold_percent*/ 90,
@@ -220,6 +290,10 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
             .await
             .expect("exhausted failover pool")
             .is_none()
+    );
+    assert_eq!(
+        router.running_turn_counts().expect("counts"),
+        HashMap::from([(account_c.id.clone(), 1)])
     );
 
     let pinned = SharedProfileAuthRouter::new_pinned(

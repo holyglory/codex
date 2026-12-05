@@ -210,7 +210,6 @@ struct SharedRouterInner {
     upstream_auth_manager: Option<Arc<AuthManager>>,
     limit_cache: Mutex<AccountLimitCache>,
     selected_account: Mutex<SelectedAccountState>,
-    assigned_accounts: Mutex<HashSet<AccountId>>,
     selection_probe_lock: Semaphore,
     capacity_penalties: CapacityPenaltyStore,
 }
@@ -250,7 +249,6 @@ impl SharedProfileAuthRouter {
                 upstream_auth_manager: None,
                 limit_cache: Mutex::new(AccountLimitCache::default()),
                 selected_account: Mutex::new(SelectedAccountState::default()),
-                assigned_accounts: Mutex::new(HashSet::new()),
                 selection_probe_lock: Semaphore::new(1),
             }),
         }
@@ -271,7 +269,6 @@ impl SharedProfileAuthRouter {
                 upstream_auth_manager: Some(upstream_auth_manager),
                 limit_cache: Mutex::new(AccountLimitCache::default()),
                 selected_account: Mutex::new(SelectedAccountState::default()),
-                assigned_accounts: Mutex::new(HashSet::new()),
                 selection_probe_lock: Semaphore::new(1),
             }),
         }
@@ -293,7 +290,6 @@ impl SharedProfileAuthRouter {
                 upstream_auth_manager: Some(upstream_auth_manager),
                 limit_cache: Mutex::new(AccountLimitCache::default()),
                 selected_account: Mutex::new(SelectedAccountState::default()),
-                assigned_accounts: Mutex::new(HashSet::new()),
                 selection_probe_lock: Semaphore::new(1),
             }),
         }
@@ -452,8 +448,8 @@ impl SharedProfileAuthRouter {
             .await
     }
 
-    /// Acquires a turn lease while retaining a selected account for a chat and applying the
-    /// configured account-pool and usage-threshold limits to new chats.
+    /// Acquires a turn lease while preferring the chat's automatic assignment and applying
+    /// the configured account-pool and usage-threshold limits.
     pub async fn lease_for_turn_with_external_auth_and_assignment(
         &self,
         external_auth: RouterExternalAuthState,
@@ -1117,7 +1113,12 @@ impl ProfileAuthRouter {
         let registry = self.registry_snapshot()?;
         let admission = SharedTurnAdmission::lock(&self.inner.root_home)?;
         Ok(admission
-            .activity(&registry, Utc::now().timestamp(), 90)?
+            .activity(
+                &registry,
+                Utc::now().timestamp(),
+                /*threshold*/ 90,
+                /*replacing_turn*/ None,
+            )?
             .running)
     }
 

@@ -235,8 +235,9 @@ impl Session {
         let base_url = turn.config.chatgpt_base_url.clone();
         let factory = turn.config.http_client_factory();
         let lease = router
-            .lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment(
+            .replace_rejected_turn_with_external_auth_and_probe(
                 external,
+                lease.as_ref(),
                 &rejected,
                 max_accounts,
                 usage_threshold_percent,

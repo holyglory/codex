@@ -77,12 +77,20 @@ impl SharedTurnAdmission {
         registry: &AccountRegistry,
         now: i64,
         threshold: u8,
+        replacing_turn: Option<&TurnRegistration>,
     ) -> Result<TurnActivity, ProfileAuthRouterError> {
+        let replacing_marker = replacing_turn.and_then(|turn| {
+            turn.0
+                .lock()
+                .ok()?
+                .as_ref()
+                .map(|marker| marker.path().to_owned())
+        });
         let mut activity = TurnActivity::default();
-        for account in registry.accounts.iter().filter(|account| account.enabled) {
+        for account in &registry.accounts {
             let directory = self.directory.join(account.id.as_str());
-            let running =
-                count_live_turns(&directory).map_err(ProfileAuthRouterError::Authentication)?;
+            let running = count_live_turns(&directory, replacing_marker.as_deref())
+                .map_err(ProfileAuthRouterError::Authentication)?;
             if running > 0 {
                 activity.running.insert(account.id.clone(), running);
                 if read_usage(&directory)
@@ -140,7 +148,7 @@ impl SharedTurnAdmission {
     }
 }
 
-fn count_live_turns(directory: &Path) -> io::Result<usize> {
+fn count_live_turns(directory: &Path, replacing_marker: Option<&Path>) -> io::Result<usize> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -156,14 +164,18 @@ fn count_live_turns(directory: &Path) -> io::Result<usize> {
         {
             continue;
         }
-        let marker = match OpenOptions::new().read(true).write(true).open(entry.path()) {
+        let path = entry.path();
+        if Some(path.as_path()) == replacing_marker {
+            continue;
+        }
+        let marker = match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(marker) => marker,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         match marker.try_lock() {
             // An unlocked marker was abandoned when its process exited.
-            Ok(()) => match std::fs::remove_file(entry.path()) {
+            Ok(()) => match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),

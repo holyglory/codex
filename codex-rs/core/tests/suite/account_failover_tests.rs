@@ -552,14 +552,36 @@ async fn restarted_chat_retains_the_profile_selected_by_usage_failover() -> Resu
         error_summaries(&events)
     );
 
-    // Both profiles again appear available to the freshly constructed router, with A higher
-    // priority. The persisted assignment from the first process should still route to B.
-    let resumed = builder.restart_with_auto_env(&server, &initial).await?;
+    let requests_before_restart = server
+        .received_requests()
+        .await
+        .expect("recorded mock requests")
+        .len();
+    // The restart needs its own config mutator to point profile capacity probes at the mock.
+    let resumed = failover_builder(Arc::clone(&initial.home), &server)
+        .restart_with_auto_env(&server, &initial)
+        .await?;
     let events = turn_events(&resumed, "Continue this chat").await?;
     assert!(
         error_summaries(&events).is_empty(),
         "{:?}",
         error_summaries(&events)
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded mock requests")
+            .iter()
+            .skip(requests_before_restart)
+            .any(|request| {
+                request.url.path() == "/backend-api/wham/usage"
+                    && request
+                        .headers
+                        .get("chatgpt-account-id")
+                        .is_some_and(|account| account == "b-workspace")
+            }),
+        "the restarted chat should verify capacity on its saved profile"
     );
     let requests = mock.requests();
     assert_eq!(

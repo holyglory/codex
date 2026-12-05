@@ -138,7 +138,7 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
     lower.priority -= 1;
     seed_registry(
         home.path(),
-        vec![busy.clone(), next.clone(), lower],
+        vec![busy.clone(), next.clone(), lower.clone()],
         /*default*/ 0,
     );
     RegistryStore::new(home.path())
@@ -158,6 +158,9 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
             vec![limits(10.0)],
         )
         .expect("record stale lower tier usage");
+    shared
+        .record_rate_limits(lower.id.clone(), observed_at, vec![limits(10.0)])
+        .expect("record the lower priority account's fresh capacity");
     let first = shared
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
@@ -168,11 +171,24 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
         .await
         .expect("select highest priority")
         .expect("first lease");
+    let historical = shared
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&lower.id),
+            /*max_accounts*/ 2,
+            /*usage_threshold_percent*/ 90,
+        )
+        .await
+        .expect("select the assigned lower priority account")
+        .expect("historical lease");
+    assert_eq!(historical.account_id(), &lower.id);
+    drop(historical);
+
     let next_id = next.id.clone();
     let second = shared
         .lease_for_turn_with_external_auth_and_probe_and_assignment(
             RouterExternalAuthState::default(),
-            /*assigned_account_id*/ None,
+            Some(&busy.id),
             /*max_accounts*/ 2,
             /*usage_threshold_percent*/ 90,
             move |lease| {
@@ -187,4 +203,16 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
         (first.account_id(), second.account_id()),
         (&busy.id, &next.id)
     );
+    let third = shared
+        .lease_for_turn_with_external_auth_and_probe_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&lower.id),
+            /*max_accounts*/ 2,
+            /*usage_threshold_percent*/ 90,
+            |_| async { panic!("both allowed profiles have fresh capacity observations") },
+        )
+        .await
+        .expect("select within the full running pool")
+        .expect("third lease");
+    assert_eq!(third.account_id(), &next.id);
 }
