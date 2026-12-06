@@ -48,6 +48,7 @@ use crate::elicitation::ElicitationRequestManager;
 use crate::elicitation::ElicitationRequestRouter;
 use crate::event_stream::EventStreamConnectionSettings;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
+use crate::mcp::CODEX_DESKTOP_MCP_SERVER_NAME;
 use crate::mcp::ToolPluginContext;
 use crate::pagination::MAX_CODEX_APPS_TOOL_CATALOG_ITEMS;
 use crate::pagination::MAX_MCP_CATALOG_ITEMS;
@@ -65,6 +66,7 @@ use crate::sandbox_metadata;
 use crate::sandbox_metadata::SandboxState;
 use crate::server::McpServerConnectionIdentity;
 use crate::server::McpServerMetadata;
+use crate::server::McpServerOrigin;
 use crate::tools::ToolFilter;
 use crate::tools::ToolInfo;
 use crate::tools::filter_tools;
@@ -91,6 +93,7 @@ use codex_protocol::protocol::McpStartupFailureReason;
 use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpStartupUpdateEvent;
 use codex_rmcp_client::determine_streamable_http_auth_status_from_credentials;
+use codex_rmcp_client::request_error_code;
 use futures::FutureExt;
 use futures::future::join_all;
 use tokio::sync::watch;
@@ -322,6 +325,9 @@ impl McpServerView {
         exposure: crate::McpServerExposure,
     ) -> Result<(Vec<ToolInfo>, Option<Arc<serde_json::Value>>), StartupOutcomeError> {
         let (tools, meta) = if let Some(client) = self.connection.client.ready_client() {
+            if server_name == CODEX_DESKTOP_MCP_SERVER_NAME && client.client.is_closed().await {
+                return Err(anyhow!("Desktop MCP bridge connection is closed").into());
+            }
             self.refresh_notified_catalog(server_name, &client).await;
             client.listed_catalog().await
         } else {
@@ -1582,7 +1588,7 @@ impl McpConnectionSet {
                     .await,
             )?;
         }
-        let result: rmcp::model::CallToolResult = client
+        let result = client
             .call_tool(
                 tool.to_string(),
                 arguments,
@@ -1595,9 +1601,25 @@ impl McpConnectionSet {
                 effective_timeout,
             )
             .await
-            .with_context(|| format!("tool call failed for `{server_key}/{tool}`"))?;
+            .with_context(|| format!("tool call failed for `{server_key}/{tool}`"));
+        if server_key.name() == CODEX_DESKTOP_MCP_SERVER_NAME
+            && matches!(
+                view.metadata.origin,
+                Some(McpServerOrigin::StreamableHttp(_))
+            )
+            && result.as_ref().is_err_and(|error| {
+                matches!(
+                    request_error_code(error),
+                    Some("transport_closed" | "transport_error")
+                )
+            })
+        {
+            // A refused HTTP request can leave the worker running with a stale catalog.
+            // Retire this client so a later request can reconnect without replaying this call.
+            client.client.shutdown().await;
+        }
 
-        Ok(call_tool_result_from_rmcp(result))
+        Ok(call_tool_result_from_rmcp(result?))
     }
 
     /// Capabilities belong to the initialized connection, never a shared tool cache.

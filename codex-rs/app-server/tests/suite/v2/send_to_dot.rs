@@ -12,10 +12,17 @@ use axum::http::header::AUTHORIZATION;
 use axum::middleware;
 use codex_app_server_protocol::Account;
 use codex_app_server_protocol::ClientInfo;
+use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::GetAccountParams;
 use codex_app_server_protocol::GetAccountResponse;
+use codex_app_server_protocol::ListMcpServerStatusParams;
+use codex_app_server_protocol::ListMcpServerStatusResponse;
+use codex_app_server_protocol::McpServerConnectionStatus;
+use codex_app_server_protocol::McpServerStatus;
+use codex_app_server_protocol::McpServerStatusDetail;
 use codex_app_server_protocol::McpServerToolCallParams;
 use codex_app_server_protocol::McpServerToolCallResponse;
+use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadStartParams;
@@ -27,7 +34,9 @@ use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::UserInput;
 use codex_features::Feature;
 use codex_login::AuthCredentialsStoreMode;
+use codex_mcp::CODEX_DESKTOP_MCP_SERVER_NAME;
 use core_test_support::responses;
+use pretty_assertions::assert_eq;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::CallToolRequestParams;
 use rmcp::model::CallToolResult;
@@ -46,10 +55,13 @@ use serde_json::json;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::time::timeout;
+use tokio_util::task::AbortOnDropHandle;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_AUTHORIZATION: &str = "Bearer desktop-bridge-token";
@@ -58,6 +70,59 @@ const SOURCE_HOST_ID: &str = "desktop-local-host";
 #[derive(Clone)]
 struct DesktopBridge {
     calls: Arc<Mutex<Vec<Value>>>,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl DesktopBridge {
+    async fn start(
+        authorization: &'static str,
+    ) -> Result<(Self, String, AbortOnDropHandle<std::io::Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let bridge = Self {
+            calls: Arc::default(),
+            unavailable: Arc::default(),
+        };
+        let handler = bridge.clone();
+        let service = StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+        let unavailable = Arc::clone(&bridge.unavailable);
+        let router = Router::new()
+            .nest_service("/mcp", service)
+            .layer(middleware::from_fn(
+                move |request: Request, next: middleware::Next| {
+                    let unavailable = unavailable.load(Ordering::Acquire);
+                    async move {
+                        if unavailable {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                        if request
+                            .headers()
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            != Some(authorization)
+                        {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        Ok(next.run(request).await)
+                    }
+                },
+            ));
+        let server =
+            AbortOnDropHandle::new(tokio::spawn(
+                async move { axum::serve(listener, router).await },
+            ));
+        Ok((bridge, origin, server))
+    }
+}
+
+fn desktop_bridge_config(origin: &str, authorization: &str) -> String {
+    format!(
+        "[mcp_servers.{CODEX_DESKTOP_MCP_SERVER_NAME}]\nurl = \"{origin}/mcp\"\nhttp_headers = {{ Authorization = {authorization:?} }}\nstartup_timeout_sec = 5"
+    )
 }
 
 impl ServerHandler for DesktopBridge {
@@ -115,38 +180,12 @@ async fn cli_thread_using_other_account_uses_desktop_codex_app_bridge() -> Resul
         ]),
     )
     .await;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let bridge_url = format!("http://{}/mcp", listener.local_addr()?);
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let bridge = DesktopBridge {
-        calls: Arc::clone(&calls),
-    };
-    let service = StreamableHttpService::new(
-        move || Ok(bridge.clone()),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    );
-    let router = Router::new()
-        .nest_service("/mcp", service)
-        .layer(middleware::from_fn(
-            |request: Request, next: middleware::Next| async move {
-                if request
-                    .headers()
-                    .get(AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    != Some(BRIDGE_AUTHORIZATION)
-                {
-                    return Err(StatusCode::UNAUTHORIZED);
-                }
-                Ok(next.run(request).await)
-            },
-        ));
-    let bridge_server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let (bridge, origin, _bridge_server) = DesktopBridge::start(BRIDGE_AUTHORIZATION).await?;
     MockResponsesConfig::new(&model.uri())
         .enable_feature(Feature::CliResumeAccountCheck)
         .with_provider_config("requires_openai_auth = true")
         .with_root_config("cli_auth_credentials_store = \"file\"")
-        .with_extra_config(&format!("[mcp_servers.codex_app]\nurl = {bridge_url:?}\nhttp_headers = {{ Authorization = {BRIDGE_AUTHORIZATION:?} }}"))
+        .with_extra_config(&desktop_bridge_config(&origin, BRIDGE_AUTHORIZATION))
         .write(home.path())?;
     write_chatgpt_auth(
         home.path(),
@@ -212,7 +251,7 @@ async fn cli_thread_using_other_account_uses_desktop_codex_app_bridge() -> Resul
     let response: McpServerToolCallResponse =
         timeout(READ_TIMEOUT, server.read_response(id)).await??;
     assert_eq!(response.is_error, Some(false));
-    let [received]: [Value; 1] = std::mem::take(&mut *calls.lock().unwrap())
+    let [received]: [Value; 1] = std::mem::take(&mut *bridge.calls.lock().unwrap())
         .try_into()
         .expect("one Desktop delivery");
     assert_eq!(received["threadId"], "desktop-dot-thread");
@@ -250,6 +289,125 @@ async fn cli_thread_using_other_account_uses_desktop_codex_app_bridge() -> Resul
         matches!(account.account, Some(Account::Chatgpt { email: Some(email), .. }) if email == "cli@example.test")
     );
     assert_eq!(account.user_id.as_deref(), Some("cli-user"));
-    bridge_server.abort();
+    Ok(())
+}
+
+async fn desktop_bridge_status(
+    server: &mut TestAppServer,
+    source: &str,
+) -> Result<McpServerStatus> {
+    let response: ListMcpServerStatusResponse = timeout(
+        READ_TIMEOUT,
+        server.request(|request_id| ClientRequest::McpServerStatusList {
+            request_id,
+            params: ListMcpServerStatusParams {
+                thread_id: Some(source.to_owned()),
+                server_name: Some(CODEX_DESKTOP_MCP_SERVER_NAME.to_owned()),
+                environment_id: None,
+                detail: Some(McpServerStatusDetail::ToolsAndAuthOnly),
+                cursor: None,
+                limit: None,
+            },
+        }),
+    )
+    .await??;
+    let [status] = response.data.try_into().expect("one Desktop bridge");
+    Ok(status)
+}
+
+#[test_case::test_case(true; "status before next send")]
+#[test_case::test_case(false; "next send without status")]
+#[tokio::test]
+async fn desktop_bridge_recovers_after_transport_failure(
+    check_status_before_send: bool,
+) -> Result<()> {
+    const REPLACEMENT_AUTHORIZATION: &str = "Bearer replacement-desktop-bridge-token";
+    let home = TempDir::new()?;
+    let model = responses::start_mock_server().await;
+    let (original, original_origin, _original_server) =
+        DesktopBridge::start(BRIDGE_AUTHORIZATION).await?;
+    MockResponsesConfig::new(&model.uri())
+        .with_extra_config(&desktop_bridge_config(
+            &original_origin,
+            BRIDGE_AUTHORIZATION,
+        ))
+        .write(home.path())?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let source = server
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread
+        .id;
+    let status = desktop_bridge_status(&mut server, &source).await?;
+    assert_eq!(
+        status.runtime_status,
+        Some(McpServerConnectionStatus::Connected)
+    );
+    assert_eq!(
+        status.http_origin.as_deref(),
+        Some(original_origin.as_str())
+    );
+    assert!(status.tools.contains_key("send_message_to_thread"));
+
+    let arguments = json!({"threadId": "desktop-dot-thread", "prompt": "Review the result."});
+    let send = || McpServerToolCallParams {
+        thread_id: source.clone(),
+        server: CODEX_DESKTOP_MCP_SERVER_NAME.to_owned(),
+        tool: "send_message_to_thread".to_owned(),
+        arguments: Some(arguments.clone()),
+        meta: None,
+        environment_id: None,
+    };
+    original.unavailable.store(true, Ordering::Release);
+    let id = server.send_mcp_server_tool_call_request(send()).await?;
+    let error = timeout(
+        READ_TIMEOUT,
+        server.read_stream_until_error_message(RequestId::Integer(id)),
+    )
+    .await??;
+    assert!(
+        error.error.message.contains("Transport send error"),
+        "{error:?}"
+    );
+    let status = desktop_bridge_status(&mut server, &source).await?;
+    assert_eq!(
+        status.runtime_status,
+        Some(McpServerConnectionStatus::Failed)
+    );
+    assert_eq!(
+        status.http_origin.as_deref(),
+        Some(original_origin.as_str())
+    );
+    assert!(status.tools.is_empty());
+
+    let (replacement, replacement_origin, _replacement_server) =
+        DesktopBridge::start(REPLACEMENT_AUTHORIZATION).await?;
+    MockResponsesConfig::new(&model.uri())
+        .with_extra_config(&desktop_bridge_config(
+            &replacement_origin,
+            REPLACEMENT_AUTHORIZATION,
+        ))
+        .write(home.path())?;
+    if check_status_before_send {
+        let status = desktop_bridge_status(&mut server, &source).await?;
+        assert_eq!(
+            status.runtime_status,
+            Some(McpServerConnectionStatus::Connected)
+        );
+        assert_eq!(
+            status.http_origin.as_deref(),
+            Some(replacement_origin.as_str())
+        );
+        assert!(status.tools.contains_key("send_message_to_thread"));
+    }
+    let id = server.send_mcp_server_tool_call_request(send()).await?;
+    let response: McpServerToolCallResponse =
+        timeout(READ_TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(response.is_error, Some(false));
+    assert!(original.calls.lock().unwrap().is_empty());
+    assert_eq!(*replacement.calls.lock().unwrap(), vec![arguments]);
     Ok(())
 }

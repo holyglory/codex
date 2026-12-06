@@ -1504,6 +1504,19 @@ impl CodexThread {
         self.session.reproject_mcp_on_next_turn();
     }
 
+    /// Observes a selected server's current connection without starting it.
+    pub async fn mcp_connection_status(
+        &self,
+        server: &str,
+        environment_id: Option<&str>,
+    ) -> Option<codex_protocol::mcp::McpServerConnectionStatus> {
+        self.session
+            .services
+            .mcp_runtime
+            .connection_status(server, environment_id)
+            .await
+    }
+
     /// Observes this thread's published MCP connections that match the requested config.
     pub async fn mcp_connection_statuses(
         &self,

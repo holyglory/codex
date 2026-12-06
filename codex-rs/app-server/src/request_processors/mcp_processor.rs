@@ -5,12 +5,14 @@ use super::*;
 use codex_config::types::McpServerAuth;
 use codex_core::McpRefreshReason;
 use codex_extension_api::McpServerContributionContext;
+use codex_mcp::CODEX_DESKTOP_MCP_SERVER_NAME;
 use codex_mcp::McpServerKey;
 use codex_mcp::McpServerSource;
 use codex_mcp::ReadResourceRequestParams;
 use codex_mcp::ema_auth_scope;
 use codex_mcp::resolve_oauth_callback;
 use codex_otel::auth_storage::AuthStorageOriginator;
+use codex_protocol::mcp::McpServerConnectionStatus;
 use codex_rmcp_client::EnterpriseOAuthLoginRequest;
 use codex_rmcp_client::McpRequestTrace;
 use std::future::Future;
@@ -420,6 +422,9 @@ impl McpRequestProcessor {
         let (mcp_config, mut snapshot) = if let (Some(thread), Some(server)) =
             (thread.as_ref(), params.server_name.as_deref())
         {
+            if server == CODEX_DESKTOP_MCP_SERVER_NAME && params.environment_id.is_none() {
+                self.refresh_disconnected_desktop_bridge(thread).await;
+            }
             let (config, snapshot) = thread
                 .mcp_server_status_snapshot(
                     server,
@@ -803,8 +808,12 @@ impl McpRequestProcessor {
         ensure_direct_input_allowed(thread.as_ref()).await?;
         let meta = with_mcp_tool_call_thread_id_meta(params.meta, &thread_id);
         let response_request_id = request_id.clone();
+        let processor = self.clone();
 
         let task = async move {
+            if params.server == CODEX_DESKTOP_MCP_SERVER_NAME && params.environment_id.is_none() {
+                processor.refresh_disconnected_desktop_bridge(&thread).await;
+            }
             let result = thread
                 .call_mcp_tool(
                     &params.server,
@@ -820,6 +829,46 @@ impl McpRequestProcessor {
         };
         self.spawn_mcp_request(request_id, task).await;
         Ok(())
+    }
+
+    async fn refresh_disconnected_desktop_bridge(&self, thread: &CodexThread) {
+        if !matches!(
+            thread
+                .mcp_connection_status(CODEX_DESKTOP_MCP_SERVER_NAME, /*environment_id*/ None)
+                .await,
+            None | Some(
+                McpServerConnectionStatus::Failed
+                    | McpServerConnectionStatus::AuthenticationRequired
+            )
+        ) {
+            return;
+        }
+
+        // Desktop can publish a different port or bearer when it reconnects.
+        // Resolve it from this thread's trusted config before reusing the old runtime.
+        let current = thread.config().await;
+        let refreshed = self
+            .config_manager
+            .load_latest_config_with_session_layers(&current.config_layer_stack, &current.cwd)
+            .await;
+        let next = match refreshed {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::debug!(kind = ?error.kind(), "failed to reload Desktop bridge configuration");
+                return;
+            }
+        };
+        if current
+            .mcp_servers
+            .get()
+            .contains_key(CODEX_DESKTOP_MCP_SERVER_NAME)
+            || next
+                .mcp_servers
+                .get()
+                .contains_key(CODEX_DESKTOP_MCP_SERVER_NAME)
+        {
+            let _ = thread.refresh_mcp_config(current, next).await;
+        }
     }
 
     fn spawn_mcp_request<'a>(
