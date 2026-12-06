@@ -60,7 +60,7 @@ impl LongCapacityRejections {
         {
             let _ = self
                 .0
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     Some(count.saturating_add(1))
                 });
         } else {

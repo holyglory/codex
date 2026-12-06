@@ -58,6 +58,10 @@ struct Rate {
     valid_until_ms: Option<i64>,
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the immutable embedded catalog is covered by rate-card tests"
+)]
 fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| {

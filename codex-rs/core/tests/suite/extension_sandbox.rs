@@ -137,8 +137,11 @@ async fn auxiliary_calls_require_auth_before_dispatch(
             config
                 .features
                 .enable(Feature::StandaloneWebSearch)
-                .unwrap();
-            config.web_search_mode.set(WebSearchMode::Live).unwrap();
+                .expect("enable standalone web search");
+            config
+                .web_search_mode
+                .set(WebSearchMode::Live)
+                .expect("set live web search");
         })
         .build_with_auto_env(&server)
         .await?;
@@ -184,7 +187,7 @@ async fn auxiliary_calls_require_auth_before_dispatch(
         server
             .received_requests()
             .await
-            .unwrap()
+            .expect("recorded mock server requests")
             .iter()
             .all(|request| request.url.path() != endpoint)
     );

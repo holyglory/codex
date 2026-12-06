@@ -127,16 +127,25 @@ async fn second_long_overload_switches_account_without_another_wait(
         if first["previous_response_id"] == "prewarm" {
             let mut input = requests[0][0].body_json()["input"]
                 .as_array()
-                .unwrap()
+                .expect("sampling input is an array")
                 .clone();
-            input.extend(first["input"].as_array().unwrap().clone());
+            input.extend(
+                first["input"]
+                    .as_array()
+                    .expect("incremental sampling input is an array")
+                    .clone(),
+            );
             first["input"] = Value::Array(input);
         }
         (
             first,
             requests[2][0].body_json(),
-            handshakes[0].header("thread-id").unwrap(),
-            handshakes[2].header("thread-id").unwrap(),
+            handshakes[0]
+                .header("thread-id")
+                .expect("initial account thread route header"),
+            handshakes[2]
+                .header("thread-id")
+                .expect("replacement account thread route header"),
         )
     } else {
         let requests = response_mock.expect("HTTP response fixture").requests();
@@ -154,8 +163,12 @@ async fn second_long_overload_switches_account_without_another_wait(
         (
             requests[0].body_json(),
             requests[2].body_json(),
-            requests[0].header("thread-id").unwrap(),
-            requests[2].header("thread-id").unwrap(),
+            requests[0]
+                .header("thread-id")
+                .expect("initial account thread route header"),
+            requests[2]
+                .header("thread-id")
+                .expect("replacement account thread route header"),
         )
     };
     assert_ne!(first_route, backup_route);

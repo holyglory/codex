@@ -393,7 +393,11 @@ impl Session {
         *run.user_turn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.mark_interrupted();
+        // Active turns own their status transition, including finishing turns
+        // and pending message-wake reservations. Idle Stop still suspends work.
+        if self.active_turn.lock().await.is_none() {
+            self.mark_interrupted();
+        }
         run.stop_pending.store(/*val*/ true, Ordering::Release);
         match state
             .event_subscriptions()
@@ -415,6 +419,10 @@ impl Session {
     }
 
     /// Consume the pending alarm only after its model input is durable.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "alarm persistence must serialize rollout appends with pending-state transitions"
+    )]
     pub(crate) async fn commit_alarm_input(
         &self,
         id: Uuid,
