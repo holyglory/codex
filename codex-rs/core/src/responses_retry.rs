@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::client::LongCapacityRejections;
 use crate::client::ModelClientSession;
 use crate::client_common::ResponseEvent;
 use crate::context::ContentFilterGuidance;
@@ -74,6 +75,29 @@ pub(crate) struct ResponsesStreamRetryState {
     retries: u64,
     connection_retries: u64,
     connection_retry_delay: Duration,
+}
+
+impl ResponsesStreamRetryState {
+    pub(crate) fn capacity_failover_requested(&self, error: &CodexErr) -> bool {
+        let streak = self
+            .request_store
+            .get_or_init(LongCapacityRejections::default);
+        if matches!(error.details(), CodexErrorDetails::ServerOverloaded) {
+            streak.reached_threshold()
+        } else {
+            streak.reset();
+            false
+        }
+    }
+
+    pub(crate) fn reset_for_account_switch(&mut self) {
+        self.retries = 0;
+        self.connection_retries = 0;
+        self.connection_retry_delay = INITIAL_CONNECTION_RETRY_DELAY;
+        self.request_store
+            .get_or_init(LongCapacityRejections::default)
+            .reset();
+    }
 }
 
 impl Default for ResponsesStreamRetryState {

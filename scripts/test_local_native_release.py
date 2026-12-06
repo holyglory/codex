@@ -181,8 +181,14 @@ class NativeReleaseTest(unittest.TestCase):
         return result, run
 
     def test_verify_and_seal_same_release_artifact_without_compilation(self):
+        self.check_verify_and_seal("DEVCOORDINATOR_RUN_ID")
+
+    def test_local_native_release_seals_without_coordinator_provenance(self):
+        self.check_verify_and_seal("CODEX_LOCAL_RELEASE_RUN_ID")
+
+    def check_verify_and_seal(self, run_environment):
         run_id = "t20261205T000000Z-a1"
-        result, run = self.verify(DEVCOORDINATOR_RUN_ID=run_id)
+        result, run = self.verify(**{run_environment: run_id})
         self.assertEqual(run.call_count, 5)
         poc, regressions = [item.args[2] for item in run.call_args_list[:2]]
         self.assertEqual(

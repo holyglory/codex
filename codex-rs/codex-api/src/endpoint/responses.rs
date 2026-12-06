@@ -66,6 +66,11 @@ impl<T: HttpTransport> ResponsesClient<T> {
         }
     }
 
+    pub fn with_retry_filter(mut self, filter: Option<codex_client::RetryFilter>) -> Self {
+        self.session = self.session.with_retry_filter(filter);
+        self
+    }
+
     pub fn with_outcome_observer(mut self, observer: Option<ResponsesOutcomeObserver>) -> Self {
         self.outcome_observer = observer;
         self

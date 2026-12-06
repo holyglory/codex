@@ -363,6 +363,9 @@ async fn run_remote_compaction_request_v2(
         }
         CompactionRequestTransport::Foreground(client_session) => client_session,
     };
+    retry_state
+        .request_store
+        .insert(crate::client::ForegroundCompactionCapacity);
     let mut step_context = Arc::clone(step_context);
     if let Some(lease) = step_context
         .turn
@@ -446,9 +449,11 @@ async fn run_remote_compaction_request_v2(
                         compaction_metadata,
                         response_started,
                         &err,
+                        &retry_state.request_store,
                     )
                     .await?
                 {
+                    retry_state.reset_for_account_switch();
                     **client_session = next.model_client(sess)?.new_session();
                     step_context = Arc::new(StepContext {
                         turn: next,

@@ -3,6 +3,7 @@
 use super::session::Session;
 use super::step_context::StepContext;
 use super::turn_context::TurnContext;
+use crate::client::LongCapacityRejections;
 use crate::responses_metadata::CompactionTurnMetadata;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionTrigger;
@@ -19,11 +20,21 @@ impl Session {
         metadata: CompactionTurnMetadata,
         response_started: bool,
         error: &CodexErr,
+        request_store: &codex_extension_api::ExtensionData,
     ) -> Result<Option<Arc<TurnContext>>> {
-        let CodexErrorDetails::UsageLimitReached(error) = error.details() else {
-            return Ok(None);
+        let streak = request_store.get_or_init(LongCapacityRejections::default);
+        let rejected = match error.details() {
+            CodexErrorDetails::UsageLimitReached(limit) => {
+                streak.reset();
+                self.record_usage_limit_rejection(turn, limit).await
+            }
+            CodexErrorDetails::ServerOverloaded => streak.reached_threshold(),
+            _ => {
+                streak.reset();
+                false
+            }
         };
-        if !self.record_usage_limit_rejection(turn, error).await
+        if !rejected
             || response_started
             || !matches!(metadata.trigger(), CompactionTrigger::Auto)
             || !matches!(
@@ -54,6 +65,7 @@ impl Session {
         };
         self.publish_failover_turn_auth(&previous, &authority)
             .await?;
+        streak.reset();
         Ok(Some(next))
     }
 

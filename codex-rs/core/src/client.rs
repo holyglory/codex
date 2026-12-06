@@ -37,6 +37,8 @@ use std::sync::atomic::Ordering;
 mod account_routing;
 #[path = "client_model_capacity.rs"]
 mod model_capacity;
+pub(crate) use model_capacity::ForegroundCompactionCapacity;
+pub(crate) use model_capacity::LongCapacityRejections;
 mod response_delivery;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
@@ -214,6 +216,9 @@ fn session_telemetry_for_request(
 /// configuration is per turn and is passed explicitly to streaming/unary methods.
 struct ModelClientState {
     thread_id: ThreadId,
+    /// Provider thread/session/cache identity for the current profile transport.
+    responses_route_id: Option<String>,
+    long_capacity_rejections: Arc<LongCapacityRejections>,
     context_ids: ThreadContextIds,
     provider: SharedModelProvider,
     workspace_routing: WorkspaceRoutingContext,
@@ -709,6 +714,8 @@ impl ModelClient {
                 include_attestation,
                 attestation_provider,
                 disable_websockets: Arc::new(AtomicBool::new(false)),
+                responses_route_id: None,
+                long_capacity_rejections: Arc::new(LongCapacityRejections::default()),
                 cached_profile_client: StdMutex::new(/*t*/ None),
                 agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
                 cached_websocket_session: StdMutex::new(WebsocketSession::default()),
@@ -799,6 +806,11 @@ impl ModelClient {
 
     /// The caller's policy controls the request body independently of the session-id header.
     fn prompt_cache_key(&self, metadata: &CodexResponsesMetadata) -> Option<String> {
+        if !matches!(self.prompt_cache_key_policy, PromptCacheKey::Omit)
+            && let Some(route) = &self.state.responses_route_id
+        {
+            return Some(route.clone());
+        }
         match &self.prompt_cache_key_policy {
             PromptCacheKey::SessionDerived => Some(self.session_derived_cache_key(metadata)),
             PromptCacheKey::Custom(key) => Some(key.clone()),
@@ -823,6 +835,9 @@ impl ModelClient {
     // ChatGPT derives cache affinity from the Responses session-id header. Keep the
     // actual session identity in turn metadata, hooks, and history/notes requests.
     fn responses_session_id(&self, metadata: &CodexResponsesMetadata) -> String {
+        if let Some(route) = &self.state.responses_route_id {
+            return route.clone();
+        }
         if self.state.session_source.is_non_root_agent() {
             metadata.session_id.clone()
         } else {
@@ -1165,7 +1180,9 @@ impl ModelClient {
         &self,
         responses_metadata: &CodexResponsesMetadata,
     ) -> ApiHeaderMap {
-        let mut extra_headers = responses_metadata.compatibility_headers();
+        let mut extra_headers = self
+            .routed_responses_metadata(responses_metadata)
+            .compatibility_headers();
         if matches!(
             self.state.session_source,
             SessionSource::Internal(InternalSessionSource::MemoryConsolidation)
@@ -1184,7 +1201,9 @@ impl ModelClient {
         include_internal: bool,
         use_responses_lite: bool,
     ) -> HashMap<String, String> {
-        let mut client_metadata = responses_metadata.client_metadata(include_internal);
+        let mut client_metadata = self
+            .routed_responses_metadata(responses_metadata)
+            .client_metadata(include_internal);
         if use_responses_lite {
             client_metadata.insert(
                 WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY.to_string(),
@@ -1375,7 +1394,9 @@ impl ModelClient {
                 }
             }
         }
-        let client_metadata = responses_metadata.client_metadata(include_internal);
+        let client_metadata = self
+            .routed_responses_metadata(responses_metadata)
+            .client_metadata(include_internal);
         let request = ResponsesApiRequest {
             model: model_info.slug.clone(),
             input,
@@ -1700,6 +1721,8 @@ impl ModelClient {
         &self,
         responses_metadata: &CodexResponsesMetadata,
     ) -> ApiHeaderMap {
+        let routed_metadata = self.routed_responses_metadata(responses_metadata);
+        let responses_metadata = routed_metadata.as_ref();
         let mut headers = build_responses_headers(
             self.state.beta_features_header.as_deref(),
             /*turn_state*/ None,
@@ -1771,6 +1794,8 @@ impl<'a> ResponsesHttpExecutor<'a> {
         compression: Compression,
         use_responses_lite: bool,
     ) -> ApiResponsesOptions {
+        let routed_metadata = self.client.routed_responses_metadata(responses_metadata);
+        let responses_metadata = routed_metadata.as_ref();
         ApiResponsesOptions {
             session_id: Some(self.client.responses_session_id(responses_metadata)),
             thread_id: Some(responses_metadata.thread_id.to_string()),
@@ -2266,6 +2291,11 @@ impl ResponsesHttpExecutor<'_> {
                 client_setup.api_auth,
             )
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry))
+            .with_retry_filter(
+                capacity_observer
+                    .as_ref()
+                    .map(|observer| observer.http_retry_filter()),
+            )
             .with_outcome_observer(
                 capacity_observer.map(|observer| observer.stream_observer(StreamOrigin::Sse)),
             );

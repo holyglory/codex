@@ -22,6 +22,7 @@ pub(crate) struct EndpointSession<T: HttpTransport> {
     provider: Provider,
     auth: SharedAuthProvider,
     request_telemetry: Option<Arc<dyn RequestTelemetry>>,
+    retry_filter: Option<codex_client::RetryFilter>,
 }
 
 impl<T: HttpTransport> EndpointSession<T> {
@@ -31,6 +32,7 @@ impl<T: HttpTransport> EndpointSession<T> {
             provider,
             auth,
             request_telemetry: None,
+            retry_filter: None,
         }
     }
 
@@ -39,6 +41,11 @@ impl<T: HttpTransport> EndpointSession<T> {
         request: Option<Arc<dyn RequestTelemetry>>,
     ) -> Self {
         self.request_telemetry = request;
+        self
+    }
+
+    pub(crate) fn with_retry_filter(mut self, filter: Option<codex_client::RetryFilter>) -> Self {
+        self.retry_filter = filter;
         self
     }
 
@@ -112,6 +119,7 @@ impl<T: HttpTransport> EndpointSession<T> {
                     result
                 }
             },
+            self.retry_filter.clone(),
         )
         .await?;
 
@@ -157,6 +165,7 @@ impl<T: HttpTransport> EndpointSession<T> {
                     result
                 }
             },
+            self.retry_filter.clone(),
         )
         .await?;
 

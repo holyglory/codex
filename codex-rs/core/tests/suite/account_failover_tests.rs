@@ -1112,3 +1112,6 @@ async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<(
     }
     Ok(())
 }
+
+#[path = "account_capacity_failover_tests.rs"]
+mod capacity;

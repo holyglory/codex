@@ -98,3 +98,67 @@ async fn stream_retry_preserves_deadline_across_delayed_notification() {
         "retry resumed at {resumed_at:?}, expected {advice:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn capacity_streak_requires_two_consecutive_waits_over_five_minutes() {
+    use crate::client::LongCapacityRejections;
+    use codex_api::ResponsesOutcome;
+    let streak = LongCapacityRejections::default();
+    let overloaded = |seconds| ResponsesOutcome::ServerOverloaded {
+        status: None,
+        retry_after: Some(RetryAfter::from_delay(Duration::from_secs(seconds)).unwrap()),
+        provider_request_id: None,
+    };
+    for other in [
+        overloaded(300),
+        overloaded(299),
+        ResponsesOutcome::Other,
+        ResponsesOutcome::ServerOverloaded {
+            status: None,
+            retry_after: None,
+            provider_request_id: None,
+        },
+    ] {
+        streak.observe(&overloaded(301));
+        assert!(!streak.reached_threshold());
+        streak.observe(&other);
+        assert!(!streak.reached_threshold());
+        streak.observe(&overloaded(301));
+        assert!(!streak.reached_threshold());
+        streak.observe(&overloaded(332));
+        assert!(streak.reached_threshold());
+        streak.reset();
+    }
+}
+
+#[test]
+fn account_switch_resets_retry_counters_without_losing_usage_lineage() {
+    use crate::client::LongCapacityRejections;
+    use codex_api::ResponsesOutcome;
+    let mut state = ResponsesStreamRetryState {
+        retries: 5,
+        connection_retries: 6,
+        connection_retry_delay: Duration::from_secs(60),
+        ..Default::default()
+    };
+    state
+        .request_store
+        .insert(String::from("prior-usage-operation"));
+    let store = Arc::clone(&state.request_store);
+    let streak = store.get_or_init(LongCapacityRejections::default);
+    for _ in 0..2 {
+        streak.observe(&ResponsesOutcome::ServerOverloaded {
+            status: None,
+            retry_after: RetryAfter::from_delay(Duration::from_secs(332)),
+            provider_request_id: None,
+        });
+    }
+    assert!(state.capacity_failover_requested(&CodexErr::ServerOverloaded));
+    state.reset_for_account_switch();
+    assert!(Arc::ptr_eq(&store, &state.request_store));
+    assert_eq!(&*store.get::<String>().unwrap(), "prior-usage-operation");
+    assert!(!streak.reached_threshold());
+    assert_eq!(state.retries, 0);
+    assert_eq!(state.connection_retries, 0);
+    assert_eq!(state.connection_retry_delay, Duration::from_secs(5));
+}

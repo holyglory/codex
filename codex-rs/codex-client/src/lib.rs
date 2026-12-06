@@ -5,11 +5,13 @@ mod telemetry;
 
 pub use crate::provider::Provider;
 pub use crate::provider::RetryConfig;
+pub use crate::retry::RetryFilter;
 pub use crate::retry::RetryOn;
 pub use crate::retry::RetryOperation;
 pub use crate::retry::RetryPolicy;
 pub use crate::retry::backoff;
 pub use crate::retry::run_with_retry;
+pub use crate::retry::run_with_retry_and_filter;
 pub use crate::retry::run_with_retry_and_telemetry;
 pub use crate::sse::sse_stream;
 pub use crate::telemetry::RequestTelemetry;

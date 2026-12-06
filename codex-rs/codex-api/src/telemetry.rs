@@ -5,7 +5,7 @@ use codex_client::Response;
 use codex_client::RetryPolicy;
 use codex_client::StreamResponse;
 use codex_client::TransportError;
-use codex_client::run_with_retry_and_telemetry;
+use codex_client::run_with_retry_and_filter;
 use http::StatusCode;
 use std::future::Future;
 use std::sync::Arc;
@@ -70,6 +70,7 @@ pub(crate) async fn run_with_request_telemetry<T, F, Fut>(
     telemetry: Option<Arc<dyn RequestTelemetry>>,
     make_request: impl FnMut() -> Request,
     send: F,
+    retry_filter: Option<codex_client::RetryFilter>,
 ) -> Result<T, TransportError>
 where
     T: WithStatus,
@@ -79,7 +80,7 @@ where
     // Wraps `run_with_retry` to attach per-attempt request telemetry for both
     // unary and streaming HTTP calls.
     let retry_telemetry = telemetry.clone();
-    run_with_retry_and_telemetry(
+    run_with_retry_and_filter(
         policy,
         make_request,
         move |req, attempt| {
@@ -99,6 +100,7 @@ where
             }
         },
         retry_telemetry,
+        retry_filter,
     )
     .await
 }

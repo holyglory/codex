@@ -613,6 +613,7 @@ pub(crate) async fn run_turn(
             && !client_session.auth_manager_matches(lease.auth_manager())
         {
             client_session = turn_context.model_client(&sess)?.new_session();
+            sampling_retry_state.reset_for_account_switch();
         }
         // Note that pending_input would be something like a message the user
         // submitted through the UI while the model was running. Though the UI
@@ -739,6 +740,21 @@ pub(crate) async fn run_turn(
             .await
         }
         .await;
+        // Sampling publishes capacity failover before returning so no second
+        // long retry wait can occur. Adopt its new account and fresh transport.
+        if matches!(&sampling_request_result, Err(error)
+            if matches!(error.details(), CodexErrorDetails::ServerOverloaded))
+        {
+            let next_turn = sess.reconcile_turn_auth(&turn_context).await;
+            if !Arc::ptr_eq(&next_turn, &turn_context) {
+                client_session = next_turn.model_client(&sess)?.new_session();
+                turn_context = next_turn;
+                sampling_retry_state.reset_for_account_switch();
+                turn_context.turn_timing_state.record_sampling_retry();
+                can_drain_pending_input = false;
+                continue;
+            }
+        }
         // Keep profile probing out of the common turn future's inline storage.
         if let Err(error) = &sampling_request_result
             && let CodexErrorDetails::UsageLimitReached(limit) = error.details()
@@ -757,6 +773,7 @@ pub(crate) async fn run_turn(
                 .await??;
             turn_context = next_turn;
             client_session = next_client_session;
+            sampling_retry_state.reset_for_account_switch();
             turn_context.turn_timing_state.record_sampling_retry();
             can_drain_pending_input = false;
             continue;
@@ -2335,6 +2352,19 @@ async fn run_sampling_request(
                     .insert(rejected_audio::RejectedAudioFileIds(ids));
                 return Err(err);
             }
+        }
+        if retry_state.capacity_failover_requested(&err)
+            && !*response_started
+            && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context))
+                .or_cancel(&cancellation_token)
+                .await?
+        {
+            sess.publish_failover_turn_auth(&turn_context, &Arc::new(next_turn))
+                .or_cancel(&cancellation_token)
+                .await??;
+            tracing::info!(turn_id = %turn_context.sub_id,
+                "Switching accounts after two consecutive long model-capacity rejections");
+            return Err(err);
         }
         let retry = handle_response_stream_error(
             retry_state,

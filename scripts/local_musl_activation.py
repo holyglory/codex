@@ -316,8 +316,13 @@ def main():
     verification.add_argument("--artifact", required=True)
     verification.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    run_id = os.environ["DEVCOORDINATOR_RUN_ID"]
-    require(RUN_PATTERN.fullmatch(run_id), "Expected a governed run ID")
+    run_id = (
+        os.environ.get("CODEX_LOCAL_RELEASE_RUN_ID")
+        or os.environ["DEVCOORDINATOR_RUN_ID"]
+    )
+    require(
+        RUN_PATTERN.fullmatch(run_id), "Expected a local release or governed run ID"
+    )
     if args.command == "prepare":
         prepare(args, run_id)
     elif args.command == "reminders":

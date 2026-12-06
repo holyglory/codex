@@ -10,6 +10,9 @@ use std::time::Instant;
 use crate::RequestTelemetry;
 use crate::RetryWaitOutcome;
 
+/// An endpoint may return an error to its caller before the next transport retry.
+pub type RetryFilter = Arc<dyn Fn(&TransportError) -> bool + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
     pub max_attempts: u64,
@@ -101,9 +104,25 @@ where
 /// Runs the same retry policy while observing actual retry timer lifetimes.
 pub async fn run_with_retry_and_telemetry<T, F, Fut>(
     policy: RetryPolicy,
+    make_req: impl FnMut() -> Request,
+    op: F,
+    telemetry: Option<Arc<dyn RequestTelemetry>>,
+) -> Result<T, TransportError>
+where
+    F: Fn(Request, u64) -> Fut,
+    Fut: Future<Output = Result<T, TransportError>>,
+{
+    run_with_retry_and_filter(policy, make_req, op, telemetry, /*retry_filter*/ None).await
+}
+
+/// Runs the retry policy with telemetry and an optional endpoint policy veto.
+/// Returning `false` from the filter surfaces the current error without waiting.
+pub async fn run_with_retry_and_filter<T, F, Fut>(
+    policy: RetryPolicy,
     mut make_req: impl FnMut() -> Request,
     op: F,
     telemetry: Option<Arc<dyn RequestTelemetry>>,
+    retry_filter: Option<RetryFilter>,
 ) -> Result<T, TransportError>
 where
     F: Fn(Request, u64) -> Fut,
@@ -116,7 +135,8 @@ where
             Err(err)
                 if policy
                     .retry_on
-                    .should_retry(&err, attempt, policy.max_attempts) =>
+                    .should_retry(&err, attempt, policy.max_attempts)
+                    && retry_filter.as_ref().is_none_or(|filter| filter(&err)) =>
             {
                 let retry_attempt = attempt + 1;
                 let retry_after = err.retry_after();

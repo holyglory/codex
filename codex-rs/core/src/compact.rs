@@ -309,6 +309,7 @@ async fn run_compact_task_inner_impl(
     // request tracking) survives retries within this compact turn.
     let mut client_session = turn_context.model_client(&sess)?.new_session();
     let request_store = Arc::new(codex_extension_api::ExtensionData::new("local_compaction"));
+    request_store.insert(crate::client::ForegroundCompactionCapacity);
     let mut response_started = false;
     let compaction_response = loop {
         // Clone is required because of the loop
@@ -365,9 +366,11 @@ async fn run_compact_task_inner_impl(
                         compaction_metadata,
                         response_started,
                         error,
+                        &request_store,
                     )
                     .await?
             {
+                retries = 0;
                 client_session = next.model_client(&sess)?.new_session();
                 step_context = Arc::new(StepContext {
                     turn: Arc::clone(&next),

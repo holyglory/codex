@@ -304,6 +304,7 @@ def verify_target(args):
         "runtime_host": host,
         "checks": runner.checks,
         "producer": helpers,
+        "local_run_id": os.environ.get("CODEX_LOCAL_RELEASE_RUN_ID"),
         "coordinator_run_id": os.environ.get("DEVCOORDINATOR_RUN_ID"),
         "github_run_id": os.environ.get("GITHUB_RUN_ID"),
         "github_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
@@ -368,7 +369,8 @@ def seal_target(args):
             reminder_proof, identity, verified / "package/bin/codex"
         )
         require(
-            reminder_evidence["run_id"] == receipt["coordinator_run_id"]
+            reminder_evidence["run_id"]
+            == (receipt.get("local_run_id") or receipt["coordinator_run_id"])
             and reminder_evidence["executable_sha256"] == receipt["executable_sha256"],
             "Reminder and native verification must bind the same executable and run",
         )
@@ -403,6 +405,7 @@ def seal_target(args):
         "runtime_executed": True,
         "github_run_id": receipt["github_run_id"],
         "github_run_attempt": receipt["github_run_attempt"],
+        "local_run_id": receipt.get("local_run_id"),
         "coordinator_run_id": receipt["coordinator_run_id"],
         "checks": receipt["checks"],
         "build_manifest_sha256": args.manifest_sha256,

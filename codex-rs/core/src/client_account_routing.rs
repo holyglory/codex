@@ -2,6 +2,21 @@ use super::*;
 use codex_login::AuthManagerLease;
 
 impl ModelClient {
+    pub(super) fn routed_responses_metadata<'a>(
+        &self,
+        metadata: &'a CodexResponsesMetadata,
+    ) -> std::borrow::Cow<'a, CodexResponsesMetadata> {
+        match &self.state.responses_route_id {
+            Some(route) => {
+                let mut routed = metadata.clone();
+                routed.session_id = route.clone();
+                routed.thread_id = route.clone();
+                std::borrow::Cow::Owned(routed)
+            }
+            None => std::borrow::Cow::Borrowed(metadata),
+        }
+    }
+
     pub(crate) fn runtime_auth_is_owned(&self) -> bool {
         self.state.provider.runtime_auth().is_some()
     }
@@ -16,7 +31,17 @@ impl ModelClient {
         if self
             .auth_manager()
             .is_some_and(|current| Arc::ptr_eq(&current, &manager))
+            && (self._auth_lease.is_some()
+                || (lease.account_id().is_none()
+                    && self
+                        .state
+                        .cached_profile_client
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_none()))
         {
+            // An unchanged legacy/runtime-owned login is not a profile transition.
+            // Once a different profile has been cached, returning here must rotate.
             return Ok(Self {
                 _auth_lease: Some(lease),
                 model_capacity_router,
@@ -71,6 +96,9 @@ impl ModelClient {
             self.request_contributors.clone(),
         );
         if let Some(state) = Arc::get_mut(&mut client.state) {
+            // This identity belongs to the selected account's transport lifetime, not
+            // the local chat. Returning to a former account must also start fresh.
+            state.responses_route_id = Some(uuid::Uuid::now_v7().to_string());
             state.disable_websockets = Arc::clone(&self.state.disable_websockets);
             state.agent_identity_session_fallback =
                 self.state.agent_identity_session_fallback.clone();
