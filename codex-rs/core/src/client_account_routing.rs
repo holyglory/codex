@@ -61,9 +61,7 @@ impl ModelClient {
         headers: ResponseRouteHeaders<'_>,
         metadata: &CodexResponsesMetadata,
     ) {
-        if self.state.responses_route_id.is_none()
-            || !tracing::enabled!(tracing::Level::INFO)
-        {
+        if self.state.responses_route_id.is_none() || !tracing::enabled!(tracing::Level::INFO) {
             return;
         }
         let session = route_fingerprint(headers.session);
@@ -90,9 +88,7 @@ impl ModelClient {
         wire: &[u8],
         metadata: &CodexResponsesMetadata,
     ) {
-        if self.state.responses_route_id.is_none()
-            || !tracing::enabled!(tracing::Level::INFO)
-        {
+        if self.state.responses_route_id.is_none() || !tracing::enabled!(tracing::Level::INFO) {
             return;
         }
         let Ok(route) = observe_encoded_route(wire) else {

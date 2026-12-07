@@ -1754,9 +1754,15 @@ impl ModelClient {
         }
         self.trace_response_route_headers(
             account_routing::ResponseRouteHeaders {
-                session: headers.get("session-id").and_then(|value| value.to_str().ok()),
-                thread: headers.get("thread-id").and_then(|value| value.to_str().ok()),
-                sticky: headers.get(X_CODEX_TURN_STATE_HEADER).and_then(|value| value.to_str().ok()),
+                session: headers
+                    .get("session-id")
+                    .and_then(|value| value.to_str().ok()),
+                thread: headers
+                    .get("thread-id")
+                    .and_then(|value| value.to_str().ok()),
+                sticky: headers
+                    .get(X_CODEX_TURN_STATE_HEADER)
+                    .and_then(|value| value.to_str().ok()),
             },
             responses_metadata,
         );
@@ -2316,7 +2322,10 @@ impl ResponsesHttpExecutor<'_> {
                 account_routing::ResponseRouteHeaders {
                     session: options.session_id.as_deref(),
                     thread: options.thread_id.as_deref(),
-                    sticky: options.extra_headers.get(X_CODEX_TURN_STATE_HEADER).and_then(|value| value.to_str().ok()),
+                    sticky: options
+                        .extra_headers
+                        .get(X_CODEX_TURN_STATE_HEADER)
+                        .and_then(|value| value.to_str().ok()),
                 },
                 responses_metadata,
             );
