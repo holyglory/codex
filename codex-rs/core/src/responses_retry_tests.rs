@@ -1,7 +1,9 @@
+use super::ResponseProgress;
 use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
 use super::handle_response_stream_error;
 use super::log_retry;
+use crate::client_common::ResponseEvent;
 use crate::realtime_history::RealtimeHistoryState;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
@@ -161,4 +163,31 @@ fn account_switch_resets_retry_counters_without_losing_usage_lineage() {
     assert_eq!(state.retries, 0);
     assert_eq!(state.connection_retries, 0);
     assert_eq!(state.connection_retry_delay, Duration::from_secs(5));
+}
+
+#[test]
+fn created_acknowledgement_allows_capacity_failover_without_relaxing_output_guard() {
+    let mut progress = ResponseProgress::default();
+    for event in [
+        ResponseEvent::ServerModel("model".into()),
+        ResponseEvent::ServerReasoningIncluded(true),
+    ] {
+        progress.observe(&event);
+    }
+    assert!(!progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+    assert!(!progress.blocks_account_switch(&CodexErr::InternalServerError));
+
+    let created = ResponseEvent::Created {
+        response_id: Some("acknowledged".into()),
+    };
+    progress.observe(&created);
+    assert!(!progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+    // Quota and other policies must continue treating acknowledgement as progress.
+    assert!(progress.blocks_account_switch(&CodexErr::InternalServerError));
+
+    progress.observe(&ResponseEvent::OutputTextDelta("partial output".into()));
+    assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+    // A later acknowledgement cannot erase output observed earlier in the chain.
+    progress.observe(&created);
+    assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
 }

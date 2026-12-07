@@ -5,31 +5,41 @@ use pretty_assertions::assert_eq;
 use pretty_assertions::assert_ne;
 use std::time::Duration;
 
-#[test_case::test_case(false, 0, false; "http_stream_retries")]
-#[test_case::test_case(false, 4, false; "http_internal_retries")]
-#[test_case::test_case(false, 4, true; "sse_failed_response")]
-#[test_case::test_case(true, 4, false; "websocket")]
+#[test_case::test_case(false, 0, false, false; "http_stream_retries")]
+#[test_case::test_case(false, 4, false, false; "http_internal_retries")]
+#[test_case::test_case(false, 4, true, false; "sse_failed_response")]
+#[test_case::test_case(true, 4, false, false; "websocket")]
+#[test_case::test_case(false, 4, true, true; "sse_created_then_failed_response")]
+#[test_case::test_case(true, 4, false, true; "websocket_created_then_overloaded")]
 #[tokio::test(flavor = "current_thread")]
 async fn second_long_overload_switches_account_without_another_wait(
     websocket: bool,
     request_retries: u64,
     sse_failure: bool,
+    created_before_rejection: bool,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let mut telemetry = RetryTelemetryCapture::install();
     let probes = responses::start_mock_server().await;
     let home = failover_home(&probes).await?;
-    let rejection = if sse_failure {
-        responses::sse_response(responses::sse(vec![json!({
-            "type": "response.failed",
-            "response": {"error": {
-                "code": "server_is_overloaded", "headers": {"Retry-After": "332"}
-            }}
-        })]))
-    } else {
-        ResponseTemplate::new(/*s*/ 503)
-            .insert_header("Retry-After", "332")
-            .set_body_json(json!({"error":{"code":"server_is_overloaded"}}))
+    let rejection = |response_id: &str| {
+        if sse_failure {
+            let mut events = vec![];
+            if created_before_rejection {
+                events.push(responses::ev_response_created(response_id));
+            }
+            events.push(json!({
+                "type": "response.failed",
+                "response": {"id": response_id, "error": {
+                    "code": "server_is_overloaded", "headers": {"Retry-After": "332"}
+                }}
+            }));
+            responses::sse_response(responses::sse(events))
+        } else {
+            ResponseTemplate::new(/*s*/ 503)
+                .insert_header("Retry-After", "332")
+                .set_body_json(json!({"error":{"code":"server_is_overloaded"}}))
+        }
     };
     let success = vec![
         responses::ev_response_created("backup"),
@@ -43,25 +53,50 @@ async fn second_long_overload_switches_account_without_another_wait(
             responses::mount_response_sequence(
                 &probes,
                 vec![
-                    rejection.clone(),
-                    rejection,
+                    rejection("rejected-first"),
+                    rejection("rejected-second"),
                     responses::sse_response(responses::sse(success.clone())),
                 ],
             )
             .await,
         )
     };
-    let ws_error = json!({"type":"error","status":503,
-        "error":{"code":"server_is_overloaded"}, "headers":{"Retry-After":"332"}});
+    let ws_error = |response_id: &str| {
+        if created_before_rejection {
+            // Match the observed acknowledgement followed by a terminal rejection.
+            json!({"type":"error", "response_id":response_id, "sequence_number":3,
+                "error":{"type":"server_error", "code":"server_is_overloaded",
+                    "message":"Model is at capacity", "param":null,
+                    "headers":{"retry-after":"332"}}})
+        } else {
+            json!({"type":"error","status":503,
+                "error":{"code":"server_is_overloaded"}, "headers":{"Retry-After":"332"}})
+        }
+    };
+    let mut first_rejection = vec![
+        json!({"type":"response.metadata","headers":{"x-codex-turn-state":"account-a-route"}}),
+        ws_error("rejected-first"),
+    ];
+    let mut second_rejection = vec![ws_error("rejected-second")];
+    if created_before_rejection {
+        first_rejection.insert(
+            /*index*/ 0,
+            responses::ev_response_created("rejected-first"),
+        );
+        second_rejection.insert(
+            /*index*/ 0,
+            responses::ev_response_created("rejected-second"),
+        );
+    }
     let ws = responses::start_websocket_server(vec![
         vec![
             vec![
                 responses::ev_response_created("prewarm"),
                 responses::ev_completed("prewarm"),
             ],
-            vec![json!({"type":"response.metadata","headers":{"x-codex-turn-state":"account-a-route"}}), ws_error.clone()],
+            first_rejection,
         ],
-        vec![vec![ws_error]],
+        vec![second_rejection],
         vec![success],
     ])
     .await;
@@ -283,6 +318,7 @@ async fn long_capacity_rejections_after_response_progress_do_not_replay_on_anoth
             ],
             vec![
                 responses::ev_response_created("already-started"),
+                responses::ev_assistant_message("partial", "Already generated output"),
                 error.clone(),
             ],
         ],
@@ -328,36 +364,58 @@ async fn long_capacity_rejections_after_response_progress_do_not_replay_on_anoth
     Ok(())
 }
 
-#[test_case::test_case("local")]
-#[test_case::test_case("remote")]
+#[test_case::test_case("local", false, false; "local_http_rejection")]
+#[test_case::test_case("remote", false, false; "remote_http_rejection")]
+#[test_case::test_case("local", true, false; "local_created_then_overloaded")]
+#[test_case::test_case("remote", true, false; "remote_created_then_overloaded")]
+#[test_case::test_case("local", true, true; "local_created_then_quota_rejection")]
+#[test_case::test_case("remote", true, true; "remote_created_then_quota_rejection")]
 #[tokio::test(flavor = "current_thread")]
 async fn required_compaction_switches_after_two_long_capacity_rejections(
     backend: &'static str,
+    created_before_rejection: bool,
+    backup_quota_rejection: bool,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let mut telemetry = RetryTelemetryCapture::install();
     let server = responses::start_mock_server().await;
-    let home = failover_home(&server).await?;
-    let rejection = ResponseTemplate::new(/*s*/ 503)
-        .insert_header("Retry-After", "332")
-        .set_body_json(json!({"error":{"code":"server_is_overloaded"}}));
-    let mock = responses::mount_response_sequence(
-        &server,
-        vec![
+    let home = if backup_quota_rejection {
+        failover_home_with_aliases(&server, &["a", "b", "c"]).await?
+    } else {
+        failover_home(&server).await?
+    };
+    let rejection = |response_id: &str| {
+        if created_before_rejection {
             responses::sse_response(responses::sse(vec![
-                responses::ev_assistant_message("seed", "Before compaction"),
-                responses::ev_completed_with_tokens("seed", /*total_tokens*/ 200_000),
-            ])),
-            rejection.clone(),
-            rejection,
-            compaction_success(backend),
-            responses::sse_response(responses::sse(vec![
-                responses::ev_assistant_message("answer", "continued"),
-                responses::ev_completed("answer"),
-            ])),
-        ],
-    )
-    .await;
+                responses::ev_response_created(response_id),
+                json!({"type":"response.failed","response":{"id":response_id,
+                    "error":{"code":"server_is_overloaded","headers":{"Retry-After":"332"}}}}),
+            ]))
+        } else {
+            ResponseTemplate::new(/*s*/ 503)
+                .insert_header("Retry-After", "332")
+                .set_body_json(json!({"error":{"code":"server_is_overloaded"}}))
+        }
+    };
+    let mut sequence = vec![
+        responses::sse_response(responses::sse(vec![
+            responses::ev_assistant_message("seed", "Before compaction"),
+            responses::ev_completed_with_tokens("seed", /*total_tokens*/ 200_000),
+        ])),
+        rejection("compact-rejected-first"),
+        rejection("compact-rejected-second"),
+    ];
+    if backup_quota_rejection {
+        sequence.push(usage_rejection());
+    }
+    sequence.extend([
+        compaction_success(backend),
+        responses::sse_response(responses::sse(vec![
+            responses::ev_assistant_message("answer", "continued"),
+            responses::ev_completed("answer"),
+        ])),
+    ]);
+    let mock = responses::mount_response_sequence(&server, sequence).await;
     let test = compaction_builder(home, &server, backend)
         .with_config(|config| {
             config.model_provider.request_max_retries = Some(4);
@@ -372,8 +430,17 @@ async fn required_compaction_switches_after_two_long_capacity_rejections(
             text_elements: vec![],
         }]))
         .await?;
-    let retry = telemetry.next_retry().await;
-    assert!(retry.delay > Duration::from_secs(300));
+    if backend == "local" && created_before_rejection {
+        // Local compaction exposes stream retries through its chat event, while
+        // transport retries and remote compaction also emit retry telemetry.
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::StreamError(_))
+        })
+        .await;
+    } else {
+        let retry = telemetry.next_retry().await;
+        assert!(retry.delay > Duration::from_secs(300));
+    }
     tokio::task::yield_now().await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(333)).await;
@@ -392,30 +459,45 @@ async fn required_compaction_switches_after_two_long_capacity_rejections(
     .context("required compaction must continue on the backup without another wait")?;
     assert_eq!(errors, Vec::<String>::new());
     let requests = mock.requests();
+    let completed_compaction = if backup_quota_rejection { 4 } else { 3 };
+    let final_alias = if backup_quota_rejection { "c" } else { "b" };
+    let mut owners = vec!["a", "a", "a"];
+    if backup_quota_rejection {
+        owners.push("b");
+    }
+    owners.extend([final_alias, final_alias]);
+    assert_eq!(requests.len(), completed_compaction + 2);
     assert_eq!(
         requests
             .iter()
             .map(|r| r.header("authorization"))
             .collect::<Vec<_>>(),
-        vec![
-            Some("Bearer a-access".into()),
-            Some("Bearer a-access".into()),
-            Some("Bearer a-access".into()),
-            Some("Bearer b-access".into()),
-            Some("Bearer b-access".into())
-        ]
+        owners
+            .into_iter()
+            .map(|alias| Some(format!("Bearer {alias}-access")))
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         requests[1].body_json()["input"],
-        requests[3].body_json()["input"]
+        requests[completed_compaction].body_json()["input"]
     );
     assert_ne!(
         requests[1].header("thread-id"),
-        requests[3].header("thread-id")
+        requests[completed_compaction].header("thread-id")
     );
+    if backup_quota_rejection {
+        assert_eq!(
+            requests[1].body_json()["input"],
+            requests[3].body_json()["input"]
+        );
+        assert_ne!(
+            requests[3].header("thread-id"),
+            requests[completed_compaction].header("thread-id")
+        );
+    }
     assert_eq!(
-        requests[3].header("thread-id"),
-        requests[4].header("thread-id")
+        requests[completed_compaction].header("thread-id"),
+        requests[completed_compaction + 1].header("thread-id")
     );
     test.codex.shutdown_and_wait().await?;
     Ok(())

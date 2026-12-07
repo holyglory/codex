@@ -24,6 +24,7 @@ use crate::hook_runtime::run_post_compact_hooks;
 use crate::hook_runtime::run_pre_compact_hooks;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CompactionTurnMetadata;
+use crate::responses_retry::ResponseProgress;
 use crate::session::FileAudioDurations;
 use crate::session::RequestEffortUsage;
 use crate::session::session::Session;
@@ -310,7 +311,7 @@ async fn run_compact_task_inner_impl(
     let mut client_session = turn_context.model_client(&sess)?.new_session();
     let request_store = Arc::new(codex_extension_api::ExtensionData::new("local_compaction"));
     request_store.insert(crate::client::ForegroundCompactionCapacity);
-    let mut response_started = false;
+    let mut response_progress = ResponseProgress::default();
     let compaction_response = loop {
         // Clone is required because of the loop
         let mut turn_input = history
@@ -356,7 +357,7 @@ async fn run_compact_task_inner_impl(
                 &responses_metadata,
                 &prompt,
                 compaction_metadata.phase(),
-                &mut response_started,
+                &mut response_progress,
             )
             .await;
             if let Err(error) = &result
@@ -364,13 +365,14 @@ async fn run_compact_task_inner_impl(
                     .try_compaction_auth_failover(
                         &turn_context,
                         compaction_metadata,
-                        response_started,
+                        response_progress.blocks_account_switch(error),
                         error,
                         &request_store,
                     )
                     .await?
             {
                 retries = 0;
+                response_progress = ResponseProgress::default();
                 client_session = next.model_client(&sess)?.new_session();
                 step_context = Arc::new(StepContext {
                     turn: Arc::clone(&next),
@@ -908,7 +910,7 @@ async fn drain_to_completed(
     responses_metadata: &CodexResponsesMetadata,
     prompt: &Arc<Prompt>,
     phase: CompactionPhase,
-    response_started: &mut bool,
+    response_progress: &mut ResponseProgress,
 ) -> CodexResult<CompactionResponse> {
     let turn_context = step_context.turn.as_ref();
     let mut includes_reasoning = turn_context.model_info().use_responses_lite;
@@ -950,7 +952,7 @@ async fn drain_to_completed(
             ));
         };
         if let Ok(event) = &event {
-            *response_started |= crate::responses_retry::response_generation_started(event);
+            response_progress.observe(event);
         }
         match event {
             // Keep each attempt isolated until the response completes successfully.

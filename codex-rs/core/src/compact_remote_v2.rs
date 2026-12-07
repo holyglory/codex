@@ -32,6 +32,7 @@ use crate::hook_runtime::run_post_compact_hooks;
 use crate::hook_runtime::run_pre_compact_hooks;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CompactionTurnMetadata;
+use crate::responses_retry::ResponseProgress;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
@@ -318,7 +319,7 @@ async fn run_remote_compaction_request_v2(
     let mut responses_metadata = responses_metadata.clone();
     responses_metadata.request_store = Some(Arc::clone(&retry_state.request_store));
     let responses_metadata = &responses_metadata;
-    let mut response_started = false;
+    let mut response_progress = ResponseProgress::default();
     let turn_context = &step_context.turn;
     let client_session = match transport {
         CompactionRequestTransport::Background(turn_state, auth_owner) => {
@@ -357,7 +358,7 @@ async fn run_remote_compaction_request_v2(
                 turn_context,
                 stream,
                 CompactionRequestKind::Background(&cancellation),
-                &mut response_started,
+                &mut response_progress,
             )
             .await;
         }
@@ -423,7 +424,7 @@ async fn run_remote_compaction_request_v2(
                     turn_context,
                     stream,
                     CompactionRequestKind::Foreground(cancellation),
-                    &mut response_started,
+                    &mut response_progress,
                 )
                 .await
             }
@@ -447,13 +448,14 @@ async fn run_remote_compaction_request_v2(
                     .try_compaction_auth_failover(
                         turn_context,
                         compaction_metadata,
-                        response_started,
+                        response_progress.blocks_account_switch(&err),
                         &err,
                         &retry_state.request_store,
                     )
                     .await?
                 {
                     retry_state.reset_for_account_switch();
+                    response_progress = ResponseProgress::default();
                     **client_session = next.model_client(sess)?.new_session();
                     step_context = Arc::new(StepContext {
                         turn: next,
@@ -481,7 +483,7 @@ async fn collect_compaction_output(
     turn_context: &TurnContext,
     mut stream: SamplingStream,
     request_kind: CompactionRequestKind<'_>,
-    response_started: &mut bool,
+    response_progress: &mut ResponseProgress,
 ) -> CodexResult<RemoteCompactionV2Output> {
     let mut output_item_count = 0usize;
     let mut compaction_count = 0usize;
@@ -533,7 +535,7 @@ async fn collect_compaction_output(
                 return Err(err);
             }
         };
-        *response_started |= crate::responses_retry::response_generation_started(&event);
+        response_progress.observe(&event);
         match event {
             ResponseEvent::RateLimits(snapshot)
                 if matches!(request_kind, CompactionRequestKind::Foreground(_)) =>
@@ -1590,7 +1592,7 @@ mod tests {
         accounting.install(&mut sess);
         let cancellation = CancellationToken::new();
         cancellation.cancel();
-        let mut response_started = false;
+        let mut response_progress = ResponseProgress::default();
 
         let result = collect_compaction_output(
             &sess,
@@ -1601,7 +1603,7 @@ mod tests {
             } else {
                 CompactionRequestKind::Foreground(&cancellation)
             },
-            &mut response_started,
+            &mut response_progress,
         )
         .await;
 
@@ -1681,9 +1683,9 @@ mod tests {
         } else {
             CompactionRequestKind::Foreground(&cancellation)
         };
-        let mut response_started = false;
+        let mut response_progress = ResponseProgress::default();
         let result =
-            collect_compaction_output(&sess, &turn, stream, kind, &mut response_started).await;
+            collect_compaction_output(&sess, &turn, stream, kind, &mut response_progress).await;
         let error = result.err().expect("no installable summary");
         if interrupted && !background {
             assert!(matches!(error.details(), CodexErrorDetails::TurnAborted));
@@ -1746,13 +1748,13 @@ mod tests {
 
         let (sess, turn_context, rx) =
             crate::session::tests::make_session_and_context_with_rx().await;
-        let mut response_started = false;
+        let mut response_progress = ResponseProgress::default();
         let output = collect_compaction_output(
             &sess,
             &turn_context,
             stream,
             CompactionRequestKind::Foreground(&CancellationToken::new()),
-            &mut response_started,
+            &mut response_progress,
         )
         .await
         .expect("compaction should be collected");

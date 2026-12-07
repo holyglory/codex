@@ -26,27 +26,47 @@ use tracing::warn;
 const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-/// Headers can precede a clean rejection; any response progress forbids account replay.
-pub(crate) fn response_generation_started(event: &ResponseEvent) -> bool {
-    match event {
-        ResponseEvent::Created { .. }
-        | ResponseEvent::SafetyBuffering(_)
-        | ResponseEvent::ModelVerifications(_)
-        | ResponseEvent::TurnModerationMetadata(_)
-        | ResponseEvent::GuardianAssessment(_)
-        | ResponseEvent::OutputItemDone(_)
-        | ResponseEvent::OutputItemAdded(_)
-        | ResponseEvent::Completed { .. }
-        | ResponseEvent::OutputTextDelta(_)
-        | ResponseEvent::ToolCallInputDelta { .. }
-        | ResponseEvent::ReasoningSummaryDelta { .. }
-        | ResponseEvent::ReasoningSummaryDone { .. }
-        | ResponseEvent::ReasoningContentDelta { .. }
-        | ResponseEvent::ReasoningSummaryPartAdded { .. } => true,
-        ResponseEvent::ServerModel(_)
-        | ResponseEvent::ServerReasoningIncluded(_)
-        | ResponseEvent::RateLimits(_)
-        | ResponseEvent::ModelsEtag(_) => false,
+/// An empty response acknowledgement can still precede a capacity rejection.
+/// Other account failover policies retain their stricter accepted-response guard.
+#[derive(Default)]
+pub(crate) struct ResponseProgress {
+    accepted: bool,
+    output_started: bool,
+}
+
+impl ResponseProgress {
+    pub(crate) fn observe(&mut self, event: &ResponseEvent) {
+        match event {
+            ResponseEvent::Created { .. } => self.accepted = true,
+            ResponseEvent::SafetyBuffering(_)
+            | ResponseEvent::ModelVerifications(_)
+            | ResponseEvent::TurnModerationMetadata(_)
+            | ResponseEvent::GuardianAssessment(_)
+            | ResponseEvent::OutputItemDone(_)
+            | ResponseEvent::OutputItemAdded(_)
+            | ResponseEvent::Completed { .. }
+            | ResponseEvent::OutputTextDelta(_)
+            | ResponseEvent::ToolCallInputDelta { .. }
+            | ResponseEvent::ReasoningSummaryDelta { .. }
+            | ResponseEvent::ReasoningSummaryDone { .. }
+            | ResponseEvent::ReasoningContentDelta { .. }
+            | ResponseEvent::ReasoningSummaryPartAdded { .. } => {
+                self.accepted = true;
+                self.output_started = true;
+            }
+            ResponseEvent::ServerModel(_)
+            | ResponseEvent::ServerReasoningIncluded(_)
+            | ResponseEvent::RateLimits(_)
+            | ResponseEvent::ModelsEtag(_) => {}
+        }
+    }
+
+    pub(crate) fn blocks_account_switch(&self, error: &CodexErr) -> bool {
+        if matches!(error.details(), CodexErrorDetails::ServerOverloaded) {
+            self.output_started
+        } else {
+            self.accepted
+        }
     }
 }
 

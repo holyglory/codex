@@ -19,7 +19,10 @@ clears it.
 
 This applies to foreground sampling and required automatic compaction. Optional
 background compaction, startup prewarm, and memory work do not trigger it. An
-attempt that has begun producing a response is not replayed on another account.
+attempt that has begun producing output is not replayed on another account. A
+bare `response.created` acknowledgement followed by an overload rejection does
+not count as output; this matches the observed provider failure sequence. Quota
+failover retains its existing stricter accepted-response boundary.
 Process pins, disabled automatic selection, authentication boundaries, and an
 unavailable backup keep the existing retry/error behavior. Existing profile
 eligibility, account priorities, and global capacity-penalty policy still apply.

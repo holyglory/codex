@@ -40,6 +40,7 @@ use crate::mentions::collect_tool_mentions_from_messages;
 use crate::plugins::build_plugin_injections;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
+use crate::responses_retry::ResponseProgress;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
@@ -693,7 +694,7 @@ pub(crate) async fn run_turn(
                 .await?
             }
         };
-        let mut response_started = false;
+        let mut response_progress = ResponseProgress::default();
         let sampling_request_result: CodexResult<_> = async {
             super::time_reminder::maybe_record_current_time_reminder(
                 sess.as_ref(),
@@ -735,7 +736,7 @@ pub(crate) async fn run_turn(
                 &mut unfinished_plan_id,
                 cancellation_token.child_token(),
                 &mut sampling_retry_state,
-                &mut response_started,
+                &mut response_progress,
             )
             .await
         }
@@ -761,7 +762,7 @@ pub(crate) async fn run_turn(
             && sess
                 .record_usage_limit_rejection(&turn_context, limit)
                 .await
-            && !response_started
+            && !response_progress.blocks_account_switch(error)
             && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context))
                 .or_cancel(&cancellation_token)
                 .await?
@@ -2195,7 +2196,7 @@ async fn run_sampling_request(
     unfinished_plan_id: &mut Option<String>,
     cancellation_token: CancellationToken,
     retry_state: &mut ResponsesStreamRetryState,
-    response_started: &mut bool,
+    response_progress: &mut ResponseProgress,
 ) -> CodexResult<(SamplingRequestResult, Vec<String>)> {
     let turn_context = Arc::clone(&step_context.turn);
     let preempt = step_context.preempt.clone().unwrap_or_default();
@@ -2317,7 +2318,7 @@ async fn run_sampling_request(
             cancellation_token.child_token(),
             &mut draining_for_mailbox,
             &tool_cancellation,
-            response_started,
+            response_progress,
         )
         .await;
         if SamplingInterrupt::enabled(&turn_context) && tool_cancellation.is_cancelled() {
@@ -2354,7 +2355,7 @@ async fn run_sampling_request(
             }
         }
         if retry_state.capacity_failover_requested(&err)
-            && !*response_started
+            && !response_progress.blocks_account_switch(&err)
             && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context))
                 .or_cancel(&cancellation_token)
                 .await?
@@ -3201,7 +3202,7 @@ async fn try_run_sampling_request(
     cancellation_token: CancellationToken,
     draining_for_mailbox: &mut bool,
     tool_cancellation: &CancellationToken,
-    response_started: &mut bool,
+    response_progress: &mut ResponseProgress,
 ) -> CodexResult<SamplingRequestResult> {
     let turn_context = Arc::clone(&step_context.turn);
     #[expect(deprecated, reason = "Classify feedback using the initial turn cwd.")]
@@ -3488,7 +3489,7 @@ async fn try_run_sampling_request(
         step_context
             .session_telemetry
             .record_responses(&handle_responses, &event);
-        *response_started |= crate::responses_retry::response_generation_started(&event);
+        response_progress.observe(&event);
 
         match event {
             ResponseEvent::Created { response_id } => {
