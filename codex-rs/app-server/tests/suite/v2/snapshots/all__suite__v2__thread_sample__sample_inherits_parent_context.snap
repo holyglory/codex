@@ -16,8 +16,8 @@ Settings:
   stream: true
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=e9b2eb2108985d8e):
-        - namespace/functions; hash=2858139f2719f462
+00:additional_tools/developer (3; hash=de58e4ba08ef90f7):
+        - namespace/functions; hash=e1060728d6456c6f
           - function/exec_command
           - function/write_stdin
           - function/request_user_input
@@ -27,6 +27,11 @@ Settings:
           - function/usage_work
           - function/usage_work_boundary
           - function/account_management
+          - function/alarm_set
+          - function/alarm_status
+          - function/alarm_list
+          - function/alarm_ack
+          - function/alarm_cancel
           - function/view_image
           - function/get_goal
           - function/create_goal
@@ -79,15 +84,22 @@ Settings:
 06:reasoning:summary=Check the release.:encrypted=true
 07:message/assistant:
     Done
-08:message/user:
+08:message/developer:
+    The following tools are no longer available. Do not call them:
+    - functions.alarm_ack
+    - functions.alarm_cancel
+    - functions.alarm_list
+    - functions.alarm_set
+    - functions.alarm_status
+09:message/user:
     Continue identically
-09:configuration_update:reasoning={"effort":"medium"}
+10:configuration_update:reasoning={"effort":"medium"}
 
 ## Window 2 (after request 2: input repeated)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (3; hash=e9b2eb2108985d8e):
-        - namespace/functions; hash=2858139f2719f462
+00:additional_tools/developer (3; hash=de58e4ba08ef90f7):
+        - namespace/functions; hash=e1060728d6456c6f
           - function/exec_command
           - function/write_stdin
           - function/request_user_input
@@ -97,6 +109,11 @@ Settings: same as window 1
           - function/usage_work
           - function/usage_work_boundary
           - function/account_management
+          - function/alarm_set
+          - function/alarm_status
+          - function/alarm_list
+          - function/alarm_ack
+          - function/alarm_cancel
           - function/view_image
           - function/get_goal
           - function/create_goal
@@ -148,15 +165,22 @@ Settings: same as window 1
 06:reasoning:summary=Check the release.:encrypted=true
 07:message/assistant:
     Done
-08:message/user:
+08:message/developer:
+    The following tools are no longer available. Do not call them:
+    - functions.alarm_ack
+    - functions.alarm_cancel
+    - functions.alarm_list
+    - functions.alarm_set
+    - functions.alarm_status
+09:message/user:
     Continue identically
-09:configuration_update:reasoning={"effort":"medium"}
+10:configuration_update:reasoning={"effort":"medium"}
 
-## Window 3 (after request 3: input repeated)
+## Window 3 (after request 3: input diverged at item 08)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=e9b2eb2108985d8e):
-        - namespace/functions; hash=2858139f2719f462
+00:additional_tools/developer (3; hash=de58e4ba08ef90f7):
+        - namespace/functions; hash=e1060728d6456c6f
           - function/exec_command
           - function/write_stdin
           - function/request_user_input
@@ -166,6 +190,11 @@ Settings: same as window 1
           - function/usage_work
           - function/usage_work_boundary
           - function/account_management
+          - function/alarm_set
+          - function/alarm_status
+          - function/alarm_list
+          - function/alarm_ack
+          - function/alarm_cancel
           - function/view_image
           - function/get_goal
           - function/create_goal

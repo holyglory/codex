@@ -186,12 +186,15 @@ async fn requests_refresh_git_refs_after_model_lookup_without_waiting_for_status
         ],
     )?;
 
-    let model_lookup = models.gate_next_lookup();
+    // Startup auth prewarm can overlap this foreground lookup. Block both so
+    // the fixture updates refs before either can continue building its context.
+    let model_lookup = &models.lookup_barrier;
+    model_lookup.blocked.send_replace(true);
     let release_model = async {
         tokio::time::timeout(Duration::from_secs(5), model_lookup.entered.notified()).await?;
         let switched = run_git(root, &["update-ref", "HEAD", &next])
             .and_then(|_| run_git(root, &["remote", "set-url", "origin", next_origin]));
-        model_lookup.release.notify_one();
+        model_lookup.blocked.send_replace(false);
         switched?;
         Ok(())
     };

@@ -3,6 +3,8 @@
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
+use app_test_support::remove_durable_alarm_notice;
+use app_test_support::without_durable_alarm_tools;
 use codex_app_server_protocol::DynamicToolFunctionSpec;
 use codex_app_server_protocol::DynamicToolSpec;
 use codex_app_server_protocol::HooksListParams;
@@ -479,8 +481,13 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
         comparable_request(prediction.body_json()),
         comparable_request(requests[sample_index + 1].body_json())
     );
+    // The sample and prediction fork have identical ephemeral capabilities.
+    // Relative to their persistent parent, only the exact durable-alarm
+    // retirement notice may differ; retain strict comparison of everything else.
+    let mut prediction_context = comparable_request(prediction.body_json());
+    remove_durable_alarm_notice(&mut prediction_context);
     assert_eq!(
-        comparable_request(prediction.body_json()),
+        prediction_context,
         comparable_request(requests[sample_index + 2].body_json())
     );
     assert_eq!(prediction.body_json()["service_tier"], "priority");
@@ -1200,15 +1207,44 @@ async fn sample_blocks_mcp_execution_without_changing_parent_tools(
         .await?;
     let requests = mock.requests();
     assert_eq!(requests.len(), 4);
-    let parent = comparable_request(requests[1].body_json());
+    let mut parent = comparable_request(requests[1].body_json());
     let sample = comparable_request(requests[2].body_json());
+    assert_eq!(sample, comparable_request(requests[3].body_json()));
+    let mut sample_context = sample.clone();
+    if incremental_tools {
+        if !disable_mcp {
+            remove_durable_alarm_notice(&mut sample_context);
+        }
+    } else {
+        // Without incremental tools the ephemeral catalog directly omits alarms.
+        // Normalize only those five declarations; MCP declarations stay strict.
+        let parent_declarations = parent["input"]
+            .as_array_mut()
+            .expect("parent input")
+            .iter_mut()
+            .filter(|item| item["type"] == "additional_tools")
+            .collect::<Vec<_>>();
+        assert_eq!(parent_declarations.len(), 1);
+        for declaration in parent_declarations {
+            declaration["tools"] = without_durable_alarm_tools(&declaration["tools"], true);
+        }
+        let sample_declarations = sample_context["input"]
+            .as_array()
+            .expect("sample input")
+            .iter()
+            .filter(|item| item["type"] == "additional_tools")
+            .collect::<Vec<_>>();
+        assert_eq!(sample_declarations.len(), 1);
+        for declaration in sample_declarations {
+            without_durable_alarm_tools(&declaration["tools"], false);
+        }
+    }
     let prefix = parent["input"].as_array().expect("parent input");
-    let sample_input = sample["input"].as_array().expect("sample input");
+    let sample_input = sample_context["input"].as_array().expect("sample input");
     assert_eq!(&sample_input[..prefix.len()], prefix);
     assert!(!sample_input[prefix.len()..].iter().any(|item| {
         item["type"] == "additional_tools" || item.to_string().contains("no longer available")
     }));
-    assert_eq!(sample, comparable_request(requests[3].body_json()));
     assert_eq!(
         requests[2].body_json()["tools"],
         requests[1].body_json()["tools"]

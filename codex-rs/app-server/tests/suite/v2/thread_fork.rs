@@ -1,5 +1,6 @@
 use anyhow::Result;
 use app_test_support::ChatGptAuthFixture;
+use app_test_support::DURABLE_ALARM_REMOVAL_NOTICE;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_fake_paginated_rollout;
@@ -9,6 +10,7 @@ use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
 use app_test_support::rollout_path;
 use app_test_support::to_response;
+use app_test_support::without_durable_alarm_tools;
 use app_test_support::write_chatgpt_auth;
 use app_test_support::write_models_cache;
 use codex_app_server_protocol::ActivePermissionProfile;
@@ -2995,7 +2997,7 @@ async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode
         responses::strip_response_item_ids_from_json(json!({
             "input": body["input"],
             "instructions": body["instructions"],
-            "tools": body["tools"],
+            "tools": without_durable_alarm_tools(&body["tools"], index == 2),
             "model": body["model"],
             "reasoning": body["reasoning"],
             "service_tier": body["service_tier"],
@@ -3198,16 +3200,23 @@ async fn fork_option_disables_mcp_servers(
         })
         .collect();
     assert_eq!(notice_counts, [0, usize::from(disables_mcp), 0]);
-    for request in &requests[1..] {
+    for (index, request) in requests[1..].iter().enumerate() {
         if disables_mcp {
             assert_eq!(request.inputs_of_type("additional_tools"), declarations);
         }
-        assert!(
-            !request
-                .input()
-                .iter()
-                .any(|item| item.to_string().contains("no longer available"))
-        );
+        let unavailable = request
+            .message_input_texts("developer")
+            .into_iter()
+            .filter(|text| text.contains("no longer available"))
+            .collect::<Vec<_>>();
+        // An ephemeral prediction can retire durable alarms while preserving MCPs.
+        // The explicit MCP-disable mode retains its original declarations instead.
+        let expected = if index == 0 && !disables_mcp && incremental_tools && responses_lite {
+            vec![DURABLE_ALARM_REMOVAL_NOTICE.to_string()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(unavailable, expected);
     }
     Ok(())
 }
