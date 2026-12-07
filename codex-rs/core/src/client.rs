@@ -1752,6 +1752,14 @@ impl ModelClient {
                 HeaderValue::from_static("true"),
             );
         }
+        self.trace_response_route_headers(
+            account_routing::ResponseRouteHeaders {
+                session: headers.get("session-id").and_then(|value| value.to_str().ok()),
+                thread: headers.get("thread-id").and_then(|value| value.to_str().ok()),
+                sticky: headers.get(X_CODEX_TURN_STATE_HEADER).and_then(|value| value.to_str().ok()),
+            },
+            responses_metadata,
+        );
         headers
     }
 }
@@ -2304,8 +2312,18 @@ impl ResponsesHttpExecutor<'_> {
                 result_body_destination.as_ref(),
                 &request.input,
             );
+            self.client.trace_response_route_headers(
+                account_routing::ResponseRouteHeaders {
+                    session: options.session_id.as_deref(),
+                    thread: options.thread_id.as_deref(),
+                    sticky: options.extra_headers.get(X_CODEX_TURN_STATE_HEADER).and_then(|value| value.to_str().ok()),
+                },
+                responses_metadata,
+            );
             let stream_result = client
                 .stream_request_with_observer(request, options, |wire| {
+                    self.client
+                        .trace_encoded_response_route(wire, responses_metadata);
                     inference_trace_attempt.record_started(
                         wire.clone(),
                         self.client
@@ -2724,6 +2742,8 @@ impl ModelClientSession {
                     ))),
                     capacity_observer,
                     |wire| {
+                        self.client
+                            .trace_encoded_response_route(wire, responses_metadata);
                         inference_trace_attempt.record_started(
                             wire.clone(),
                             self.client

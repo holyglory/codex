@@ -38,9 +38,18 @@ impl ResponseProgress {
     pub(crate) fn observe(&mut self, event: &ResponseEvent) {
         match event {
             ResponseEvent::Created { .. } => self.accepted = true,
+            ResponseEvent::TurnModerationMetadata(metadata) => {
+                self.accepted = true;
+                // Observational moderation metadata can precede a capacity rejection
+                // without any output. An answer-specific result remains protected,
+                // including a result shape this client does not yet understand.
+                self.output_started |= metadata
+                    .metadata
+                    .get("final_answer_moderation")
+                    .is_some_and(|result| !result.is_null());
+            }
             ResponseEvent::SafetyBuffering(_)
             | ResponseEvent::ModelVerifications(_)
-            | ResponseEvent::TurnModerationMetadata(_)
             | ResponseEvent::GuardianAssessment(_)
             | ResponseEvent::OutputItemDone(_)
             | ResponseEvent::OutputItemAdded(_)

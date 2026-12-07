@@ -12,6 +12,66 @@ use pretty_assertions::assert_eq;
 use pretty_assertions::assert_ne;
 use std::sync::OnceLock;
 
+#[test]
+fn encoded_route_observation_distinguishes_wire_fields_without_retaining_content() {
+    use crate::client::account_routing::observe_encoded_route;
+
+    let wire = serde_json::json!({
+        "type": "response.create",
+        "prompt_cache_key": "account-a-route",
+        "previous_response_id": "old-response",
+        "client_metadata": {
+            "session_id": "account-a-route",
+            "thread_id": "account-a-route",
+            "x-codex-turn-state": "old-sticky-route"
+        },
+        "input": [{"text": "private-prompt-marker"}],
+        "authorization": "private-credential-marker"
+    });
+    let first = observe_encoded_route(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    assert!(first.generation);
+    assert_eq!(first.session, first.thread);
+    assert_eq!(first.thread, first.cache);
+    assert!(first.sticky.is_some());
+    assert!(first.previous_response.is_some());
+    let rendered = format!("{first:?}");
+    for raw in [
+        "account-a-route",
+        "old-response",
+        "old-sticky-route",
+        "private-prompt-marker",
+        "private-credential-marker",
+    ] {
+        assert!(!rendered.contains(raw));
+    }
+
+    let next = observe_encoded_route(
+        &serde_json::to_vec(&serde_json::json!({
+            "generate": false,
+            "prompt_cache_key": "account-b-route",
+            "client_metadata": {
+                "session_id": "account-b-route",
+                "thread_id": "account-b-route"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!next.generation);
+    assert_ne!(first.thread, next.thread);
+    assert_eq!(next.thread, next.session);
+    assert_eq!(next.thread, next.cache);
+    assert_eq!(next.sticky, None);
+    assert_eq!(next.previous_response, None);
+
+    let mut mismatched = wire;
+    mismatched["prompt_cache_key"] = serde_json::json!("different-cache-route");
+    let mismatch = observe_encoded_route(&serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    assert_ne!(mismatch.thread, mismatch.cache);
+    assert_eq!(mismatch.thread, first.thread);
+    assert!(observe_encoded_route(b"invalid json").is_err());
+}
+
 #[test_case::test_case(false; "fresh_transport")]
 #[test_case::test_case(true; "cached_transport")]
 fn account_switch_preserves_current_request_policies(reuse_transport: bool) -> anyhow::Result<()> {
