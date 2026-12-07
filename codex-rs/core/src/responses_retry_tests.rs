@@ -9,6 +9,8 @@ use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
+use codex_protocol::protocol::TurnModerationMetadataEvent;
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -189,5 +191,39 @@ fn created_acknowledgement_allows_capacity_failover_without_relaxing_output_guar
     assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
     // A later acknowledgement cannot erase output observed earlier in the chain.
     progress.observe(&created);
+    assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+}
+
+#[test_case::test_case(json!({}); "absent_answer_moderation")]
+#[test_case::test_case(json!({"final_answer_moderation": null}); "null_answer_moderation")]
+fn observational_moderation_metadata_allows_only_pre_output_capacity_failover(
+    metadata: serde_json::Value,
+) {
+    let event = ResponseEvent::TurnModerationMetadata(TurnModerationMetadataEvent { metadata });
+    let mut progress = ResponseProgress::default();
+    progress.observe(&event);
+    assert!(!progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+    assert!(progress.blocks_account_switch(&CodexErr::InternalServerError));
+
+    progress.observe(&ResponseEvent::OutputTextDelta("partial output".into()));
+    progress.observe(&event);
+    assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+}
+
+#[test_case::test_case(json!({"item_id": "answer", "moderated": true}); "moderated_answer")]
+#[test_case::test_case(json!({"item_id": "answer", "moderated": false}); "unmoderated_answer")]
+#[test_case::test_case(json!("unknown result shape"); "unrecognized_answer_moderation")]
+fn answer_moderation_result_remains_protected_progress(result: serde_json::Value) {
+    let mut progress = ResponseProgress::default();
+    progress.observe(&ResponseEvent::TurnModerationMetadata(
+        TurnModerationMetadataEvent {
+            metadata: json!({"final_answer_moderation": result}),
+        },
+    ));
+    progress.observe(&ResponseEvent::TurnModerationMetadata(
+        TurnModerationMetadataEvent {
+            metadata: json!({}),
+        },
+    ));
     assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
 }

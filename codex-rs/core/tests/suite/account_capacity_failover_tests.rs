@@ -5,29 +5,60 @@ use pretty_assertions::assert_eq;
 use pretty_assertions::assert_ne;
 use std::time::Duration;
 
-#[test_case::test_case(false, 0, false, false; "http_stream_retries")]
-#[test_case::test_case(false, 4, false, false; "http_internal_retries")]
-#[test_case::test_case(false, 4, true, false; "sse_failed_response")]
-#[test_case::test_case(true, 4, false, false; "websocket")]
-#[test_case::test_case(false, 4, true, true; "sse_created_then_failed_response")]
-#[test_case::test_case(true, 4, false, true; "websocket_created_then_overloaded")]
+#[derive(Clone, Copy)]
+enum RejectionPrefix {
+    Empty,
+    Created,
+    ModerationMetadata,
+    NullAnswerModeration,
+}
+
+#[test_case::test_case(false, 0, false, RejectionPrefix::Empty; "http_stream_retries")]
+#[test_case::test_case(false, 4, false, RejectionPrefix::Empty; "http_internal_retries")]
+#[test_case::test_case(false, 4, true, RejectionPrefix::Empty; "sse_failed_response")]
+#[test_case::test_case(true, 4, false, RejectionPrefix::Empty; "websocket")]
+#[test_case::test_case(false, 4, true, RejectionPrefix::Created; "sse_created_then_failed_response")]
+#[test_case::test_case(true, 4, false, RejectionPrefix::Created; "websocket_created_then_overloaded")]
+#[test_case::test_case(false, 4, true, RejectionPrefix::ModerationMetadata; "sse_moderation_metadata_then_overloaded")]
+#[test_case::test_case(true, 4, false, RejectionPrefix::ModerationMetadata; "websocket_moderation_metadata_then_overloaded")]
+#[test_case::test_case(false, 4, true, RejectionPrefix::NullAnswerModeration; "sse_null_answer_moderation_then_overloaded")]
+#[test_case::test_case(true, 4, false, RejectionPrefix::NullAnswerModeration; "websocket_null_answer_moderation_then_overloaded")]
 #[tokio::test(flavor = "current_thread")]
 async fn second_long_overload_switches_account_without_another_wait(
     websocket: bool,
     request_retries: u64,
     sse_failure: bool,
-    created_before_rejection: bool,
+    prefix: RejectionPrefix,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let mut telemetry = RetryTelemetryCapture::install();
     let probes = responses::start_mock_server().await;
     let home = failover_home(&probes).await?;
+    let response_prefix = |response_id: &str| {
+        let mut events = match prefix {
+            RejectionPrefix::Empty => vec![],
+            RejectionPrefix::Created
+            | RejectionPrefix::ModerationMetadata
+            | RejectionPrefix::NullAnswerModeration => {
+                vec![responses::ev_response_created(response_id)]
+            }
+        };
+        let metadata = match prefix {
+            RejectionPrefix::Empty | RejectionPrefix::Created => None,
+            RejectionPrefix::ModerationMetadata => Some(json!({})),
+            RejectionPrefix::NullAnswerModeration => Some(json!({"final_answer_moderation": null})),
+        };
+        if let Some(metadata) = metadata {
+            events.push(json!({
+                "type": "response.metadata",
+                "metadata": {"openai_chatgpt_moderation_metadata": metadata}
+            }));
+        }
+        events
+    };
     let rejection = |response_id: &str| {
         if sse_failure {
-            let mut events = vec![];
-            if created_before_rejection {
-                events.push(responses::ev_response_created(response_id));
-            }
+            let mut events = response_prefix(response_id);
             events.push(json!({
                 "type": "response.failed",
                 "response": {"id": response_id, "error": {
@@ -62,7 +93,7 @@ async fn second_long_overload_switches_account_without_another_wait(
         )
     };
     let ws_error = |response_id: &str| {
-        if created_before_rejection {
+        if !matches!(prefix, RejectionPrefix::Empty) {
             // Match the observed acknowledgement followed by a terminal rejection.
             json!({"type":"error", "response_id":response_id, "sequence_number":3,
                 "error":{"type":"server_error", "code":"server_is_overloaded",
@@ -73,21 +104,13 @@ async fn second_long_overload_switches_account_without_another_wait(
                 "error":{"code":"server_is_overloaded"}, "headers":{"Retry-After":"332"}})
         }
     };
-    let mut first_rejection = vec![
+    let mut first_rejection = response_prefix("rejected-first");
+    first_rejection.extend([
         json!({"type":"response.metadata","headers":{"x-codex-turn-state":"account-a-route"}}),
         ws_error("rejected-first"),
-    ];
-    let mut second_rejection = vec![ws_error("rejected-second")];
-    if created_before_rejection {
-        first_rejection.insert(
-            /*index*/ 0,
-            responses::ev_response_created("rejected-first"),
-        );
-        second_rejection.insert(
-            /*index*/ 0,
-            responses::ev_response_created("rejected-second"),
-        );
-    }
+    ]);
+    let mut second_rejection = response_prefix("rejected-second");
+    second_rejection.push(ws_error("rejected-second"));
     let ws = responses::start_websocket_server(vec![
         vec![
             vec![
@@ -301,15 +324,34 @@ async fn capacity_switch_preserves_selection_boundaries_and_normal_retry(case: &
     Ok(())
 }
 
+enum ProtectedProgress {
+    Output,
+    AnswerModeration,
+}
+
+#[test_case::test_case(ProtectedProgress::Output; "partial_output")]
+#[test_case::test_case(ProtectedProgress::AnswerModeration; "answer_moderation")]
 #[tokio::test(flavor = "current_thread")]
-async fn long_capacity_rejections_after_response_progress_do_not_replay_on_another_account()
--> Result<()> {
+async fn long_capacity_rejections_after_response_progress_do_not_replay_on_another_account(
+    progress: ProtectedProgress,
+) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let mut telemetry = RetryTelemetryCapture::install();
     let probes = responses::start_mock_server().await;
     let home = failover_home(&probes).await?;
     let error = json!({"type":"error","status":503,"error":{"code":"server_is_overloaded"},
         "headers":{"Retry-After":"332"}});
+    let protected_event = match progress {
+        ProtectedProgress::Output => {
+            responses::ev_assistant_message("partial", "Already generated output")
+        }
+        ProtectedProgress::AnswerModeration => json!({
+            "type": "response.metadata",
+            "metadata": {"openai_chatgpt_moderation_metadata": {
+                "final_answer_moderation": {"item_id": "answer", "moderated": true}
+            }}
+        }),
+    };
     let ws = responses::start_websocket_server(vec![
         vec![
             vec![
@@ -318,7 +360,10 @@ async fn long_capacity_rejections_after_response_progress_do_not_replay_on_anoth
             ],
             vec![
                 responses::ev_response_created("already-started"),
-                responses::ev_assistant_message("partial", "Already generated output"),
+                protected_event,
+                json!({"type": "response.metadata", "metadata": {
+                    "openai_chatgpt_moderation_metadata": {}
+                }}),
                 error.clone(),
             ],
         ],
