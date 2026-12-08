@@ -1026,6 +1026,7 @@ mod tests {
 
     #[test]
     fn fetch_ide_context_falls_back_to_uid_zero_legacy_socket() {
+        use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::net::UnixListener;
 
         let tempdir = private_socket_dir().expect("private socket directory");
@@ -1034,7 +1035,9 @@ mod tests {
             .into_iter()
             .next()
             .expect("UID-0 legacy socket path");
-        std::fs::create_dir(legacy_socket_path.parent().expect("legacy parent"))
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(legacy_socket_path.parent().expect("legacy parent"))
             .expect("create legacy parent");
         let legacy_listener = UnixListener::bind(&legacy_socket_path).expect("bind legacy");
         let server = spawn_ide_context_server(legacy_listener, "legacy-root");
@@ -1054,6 +1057,7 @@ mod tests {
 
     #[test]
     fn fetch_ide_context_falls_back_to_pre_migration_uid_zero_legacy_socket() {
+        use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::net::UnixListener;
 
         let tempdir = private_socket_dir().expect("private socket directory");
@@ -1062,7 +1066,9 @@ mod tests {
         let pre_migration_socket_path = legacy_socket_paths
             .last()
             .expect("pre-migration UID-0 legacy socket path");
-        std::fs::create_dir(pre_migration_socket_path.parent().expect("legacy parent"))
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(pre_migration_socket_path.parent().expect("legacy parent"))
             .expect("create legacy parent");
         let legacy_listener =
             UnixListener::bind(pre_migration_socket_path).expect("bind pre-migration legacy");
