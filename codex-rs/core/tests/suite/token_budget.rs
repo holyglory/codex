@@ -1035,7 +1035,9 @@ async fn get_context_remaining_returns_token_budget_remaining_fragment() -> Resu
             sse(vec![
                 ev_response_created("resp-2"),
                 ev_function_call(call_id, "get_context_remaining", "{}"),
-                ev_completed_with_tokens("resp-2", /*total_tokens*/ 2_500),
+                // The parallel tool can finish before response completion. Keep
+                // one accounting state for both orders instead of racing a new sample.
+                json!({"type": "response.completed", "response": {"id": "resp-2"}}),
             ]),
             sse(vec![
                 ev_response_created("resp-3"),
@@ -1068,7 +1070,8 @@ async fn get_context_remaining_returns_token_budget_remaining_fragment() -> Resu
         "get_context_remaining should be exposed when token budget is enabled"
     );
 
-    let remaining_context = "You have 6500 tokens left in this context window.".to_string();
+    // The unreported 23-byte user message and 32-byte tool call add 6 + 8 tokens.
+    let remaining_context = "You have 6486 tokens left in this context window.".to_string();
     let token_budgets = token_budget_contexts(&requests[1]);
     assert_eq!(token_budgets.len(), 1);
     token_budget_window_ids(&token_budgets[0], "/root");
@@ -1099,7 +1102,9 @@ async fn get_context_remaining_uses_body_after_prefix_window() -> Result<()> {
             sse(vec![
                 ev_response_created("resp-2"),
                 ev_function_call(call_id, "get_context_remaining", "{}"),
-                ev_completed_with_tokens("resp-2", /*total_tokens*/ 2_500),
+                // Retain the first response's usage while the parallel tool runs;
+                // completion must not race the tool by replacing the usage boundary.
+                json!({"type": "response.completed", "response": {"id": "resp-2"}}),
             ]),
             sse(vec![
                 ev_response_created("resp-3"),
@@ -1135,7 +1140,8 @@ async fn get_context_remaining_uses_body_after_prefix_window() -> Result<()> {
         "get_context_remaining should be exposed when token budget is enabled"
     );
 
-    let remaining_context = "You have 6500 tokens left in this context window.".to_string();
+    // Exclude the 2,000-token prefix, then count 500 reported and 14 unreported tokens.
+    let remaining_context = "You have 6486 tokens left in this context window.".to_string();
     assert_eq!(
         requests[2].function_call_output_content_and_success(call_id),
         Some((Some(remaining_context), None))
