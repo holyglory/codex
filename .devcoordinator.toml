@@ -657,3 +657,29 @@ command = [
     "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4",
     "-p", "codex-core", "-p", "codex-account-registry", "-p", "codex-cli", "-p", "codex-app-server",
 ]
+
+[test.windows-handoff-preflight]
+timeout_seconds = 1800
+[test.windows-handoff-preflight.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.windows-handoff-preflight.check]]
+name = "windows-controller"
+tier = "release"
+timeout_seconds = 1500
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_npm_release.py", "-v"]
+[[test.windows-handoff-preflight.check]]
+name = "producer-proof"
+tier = "release"
+timeout_seconds = 1500
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_release_producer_inputs.py", "-v"]
+[[test.windows-handoff-preflight.check]]
+name = "msvc-handoff"
+tier = "release"
+timeout_seconds = 1500
+command = ["python3", "-m", "unittest", "discover", "-s", ".github/scripts", "-p", "test_downstream_windows_native.py", "-v"]
+[[test.windows-handoff-preflight.check]]
+name = "compiler-jobs"
+tier = "release"
+timeout_seconds = 1500
+command = ["python3", "-m", "unittest", "discover", "-s", ".github/scripts", "-p", "test_run_bazel_downstream.py", "-v"]
