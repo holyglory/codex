@@ -128,7 +128,36 @@ class NpmReleaseContractTest(unittest.TestCase):
         self.assertIn("self.telemetry", helper)
         self.assertIn('"requested_jobs"', helper)
         self.assertIn("utilization_percent_of_machine", helper)
-        self.assertIn("BAZEL_JOBS", workflow)
+        job_step = workflow.split(
+            "      - name: Leave capacity for the Windows runner service\n"
+        )[1]
+        command = "\n".join(
+            line[10:]
+            for line in job_step.split("        run: |\n", 1)[1]
+            .split("      - ", 1)[0]
+            .splitlines()
+        )
+        for cpus, free_gib, expected in ((64, 256, 56), (64, 66, 16), (1, 2, 1)):
+            with (
+                self.subTest(cpus=cpus, free_gib=free_gib),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                output = Path(temp) / "github-env"
+                subprocess.run(
+                    [sys.executable, "-c", command],
+                    check=True,
+                    capture_output=True,
+                    env={
+                        **os.environ,
+                        "GITHUB_ENV": str(output),
+                        "CODEX_WINDOWS_CPU_COUNT": str(cpus),
+                        "CODEX_WINDOWS_FREE_KIB": str(free_gib * 1024**2),
+                    },
+                )
+                self.assertEqual(
+                    output.read_text().splitlines(),
+                    [f"BAZEL_JOBS={expected}", f"CARGO_BUILD_JOBS={expected}"],
+                )
         self.assertIn('"--timings"', helper)
 
     def test_exact_reserved_tag_is_allowed_only_for_its_producer(self) -> None:
