@@ -16,10 +16,15 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=b44756f2b8b84f6a):
-        - namespace/functions; hash=d4e82db084513a6a
+00:additional_tools/developer (2; hash=c9c742f6a4091a88):
+        - namespace/functions; hash=c0a7eadba6be86c6
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
@@ -33,8 +38,9 @@ Settings:
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Begin with all tools.
 -- request 2 (turn) --
@@ -57,9 +63,14 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=32e3b37fdc02fa1a):
-        - namespace/functions; hash=5adf6f5ac03f5c5a
+00:additional_tools/developer (2; hash=88f8ab05178159d8):
+        - namespace/functions; hash=90651c9acceb0a56
           - function/update_plan
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
@@ -86,4 +97,6 @@ Settings: same as window 1
 08:message/user:
     <ENVIRONMENT_CONTEXT>
 09:message/user:
+    <USAGE_WORK_BOUNDARY>
+10:message/user:
     Resume with the same tools.

@@ -15,8 +15,9 @@ Scenario: Code Mode on
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <environment_context><environment id="<ENVIRONMENT>"/></environment_context>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <environment_context><environment id="<ENVIRONMENT>"/></environment_context>
 03:message/user:
     Is the workspace ready?
 -- request 2 (request) --
@@ -48,8 +49,9 @@ Scenario: Code Mode off
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <environment_context><environment id="<ENVIRONMENT>"/></environment_context>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <environment_context><environment id="<ENVIRONMENT>"/></environment_context>
 03:message/user:
     Is the workspace ready?
 -- request 2 (request) --

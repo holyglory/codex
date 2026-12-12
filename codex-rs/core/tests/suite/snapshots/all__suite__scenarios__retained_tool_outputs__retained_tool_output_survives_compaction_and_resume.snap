@@ -6,8 +6,8 @@ Scenario: Retained thread instructions stop emergency tool-output trimming. Comp
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=8ca66568be8108a5):
-        - namespace/functions; hash=9ddca5e8a8f1647a
+00:additional_tools/developer (3; hash=76893e241e1b2c61):
+        - namespace/functions; hash=05aec9bdb7d4dfca
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -33,8 +33,9 @@ Scenario: Retained thread instructions stop emergency tool-output trimming. Comp
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:function_call_output/codex_app.send_message_to_thread:Investigate the failing tests; report your findings without changing files.
 07:configuration_update:reasoning={"effort":"low"}
 -- request 2 (turn) --
@@ -49,10 +50,10 @@ Scenario: Retained thread instructions stop emergency tool-output trimming. Comp
 12:function_call_output/example.progress:Output exceeded the available model context and was truncated
 13:compaction_trigger
 
-## Window 2 (after request 4: input diverged at item 06)
+## Window 2 (after request 4: input diverged at item 05)
 -- request 5 (turn) --
-00:additional_tools/developer (3; hash=8ca66568be8108a5):
-        - namespace/functions; hash=9ddca5e8a8f1647a
+00:additional_tools/developer (3; hash=76893e241e1b2c61):
+        - namespace/functions; hash=05aec9bdb7d4dfca
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -85,5 +86,7 @@ Scenario: Retained thread instructions stop emergency tool-output trimming. Comp
 08:message/user:
     <ENVIRONMENT_CONTEXT>
 09:message/user:
+    <USAGE_WORK_BOUNDARY>
+10:message/user:
     What request are you working on?
-10:configuration_update:reasoning={"effort":"low"}
+11:configuration_update:reasoning={"effort":"low"}

@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/scenarios_guardian_agent_messages_tests.rs
+assertion_line: 265
 expression: snapshot
 ---
 Scenario: Both Guardian reviews contain the encrypted parent reply exactly once. With native MAv2 reviews enabled, the second review frames the pending send_message and its paired output. The ciphertext and verdicts are mocked.
@@ -18,8 +19,9 @@ Scenario: Both Guardian reviews contain the encrypted parent reply exactly once.
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Check the change after the parent confirms the exact action.
 -- request 2 (turn) --
@@ -113,8 +115,9 @@ Scenario: Both Guardian reviews contain the encrypted parent reply exactly once.
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Check the change after the parent confirms the exact action.
 06:message/assistant:
@@ -241,8 +244,9 @@ Scenario: Both Guardian reviews contain the encrypted parent reply exactly once.
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Check the change after the parent confirms the exact action.
 06:message/assistant:

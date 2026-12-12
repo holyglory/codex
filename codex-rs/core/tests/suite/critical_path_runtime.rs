@@ -219,19 +219,26 @@ async fn critical_path_follows_runtime_admission(
         ]),
     )
     .await;
-    // A handler can enter while sampling is still on the critical path. Keep
-    // the gate closed until the path includes a wait on the unfinished tool
-    // (attributed to unknown until its dependency resolves).
-    tokio::time::timeout(Duration::from_secs(/* secs */ 20), async {
-        while let Some([_, _, _, _, unknown]) = observe(first_start, Instant::now()) {
-            if !unknown.is_zero() {
-                break;
+    let captures_timing = critical_path_timing
+        && !matches!(admission, Admission::Unsupported)
+        && !matches!(source, CaptureSource::MemoryConsolidation);
+    if captures_timing {
+        // A handler can enter while sampling is still on the critical path. Keep the
+        // gate closed until the unfinished tool is the observed dependency.
+        tokio::time::timeout(Duration::from_secs(/*secs*/ 20), async {
+            loop {
+                let probe_start = Instant::now();
+                tokio::task::yield_now().await;
+                if observe(probe_start, Instant::now())
+                    .is_some_and(|[_, _, _, _, unknown]| !unknown.is_zero())
+                {
+                    break;
+                }
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("captured turn should block on the gated tool");
+        })
+        .await
+        .expect("captured turn should block on the gated tool");
+    }
     let (second_start, held_start, held_end) = if matches!(admission, Admission::Parallel) {
         let (second_id, second_start) =
             tokio::time::timeout(Duration::from_secs(/* secs */ 20), entries.recv())
@@ -276,10 +283,7 @@ async fn critical_path_follows_runtime_admission(
         );
     }
     let end = Instant::now();
-    if matches!(admission, Admission::Unsupported)
-        || !critical_path_timing
-        || matches!(source, CaptureSource::MemoryConsolidation)
-    {
+    if !captures_timing {
         assert_eq!(observe(start, end), None);
     } else {
         let [inference, review, tools, overhead, unknown] =

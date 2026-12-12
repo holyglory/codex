@@ -7,6 +7,8 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::code_mode::code_mode_schema_options;
 use crate::tools::code_mode::execute_spec::create_code_mode_tool;
 use crate::tools::effective_tool_mode;
+use crate::tools::handlers::AccountManagementHandler;
+use crate::tools::handlers::AlarmHandler;
 use crate::tools::handlers::ApplyPatchHandler;
 use crate::tools::handlers::CodeModeExecuteHandler;
 use crate::tools::handlers::CodeModeWaitHandler;
@@ -33,6 +35,10 @@ use crate::tools::handlers::SendMessageToUserAsyncHandler;
 use crate::tools::handlers::SleepHandler;
 use crate::tools::handlers::TestSyncHandler;
 use crate::tools::handlers::ToolSearchHandlerCache;
+use crate::tools::handlers::UsageActivityHandler;
+use crate::tools::handlers::UsageStatsHandler;
+use crate::tools::handlers::UsageWorkBoundaryHandler;
+use crate::tools::handlers::UsageWorkHandler;
 use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WaitForEnvironmentHandler;
 use crate::tools::handlers::WriteStdinHandler;
@@ -118,6 +124,7 @@ const IMAGEGEN_TOOL_NAME: &str = "imagegen";
 #[derive(Clone, Copy)]
 struct CoreToolPlanContext<'a> {
     tool_policy: &'a codex_extension_api::ToolPolicy,
+    alarm_dispatch_available: bool,
     turn_context: &'a TurnContext,
     model_info: &'a ModelInfo,
     environments: &'a TurnEnvironmentSnapshot,
@@ -189,6 +196,9 @@ pub(crate) fn build_tool_router(
         None => Arc::clone(&session.tool_policy),
     };
     let context = CoreToolPlanContext {
+        alarm_dispatch_available: session
+            .state_db()
+            .is_some_and(|db| db.event_subscriptions().service().is_running()),
         tool_policy: &tool_policy,
         turn_context,
         model_info,
@@ -407,6 +417,7 @@ pub(crate) fn build_core_tool_registry(
     let default_agent_type_description =
         crate::agent::role::spawn_tool_spec::build(&std::collections::BTreeMap::new());
     let context = CoreToolPlanContext {
+        alarm_dispatch_available: false,
         tool_policy: &Default::default(),
         turn_context,
         model_info,
@@ -1658,6 +1669,25 @@ fn add_core_utility_tools(
             ToolExposure::Direct
         };
         registry.add_with_exposure(handler, exposure);
+    }
+    // Local usage is a downstream built-in, independent of the provider's tool catalog.
+    if features.enabled(Feature::LocalAccountAndUsageTools) {
+        registry.add(UsageStatsHandler);
+        registry.add(UsageActivityHandler);
+        registry.add(UsageWorkHandler);
+        registry.add(UsageWorkBoundaryHandler);
+        registry.add(AccountManagementHandler);
+        if !turn_context.config.ephemeral && context.alarm_dispatch_available {
+            for name in [
+                "alarm_set",
+                "alarm_status",
+                "alarm_list",
+                "alarm_ack",
+                "alarm_cancel",
+            ] {
+                registry.add(AlarmHandler(name));
+            }
+        }
     }
     if features.enabled(Feature::SleepTool)
         && match turn_context.config.sleep_tool_mode {

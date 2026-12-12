@@ -33,6 +33,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+#[path = "client_account_routing.rs"]
+mod account_routing;
+#[path = "client_model_capacity.rs"]
+mod model_capacity;
+pub(crate) use model_capacity::ForegroundCompactionCapacity;
+pub(crate) use model_capacity::LongCapacityRejections;
 mod response_delivery;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
@@ -88,6 +94,8 @@ use codex_otel::current_span_w3c_trace_context;
 use codex_otel::inject_span_w3c_trace_headers;
 use codex_protocol::ResponseItemId;
 use codex_protocol::auth::AuthMode;
+use model_capacity::HttpCapacityTelemetry;
+use model_capacity::StreamOrigin;
 
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
@@ -212,6 +220,9 @@ fn session_telemetry_for_request(
 /// configuration is per turn and is passed explicitly to streaming/unary methods.
 struct ModelClientState {
     thread_id: ThreadId,
+    /// Provider thread/session/cache identity for the current profile transport.
+    responses_route_id: Option<String>,
+    long_capacity_rejections: Arc<LongCapacityRejections>,
     context_ids: ThreadContextIds,
     provider: SharedModelProvider,
     workspace_routing: WorkspaceRoutingContext,
@@ -228,7 +239,8 @@ struct ModelClientState {
     output_token_replay_enabled: bool,
     include_attestation: bool,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
-    disable_websockets: AtomicBool,
+    disable_websockets: Arc<AtomicBool>,
+    cached_profile_client: StdMutex<Option<ModelClient>>,
     agent_identity_session_fallback: AgentIdentitySessionFallback,
     cached_websocket_session: StdMutex<WebsocketSession>,
     /// Last full tool list used for sampling, retained across turns and connection resets.
@@ -364,6 +376,8 @@ pub struct ModelClient {
     quote_guardian_replies: bool,
     usage_attribution_policy: UsageAttributionPolicy,
     state: Arc<ModelClientState>,
+    _auth_lease: Option<Arc<codex_login::AuthManagerLease>>,
+    model_capacity_router: Option<Arc<codex_login::SharedProfileAuthRouter>>,
     agent_identity_policy: AgentIdentityAuthPolicy,
     prompt_cache_key_policy: PromptCacheKey,
     session_id_override: Option<String>,
@@ -371,7 +385,7 @@ pub struct ModelClient {
     event_sender: Option<Sender<ProtocolEvent>>,
     http_client_factory: HttpClientFactory,
     restored_history: bool,
-    request_contributors: Vec<Arc<dyn codex_extension_api::ModelRequestContributor>>,
+    pub(crate) request_contributors: Vec<Arc<dyn codex_extension_api::ModelRequestContributor>>,
     budget_policy: Option<crate::rollout_budget::ThreadBudgetPolicy>,
     executed_tool_calls: Option<ExecutedToolCalls>,
     // Resolved once when the session is created, like other session feature flags.
@@ -710,12 +724,17 @@ impl ModelClient {
                 output_token_replay_enabled,
                 include_attestation,
                 attestation_provider,
-                disable_websockets: AtomicBool::new(false),
+                disable_websockets: Arc::new(AtomicBool::new(false)),
+                responses_route_id: None,
+                long_capacity_rejections: Arc::new(LongCapacityRejections::default()),
+                cached_profile_client: StdMutex::new(/*t*/ None),
                 agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
                 cached_websocket_session: StdMutex::new(WebsocketSession::default()),
                 last_inference_tools: StdMutex::new(None),
             }),
             agent_identity_policy,
+            _auth_lease: None,
+            model_capacity_router: None,
             prompt_cache_key_policy: PromptCacheKey::default(),
             session_id_override: None,
             codex_responses_headers: None,
@@ -807,6 +826,11 @@ impl ModelClient {
 
     /// The caller's policy controls the request body independently of the session-id header.
     fn prompt_cache_key(&self, metadata: &CodexResponsesMetadata) -> Option<String> {
+        if !matches!(self.prompt_cache_key_policy, PromptCacheKey::Omit)
+            && let Some(route) = &self.state.responses_route_id
+        {
+            return Some(route.clone());
+        }
         match &self.prompt_cache_key_policy {
             PromptCacheKey::SessionDerived => Some(self.session_derived_cache_key(metadata)),
             PromptCacheKey::Custom(key) => Some(key.clone()),
@@ -831,6 +855,9 @@ impl ModelClient {
     // ChatGPT derives cache affinity from the Responses session-id header. Keep the
     // actual session identity in turn metadata, hooks, and history/notes requests.
     fn responses_session_id(&self, metadata: &CodexResponsesMetadata) -> String {
+        if let Some(route) = &self.state.responses_route_id {
+            return route.clone();
+        }
         if self.state.session_source.is_non_root_agent() {
             metadata.session_id.clone()
         } else {
@@ -1176,7 +1203,9 @@ impl ModelClient {
         &self,
         responses_metadata: &CodexResponsesMetadata,
     ) -> ApiHeaderMap {
-        let mut extra_headers = responses_metadata.compatibility_headers();
+        let mut extra_headers = self
+            .routed_responses_metadata(responses_metadata)
+            .compatibility_headers();
         if matches!(
             self.state.session_source,
             SessionSource::Internal(InternalSessionSource::MemoryConsolidation)
@@ -1195,7 +1224,9 @@ impl ModelClient {
         include_internal: bool,
         use_responses_lite: bool,
     ) -> HashMap<String, String> {
-        let mut client_metadata = responses_metadata.client_metadata(include_internal);
+        let mut client_metadata = self
+            .routed_responses_metadata(responses_metadata)
+            .client_metadata(include_internal);
         if use_responses_lite {
             client_metadata.insert(
                 WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY.to_string(),
@@ -1403,7 +1434,9 @@ impl ModelClient {
                 }
             }
         }
-        let client_metadata = responses_metadata.client_metadata(include_internal);
+        let client_metadata = self
+            .routed_responses_metadata(responses_metadata)
+            .client_metadata(include_internal);
         let request = ResponsesApiRequest {
             model: model_info.slug.clone(),
             input,
@@ -1745,6 +1778,8 @@ impl ModelClient {
         &self,
         responses_metadata: &CodexResponsesMetadata,
     ) -> ApiHeaderMap {
+        let routed_metadata = self.routed_responses_metadata(responses_metadata);
+        let responses_metadata = routed_metadata.as_ref();
         let mut headers = build_responses_headers(
             self.state.beta_features_header.as_deref(),
             self.usage_attribution_policy,
@@ -1775,6 +1810,20 @@ impl ModelClient {
                 HeaderValue::from_static("true"),
             );
         }
+        self.trace_response_route_headers(
+            account_routing::ResponseRouteHeaders {
+                session: headers
+                    .get("session-id")
+                    .and_then(|value| value.to_str().ok()),
+                thread: headers
+                    .get("thread-id")
+                    .and_then(|value| value.to_str().ok()),
+                sticky: headers
+                    .get(X_CODEX_TURN_STATE_HEADER)
+                    .and_then(|value| value.to_str().ok()),
+            },
+            responses_metadata,
+        );
         headers
     }
 }
@@ -1823,6 +1872,8 @@ impl<'a> ResponsesHttpExecutor<'a> {
         compression: Compression,
         use_responses_lite: bool,
     ) -> ApiResponsesOptions {
+        let routed_metadata = self.client.routed_responses_metadata(responses_metadata);
+        let responses_metadata = routed_metadata.as_ref();
         ApiResponsesOptions {
             session_id: Some(self.client.responses_session_id(responses_metadata)),
             thread_id: Some(responses_metadata.thread_id.to_string()),
@@ -2169,6 +2220,7 @@ impl ResponsesHttpExecutor<'_> {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
+        let request_store = responses_metadata.request_store();
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -2296,8 +2348,23 @@ impl ResponsesHttpExecutor<'_> {
                 &thread_id,
                 &model_info.slug,
                 kind,
+                &request_store,
                 &mut request.client_metadata,
             );
+            let mut observers = crate::model_request::telemetry(&interceptors);
+            observers.push(request_telemetry);
+            let capacity_observer = self.client.model_capacity_observer(
+                client_setup.auth.as_ref(),
+                responses_metadata,
+                &model_info.slug,
+            );
+            if let Some(observer) = capacity_observer.as_ref() {
+                observers.push(Arc::new(HttpCapacityTelemetry {
+                    observer: Arc::clone(observer),
+                    retry: client_setup.api_provider.retry.to_policy(),
+                }));
+            }
+            let request_telemetry = Arc::new(crate::model_request::RequestTelemetrySet(observers));
             let inference_trace_attempt = inference_trace.start_attempt();
             inference_trace_attempt.add_request_headers(&mut options.extra_headers);
             if let Some(input) = tool_metadata::bounded_input(&request, &request.input) {
@@ -2322,14 +2389,35 @@ impl ResponsesHttpExecutor<'_> {
                 with_default_stream_exclusions(client_setup.api_provider),
                 client_setup.api_auth,
             )
-            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+            .with_telemetry(Some(request_telemetry), Some(sse_telemetry))
+            .with_retry_filter(
+                capacity_observer
+                    .as_ref()
+                    .map(|observer| observer.http_retry_filter()),
+            )
+            .with_outcome_observer(
+                capacity_observer.map(|observer| observer.stream_observer(StreamOrigin::Sse)),
+            );
             options.tool_results = self.client.sampling_result_bodies(
                 responses_metadata,
                 result_body_destination.as_ref(),
                 &request.input,
             );
+            self.client.trace_response_route_headers(
+                account_routing::ResponseRouteHeaders {
+                    session: options.session_id.as_deref(),
+                    thread: options.thread_id.as_deref(),
+                    sticky: options
+                        .extra_headers
+                        .get(X_CODEX_TURN_STATE_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                },
+                responses_metadata,
+            );
             let stream_result = client
                 .stream_request_with_observer(request, options, |wire| {
+                    self.client
+                        .trace_encoded_response_route(wire, responses_metadata);
                     inference_trace_attempt.record_started(
                         wire.clone(),
                         self.client
@@ -2423,6 +2511,7 @@ impl ModelClientSession {
         request_trace: Option<W3cTraceContext>,
         inference_trace: &InferenceTraceContext,
     ) -> Result<WebsocketStreamOutcome> {
+        let request_store = responses_metadata.request_store();
         let after_prewarm = !warmup && self.websocket_session.last_response_from_untraced_warmup;
         let provider = Arc::clone(&self.client.state.provider);
         let auth_manager = provider.auth_manager();
@@ -2502,6 +2591,17 @@ impl ModelClientSession {
                 session_telemetry.clone()
             } else {
                 session_telemetry_for_request(session_telemetry, &request)
+            };
+            let capacity_observer = if warmup {
+                None
+            } else {
+                self.client
+                    .model_capacity_observer(
+                        client_setup.auth.as_ref(),
+                        responses_metadata,
+                        &model_info.slug,
+                    )
+                    .map(|observer| observer.stream_observer(StreamOrigin::Websocket))
             };
             match self
                 .websocket_connection(WebsocketConnectParams {
@@ -2691,7 +2791,12 @@ impl ModelClientSession {
                 &self.client.request_contributors,
                 &thread_id,
                 &model_info.slug,
-                kind,
+                if warmup {
+                    codex_extension_api::ModelRequestKind::Warmup
+                } else {
+                    codex_extension_api::ModelRequestKind::Generation
+                },
+                &request_store,
                 &mut ws_payload.client_metadata,
             );
             let mut ws_request = ResponsesWsRequest::ResponseCreate(ws_payload);
@@ -2746,11 +2851,17 @@ impl ModelClientSession {
                 payload.input,
             );
             let stream_result = websocket_connection
-                .stream_request_with_observer(
+                .stream_request_with_telemetry_and_observer(
                     ws_request,
                     self.websocket_session.connection_reused(),
                     Some(Arc::clone(&self.turn_state)),
+                    Some(Arc::new(crate::model_request::RequestTelemetrySet(
+                        crate::model_request::telemetry(&interceptors),
+                    ))),
+                    capacity_observer,
                     |wire| {
+                        self.client
+                            .trace_encoded_response_route(wire, responses_metadata);
                         inference_trace_attempt.record_started(
                             wire.clone(),
                             self.client
@@ -2966,6 +3077,9 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
+        let mut responses_metadata = responses_metadata.clone();
+        responses_metadata.request_store = Some(responses_metadata.request_store());
+        let responses_metadata = &responses_metadata;
         let wire_api = self.client.state.provider.info().wire_api;
         match wire_api {
             WireApi::Responses => {

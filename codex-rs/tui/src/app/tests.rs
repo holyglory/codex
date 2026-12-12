@@ -12225,6 +12225,14 @@ async fn replay_thread_snapshot_replays_turn_history_in_order() {
 #[tokio::test]
 async fn replace_chat_widget_reseeds_collab_agent_metadata_for_replay() {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    let capability = codex_app_server_protocol::MultiAccountCapability {
+        version: 2,
+        supports_managed_login: true,
+        supports_auto_selection: true,
+        supports_credit_usage: true,
+    };
+    app.chat_widget
+        .set_account_profiles_capability(Some(&capability));
     let receiver_thread_id =
         ThreadId::from_string("019cff70-2599-75e2-af72-b958ce5dc1cc").expect("valid thread");
     app.threads.agent_navigation.upsert(
@@ -12257,6 +12265,10 @@ async fn replace_chat_widget_reseeds_collab_agent_metadata_for_replay() {
         session_telemetry: app.session_telemetry.clone(),
     });
     app.replace_chat_widget(replacement);
+    assert_eq!(
+        app.chat_widget.account_profiles_capability(),
+        Some(&capability)
+    );
 
     app.replay_thread_snapshot(
         ThreadEventSnapshot {

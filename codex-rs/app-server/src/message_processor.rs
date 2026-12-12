@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 
+#[path = "message_processor_local_requests.rs"]
+mod local_requests;
+
 use crate::attestation::app_server_attestation_provider;
 use crate::config_manager::ConfigManager;
 use crate::connection_rpc_gate::ConnectionRpcGate;
@@ -23,6 +26,7 @@ use crate::outgoing_message::OutgoingMessageSender;
 use crate::outgoing_message::RequestContext;
 use crate::plugin_config_reload;
 use crate::plugin_config_reload::PluginStartupConfig;
+use crate::request_processors::AccountProfileRequestProcessor;
 use crate::request_processors::AccountRequestProcessor;
 use crate::request_processors::AppsRequestProcessor;
 use crate::request_processors::CatalogRequestProcessor;
@@ -97,6 +101,7 @@ use codex_feedback::CodexFeedback;
 use codex_goal_extension::GoalService;
 use codex_home::CodexHomeUserInstructionsProvider;
 use codex_login::AuthManager;
+use codex_login::SharedProfileAuthRouter;
 use codex_mcp::ParentMcpBindings;
 use codex_models_manager::manager::ModelCatalogSettings;
 use codex_otel::auth_storage::AuthStorageOriginator;
@@ -127,9 +132,20 @@ const CONNECTION_RPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 30);
 
 fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, JSONRPCErrorError> {
     reject_obsolete_request_fields(&request)?;
-
-    ClientRequest::try_from(request)
-        .map_err(|err| invalid_request(format!("Invalid request: {err}")))
+    let local_usage = matches!(
+        request.method.as_str(),
+        "localUsage/summary"
+            | "localUsage/repositoryIdentity"
+            | "localUsage/bindingTransition"
+            | "localUsage/bindingStatus"
+    );
+    ClientRequest::try_from(request).map_err(|err| {
+        if local_usage {
+            invalid_params("invalid local usage request schema")
+        } else {
+            invalid_request(format!("Invalid request: {err}"))
+        }
+    })
 }
 
 fn reject_obsolete_request_fields(request: &JSONRPCRequest) -> Result<(), JSONRPCErrorError> {
@@ -163,8 +179,12 @@ pub(crate) struct MessageProcessor {
     startup_warnings: StartupWarnings,
     models_refresh_worker: ModelsRefreshWorker,
     turn_cost_worker: Option<TurnCostWorker>,
+    alarm_dispatcher: Option<crate::alarm_dispatcher::AlarmDispatcher>,
+    websocket_alarm_control: bool,
+    coordinator_event_bridge: Option<crate::coordinator_event_bridge::CoordinatorEventBridge>,
     skills_watcher: Arc<SkillsWatcher>,
     account_processor: Arc<AccountRequestProcessor>,
+    account_profile_processor: AccountProfileRequestProcessor,
     apps_processor: AppsRequestProcessor,
     catalog_processor: CatalogRequestProcessor,
     command_exec_processor: CommandExecRequestProcessor,
@@ -176,6 +196,8 @@ pub(crate) struct MessageProcessor {
     fs_processor: FsRequestProcessor,
     git_processor: GitRequestProcessor,
     initialize_processor: InitializeRequestProcessor,
+    local_usage_home: std::path::PathBuf,
+    local_usage_manager: Arc<ThreadManager>,
     marketplace_processor: MarketplaceRequestProcessor,
     mcp_processor: McpRequestProcessor,
     plugin_processor: PluginRequestProcessor,
@@ -353,6 +375,19 @@ impl MessageProcessor {
         let gateway_login_control =
             codex_login::GatewayLoginControl::for_runtime(&auth_manager.runtime_config());
         gateway_login_control.require_explicit_login();
+        let profile_auth_router = match &config.process_account {
+            Some(account) => SharedProfileAuthRouter::new_pinned(
+                config.auth_config(),
+                account.clone(),
+                codex_core::router_external_auth_state(&config),
+                Arc::clone(&auth_manager),
+            ),
+            None => SharedProfileAuthRouter::new_with_external_auth(
+                config.auth_config(),
+                codex_core::router_external_auth_state(&config),
+                Arc::clone(&auth_manager),
+            ),
+        };
         let thread_state_manager = ThreadStateManager::new();
         outgoing.watch_user_verification_auth(Arc::clone(&auth_manager));
         // The thread store is intentionally process-scoped. Config reloads can
@@ -457,6 +492,7 @@ impl MessageProcessor {
                 None,
             )
             .with_guardian_policy_loader(Arc::new(config_manager.clone()));
+            let manager = manager.with_profile_auth_router(profile_auth_router.clone());
             let manager = match rpc_transport {
                 AppServerRpcTransport::Stdio => {
                     manager.with_parent_mcp_bindings(ParentMcpBindings::from_launcher())
@@ -519,6 +555,11 @@ impl MessageProcessor {
             Arc::clone(&config),
             config_manager.clone(),
             Arc::clone(&model_catalog),
+        );
+        let account_profile_processor = AccountProfileRequestProcessor::new(
+            Arc::clone(&config),
+            profile_auth_router,
+            outgoing.clone(),
         );
         let apps_processor = AppsRequestProcessor::new(
             Arc::clone(&thread_manager),
@@ -656,6 +697,25 @@ impl MessageProcessor {
             rpc_transport,
             Arc::clone(&user_verification),
         );
+        let fs_watch_manager = FsWatchManager::new(outgoing.clone());
+        let alarm_store = state_db
+            .as_ref()
+            .filter(|_| {
+                matches!(&config.experimental_thread_store, ThreadStoreConfig::Local)
+                    && config.features.enabled(Feature::LocalAccountAndUsageTools)
+            })
+            .map(|state| state.event_subscriptions());
+        let alarm_dispatcher = alarm_store.map(|store| {
+            crate::alarm_dispatcher::AlarmDispatcher::spawn(store.clone(), thread_processor.clone())
+        });
+        let coordinator_event_bridge = alarm_store.map(|store| {
+            crate::coordinator_event_bridge::CoordinatorEventBridge::spawn(
+                Arc::new(store.clone()),
+                Arc::new(store.service()),
+                config.codex_home.clone(),
+                fs_watch_manager.file_watcher(),
+            )
+        });
         let external_agent_config_processor =
             ExternalAgentConfigRequestProcessor::new(ExternalAgentConfigRequestProcessorArgs {
                 outgoing: outgoing.clone(),
@@ -672,7 +732,7 @@ impl MessageProcessor {
             EnvironmentRequestProcessor::new(thread_manager.environment_manager());
         let fs_processor = FsRequestProcessor::new(
             Arc::clone(&environment_manager_for_requests),
-            FsWatchManager::new(outgoing.clone()),
+            fs_watch_manager,
         );
         let windows_sandbox_processor = WindowsSandboxRequestProcessor::new(
             outgoing.clone(),
@@ -681,6 +741,8 @@ impl MessageProcessor {
         );
 
         Self {
+            local_usage_home: config.codex_home.to_path_buf(),
+            local_usage_manager: Arc::clone(&thread_manager),
             turn_admission,
             user_verification,
             outgoing,
@@ -689,8 +751,12 @@ impl MessageProcessor {
             },
             models_refresh_worker,
             turn_cost_worker,
+            alarm_dispatcher,
+            websocket_alarm_control: false,
+            coordinator_event_bridge,
             skills_watcher,
             account_processor,
+            account_profile_processor,
             apps_processor,
             catalog_processor,
             command_exec_processor,
@@ -715,6 +781,10 @@ impl MessageProcessor {
             windows_sandbox_processor,
             request_serialization_queues,
         }
+    }
+
+    pub(crate) fn allow_websocket_alarm_control(&mut self) {
+        self.websocket_alarm_control = true;
     }
 
     pub(crate) fn clear_runtime_references(&self) {
@@ -941,6 +1011,14 @@ impl MessageProcessor {
         if let Some(worker) = &self.turn_cost_worker {
             worker.shutdown();
         }
+        if let Some(bridge) = &self.coordinator_event_bridge
+            && let Err(error) = bridge.shutdown().await
+        {
+            tracing::warn!(%error, "Coordinator alarm bridge did not exit cleanly");
+        }
+        if let Some(dispatcher) = &self.alarm_dispatcher {
+            dispatcher.stop();
+        }
         self.thread_processor.drain_background_tasks().await;
     }
 
@@ -953,6 +1031,12 @@ impl MessageProcessor {
     }
 
     pub(crate) async fn shutdown_threads(&self) {
+        if let Some(bridge) = &self.coordinator_event_bridge {
+            bridge.cancel();
+        }
+        if let Some(dispatcher) = &self.alarm_dispatcher {
+            dispatcher.stop();
+        }
         self.thread_processor.shutdown_threads().await;
     }
 
@@ -1275,6 +1359,40 @@ impl MessageProcessor {
                 .await;
             }
             ClientRequest::ServerDiagnostics { .. } => Ok(Some(read_server_diagnostics().into())),
+            request @ (ClientRequest::LocalUsageSummary { .. }
+            | ClientRequest::LocalUsageBindingTransition { .. }
+            | ClientRequest::LocalUsageBindingStatus { .. }
+            | ClientRequest::LocalUsageRepositoryIdentity { .. }
+            | ClientRequest::AccountProfileList { .. }
+            | ClientRequest::AccountProfileRead { .. }
+            | ClientRequest::AccountProfileActivate { .. }
+            | ClientRequest::AccountProfileUpdate { .. }
+            | ClientRequest::AccountProfileRemove { .. }
+            | ClientRequest::AccountProfileLoginStart { .. }
+            | ClientRequest::AccountProfileLoginCancel { .. }
+            | ClientRequest::AccountProfileRateLimitRead { .. }
+            | ClientRequest::AccountAutoSelectionRead { .. }
+            | ClientRequest::AccountAutoSelectionWrite { .. }) => {
+                self.handle_local_client_request(request).await
+            }
+            ClientRequest::EventSubscriptionWakePolicy { params, .. } => {
+                // Only protected operator connections may manage background wake grants.
+                use crate::transport::ConnectionOrigin;
+                let authorized_control = match session.origin {
+                    ConnectionOrigin::Stdio | ConnectionOrigin::InProcess => true,
+                    ConnectionOrigin::WebSocket => self.websocket_alarm_control,
+                    ConnectionOrigin::RemoteControl => false,
+                };
+                if !authorized_control {
+                    return Err(invalid_request(
+                        "alarm wake permissions require a local or authenticated WebSocket connection",
+                    ));
+                }
+                self.thread_processor
+                    .alarm_wake_policy(params)
+                    .await
+                    .map(|response| Some(response.into()))
+            }
             ClientRequest::ConfigRead { params, .. } => self
                 .config_processor
                 .read(params)
@@ -1448,16 +1566,17 @@ impl MessageProcessor {
                 .await
                 .map(|response| Some(response.into())),
             ClientRequest::ThreadStart { params, .. } => {
-                self.thread_processor
-                    .thread_start(
-                        request_id.clone(),
-                        params,
-                        app_server_client_name.clone(),
-                        client_version.clone(),
-                        client_mcp_extensions.clone(),
-                        request_context,
-                    )
-                    .await
+                // Thread bootstrap can construct a session before yielding. Keep its state
+                // off this shared dispatcher stack, including for embedded app-server clients.
+                Box::pin(self.thread_processor.thread_start(
+                    request_id.clone(),
+                    params,
+                    app_server_client_name.clone(),
+                    client_version.clone(),
+                    client_mcp_extensions.clone(),
+                    request_context,
+                ))
+                .await
             }
             ClientRequest::ThreadUnsubscribe { params, .. } => {
                 let thread_id = params.thread_id.clone();
@@ -1471,26 +1590,24 @@ impl MessageProcessor {
                 Ok(response)
             }
             ClientRequest::ThreadResume { params, .. } => {
-                self.thread_processor
-                    .thread_resume(
-                        ThreadResumeTarget::Client(request_id.clone()),
-                        params,
-                        app_server_client_name.clone(),
-                        client_version.clone(),
-                        client_mcp_extensions.clone(),
-                    )
-                    .await
+                Box::pin(self.thread_processor.thread_resume(
+                    ThreadResumeTarget::Client(request_id.clone()),
+                    params,
+                    app_server_client_name.clone(),
+                    client_version.clone(),
+                    client_mcp_extensions.clone(),
+                ))
+                .await
             }
             ClientRequest::ThreadFork { params, .. } => {
-                self.thread_processor
-                    .thread_fork(
-                        request_id.clone(),
-                        params,
-                        app_server_client_name.clone(),
-                        client_version.clone(),
-                        client_mcp_extensions.clone(),
-                    )
-                    .await
+                Box::pin(self.thread_processor.thread_fork(
+                    request_id.clone(),
+                    params,
+                    app_server_client_name.clone(),
+                    client_version.clone(),
+                    client_mcp_extensions.clone(),
+                ))
+                .await
             }
             ClientRequest::ThreadSample { params, .. } => self
                 .thread_processor
@@ -1880,6 +1997,13 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnStart { params, .. } => {
+                Box::pin(self.thread_processor.ensure_thread_loaded_for_input(
+                    &request_id,
+                    &params.thread_id,
+                    app_server_client_name.as_deref(),
+                    client_mcp_extensions.clone(),
+                ))
+                .await?;
                 self.turn_processor
                     .turn_start(
                         request_id.clone(),
@@ -1914,6 +2038,13 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnSteer { params, .. } => {
+                Box::pin(self.thread_processor.ensure_thread_loaded_for_input(
+                    &request_id,
+                    &params.thread_id,
+                    app_server_client_name.as_deref(),
+                    client_mcp_extensions.clone(),
+                ))
+                .await?;
                 self.turn_processor.turn_steer(&request_id, params).await
             }
             ClientRequest::TurnSettingsUpdate { params, .. } => {

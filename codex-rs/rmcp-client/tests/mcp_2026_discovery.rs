@@ -120,7 +120,7 @@ fn legacy_initialize_response(request: &Value) -> ResponseTemplate {
 async fn read_only_tool_requests_preserve_host_policy_and_caller_metadata() -> anyhow::Result<()> {
     for mode in [McpProtocolMode::Legacy, McpProtocolMode::V20260728] {
         for read_only in [false, true] {
-            let server = MockServer::start().await;
+            let server = MockServer::builder().start().await;
             Mock::given(method("POST"))
                 .and(path("/mcp"))
                 .respond_with(|request: &Request| {
@@ -360,7 +360,7 @@ async fn legacy_mcp_requests_follow_same_origin_redirects_with_configured_header
 #[tokio::test]
 async fn legacy_fallback_does_not_follow_cross_origin_tool_redirects() -> anyhow::Result<()> {
     for mode in [McpProtocolMode::Legacy, McpProtocolMode::V20260728] {
-        let destination = MockServer::start().await;
+        let destination = MockServer::builder().start().await;
         let server = MockServer::start().await;
         let destination_url = format!("{}/private", destination.uri());
         Mock::given(method("POST"))
@@ -520,7 +520,8 @@ async fn modern_discovery_accepts_metadata_namespaced_server_identity_over_sse()
 #[tokio::test]
 async fn modern_discovery_retries_transient_http_failures() -> anyhow::Result<()> {
     for status in [408, 429, 500, 503] {
-        let server = MockServer::start().await;
+        // A pooled listener can record late requests from another MCP session.
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/mcp"))
             .respond_with(move |request: &Request| {
@@ -763,7 +764,7 @@ async fn modern_mode_leaves_correlated_discovery_errors_to_sdk_fallback() -> any
         (404, -32601, "application/json", true, false),
         (422, -32601, "application/json", true, true),
     ] {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/mcp"))
             .respond_with(move |request: &Request| {
@@ -1228,7 +1229,7 @@ async fn modern_mode_falls_back_for_legacy_http_prevalidation_errors() -> anyhow
         })),
         ResponseTemplate::new(406),
     ] {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/mcp"))
             .respond_with(move |request: &Request| {

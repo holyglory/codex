@@ -17,6 +17,8 @@ use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 use crate::goal_display::GOAL_USAGE;
 use crate::goal_files::GoalDraft;
+use crate::send_to_dot::SEND_TO_DOT_USAGE;
+use crate::send_to_dot::parse_send_to_dot_args;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlashCommandDispatchSource {
@@ -404,6 +406,9 @@ impl ChatWidget {
                 self.app_event_tx
                     .send(AppEvent::OpenDesktopThread { thread_id });
             }
+            SlashCommand::SendToDot => {
+                self.add_error_message(SEND_TO_DOT_USAGE.to_string());
+            }
             SlashCommand::Init => {
                 const INIT_PROMPT: &str = include_str!("../../assets/prompt_for_init_command.md");
                 self.submit_user_message(INIT_PROMPT.to_string().into());
@@ -626,6 +631,9 @@ impl ChatWidget {
                 if self.ensure_usage_command_available() {
                     self.open_usage_menu();
                 }
+            }
+            SlashCommand::Account => {
+                self.open_account_command("");
             }
             SlashCommand::Ide => {
                 self.handle_ide_command();
@@ -921,6 +929,7 @@ impl ChatWidget {
                     }
                 }
             }
+            SlashCommand::Account => self.open_account_command(trimmed),
             SlashCommand::Voice => match trimmed.to_ascii_lowercase().as_str() {
                 "settings" => self.app_event_tx.send(AppEvent::OpenRealtimeSettings),
                 "mute" => self.app_event_tx.send(AppEvent::VoiceControl {
@@ -1043,6 +1052,21 @@ impl ChatWidget {
                     ManagedWorktreeMode::Fork,
                     Some(trimmed.to_string()),
                 );
+            }
+            SlashCommand::SendToDot if !trimmed.is_empty() => {
+                let Some(source_thread_id) = self.thread_id else {
+                    self.add_error_message(
+                        "The chat must be started before it can be sent to a Dot.".to_string(),
+                    );
+                    return;
+                };
+                match parse_send_to_dot_args(trimmed) {
+                    Ok(args) => self.app_event_tx.send(AppEvent::SendToDot {
+                        source_thread_id,
+                        args,
+                    }),
+                    Err(message) => self.add_error_message(message.to_string()),
+                }
             }
             SlashCommand::Plan if !trimmed.is_empty() => {
                 let plan_available = self.apply_plan_slash_command();
@@ -1364,6 +1388,7 @@ impl ChatWidget {
             connectors_enabled: self.connectors_enabled(),
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
             token_activity_command_enabled: self.has_codex_backend_auth,
+            account_command_enabled: self.account_profiles_supported(),
             goal_command_enabled: self.config.features.enabled(Feature::Goals),
             pets_command_enabled: self.pets_enabled(),
             dots_enabled: self.config.features.enabled(Feature::TuiDots),
@@ -1398,6 +1423,7 @@ impl ChatWidget {
             | SlashCommand::Rc
             | SlashCommand::Pwd
             | SlashCommand::Usage
+            | SlashCommand::Account
             | SlashCommand::DebugConfig
             | SlashCommand::Ps
             | SlashCommand::Stop
@@ -1464,6 +1490,7 @@ impl ChatWidget {
             | SlashCommand::Hooks
             | SlashCommand::Title
             | SlashCommand::Statusline
+            | SlashCommand::SendToDot
             | SlashCommand::Config
             | SlashCommand::Theme
             | SlashCommand::Tui

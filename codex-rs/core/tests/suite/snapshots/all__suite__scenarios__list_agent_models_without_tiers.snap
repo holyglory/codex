@@ -13,16 +13,18 @@ Scenario: The agent looks up spawn choices before and after a mid-turn refresh r
 02:message/developer:
     <MULTI_AGENT_MODE>
 03:message/user:
+    <USAGE_WORK_BOUNDARY>
+04:message/user:
     Which models and reasoning efforts can the worker use?
 -- request 2 (turn) --
-04:function_call/list_agent_models:{}
-05:function_call_output:Available model overrides (optional; inherited parent model is preferred):
+05:function_call/list_agent_models:{}
+06:function_call_output:Available model overrides (optional; inherited parent model is preferred):
     - `visible-model`: Fast and capable Reasoning efforts: low, medium (default), high.
 -- request 3 (turn) --
-06:function_call/list_agent_models:{}
-07:function_call_output:Available model overrides (optional; inherited parent model is preferred):
+07:function_call/list_agent_models:{}
+08:function_call_output:Available model overrides (optional; inherited parent model is preferred):
     - `visible-model`: Fast and capable Reasoning efforts: low, medium (default), high.
 -- request 4 (turn) --
-08:function_call/list_agent_models:{}
-09:function_call_output:Available model overrides (optional; inherited parent model is preferred):
+09:function_call/list_agent_models:{}
+10:function_call_output:Available model overrides (optional; inherited parent model is preferred):
     - `visible-model`: Fast and capable Reasoning efforts: low, medium (default), high.

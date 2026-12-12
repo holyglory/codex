@@ -14,8 +14,8 @@ Settings:
   store: false
   stream: true
   tool_choice: "auto"
-  tools (1; hash=15eb2d52053e3a44):
-    - namespace/mcp__codex_tui: Tools in the mcp__codex_tui namespace.; hash=cb0a288754c9546e
+  tools (1; hash=f0da019b7b358067):
+    - namespace/mcp__codex_tui: Tools in the mcp__codex_tui namespace.; hash=f06b55a787a50455
       - function/create_thread
       - function/create_worktree
       - function/fork_thread
@@ -50,8 +50,9 @@ Settings:
 01:message/developer[2]:
     [01] <SKILLS_INSTRUCTIONS>
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Run create_worktree.
 -- request 2 (request) --

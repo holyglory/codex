@@ -6,9 +6,14 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::DateTime;
 use chrono::Utc;
+use codex_account_registry::AccountMetadata;
+use codex_account_registry::AccountRegistry;
+use codex_account_registry::RegistryStore;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_login::AuthDotJson;
 use codex_login::AuthKeyringBackendKind;
+use codex_login::ProfileAuthStorage;
+use codex_login::load_auth_dot_json;
 use codex_login::save_auth;
 use codex_login::token_data::TokenData;
 use codex_login::token_data::parse_chatgpt_jwt_claims;
@@ -210,4 +215,33 @@ pub fn write_chatgpt_auth(
         AuthKeyringBackendKind::default(),
     )
     .context("write auth.json")
+}
+
+/// Set up file-backed ChatGPT profiles with separate identities for real routing tests.
+pub fn write_managed_chatgpt_profiles(home: &Path, profiles: &[(&str, u32)]) -> Result<()> {
+    let credentials = tempfile::tempdir()?;
+    let mut registry = AccountRegistry::default();
+    for &(alias, priority) in profiles {
+        let mut profile = AccountMetadata::new(alias.parse()?, AuthMode::Chatgpt, Utc::now());
+        profile.priority = priority;
+        let mode = AuthCredentialsStoreMode::File;
+        write_chatgpt_auth(
+            credentials.path(),
+            ChatGptAuthFixture::new(format!("{alias}-access"))
+                .chatgpt_user_id(format!("{alias}-user"))
+                .account_id(format!("{alias}-workspace"))
+                .chatgpt_account_id(format!("{alias}-workspace"))
+                .plan_type("pro"),
+            mode,
+        )?;
+        let keyring = AuthKeyringBackendKind::default();
+        let auth = load_auth_dot_json(credentials.path(), mode, keyring)?
+            .context("fixture credentials")?;
+        ProfileAuthStorage::new(home, profile.id.clone(), mode, keyring)?.save(&auth)?;
+        registry.accounts.push(profile);
+    }
+    registry.default_account_id = registry.accounts.first().map(|profile| profile.id.clone());
+    registry.auto_selection.enabled = true;
+    RegistryStore::new(home).create(&registry)?;
+    Ok(())
 }

@@ -4,6 +4,7 @@ use super::MessageProcessorArgs;
 use crate::analytics_utils::analytics_events_client_from_config;
 use crate::config_manager::ConfigManager;
 use crate::outgoing_message::ConnectionId;
+use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
 use crate::plugin_config_reload::PluginStartupConfig;
 use crate::transport::AppServerTransport;
@@ -161,6 +162,11 @@ impl TracingHarness {
             )
             .await;
         assert!(harness.session.initialized());
+        // Complete the connection registration normally performed by the transport.
+        harness
+            .processor
+            .connection_initialized(TEST_CONNECTION_ID, harness.session.request_attestation())
+            .await;
 
         Ok(harness)
     }
@@ -472,16 +478,24 @@ pub(super) async fn read_response_from<T: serde::de::DeserializeOwned>(
         if connection_id != expected_connection_id {
             continue;
         }
-        let crate::outgoing_message::OutgoingMessage::Response(response) = message else {
-            continue;
-        };
-        if response.id != RequestId::Integer(request_id) {
-            continue;
+        match message {
+            OutgoingMessage::Response(response)
+                if response.id == RequestId::Integer(request_id) =>
+            {
+                return serde_json::from_value(
+                    serde_json::to_value(response.result)
+                        .expect("response payload should serialize"),
+                )
+                .expect("response payload should deserialize");
+            }
+            OutgoingMessage::Error(error) if error.id == RequestId::Integer(request_id) => {
+                panic!(
+                    "request {request_id} failed with JSON-RPC error {}: {}",
+                    error.error.code, error.error.message
+                );
+            }
+            _ => {}
         }
-        return serde_json::from_value(
-            serde_json::to_value(response.result).expect("response payload should serialize"),
-        )
-        .expect("response payload should deserialize");
     }
 }
 

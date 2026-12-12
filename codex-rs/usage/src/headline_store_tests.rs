@@ -1,0 +1,60 @@
+use pretty_assertions::assert_eq;
+use tempfile::tempdir;
+
+use super::UsageHeadlinePublisher;
+use crate::JournalReadLimits;
+use crate::UsageHeadlineReader;
+use crate::UsageJournal;
+use crate::UsagePublisher;
+use crate::UsageRecord;
+
+#[test]
+fn interrupted_writer_releases_lock_with_duplicated_descriptor() {
+    let home = tempdir().expect("home");
+    let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    journal
+        .append_record(UsageRecord::new_millis(
+            "one", /*observed_at_ms*/ 1_000, /*input_tokens*/ 11,
+            /*output_tokens*/ 3,
+        ))
+        .expect("capture record");
+    let checkpoint = journal.checkpoint().expect("captured frontier");
+    UsagePublisher::open_at(&root)
+        .expect("canonical publisher")
+        .publish_batch(JournalReadLimits {
+            max_bytes: 1024 * 1024,
+            max_entries: 1,
+        })
+        .expect("publish captured record");
+
+    let mut interrupted = UsageHeadlinePublisher::open_at(&root)
+        .expect("writer")
+        .expect("unpublished prefix");
+    assert!(!interrupted.step().expect("commit one import"));
+    assert_eq!(interrupted.imported_files(), 1);
+    // A duplicate shares the kernel lock just like a descriptor temporarily
+    // inherited by a child process before it execs.
+    let duplicate = interrupted
+        ._writer
+        .file
+        .try_clone()
+        .expect("duplicate writer descriptor");
+    assert!(
+        UsageHeadlinePublisher::open_at(&root)
+            .expect("check for competing writer")
+            .is_none()
+    );
+    drop(interrupted);
+
+    let mut restarted = UsageHeadlinePublisher::open_at(&root)
+        .expect("restart writer")
+        .expect("released writer lock while a duplicate descriptor remains open");
+    assert!(restarted.step().expect("publish committed import"));
+    assert_eq!(restarted.imported_files(), 0);
+    let reader = UsageHeadlineReader::open_at(&root)
+        .expect("headline reader")
+        .expect("completed publication");
+    assert_eq!(reader.snapshot().source_watermark, checkpoint);
+    drop(duplicate);
+}

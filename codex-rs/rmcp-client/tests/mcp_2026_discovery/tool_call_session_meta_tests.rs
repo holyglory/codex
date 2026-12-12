@@ -14,7 +14,7 @@ async fn recovered_tool_calls_use_current_session_capabilities() -> anyhow::Resu
         (false, false, false),
         (false, true, true),
     ] {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let handshakes = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let observed_handshakes = Arc::clone(&handshakes);

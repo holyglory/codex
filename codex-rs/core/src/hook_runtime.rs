@@ -849,8 +849,13 @@ pub(crate) async fn record_pending_input(
         }
         // Raw steers can imitate any context wrapper and have no verified source.
         TurnInput::ResponseItem(item) => {
-            sess.record_input_item(turn_context, model_info, item, InputOrigin::UNKNOWN)
-                .await?;
+            if let Some(id) = sess.queued_alarm_id(&item.item) {
+                sess.commit_alarm_input(id, turn_context, model_info, item)
+                    .await?;
+            } else {
+                sess.record_input_item(turn_context, model_info, item, InputOrigin::UNKNOWN)
+                    .await?;
+            }
         }
         TurnInput::FunctionCallOutput(item) => {
             sess.record_input_item(turn_context, model_info, item.clone(), InputOrigin::UNKNOWN)

@@ -43,6 +43,8 @@ pub(crate) struct ActiveTurn {
     /// Present when input admission is closed; cancelled when the final batch is recorded.
     /// Reservations that have not started still accept inputs.
     pub(crate) finishing: Option<CancellationToken>,
+    /// Set by task completion and cancelled after it releases the turn slot.
+    pub(crate) completion_slot_released: Option<CancellationToken>,
     pub(crate) prompts: Prompts,
     pub(crate) turn_state: Arc<Mutex<TurnState>>,
 }
@@ -75,6 +77,7 @@ impl Default for ActiveTurn {
             task: None,
             sampling_interrupt: None,
             finishing: None,
+            completion_slot_released: None,
             prompts: Prompts::default(),
             turn_state: Arc::new(Mutex::new(TurnState::default())),
         }
