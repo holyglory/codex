@@ -15,8 +15,9 @@ Scenario: A context-only heartbeat compacts mid-turn after an answered user ques
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Where is Wednesday's report?
 -- request 2 (turn) --
@@ -30,7 +31,7 @@ Scenario: A context-only heartbeat compacts mid-turn after an answered user ques
 08:function_call_output:Plan updated
 09:compaction_trigger
 
-## Window 2 (after request 3: input diverged at item 04)
+## Window 2 (after request 3: input diverged at item 02)
 -- request 4 (turn) --
 00:message/developer:
     <MODEL_INSTRUCTIONS>

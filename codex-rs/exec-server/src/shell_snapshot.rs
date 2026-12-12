@@ -280,11 +280,11 @@ impl ShellSnapshotCache {
         if purpose == CapturePurpose::Prewarm {
             return Ok(None);
         }
-        let Some((flag, script, env)) = prepared.shell_snapshot_replay_mut(&params.argv) else {
-            return Ok(None);
-        };
         let Ok(snapshot) = snapshot else {
-            if let Some(proxy) = proxy {
+            if let Some(proxy) = proxy
+                && let Some((_, script, env)) = prepared
+                    .shell_snapshot_replay_mut(&params.argv, /*suppress_bash_rc*/ false)
+            {
                 credentials::restore_fallback(script, env, proxy);
             }
             telemetry.shell_snapshot_command(wait, availability, "fallback");
@@ -310,7 +310,12 @@ impl ShellSnapshotCache {
                         "cannot prepare shell snapshot transport; using normal startup"
                     );
                     telemetry.shell_snapshot_command(wait, availability, "fallback");
-                    if let Some(proxy) = proxy {
+                    if let Some(proxy) = proxy
+                        && let Some((_, script, env)) = prepared.shell_snapshot_replay_mut(
+                            &params.argv,
+                            /*suppress_bash_rc*/ false,
+                        )
+                    {
                         credentials::restore_fallback(script, env, proxy);
                     }
                     return Ok(None);
@@ -320,6 +325,12 @@ impl ShellSnapshotCache {
             None
         };
 
+        let Some((flag, script, env)) = prepared.shell_snapshot_replay_mut(
+            &params.argv,
+            /*suppress_bash_rc*/ shell_type == ShellType::Bash,
+        ) else {
+            return Ok(None);
+        };
         let request_overrides = params
             .env
             .iter()

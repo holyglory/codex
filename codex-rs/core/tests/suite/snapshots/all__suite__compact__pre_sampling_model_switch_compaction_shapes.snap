@@ -15,8 +15,9 @@ Scenario: Pre-sampling compaction on model switch to a smaller context window: c
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     before switch
 
@@ -31,8 +32,9 @@ Scenario: Pre-sampling compaction on model switch to a smaller context window: c
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     before switch
 04:message/assistant:

@@ -20,6 +20,7 @@ use crate::session::step_settings::StepSettingsUpdate;
 use crate::thread_startup_metadata::ThreadStartupMetadata;
 use chrono::DateTime;
 use chrono::Utc;
+use codex_async_utils::OrCancelExt;
 use codex_diagnostics::Gauge;
 use codex_diagnostics::GaugeGuard;
 use codex_exec_server::SelectedCapabilityRootsStatus;
@@ -1255,7 +1256,23 @@ impl CodexThread {
         mode: crate::guardian_review::RecordedReviewMode,
         cancellation: &CancellationToken,
     ) -> CodexResult<crate::guardian_review::GuardianReviewResult> {
-        if self.session.active_turn.lock().await.is_some() {
+        let turn_finalization = self
+            .session
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .map(|turn| turn.finishing.clone());
+        let has_active_turn = match turn_finalization {
+            None => false,
+            Some(None) => true,
+            Some(Some(finishing)) => {
+                // TurnComplete can reach the caller before finalization releases the turn slot.
+                finishing.cancelled().or_cancel(cancellation).await?;
+                self.has_active_turn().or_cancel(cancellation).await?
+            }
+        };
+        if has_active_turn {
             return Err(CodexErr::InvalidRequest("thread has an active turn".into()));
         }
         if matches!(
@@ -1453,7 +1470,8 @@ impl CodexThread {
             .is_some()
     }
 
-    pub(crate) fn is_running(&self) -> bool {
+    /// Returns whether the runtime can receive submissions.
+    pub fn is_running(&self) -> bool {
         !self.io.tx_sub.is_closed()
     }
 
@@ -1629,6 +1647,19 @@ impl CodexThread {
     /// tools are bound. Repeated requests coalesce without starting a background refresh.
     pub fn reproject_mcp_on_next_turn(&self) {
         self.session.reproject_mcp_on_next_turn();
+    }
+
+    /// Observes a selected server's current connection without starting it.
+    pub async fn mcp_connection_status(
+        &self,
+        server: &str,
+        environment_id: Option<&str>,
+    ) -> Option<codex_protocol::mcp::McpServerConnectionStatus> {
+        self.session
+            .services
+            .mcp_runtime
+            .connection_status(server, environment_id)
+            .await
     }
 
     /// Observes this thread's published MCP connections that match the requested config.

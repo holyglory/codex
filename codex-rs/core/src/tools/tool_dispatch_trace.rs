@@ -21,6 +21,7 @@ use codex_tool_call_id::ToolCallId;
 /// Keeps registry results and abandoned dispatches paired with trace end events.
 pub(crate) struct ToolDispatchTrace {
     context: ToolDispatchTraceContext,
+    usage: Option<crate::usage_capture::Operation>,
 }
 
 impl ToolDispatchTrace {
@@ -30,7 +31,10 @@ impl ToolDispatchTrace {
             .services
             .rollout_thread_trace
             .start_tool_dispatch_trace(|| tool_dispatch_invocation(invocation));
-        Self { context }
+        Self {
+            context,
+            usage: crate::usage_capture::Operation::tool(invocation),
+        }
     }
 
     pub(crate) fn record_result(
@@ -39,6 +43,9 @@ impl ToolDispatchTrace {
         result: &AnyToolResult,
         status: ExecutionStatus,
     ) {
+        if let Some(usage) = &self.usage {
+            usage.finish_tool_dispatch(&status);
+        }
         if !self.context.is_enabled() {
             return;
         }
@@ -55,6 +62,9 @@ impl ToolDispatchTrace {
     }
 
     pub(crate) fn record_failed(self, error: &FunctionCallError) {
+        if let Some(usage) = &self.usage {
+            usage.finish(codex_usage::UsageOutcome::Failed);
+        }
         self.context.record_failed(error);
     }
 }

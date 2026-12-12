@@ -2,6 +2,7 @@ mod policy;
 mod world_state;
 
 use std::sync::Arc;
+use std::sync::Weak;
 
 use codex_extension_api::ContextContributor;
 use codex_extension_api::ExtensionData;
@@ -14,6 +15,7 @@ use codex_extension_api::WorldStateContributionInput;
 use codex_extension_api::WorldStateSectionContribution;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
+use codex_login::AuthManagerLease;
 use codex_model_provider::ProviderAuthContext;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -21,6 +23,7 @@ use crate::policy::GitAttributionPolicy;
 use crate::policy::auth_generation;
 use crate::policy::cached_attribution_policy;
 use crate::policy::resolve_attribution_policy;
+use crate::policy::same_auth_manager;
 use crate::world_state::git_attribution_world_state_section;
 
 /// Contributes model instructions for agent-created git commits and pull requests.
@@ -46,6 +49,7 @@ impl GitAttributionExtension {
 
 // The first turn or thread shutdown takes sole ownership by removing this attachment.
 struct GitAttributionPrewarm {
+    auth_manager: Weak<AuthManager>,
     auth_generation: u64,
     task: AbortOnDropHandle<Option<GitAttributionPolicy>>,
 }
@@ -56,13 +60,17 @@ impl ContextContributor for GitAttributionExtension {
         input: WorldStateContributionInput<'a>,
     ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
         Box::pin(async move {
-            let auth = self.thread_auth(input.thread_store);
+            let mut auth = self.thread_auth(input.thread_store);
+            if let Some(lease) = input.turn_store.get::<AuthManagerLease>() {
+                auth.credentials = Arc::clone(lease.auth_manager());
+            }
             let auth_manager = &auth.credentials;
             let enabled = loop {
                 let current_auth_generation = auth_generation(auth_manager.as_ref());
                 if let Some(policy) = cached_attribution_policy(
                     input.thread_store,
                     input.turn_store,
+                    auth_manager,
                     current_auth_generation,
                 ) {
                     if current_auth_generation == auth_generation(auth_manager.as_ref()) {
@@ -75,7 +83,10 @@ impl ContextContributor for GitAttributionExtension {
                     .thread_store
                     .remove::<GitAttributionPrewarm>()
                     .and_then(Arc::into_inner)
-                    .filter(|prewarm| prewarm.auth_generation == current_auth_generation);
+                    .filter(|prewarm| {
+                        same_auth_manager(&prewarm.auth_manager, auth_manager)
+                            && prewarm.auth_generation == current_auth_generation
+                    });
                 let policy = if let Some(prewarm) = prewarm
                     && let Ok(policy) = prewarm.task.await
                     && policy.as_ref().is_none_or(GitAttributionPolicy::is_fresh)
@@ -92,6 +103,7 @@ impl ContextContributor for GitAttributionExtension {
                 };
                 let Some(policy) = policy else {
                     input.turn_store.insert(GitAttributionPolicy {
+                        auth_manager: Arc::downgrade(auth_manager),
                         auth_generation: current_auth_generation,
                         enabled: false,
                         retry_at: None,
@@ -100,21 +112,24 @@ impl ContextContributor for GitAttributionExtension {
                 };
 
                 let timed_out = policy.retry_at.is_some();
+                let policy_generation = policy.auth_generation;
+                let policy_enabled = policy.enabled;
                 if !timed_out
-                    || (policy.auth_generation == current_auth_generation
+                    || (policy_generation == current_auth_generation
                         && current_auth_generation == auth_generation(auth_manager.as_ref()))
                 {
                     // Prefer newer auth entries and resolved policies across concurrent lookups.
                     input.thread_store.insert_if(policy, |cached| {
                         cached.is_none_or(|cached| {
-                            cached.auth_generation < policy.auth_generation
-                                || (cached.auth_generation == policy.auth_generation
+                            !same_auth_manager(&cached.auth_manager, auth_manager)
+                                || cached.auth_generation < policy_generation
+                                || (cached.auth_generation == policy_generation
                                     && (!timed_out || cached.retry_at.is_some()))
                         })
                     });
                 }
-                if timed_out || policy.auth_generation == auth_generation(auth_manager.as_ref()) {
-                    break policy.enabled;
+                if timed_out || policy_generation == auth_generation(auth_manager.as_ref()) {
+                    break policy_enabled;
                 }
             };
             vec![git_attribution_world_state_section(enabled)]
@@ -131,6 +146,7 @@ impl<C: Sync> ThreadLifecycleContributor<C> for GitAttributionExtension {
             }
 
             // Overlap the settings request with MCP startup.
+            let auth_manager = Arc::downgrade(&auth.credentials);
             let auth_generation = auth_generation(&auth.credentials);
             let extension = self.clone();
             let task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -143,6 +159,7 @@ impl<C: Sync> ThreadLifecycleContributor<C> for GitAttributionExtension {
                 .await
             }));
             input.thread_store.insert(GitAttributionPrewarm {
+                auth_manager,
                 auth_generation,
                 task,
             });

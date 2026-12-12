@@ -16,14 +16,19 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=bc31320ef10ba19b):
-        - namespace/functions; hash=2d250c977a7c40db
+00:additional_tools/developer (2; hash=db8a1299a900b535):
+        - namespace/functions; hash=8553a41eae075ddb
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
           - function/new_context
           - function/get_context_remaining
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
@@ -45,8 +50,9 @@ Settings:
         Current context window id: <UUID 1>
 
     [03] </context_window>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Begin with the legacy tool prefix.
 -- request 2 (turn) --
@@ -58,14 +64,19 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 03)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (2; hash=bc31320ef10ba19b):
-        - namespace/functions; hash=2d250c977a7c40db
+00:additional_tools/developer (2; hash=db8a1299a900b535):
+        - namespace/functions; hash=8553a41eae075ddb
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
           - function/new_context
           - function/get_context_remaining
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
@@ -93,31 +104,33 @@ Settings: same as window 1
 05:message/user:
     <ENVIRONMENT_CONTEXT>
 06:message/user:
+    <USAGE_WORK_BOUNDARY>
+07:message/user:
     Continue in the new window with incremental tools.
 -- request 4 (turn) --
-07:message/user:
-    <ENVIRONMENT_CONTEXT>
 08:message/user:
+    <ENVIRONMENT_CONTEXT>
+09:message/user:
     Resume with the new window unchanged.
 -- request 5 (turn) --
-09:message/developer:
+10:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-10:additional_tools/developer (1; hash=845cf7662dc8512b):
+11:additional_tools/developer (1; hash=845cf7662dc8512b):
         - namespace/functions; hash=0c787fbffa4d7ddf
           - function/update_plan
-11:message/developer:
+12:message/developer:
     The following tools are no longer available. Do not call them:
     - functions.exec_command
     - functions.write_stdin
-12:message/user:
-    <ENVIRONMENT_CONTEXT>
 13:message/user:
+    <ENVIRONMENT_CONTEXT>
+14:message/user:
     Enable planning and remove shell tools after migration.
 -- request 6 (turn) --
-14:message/user:
+15:message/user:
     Continue with the same tools.
 -- request 7 (turn) --
-15:message/user:
-    <ENVIRONMENT_CONTEXT>
 16:message/user:
+    <ENVIRONMENT_CONTEXT>
+17:message/user:
     Resume with the same updated tools.

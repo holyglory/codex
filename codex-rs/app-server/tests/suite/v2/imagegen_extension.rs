@@ -428,6 +428,26 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
         Some(&json!({"nestedKey": [0, false, null]}))
     );
 
+    let expected_endpoint = match input {
+        ImagegenInput::PromptOnly => "/api/codex/images/generations",
+        ImagegenInput::ReferencedFile => "/api/codex/images/edits",
+    };
+    let image_request = server
+        .received_requests()
+        .await
+        .context("failed to fetch received requests")?
+        .into_iter()
+        .find(|request| request.url.path() == expected_endpoint)
+        .context("image generation request should be sent")?;
+    assert_eq!(
+        image_request
+            .headers
+            .get("authorization")
+            .context("image generation should include the selected account bearer token")?
+            .to_str()?,
+        "Bearer access-chatgpt"
+    );
+
     drop(mcp);
     let mut resumed = TestAppServer::builder()
         .with_codex_home(codex_home.path())

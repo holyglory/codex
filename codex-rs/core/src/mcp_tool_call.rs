@@ -661,6 +661,16 @@ async fn handle_approved_mcp_tool_call(
                         Some(metadata),
                         is_host_owned_apps,
                     );
+                    if let Some(work) = crate::project_work_context::mcp_work_context(
+                        sess,
+                        turn_context,
+                        &prepared_call,
+                    )
+                    .await
+                        && let Some(JsonValue::Object(meta)) = &mut request_meta
+                    {
+                        meta.insert("devcoordinator/work_context".into(), work);
+                    }
                     if let Some(recipient) = sess
                         .services
                         .thread_extension_data
@@ -2085,7 +2095,7 @@ pub(crate) async fn request_mcp_tool_user_approval(
             decision: ReviewDecision::denied(
                 "MCP tool call requires approval, but approval policy is never",
             ),
-            source: ApprovalResolutionSource::User,
+            source: ApprovalResolutionSource::Policy,
             cancellation_reason: None,
         };
     }
@@ -2199,7 +2209,7 @@ pub(crate) async fn request_mcp_tool_user_approval(
                     "Ask the parent agent to handle this request. ",
                     "Do not retry the blocked action until the parent confirms the blocker is resolved."
                 )),
-                source: ApprovalResolutionSource::User,
+                source: ApprovalResolutionSource::Policy,
                 cancellation_reason: None,
             };
         }

@@ -343,6 +343,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     shared.take_auto_review_config_overrides(&mut config_overrides);
     let SharedCliOptions {
         override_usage,
+        account,
         images,
         model: model_cli_arg,
         oss,
@@ -661,6 +662,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     let overrides = ConfigOverrides {
         use_search_mcp: None,
+        process_account: account,
         model,
         review_model: None,
         approval_policy: dangerously_bypass_approvals_and_sandbox.then_some(AskForApproval::Never),

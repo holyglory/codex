@@ -642,6 +642,16 @@ impl App {
                 }
                 return;
             }
+            ServerNotification::AccountLoginCompleted(notification) => {
+                self.chat_widget
+                    .refresh_account_profiles_after_login(notification.success);
+                return;
+            }
+            ServerNotification::AccountProfileActiveChanged(_) => {
+                self.chat_widget
+                    .refresh_account_profiles_after_active_change();
+                return;
+            }
             ServerNotification::AccountUpdated(notification) => {
                 if !self.reconnect.offline
                     && notification.reason != Some(AccountUpdateReason::WorkspaceRoutingReady)

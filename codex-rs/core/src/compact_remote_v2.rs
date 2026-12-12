@@ -33,6 +33,7 @@ use crate::hook_runtime::run_post_compact_hooks;
 use crate::hook_runtime::run_pre_compact_hooks;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CompactionTurnMetadata;
+use crate::responses_retry::ResponseProgress;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
@@ -250,6 +251,8 @@ async fn run_remote_compact_task_inner(
     // Keep the registration through installation, not just through receiving the summary.
     let interrupted = SamplingInterrupt::enabled(turn_context)
         && SamplingInterrupt::unregister(sess, turn_context).await;
+    let current_turn_context = sess.reconcile_compaction_turn_auth(turn_context).await;
+    let turn_context = &current_turn_context;
     if matches!(result, Ok(false)) && !interrupted {
         if let Some(item) = started_item {
             sess.emit_turn_item_completed(turn_context, item).await;
@@ -304,15 +307,25 @@ struct RemoteCompactionV2Output {
     token_usage: Option<TokenUsage>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Both compaction transports share the captured request inputs"
+)]
 async fn run_remote_compaction_request_v2(
     request: &mut crate::hook_runtime::sampling::SamplingRequest,
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     prompt: &Arc<Prompt>,
     responses_metadata: &CodexResponsesMetadata,
+    compaction_metadata: CompactionTurnMetadata,
     transport: &mut CompactionRequestTransport<'_>,
     submitted_audio: Option<&crate::context_manager::rejected_audio::SubmittedFileAudio>,
 ) -> CodexResult<RemoteCompactionV2Output> {
+    let mut retry_state = ResponsesStreamRetryState::default();
+    let mut responses_metadata = responses_metadata.clone();
+    responses_metadata.request_store = Some(Arc::clone(&retry_state.request_store));
+    let responses_metadata = &responses_metadata;
+    let mut response_progress = ResponseProgress::default();
     let turn_context = &step_context.turn;
     let (client_session, phase) = match transport {
         CompactionRequestTransport::Background(turn_state, auth_owner) => {
@@ -324,7 +337,8 @@ async fn run_remote_compaction_request_v2(
             let trace = InferenceTraceContext::disabled();
             // Replay the routing token without letting this request change foreground routing.
             let turn_state = Arc::new(turn_state.clone().map(OnceLock::from).unwrap_or_default());
-            let http_executor = ResponsesHttpExecutor::new(&sess.services.model_client);
+            let model_client = turn_context.model_client(sess)?;
+            let http_executor = ResponsesHttpExecutor::new(&model_client);
             let send = http_executor.stream_responses_http(
                 &turn_state,
                 auth_owner.clone(),
@@ -353,17 +367,30 @@ async fn run_remote_compaction_request_v2(
                     cancellation: &cancellation,
                     model: &settings.model_info.slug,
                 },
+                &mut response_progress,
             )
             .await;
         }
         CompactionRequestTransport::Foreground(client_session, phase) => (client_session, *phase),
     };
-    let settings = &turn_context.initial_settings;
-    let mut retry_state = ResponsesStreamRetryState::default();
-    let cancellation = &step_context.turn_cancellation;
-    let interrupt_request = cancellation.child_token();
+    retry_state
+        .request_store
+        .insert(crate::client::ForegroundCompactionCapacity);
+    let mut step_context = Arc::clone(step_context);
+    if let Some(lease) = step_context
+        .turn
+        .extension_data
+        .get::<codex_login::AuthManagerLease>()
+        && !client_session.auth_manager_matches(lease.auth_manager())
+    {
+        **client_session = step_context.turn.model_client(sess)?.new_session();
+    }
+    let interrupt_request = step_context.turn_cancellation.child_token();
     let interrupt_at_boundary = SamplingInterrupt::enabled(turn_context);
     loop {
+        let turn_context = &step_context.turn;
+        let settings = &step_context.settings;
+        let cancellation = &step_context.turn_cancellation;
         let trace = InferenceTraceContext::disabled();
         let send = client_session.open_model_response(
             prompt,
@@ -382,7 +409,7 @@ async fn run_remote_compaction_request_v2(
         let result = match request
             .open(
                 sess,
-                step_context,
+                &step_context,
                 &settings.model_info.slug,
                 cancellation,
                 async {
@@ -401,6 +428,7 @@ async fn run_remote_compaction_request_v2(
                     turn_context,
                     stream,
                     CompactionRequestKind::Foreground(cancellation),
+                    &mut response_progress,
                 )
                 .await
             }
@@ -420,12 +448,31 @@ async fn run_remote_compaction_request_v2(
                 return Err(err);
             }
             Err(err) => {
+                if let Some(next) = sess
+                    .try_compaction_auth_failover(
+                        turn_context,
+                        compaction_metadata,
+                        response_progress.blocks_account_switch(&err),
+                        &err,
+                        &retry_state.request_store,
+                    )
+                    .await?
+                {
+                    retry_state.reset_for_account_switch();
+                    response_progress = ResponseProgress::default();
+                    **client_session = next.model_client(sess)?.new_session();
+                    step_context = Arc::new(StepContext {
+                        turn: next,
+                        ..step_context.as_ref().clone()
+                    });
+                    continue;
+                }
                 handle_response_stream_error(
                     &mut retry_state,
                     err,
                     client_session,
                     sess,
-                    step_context,
+                    &step_context,
                     ResponsesStreamRequest::RemoteCompactionV2(phase),
                 )
                 .or_cancel(cancellation)
@@ -440,6 +487,7 @@ async fn collect_compaction_output(
     turn_context: &TurnContext,
     mut stream: SamplingStream,
     request_kind: CompactionRequestKind<'_>,
+    response_progress: &mut ResponseProgress,
 ) -> CodexResult<RemoteCompactionV2Output> {
     let mut output_item_count = 0usize;
     let mut compaction_count = 0usize;
@@ -503,7 +551,13 @@ async fn collect_compaction_output(
                 return Err(err);
             }
         };
+        response_progress.observe(&event);
         match event {
+            ResponseEvent::RateLimits(snapshot)
+                if matches!(request_kind, CompactionRequestKind::Foreground(_)) =>
+            {
+                sess.update_rate_limits(turn_context, snapshot).await;
+            }
             ResponseEvent::OutputItemDone(item) => {
                 output_item_count += 1;
                 if let ResponseItem::Compaction { .. } = item {
@@ -1657,6 +1711,7 @@ mod tests {
             })
         };
         // Neither response produces a usable summary. Both consumed tokens.
+        let mut response_progress = ResponseProgress::default();
         let result = collect_compaction_output(
             &reviewer,
             &turn,
@@ -1665,6 +1720,7 @@ mod tests {
                 cancellation: &CancellationToken::new(),
                 model: "background-reviewer",
             },
+            &mut response_progress,
         )
         .await;
         assert!(result.is_err());
@@ -1726,6 +1782,7 @@ mod tests {
         accounting.install(&mut sess);
         let cancellation = CancellationToken::new();
         cancellation.cancel();
+        let mut response_progress = ResponseProgress::default();
 
         let result = collect_compaction_output(
             &sess,
@@ -1739,6 +1796,7 @@ mod tests {
             } else {
                 CompactionRequestKind::Foreground(&cancellation)
             },
+            &mut response_progress,
         )
         .await;
 
@@ -1821,7 +1879,9 @@ mod tests {
         } else {
             CompactionRequestKind::Foreground(&cancellation)
         };
-        let result = collect_compaction_output(&sess, &turn, stream, kind).await;
+        let mut response_progress = ResponseProgress::default();
+        let result =
+            collect_compaction_output(&sess, &turn, stream, kind, &mut response_progress).await;
         let error = result.err().expect("no installable summary");
         if interrupted && !background {
             assert!(matches!(error.details(), CodexErrorDetails::TurnAborted));
@@ -1884,11 +1944,13 @@ mod tests {
 
         let (sess, turn_context, rx) =
             crate::session::tests::make_session_and_context_with_rx().await;
+        let mut response_progress = ResponseProgress::default();
         let output = collect_compaction_output(
             &sess,
             &turn_context,
             stream,
             CompactionRequestKind::Foreground(&CancellationToken::new()),
+            &mut response_progress,
         )
         .await
         .expect("compaction should be collected");

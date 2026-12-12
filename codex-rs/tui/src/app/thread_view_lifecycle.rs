@@ -404,6 +404,7 @@ impl App {
             chat_widget.last_terminal_title = previous_terminal_title;
         }
         if same_backend {
+            chat_widget.set_account_profiles_capability(previous.account_profiles_capability());
             chat_widget.config_panel_tui = previous.config_panel_tui.clone();
             chat_widget.config_panel_tui.mouse_scroll_speed =
                 chat_widget.local_settings.tui.mouse_scroll_speed;

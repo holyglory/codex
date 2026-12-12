@@ -1395,7 +1395,7 @@ fn linux_snapshot_environment_cannot_move_a_tmpdir_grant_or_a_home_denial() -> a
         )?;
         let shell = ["sh".into(), "-lc".into(), "pwd".into()];
         let (_, _, env) = wrapped
-            .shell_snapshot_replay_mut(&shell)
+            .shell_snapshot_replay_mut(&shell, /*suppress_bash_rc*/ false)
             .expect("snapshot invocation");
         for name in ["TMPDIR", "HOME"] {
             env.insert(name.into(), redirected.inferred_native_path_string());

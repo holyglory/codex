@@ -3,9 +3,12 @@
 //! Content-filter guidance is recorded for sampling requests before retry decisions.
 //! Server advice controls timing without extending configured retry limits.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::client::LongCapacityRejections;
 use crate::client::ModelClientSession;
+use crate::client_common::ResponseEvent;
 use crate::context::ContentFilterGuidance;
 use crate::context::ContextualUserFragment;
 use crate::session::session::Session;
@@ -30,6 +33,59 @@ const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
 const MAX_POST_TURN_REMOTE_COMPACTION_RETRIES: u64 = 2;
 
+/// An empty response acknowledgement can still precede a capacity rejection.
+/// Other account failover policies retain their stricter accepted-response guard.
+#[derive(Default)]
+pub(crate) struct ResponseProgress {
+    accepted: bool,
+    output_started: bool,
+}
+
+impl ResponseProgress {
+    pub(crate) fn observe(&mut self, event: &ResponseEvent) {
+        match event {
+            ResponseEvent::Created { .. } => self.accepted = true,
+            ResponseEvent::TurnModerationMetadata(metadata) => {
+                self.accepted = true;
+                // Observational moderation metadata can precede a capacity rejection
+                // without any output. An answer-specific result remains protected,
+                // including a result shape this client does not yet understand.
+                self.output_started |= metadata
+                    .metadata
+                    .get("final_answer_moderation")
+                    .is_some_and(|result| !result.is_null());
+            }
+            ResponseEvent::SafetyBuffering(_)
+            | ResponseEvent::ModelVerifications(_)
+            | ResponseEvent::GuardianAssessment(_)
+            | ResponseEvent::OutputItemDone(_)
+            | ResponseEvent::OutputItemAdded(_)
+            | ResponseEvent::Completed { .. }
+            | ResponseEvent::OutputTextDelta(_)
+            | ResponseEvent::ToolCallInputDelta { .. }
+            | ResponseEvent::ReasoningSummaryDelta { .. }
+            | ResponseEvent::ReasoningSummaryDone { .. }
+            | ResponseEvent::ReasoningContentDelta { .. }
+            | ResponseEvent::ReasoningSummaryPartAdded { .. } => {
+                self.accepted = true;
+                self.output_started = true;
+            }
+            ResponseEvent::ServerModel(_)
+            | ResponseEvent::ServerReasoningIncluded(_)
+            | ResponseEvent::RateLimits(_)
+            | ResponseEvent::ModelsEtag(_) => {}
+        }
+    }
+
+    pub(crate) fn blocks_account_switch(&self, error: &CodexErr) -> bool {
+        if matches!(error.details(), CodexErrorDetails::ServerOverloaded) {
+            self.output_started
+        } else {
+            self.accepted
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResponsesStreamRequest {
     Sampling,
@@ -52,14 +108,39 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
 }
 
 pub(crate) struct ResponsesStreamRetryState {
+    pub(crate) request_store: Arc<codex_extension_api::ExtensionData>,
     retries: u64,
     connection_retries: u64,
     connection_retry_delay: Duration,
 }
 
+impl ResponsesStreamRetryState {
+    pub(crate) fn capacity_failover_requested(&self, error: &CodexErr) -> bool {
+        let streak = self
+            .request_store
+            .get_or_init(LongCapacityRejections::default);
+        if matches!(error.details(), CodexErrorDetails::ServerOverloaded) {
+            streak.reached_threshold()
+        } else {
+            streak.reset();
+            false
+        }
+    }
+
+    pub(crate) fn reset_for_account_switch(&mut self) {
+        self.retries = 0;
+        self.connection_retries = 0;
+        self.connection_retry_delay = INITIAL_CONNECTION_RETRY_DELAY;
+        self.request_store
+            .get_or_init(LongCapacityRejections::default)
+            .reset();
+    }
+}
+
 impl Default for ResponsesStreamRetryState {
     fn default() -> Self {
         Self {
+            request_store: Arc::new(codex_extension_api::ExtensionData::new("model_retry_chain")),
             retries: 0,
             connection_retries: 0,
             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
@@ -138,7 +219,11 @@ pub(crate) async fn handle_response_stream_error(
             .await;
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         codex_client::record_retry!(retry_state.connection_retries, retry_delay, operation);
+        let wait = crate::usage_capture::retry_wait(&retry_state.request_store, "stream_retry");
         tokio::time::sleep(retry_delay).await;
+        if let Some(wait) = wait {
+            wait.finish(codex_usage::UsageOutcome::Completed);
+        }
         retry_state.connection_retry_delay = retry_delay
             .saturating_mul(2)
             .min(MAX_CONNECTION_RETRY_DELAY);
@@ -155,7 +240,11 @@ pub(crate) async fn handle_response_stream_error(
     if switched {
         // Changing transport must not bypass the server's retry deadline.
         if let Some(retry_after) = retry_after {
+            let wait = crate::usage_capture::retry_wait(&retry_state.request_store, "stream_retry");
             tokio::time::sleep_until(retry_after.deadline()).await;
+            if let Some(wait) = wait {
+                wait.finish(codex_usage::UsageOutcome::Completed);
+            }
         }
         sess.send_event(
             turn_context,
@@ -204,7 +293,11 @@ pub(crate) async fn handle_response_stream_error(
         let retry_at = retry_after.map(RetryAfter::deadline).unwrap_or(now + delay);
         let delay = retry_at.saturating_duration_since(now);
         codex_client::record_retry!(retry_count, delay, operation);
+        let wait = crate::usage_capture::retry_wait(&retry_state.request_store, "stream_retry");
         tokio::time::sleep_until(retry_at).await;
+        if let Some(wait) = wait {
+            wait.finish(codex_usage::UsageOutcome::Completed);
+        }
         return Ok(());
     }
 

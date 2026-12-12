@@ -491,6 +491,230 @@ async fn listener_shutdown_releases_runtime_and_preserves_other_subscribers(
 }
 
 #[tokio::test]
+async fn thread_reconnect_replaces_a_stale_runtime_for_a_subscribed_client() -> Result<()> {
+    use codex_app_server_protocol::TurnStatus;
+    use codex_core::TurnInputRequest;
+
+    const TIMEOUT: Duration = Duration::from_secs(/*secs*/ 10);
+    let server = responses::start_mock_server().await;
+    let mock_config = app_test_support::MockResponsesConfig::new(&server.uri());
+    let test = test_codex()
+        .with_pre_build_hook(move |home| {
+            mock_config
+                .write(home)
+                .expect("persist the mock provider for resumed turns");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let thread_id = test.session_configured.thread_id;
+    let stale = Arc::clone(&test.codex);
+    test.thread_store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await?;
+    let (processor, mut outgoing) = test_processor(&test).await?;
+    let connection_id = ConnectionId(1);
+    processor
+        .connection_initialized(connection_id, ConnectionCapabilities::default())
+        .await;
+    processor
+        .try_attach_thread_listener(thread_id, Arc::clone(&stale), vec![connection_id])
+        .await;
+    tokio::time::timeout(TIMEOUT, stale.shutdown_and_wait()).await??;
+    assert!(!stale.is_running());
+    assert!(Arc::ptr_eq(
+        &stale,
+        &test.thread_manager.get_thread(thread_id).await?
+    ));
+
+    let raw_thread_id = thread_id.to_string();
+    tokio::time::timeout(
+        TIMEOUT,
+        Box::pin(processor.ensure_thread_loaded_for_input(
+            &ConnectionRequestId {
+                connection_id,
+                request_id: RequestId::Integer(1),
+            },
+            &raw_thread_id,
+            /*client_name*/ None,
+            /*client_mcp_extensions*/ Default::default(),
+        )),
+    )
+    .await?
+    .map_err(|error| anyhow::anyhow!("failed to recover the thread: {error:?}"))?;
+    let recovered = test.thread_manager.get_thread(thread_id).await?;
+    assert!(!Arc::ptr_eq(&stale, &recovered));
+    let reply = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_response_created("reply"),
+            responses::ev_assistant_message("answer", "Reconnected"),
+            responses::ev_completed("reply"),
+        ]),
+    )
+    .await;
+    recovered
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Continue after reconnecting".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let completed = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let OutgoingEnvelope::ToConnection {
+                connection_id: recipient,
+                message: OutgoingMessage::AppServerNotification(notification),
+                ..
+            } = outgoing
+                .recv()
+                .await
+                .expect("reconnected client stays open")
+                && recipient == connection_id
+                && let ServerNotification::TurnCompleted(completed) = notification.notification
+            {
+                return completed;
+            }
+        }
+    })
+    .await?;
+    assert_eq!(
+        (completed.thread_id, completed.turn.status),
+        (raw_thread_id, TurnStatus::Completed)
+    );
+    assert!(
+        reply
+            .single_request()
+            .message_input_texts("user")
+            .iter()
+            .any(|text| text == "Continue after reconnecting")
+    );
+    processor.shutdown_threads().await;
+    processor.skills_watcher.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_close_releases_writer_after_runtime_removal() -> Result<()> {
+    let server = wiremock::MockServer::start().await;
+    let test = test_codex().build_with_auto_env(&server).await?;
+    let thread_id = test.session_configured.thread_id;
+    test.thread_store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await?;
+    let thread = test.codex;
+    let config = Arc::new(test.config.clone());
+    let auth =
+        AuthManager::shared_from_config(config.as_ref(), /*enable_codex_api_key_env*/ false)
+            .await?;
+    let config_manager =
+        ConfigManager::without_managed_config_for_tests(config.codex_home.to_path_buf());
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(/*buffer*/ 16);
+    let outgoing = Arc::new(OutgoingMessageSender::new(
+        outgoing_tx,
+        AnalyticsEventsClient::disabled(),
+    ));
+    let thread_state_manager = ThreadStateManager::new();
+    let thread_watch_manager = ThreadWatchManager::new_with_outgoing(outgoing.clone());
+    let skills_watcher = SkillsWatcher::new(
+        test.thread_manager.skills_service(),
+        &config.codex_home,
+        outgoing.clone(),
+    );
+    let thread_goal_processor = ThreadGoalRequestProcessor::new(
+        test.thread_manager.clone(),
+        outgoing.clone(),
+        config.clone(),
+        thread_state_manager.clone(),
+        /*state_db*/ None,
+        Arc::new(GoalService::new()),
+        config_manager.clone(),
+    );
+    let processor = ThreadRequestProcessor::new(
+        auth,
+        test.thread_manager.clone(),
+        outgoing,
+        Arg0DispatchPaths::default(),
+        config,
+        config_manager,
+        test.thread_store.clone(),
+        Default::default(),
+        thread_state_manager,
+        thread_watch_manager,
+        Arc::new(ThreadListState::default()),
+        thread_goal_processor,
+        /*state_db*/ None,
+        /*log_db*/ None,
+        skills_watcher.clone(),
+        /*turn_cost_worker*/ None,
+        Vec::new(),
+        Arc::new(SampleResponseRegistry::default()),
+    );
+    let connection_id = ConnectionId(1);
+    let resume_connection_id = ConnectionId(2);
+    processor
+        .connection_initialized(connection_id, ConnectionCapabilities::default())
+        .await;
+    processor
+        .try_attach_thread_listener(thread_id, Arc::clone(&thread), vec![connection_id])
+        .await;
+
+    let removed = test.thread_manager.remove_thread(&thread_id).await;
+    assert!(
+        removed.is_some(),
+        "test runtime should be removed from the manager"
+    );
+    drop(removed);
+    drop(thread);
+    processor.connection_closed(connection_id).await;
+
+    processor
+        .connection_initialized(resume_connection_id, ConnectionCapabilities::default())
+        .await;
+    let resumed = processor
+        .thread_resume(
+            ThreadResumeTarget::Client(ConnectionRequestId {
+                connection_id: resume_connection_id,
+                request_id: RequestId::Integer(1),
+            }),
+            ThreadResumeParams {
+                thread_id: thread_id.to_string(),
+                exclude_turns: true,
+                ..Default::default()
+            },
+            /*app_server_client_name*/ None,
+            /*app_server_client_version*/ None,
+            /*client_mcp_extensions*/ Default::default(),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("thread resume failed: {error:?}"))?;
+    if let Some(response) = resumed {
+        assert!(matches!(response, ClientResponsePayload::ThreadResume(_)));
+    } else {
+        loop {
+            match outgoing_rx.recv().await.expect("outgoing channel closed") {
+                OutgoingEnvelope::ToConnection {
+                    connection_id,
+                    message: OutgoingMessage::Response(response),
+                    ..
+                } if connection_id == resume_connection_id
+                    && response.id == RequestId::Integer(1) =>
+                {
+                    assert!(matches!(
+                        response.result.as_ref(),
+                        ClientResponsePayload::ThreadResume(_)
+                    ));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    processor.shutdown_threads().await;
+    skills_watcher.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn resume_preserves_recovery_turn_before_status_publication() -> Result<()> {
     const TIMEOUT: Duration = Duration::from_secs(/*secs*/ 10);
     let server = wiremock::MockServer::start().await;

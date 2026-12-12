@@ -17,8 +17,9 @@ Scenario: A bundled App-only hook injects memory at startup and after compaction
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/developer:
     The user prefers short, direct answers. The user prefers short, direct answers. The user prefers short, ...rect answers. The user prefers short, direct answers. [hash=3a4c8f7df967100f]
 04:message/user:
@@ -36,8 +37,9 @@ Scenario: A bundled App-only hook injects memory at startup and after compaction
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/developer:
     The user prefers short, direct answers. The user prefers short, direct answers. The user prefers short, ...rect answers. The user prefers short, direct answers. [hash=3a4c8f7df967100f]
 04:message/user:
@@ -47,7 +49,7 @@ Scenario: A bundled App-only hook injects memory at startup and after compaction
 06:message/user:
     <SUMMARIZATION_PROMPT>
 
-## Window 3 (after request 2: input diverged at item 03, settings changed (parallel_tool_calls, tools))
+## Window 3 (after request 2: input diverged at item 02, settings changed (parallel_tool_calls, tools))
 -- request 3 (turn) --
 00:message/developer:
     <MODEL_INSTRUCTIONS>

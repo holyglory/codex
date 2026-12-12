@@ -6,8 +6,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (1; hash=66de4d661c291ded):
-        - namespace/functions; hash=e1109351cbf127d1
+00:additional_tools/developer (1; hash=6cb53c0471eecc51):
+        - namespace/functions; hash=ab6c469ab0f7c8bd
           - custom/exec
           - function/wait
 01:message/developer:
@@ -19,8 +19,9 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Initial eager catalog: echo.
 -- request 2 (turn) --
@@ -55,8 +56,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 2 (after request 4: settings changed (model))
 -- request 5 (turn) --
-00:additional_tools/developer (1; hash=66de4d661c291ded):
-        - namespace/functions; hash=e1109351cbf127d1
+00:additional_tools/developer (1; hash=6cb53c0471eecc51):
+        - namespace/functions; hash=ab6c469ab0f7c8bd
           - custom/exec
           - function/wait
 01:message/developer:
@@ -68,8 +69,9 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Initial eager catalog: echo.
 05:message/developer:
@@ -171,8 +173,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 3 (after request 10: settings changed (model))
 -- request 11 (turn) --
-00:additional_tools/developer (1; hash=66de4d661c291ded):
-        - namespace/functions; hash=e1109351cbf127d1
+00:additional_tools/developer (1; hash=6cb53c0471eecc51):
+        - namespace/functions; hash=ab6c469ab0f7c8bd
           - custom/exec
           - function/wait
 01:message/developer:
@@ -184,8 +186,9 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Initial eager catalog: echo.
 05:message/developer:
@@ -281,8 +284,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
     Re-enable echo service entries: echo and cwd.
 25:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-26:additional_tools/developer (1; hash=0e77620c9acddc34):
-        - namespace/functions; hash=d7f6d9fcc4e56c56
+26:additional_tools/developer (1; hash=f3f862acae0b5bbe):
+        - namespace/functions; hash=76c02a0cd67ecee8
           - custom/exec
 27:message/developer:
     <model_instructions>
@@ -293,8 +296,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 4 (after request 11: settings changed (model))
 -- request 12 (turn) --
-00:additional_tools/developer (1; hash=66de4d661c291ded):
-        - namespace/functions; hash=e1109351cbf127d1
+00:additional_tools/developer (1; hash=6cb53c0471eecc51):
+        - namespace/functions; hash=ab6c469ab0f7c8bd
           - custom/exec
           - function/wait
 01:message/developer:
@@ -306,8 +309,9 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Initial eager catalog: echo.
 05:message/developer:
@@ -403,8 +407,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
     Re-enable echo service entries: echo and cwd.
 25:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-26:additional_tools/developer (1; hash=0e77620c9acddc34):
-        - namespace/functions; hash=d7f6d9fcc4e56c56
+26:additional_tools/developer (1; hash=f3f862acae0b5bbe):
+        - namespace/functions; hash=76c02a0cd67ecee8
           - custom/exec
 27:message/developer:
     <model_instructions>
@@ -423,8 +427,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 5 (after request 13: input diverged at item 00)
 -- request 14 (turn) --
-00:additional_tools/developer (1; hash=061f132033a4ccbe):
-        - namespace/functions; hash=8163a0046dbaf232
+00:additional_tools/developer (1; hash=11ca14448d0a9a14):
+        - namespace/functions; hash=30c298dc3a568de0
           - custom/exec
           - function/wait
 01:message/developer:

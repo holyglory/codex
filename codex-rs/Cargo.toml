@@ -7,6 +7,8 @@ members = [
     "agent-message-board-host",
     "agent-identity",
     "agent-roles",
+    "account-registry",
+    "account-selection",
     "backend-client",
     "cloud-client",
     "bwrap",
@@ -56,6 +58,7 @@ members = [
     "http-headers-helper",
     "secrets",
     "environment-id",
+    "event-subscriptions",
     "exec",
     "file-system",
     "exec-server-protocol",
@@ -101,6 +104,7 @@ members = [
     "network-proxy",
     "ollama",
     "process-hardening",
+    "private-storage",
     "realtime-webrtc",
     "voice-host",
     "protocol",
@@ -121,6 +125,7 @@ members = [
     "user-input",
     "user-verification",
     "tool-call-id",
+    "usage",
     "tools",
     "v8-poc",
     "websocket-auth",
@@ -179,7 +184,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.177.3"
+version = "0.177.3+multi.1"
 # Track the edition for all workspace crates in one place. Individual
 # crates can still override this value, but keeping it here means new
 # crates created with `cargo new -w ...` automatically inherit the 2024
@@ -196,6 +201,8 @@ codex-agent-graph-store = { path = "agent-graph-store" }
 codex-agent-identity = { path = "agent-identity" }
 codex-agent-roles = { path = "agent-roles" }
 codex-ansi-escape = { path = "ansi-escape" }
+codex-account-registry = { path = "account-registry" }
+codex-account-selection = { path = "account-selection" }
 codex-api = { path = "codex-api" }
 codex-attachment-store = { path = "attachment-store" }
 codex-aws-auth = { path = "aws-auth" }
@@ -241,6 +248,7 @@ codex-core-plugins = { path = "core-plugins" }
 codex-diagnostics = { path = "diagnostics" }
 codex-direct-tool-timing = { path = "direct-tool-timing" }
 codex-environment-id = { path = "environment-id" }
+codex-event-subscriptions = { path = "event-subscriptions" }
 codex-exec = { path = "exec" }
 codex-file-system = { path = "file-system" }
 codex-exec-server-protocol = { path = "exec-server-protocol" }
@@ -294,6 +302,7 @@ codex-plugin = { path = "plugin" }
 codex-plugin-archive-verification = { path = "plugin-archive-verification" }
 codex-model-provider = { path = "model-provider" }
 codex-process-hardening = { path = "process-hardening" }
+codex-private-storage = { path = "private-storage" }
 codex-protocol = { path = "protocol" }
 codex-protocol-test-support = { path = "protocol/tests/support" }
 codex-prompts = { path = "prompts" }
@@ -354,6 +363,7 @@ codex-utils-stream-parser = { path = "utils/stream-parser" }
 codex-utils-string = { path = "utils/string" }
 codex-utils-template = { path = "utils/template" }
 codex-user-input = { path = "user-input" }
+codex-usage = { path = "usage" }
 codex-user-verification = { path = "user-verification" }
 codex-workload-identity = { path = "workload-identity" }
 codex-windows-sandbox = { path = "windows-sandbox-rs" }
@@ -384,6 +394,7 @@ bitflags = "2.13.1"
 blake3 = "1.8.2"
 bm25 = "2.3.2"
 bytes = "1.10.1"
+duckdb = { version = "=1.4.3", default-features = false, features = ["bundled", "json", "parquet"] }
 caseless = "0.2.2"
 chardetng = "0.1.17"
 chrono = "0.4.43"

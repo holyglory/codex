@@ -16,10 +16,15 @@ Settings:
   stream_options: {"reasoning_summary_delivery":"sequential_cutoff"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=6e6bdcb1481b2cdc):
-        - namespace/functions; hash=0bb7e4ba75c9e8bf
+00:additional_tools/developer (3; hash=00eb294fef072fbe):
+        - namespace/functions; hash=dca7607c3f447633
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - function/view_image
           - function/list_agent_models
         - namespace/message_user: Ask the user questions.; hash=153f54647537e468
@@ -37,14 +42,18 @@ Settings:
     Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`...ll commands are permitted. Network access is enabled. [hash=c134061cebb94a1b]
     Approval policy is currently never.
     </permissions instructions>
-03:message/user:
-    <environment_context>
-      <cwd><CWD></cwd>
-      <shell><HOST_SHELL></shell>
-      <current_date><CURRENT_DATE></current_date>
-      <timezone><HOST_TIMEZONE></timezone>
-      <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="disabled"><...e="unrestricted" /></permission_profile></filesystem> [hash=d40b2f45cb028888]
-    </environment_context>
+03:message/user[2]:
+    [01] <usage_work_boundary>
+        A usage-work attribution boundary is missing. Resolve this boundary once before continuing. If authorita...changes, never per operation, retry, or context step. [hash=aa003ca356869e81]
+        Options: continue, select, new, clear, unknown.
+        </usage_work_boundary>
+    [02] <environment_context>
+          <cwd><CWD></cwd>
+          <shell><HOST_SHELL></shell>
+          <current_date><CURRENT_DATE></current_date>
+          <timezone><HOST_TIMEZONE></timezone>
+          <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="disabled"><...e="unrestricted" /></permission_profile></filesystem> [hash=d40b2f45cb028888]
+        </environment_context>
 04:message/user:
     Begin work.
 -- request 2 (turn) --
@@ -65,10 +74,15 @@ Settings:
 ## Window 2 (after request 4: input diverged at item 01)
 Settings: same as window 1
 -- request 5 (turn) --
-00:additional_tools/developer (3; hash=6e6bdcb1481b2cdc):
-        - namespace/functions; hash=0bb7e4ba75c9e8bf
+00:additional_tools/developer (3; hash=00eb294fef072fbe):
+        - namespace/functions; hash=dca7607c3f447633
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - function/view_image
           - function/list_agent_models
         - namespace/message_user: Ask the user questions.; hash=153f54647537e468

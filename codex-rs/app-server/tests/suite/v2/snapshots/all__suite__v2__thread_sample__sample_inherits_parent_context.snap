@@ -17,10 +17,20 @@ Settings:
   stream_options: {"reasoning_summary_delivery":"sequential_cutoff"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (6; hash=a85918cc78ff0124):
-        - namespace/functions; hash=e8a9058f7666fba7
+00:additional_tools/developer (6; hash=9cbf9d92e115d471):
+        - namespace/functions; hash=f715473492019046
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
+          - function/alarm_set
+          - function/alarm_status
+          - function/alarm_list
+          - function/alarm_ack
+          - function/alarm_cancel
           - function/view_image
           - function/list_agent_models
           - function/parent_tool
@@ -60,14 +70,18 @@ Settings:
         Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.
         </permissions instructions>
     [04] <collaboration_mode>Keep the parent's planning instructions.</collaboration_mode>
-03:message/user:
-    <environment_context>
-      <cwd><CWD></cwd>
-      <shell><HOST_SHELL></shell>
-      <current_date><CURRENT_DATE></current_date>
-      <timezone><HOST_TIMEZONE></timezone>
-      <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed"><f...ntry></file_system></permission_profile></filesystem> [hash=e8c1de60307d0a3d]
-    </environment_context>
+03:message/user[2]:
+    [01] <usage_work_boundary>
+        A usage-work attribution boundary is missing. Resolve this boundary once before continuing. If authorita...changes, never per operation, retry, or context step. [hash=aa003ca356869e81]
+        Options: continue, select, new, clear, unknown.
+        </usage_work_boundary>
+    [02] <environment_context>
+          <cwd><CWD></cwd>
+          <shell><HOST_SHELL></shell>
+          <current_date><CURRENT_DATE></current_date>
+          <timezone><HOST_TIMEZONE></timezone>
+          <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed"><f...ntry></file_system></permission_profile></filesystem> [hash=e8c1de60307d0a3d]
+        </environment_context>
 04:message/user:
     Initial turn
 05:configuration_update:reasoning={"effort":"high"}
@@ -75,17 +89,34 @@ Settings:
 06:reasoning:summary=Check the release.:encrypted=true
 07:message/assistant:
     Done
-08:message/user:
+08:message/developer:
+    The following tools are no longer available. Do not call them:
+    - functions.alarm_ack
+    - functions.alarm_cancel
+    - functions.alarm_list
+    - functions.alarm_set
+    - functions.alarm_status
+09:message/user:
     Continue identically
-09:configuration_update:reasoning={"effort":"medium"}
+10:configuration_update:reasoning={"effort":"medium"}
 
 ## Window 2 (after request 2: input repeated)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (6; hash=a85918cc78ff0124):
-        - namespace/functions; hash=e8a9058f7666fba7
+00:additional_tools/developer (6; hash=9cbf9d92e115d471):
+        - namespace/functions; hash=f715473492019046
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
+          - function/alarm_set
+          - function/alarm_status
+          - function/alarm_list
+          - function/alarm_ack
+          - function/alarm_cancel
           - function/view_image
           - function/list_agent_models
           - function/parent_tool
@@ -125,31 +156,52 @@ Settings: same as window 1
         Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.
         </permissions instructions>
     [04] <collaboration_mode>Keep the parent's planning instructions.</collaboration_mode>
-03:message/user:
-    <environment_context>
-      <cwd><CWD></cwd>
-      <shell><HOST_SHELL></shell>
-      <current_date><CURRENT_DATE></current_date>
-      <timezone><HOST_TIMEZONE></timezone>
-      <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed"><f...ntry></file_system></permission_profile></filesystem> [hash=e8c1de60307d0a3d]
-    </environment_context>
+03:message/user[2]:
+    [01] <usage_work_boundary>
+        A usage-work attribution boundary is missing. Resolve this boundary once before continuing. If authorita...changes, never per operation, retry, or context step. [hash=aa003ca356869e81]
+        Options: continue, select, new, clear, unknown.
+        </usage_work_boundary>
+    [02] <environment_context>
+          <cwd><CWD></cwd>
+          <shell><HOST_SHELL></shell>
+          <current_date><CURRENT_DATE></current_date>
+          <timezone><HOST_TIMEZONE></timezone>
+          <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed"><f...ntry></file_system></permission_profile></filesystem> [hash=e8c1de60307d0a3d]
+        </environment_context>
 04:message/user:
     Initial turn
 05:configuration_update:reasoning={"effort":"high"}
 06:reasoning:summary=Check the release.:encrypted=true
 07:message/assistant:
     Done
-08:message/user:
+08:message/developer:
+    The following tools are no longer available. Do not call them:
+    - functions.alarm_ack
+    - functions.alarm_cancel
+    - functions.alarm_list
+    - functions.alarm_set
+    - functions.alarm_status
+09:message/user:
     Continue identically
-09:configuration_update:reasoning={"effort":"medium"}
+10:configuration_update:reasoning={"effort":"medium"}
 
-## Window 3 (after request 3: input repeated)
+## Window 3 (after request 3: input diverged at item 08)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (6; hash=a85918cc78ff0124):
-        - namespace/functions; hash=e8a9058f7666fba7
+00:additional_tools/developer (6; hash=9cbf9d92e115d471):
+        - namespace/functions; hash=f715473492019046
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
+          - function/alarm_set
+          - function/alarm_status
+          - function/alarm_list
+          - function/alarm_ack
+          - function/alarm_cancel
           - function/view_image
           - function/list_agent_models
           - function/parent_tool
@@ -189,14 +241,18 @@ Settings: same as window 1
         Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.
         </permissions instructions>
     [04] <collaboration_mode>Keep the parent's planning instructions.</collaboration_mode>
-03:message/user:
-    <environment_context>
-      <cwd><CWD></cwd>
-      <shell><HOST_SHELL></shell>
-      <current_date><CURRENT_DATE></current_date>
-      <timezone><HOST_TIMEZONE></timezone>
-      <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed"><f...ntry></file_system></permission_profile></filesystem> [hash=e8c1de60307d0a3d]
-    </environment_context>
+03:message/user[2]:
+    [01] <usage_work_boundary>
+        A usage-work attribution boundary is missing. Resolve this boundary once before continuing. If authorita...changes, never per operation, retry, or context step. [hash=aa003ca356869e81]
+        Options: continue, select, new, clear, unknown.
+        </usage_work_boundary>
+    [02] <environment_context>
+          <cwd><CWD></cwd>
+          <shell><HOST_SHELL></shell>
+          <current_date><CURRENT_DATE></current_date>
+          <timezone><HOST_TIMEZONE></timezone>
+          <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed"><f...ntry></file_system></permission_profile></filesystem> [hash=e8c1de60307d0a3d]
+        </environment_context>
 04:message/user:
     Initial turn
 05:configuration_update:reasoning={"effort":"high"}

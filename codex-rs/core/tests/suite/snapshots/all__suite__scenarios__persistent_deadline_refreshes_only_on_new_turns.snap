@@ -6,11 +6,16 @@ Scenario: Persistent keeps standing guidance across turns and renews the deadlin
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (4; hash=1e16d7b2b1176791):
-        - namespace/functions; hash=0fd0b8b78d51899b
+00:additional_tools/developer (4; hash=24fd653a73bc74b5):
+        - namespace/functions; hash=432398c9e72248a1
           - function/exec_command
           - function/write_stdin
           - function/request_user_input_async
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
@@ -39,28 +44,30 @@ Scenario: Persistent keeps standing guidance across turns and renews the deadlin
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/developer:
+05:message/user:
+    <USAGE_WORK_BOUNDARY>
+06:message/developer:
     <developer_instructions>Cross-check the figures.</developer_instructions>
 
     Finish by 2026-06-17 18:34:15 UTC.
-06:message/user:
+07:message/user:
     Verify the report.
-07:message/developer:
+08:message/developer:
     <current_time_reminder>It is 2026-06-17 17:35:15 UTC.</current_time_reminder>
-08:configuration_update:reasoning={"effort":"disabled"}
+09:configuration_update:reasoning={"effort":"disabled"}
 -- request 2 (turn) --
-09:function_call/clock.curr_time:{}
-10:function_call_output:It is 2026-06-17 17:36:15 UTC.
-11:message/developer:
+10:function_call/clock.curr_time:{}
+11:function_call_output:It is 2026-06-17 17:36:15 UTC.
+12:message/developer:
     <current_time_reminder>It is 2026-06-17 17:37:15 UTC.</current_time_reminder>
 -- request 3 (turn) --
-12:message/assistant:
+13:message/assistant:
     Verified.
-13:message/developer:
+14:message/developer:
     <developer_instructions>Cross-check the figures.</developer_instructions>
 
     Finish by 2026-06-17 18:38:15 UTC.
-14:message/user:
+15:message/user:
     Verify the revised report.
-15:message/developer:
+16:message/developer:
     <current_time_reminder>It is 2026-06-17 17:39:15 UTC.</current_time_reminder>

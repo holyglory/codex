@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 codex-thread-context-ids = { workspace = true }
+codex-account-registry = { workspace = true }
 codex-utils-process = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
@@ -28,6 +29,7 @@ codex-app-server-protocol = { workspace = true }
 codex-apply-patch = { workspace = true }
 codex-async-utils = { workspace = true }
 codex-attachment-store = { workspace = true }
+codex-backend-client = { workspace = true }
 codex-client = { workspace = true }
 codex-code-mode = { workspace = true }
 codex-connectors = { workspace = true }
@@ -61,6 +63,7 @@ codex-network-proxy = { workspace = true }
 codex-otel = { workspace = true }
 codex-plugin = { workspace = true }
 codex-model-provider = { workspace = true }
+codex-event-subscriptions = { workspace = true }
 codex-protocol = { workspace = true }
 codex-response-debug-context = { workspace = true }
 codex-prompts = { workspace = true }
@@ -79,6 +82,7 @@ codex-tool-call-id = { workspace = true }
 codex-tools = { workspace = true }
 codex-turn-milestones = { workspace = true }
 codex-user-input = { workspace = true }
+codex-usage = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-audio = { workspace = true }
 codex-utils-cache = { workspace = true }

@@ -312,6 +312,26 @@ impl Session {
         .await
     }
 
+    pub(crate) async fn record_alarm_conversation_item(
+        &self,
+        turn: &TurnContext,
+        model: &ModelInfo,
+        item: ResponseItemEnvelope,
+    ) -> std::io::Result<()> {
+        self.try_ensure_rollout_materialized(PersistContext::Standard)
+            .await?;
+        self.record_prepared_items(
+            turn,
+            model,
+            vec![item],
+            Vec::new(),
+            /*realtime*/ None,
+            /*origin*/ None,
+        )
+        .await
+        .map(|_| ())
+    }
+
     #[tracing::instrument(
         name = "record_conversation_items",
         level = "trace",

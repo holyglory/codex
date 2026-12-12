@@ -111,10 +111,12 @@ mod startup_config;
 pub use startup_config::StartupConfigArgs;
 pub use startup_config::print_startup_config;
 
+mod alarm_dispatcher;
 mod config_manager;
 mod config_manager_service;
 mod connection_cleanup;
 mod connection_rpc_gate;
+mod coordinator_event_bridge;
 mod daemon_thread_recovery;
 mod dynamic_tools;
 mod effective_plugin_change;
@@ -129,8 +131,6 @@ mod gateway_oauth_notifications;
 mod image_url;
 pub mod in_process;
 mod log_write_warning;
-#[cfg(unix)]
-mod managed_daemon;
 mod mcp_refresh;
 mod message_processor;
 mod model_catalog;
@@ -153,6 +153,8 @@ mod transport;
 mod turn_admission;
 mod turn_cost_worker;
 mod turn_metadata;
+#[cfg(unix)]
+mod unix_socket_limits;
 mod user_verification;
 mod user_verification_response;
 
@@ -482,6 +484,8 @@ pub enum PluginStartupTasks {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppServerRuntimeOptions {
+    /// Invocation-only local profile pin.
+    pub process_account: Option<String>,
     /// Optional host-owned frozen cloud skill catalog and resources, loaded once at startup.
     pub cloud_skills_snapshot: Option<std::path::PathBuf>,
     pub code_mode_host_transport: CodeModeHostTransport,
@@ -496,6 +500,7 @@ impl Default for AppServerRuntimeOptions {
     fn default() -> Self {
         Self {
             cloud_skills_snapshot: None,
+            process_account: None,
             code_mode_host_transport: CodeModeHostTransport::Local,
             plugin_startup_tasks: PluginStartupTasks::Start,
             remote_control_startup_mode: RemoteControlStartupMode::ResolvePersisted,
@@ -534,8 +539,6 @@ pub async fn run_main_with_transport_options(
     let _registered_core = codex_windows_sandbox::registered_core_requested();
     let managed_daemon = matches!(&transport, AppServerTransport::UnixSocket { .. })
         && runtime_options.managed_daemon;
-    #[cfg(unix)]
-    let nofile_limit_result = managed_daemon.then(managed_daemon::raise_nofile_limit);
     let loader_overrides = loader_overrides_with_test_user_config_file(
         loader_overrides,
         test_user_config_file_from_env(),
@@ -555,6 +558,25 @@ pub async fn run_main_with_transport_options(
         )
     })?;
     let codex_home = find_codex_home()?;
+    #[cfg(unix)]
+    let nofile_limit_result = match &transport {
+        AppServerTransport::UnixSocket { .. } if managed_daemon => {
+            Some(unix_socket_limits::NofileLimitPolicy::ManagedDaemon)
+        }
+        // Desktop can own the shared control socket without using the managed daemon lifecycle.
+        #[cfg(target_os = "linux")]
+        AppServerTransport::UnixSocket { socket_path }
+            if app_server_control_socket_path(&codex_home)
+                .is_ok_and(|control_socket| socket_path == &control_socket) =>
+        {
+            Some(unix_socket_limits::NofileLimitPolicy::DefaultControlSocket)
+        }
+        AppServerTransport::Stdio
+        | AppServerTransport::UnixSocket { .. }
+        | AppServerTransport::WebSocket { .. }
+        | AppServerTransport::Off => None,
+    }
+    .map(unix_socket_limits::raise_nofile_limit);
     let startup_cwd = std::env::current_dir().ok();
     let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
         arg0_paths.codex_self_exe.clone(),
@@ -576,7 +598,7 @@ pub async fn run_main_with_transport_options(
         .await?;
     let mut config_warnings = Vec::new();
     let mut plugin_startup_config = PluginStartupConfig::Current;
-    let config = match startup.config {
+    let mut config = match startup.config {
         Ok(config) => config,
         Err(err) if is_unsupported_untrusted_approval_policy_error(&err) => {
             return Err(err);
@@ -597,6 +619,7 @@ pub async fn run_main_with_transport_options(
             })?
         }
     };
+    config.process_account = runtime_options.process_account.clone();
     config.validate_windows_mxc_requirement()?;
     config.auth_config().validate()?;
     let auth_manager =
@@ -785,7 +808,7 @@ pub async fn run_main_with_transport_options(
 
     #[cfg(unix)]
     if let Some(Err(err)) = nofile_limit_result {
-        warn!(%err, "failed to raise managed app-server file descriptor limit");
+        warn!(%err, "failed to raise Unix-socket app-server file descriptor limit");
     }
     for warning in &config_warnings {
         match &warning.details {
@@ -844,7 +867,7 @@ pub async fn run_main_with_transport_options(
         runtime_options.install_shutdown_signal_handler && !single_client_mode;
     let mut app_server_client_name_rx = None;
 
-    match &transport {
+    let websocket_alarm_control = match &transport {
         AppServerTransport::Stdio => {
             let (stdio_client_name_tx, stdio_client_name_rx) = oneshot::channel::<String>();
             app_server_client_name_rx = Some(stdio_client_name_rx);
@@ -855,6 +878,7 @@ pub async fn run_main_with_transport_options(
             )
             .await?;
             transport_accept_handles.push(handle);
+            false
         }
         AppServerTransport::UnixSocket { socket_path } => {
             let accept_handle = start_control_socket_acceptor(
@@ -873,6 +897,7 @@ pub async fn run_main_with_transport_options(
             )
             .await?;
             transport_accept_handles.push(accept_handle);
+            true
         }
         AppServerTransport::WebSocket { bind_address } => {
             let accept_handle = start_websocket_acceptor(
@@ -884,9 +909,10 @@ pub async fn run_main_with_transport_options(
             )
             .await?;
             transport_accept_handles.push(accept_handle);
+            auth.config.is_some()
         }
-        AppServerTransport::Off => {}
-    }
+        AppServerTransport::Off => false,
+    };
     drop(unix_socket_startup_lock);
 
     let remote_control_enabled = remote_control_policy == RemoteControlPolicy::Allowed
@@ -1067,6 +1093,9 @@ pub async fn run_main_with_transport_options(
             )
             .then_some(plugin_startup_config),
         });
+        if websocket_alarm_control {
+            processor.allow_websocket_alarm_control();
+        }
         processor.remote_control_processor.daemon_settings_file = daemon_settings_file;
         let processor = Arc::new(processor);
         let mut thread_created_rx = processor.thread_created_receiver();

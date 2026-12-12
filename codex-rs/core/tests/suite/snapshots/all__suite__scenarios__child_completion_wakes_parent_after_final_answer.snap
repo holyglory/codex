@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=9206703d606fd6c9):
-        - namespace/functions; hash=53a1496b8cb346ba
+00:additional_tools/developer (3; hash=b97a14ca1caa0d7d):
+        - namespace/functions; hash=cf25b9047e08a066
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -44,21 +44,23 @@ Settings:
 04:message/developer:
     <MULTI_AGENT_MODE>
 05:message/user:
+    <USAGE_WORK_BOUNDARY>
+06:message/user:
     Ask a worker to check the release, then finish your turn.
-06:configuration_update:reasoning={"effort":"medium"}
+07:configuration_update:reasoning={"effort":"medium"}
 -- request 2 (turn) --
-07:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check whether the release is ready.","task_name":"worker"}
-08:function_call_output:{"task_name":"/root/worker"}
+08:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check whether the release is ready.","task_name":"worker"}
+09:function_call_output:{"task_name":"/root/worker"}
 -- request 3 (turn) --
-09:message/assistant:
+10:message/assistant:
     I have delegated the release check.
-10:agent_message
+11:agent_message
 
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=ef5c95aeb6799fba):
-        - namespace/functions; hash=b734d9ddd4d3e8ed
+00:additional_tools/developer (3; hash=45cc71ea22605b66):
+        - namespace/functions; hash=6c480f29a8f37171
           - custom/exec
           - function/wait
           - function/list_agent_models

@@ -73,6 +73,10 @@ impl FsWatchManager {
         }
     }
 
+    pub(crate) fn file_watcher(&self) -> Arc<FileWatcher> {
+        Arc::clone(&self.file_watcher)
+    }
+
     pub(crate) async fn watch(
         &self,
         connection_id: ConnectionId,

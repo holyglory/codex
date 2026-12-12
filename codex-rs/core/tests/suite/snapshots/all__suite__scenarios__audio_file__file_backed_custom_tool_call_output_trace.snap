@@ -16,12 +16,17 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=98d287eb9c562a82):
-        - namespace/functions; hash=e85f5115476e2894
+00:additional_tools/developer (2; hash=396271c2fa110d3a):
+        - namespace/functions; hash=ffb2455b971f6ffe
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
@@ -36,8 +41,9 @@ Settings:
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Listen to the recording.
 -- request 2 (turn) --
@@ -50,12 +56,17 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 06)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (2; hash=98d287eb9c562a82):
-        - namespace/functions; hash=e85f5115476e2894
+00:additional_tools/developer (2; hash=396271c2fa110d3a):
+        - namespace/functions; hash=ffb2455b971f6ffe
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
@@ -70,8 +81,9 @@ Settings: same as window 1
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Listen to the recording.
 05:custom_tool_call/exec:audio(await tools.recording({})); text("caption ".repeat(400));
@@ -96,12 +108,17 @@ Settings: same as window 1
 ## Window 3 (after request 4: input diverged at item 06)
 Settings: same as window 1
 -- request 5 (turn) --
-00:additional_tools/developer (2; hash=98d287eb9c562a82):
-        - namespace/functions; hash=e85f5115476e2894
+00:additional_tools/developer (2; hash=396271c2fa110d3a):
+        - namespace/functions; hash=ffb2455b971f6ffe
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/list_agent_models
@@ -116,8 +133,9 @@ Settings: same as window 1
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Listen to the recording.
 05:custom_tool_call/exec:audio(await tools.recording({})); text("caption ".repeat(400));

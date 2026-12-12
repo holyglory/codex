@@ -12,6 +12,7 @@ use anyhow::Context;
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::config::Constrained;
 use codex_protocol::config_types::ApprovalsReviewer;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
@@ -67,6 +68,10 @@ justification = "A person must approve this command."
         })
         .build_with_auto_env(&server)
         .await?;
+    let tool_call: codex_protocol::models::ResponseItem = serde_json::from_value(json!({
+        "type": "function_call", "name": "exec_command", "call_id": "direct-review",
+        "arguments": r#"{"cmd":"echo checkpoint-ok","login":false}"#,
+    }))?;
     let mut requests = Vec::new();
     let mut approval_ids = HashSet::<String>::new();
     for (index, decision) in [
@@ -108,6 +113,19 @@ justification = "A person must approve this command."
             _ => None,
         })
         .await;
+        if index == 0 {
+            let error = assess_with_transcript_reviewer(&test.codex, &tool_call)
+                .await
+                .expect_err("a turn awaiting approval is still active");
+            assert!(
+                matches!(
+                    error.details(),
+                    CodexErrorDetails::InvalidRequest(message)
+                        if message == "thread has an active turn"
+                ),
+                "unexpected live-turn review error: {error:?}"
+            );
+        }
         #[cfg(not(target_os = "windows"))]
         assert_eq!(
             read_permission_request_hook_inputs(test.codex_home_path())?.len(),
@@ -141,18 +159,17 @@ justification = "A person must approve this command."
         requests.push(result);
     }
     // Direct Guardian review cannot substitute for the managed human checkpoint either.
-    let tool_call: codex_protocol::models::ResponseItem = serde_json::from_value(json!({
-        "type": "function_call", "name": "exec_command", "call_id": "direct-review",
-        "arguments": r#"{"cmd":"echo checkpoint-ok","login":false}"#,
-    }))?;
     let error = assess_with_transcript_reviewer(&test.codex, &tool_call)
         .await
         .expect_err("managed checkpoint requires a human");
-    assert!(matches!(
-        error.details(),
-        codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
-            if message == "Managed command policy requires human approval."
-    ));
+    assert!(
+        matches!(
+            error.details(),
+            CodexErrorDetails::InvalidRequest(message)
+                if message == "Managed command policy requires human approval."
+        ),
+        "unexpected recorded review error: {error:?}"
+    );
     let mut snapshot = context_snapshot::format_request_history_snapshot(
         "Managed command checkpoints override saved allow rules and automatic review. Reusable decisions are rejected, and each successful execution requires a fresh human decision.",
         &requests,

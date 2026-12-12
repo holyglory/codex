@@ -6,8 +6,8 @@ Scenario: Settlement helpers deliver fulfilled and rejected records with input i
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=8ca66568be8108a5):
-        - namespace/functions; hash=9ddca5e8a8f1647a
+00:additional_tools/developer (3; hash=76893e241e1b2c61):
+        - namespace/functions; hash=05aec9bdb7d4dfca
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -33,8 +33,9 @@ Scenario: Settlement helpers deliver fulfilled and rejected records with input i
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Collect each completed result, including failures, using the settlement helpers.
 07:configuration_update:reasoning={"effort":"low"}

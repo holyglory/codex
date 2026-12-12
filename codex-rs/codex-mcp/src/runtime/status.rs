@@ -4,6 +4,7 @@ use super::PublishedMcpRuntime;
 use crate::EffectiveMcpServer;
 use codex_config::McpServerAuth;
 use codex_login::CodexAuth;
+use codex_protocol::mcp::McpServerConnectionStatus;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -21,6 +22,21 @@ use crate::mcp::compute_auth_statuses;
 use crate::mcp::effective_mcp_server;
 
 impl McpRuntime {
+    /// Observes one published connection without starting it.
+    pub async fn connection_status(
+        &self,
+        server: &str,
+        environment_id: Option<&str>,
+    ) -> Option<McpServerConnectionStatus> {
+        let current = self.current.load_full();
+        let key = current
+            .config
+            .as_ref()?
+            .mcp_server_catalog
+            .resolve_server_key(server, environment_id);
+        current.connections.connection_status(&key).await
+    }
+
     /// Reuses the selected connection and catalog without starting unrelated servers.
     /// Configuration and metadata belong to the same captured runtime publication.
     pub async fn server_status_snapshot(

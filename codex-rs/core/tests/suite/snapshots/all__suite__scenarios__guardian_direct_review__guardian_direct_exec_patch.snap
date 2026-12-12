@@ -15,8 +15,9 @@ Scenario: Live and direct Guardian review of a hook-rewritten patch; direct appr
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Change guardian-direct.txt from before to after.
 
@@ -94,8 +95,9 @@ Scenario: Live and direct Guardian review of a hook-rewritten patch; direct appr
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Change guardian-direct.txt from before to after.
 04:function_call/exec_command:{"cmd":"cd inner && apply_patch <<'EOF'\\n*** Begin Patch\\n*** Update File: guardian-direct.txt\\n@@\\n-bef...","environment_id":"<ENVIRONMENT>","workdir":"outer"} [hash=e47a8ca38cdb0ed3]
