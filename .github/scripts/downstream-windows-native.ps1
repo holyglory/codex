@@ -697,6 +697,8 @@ class Producer:
                     else:
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(path, dest)
+        producers = [json.loads((self.handoff / f"producer-{target}.json").read_text()) for target in TARGETS]
+        self.record_check("windows-package-producers", json.dumps(producers, sort_keys=True))
         write_json(self.evidence / "runner.json", {
             "runner": "windows-2022", "controller_commit": os.environ["GITHUB_SHA"],
             "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
@@ -740,8 +742,28 @@ class Producer:
         self.record_check("v8-arm64-published-pair", json.dumps(receipt, sort_keys=True))
         write_json(self.handoff / f"v8-{target}.json", receipt)
 
+    def snapshot_source(self) -> dict:
+        """Require the reviewed expectation to be the only test checkout difference."""
+        path = "codex-rs/core/tests/suite/snapshots/all__suite__skills_extension__cloud_skills_across_executor_readiness_windows.snap"
+        args = ("-C", "snapshot-source")
+        updated = git(*args, "rev-parse", "HEAD")
+        parent = git(*args, "rev-parse", "HEAD^")
+        if (
+            updated != os.environ["WINDOWS_TEST_COMMIT"]
+            or parent != self.identity["source_commit"]
+            or git(*args, "diff", "--name-only", "--no-renames", parent, updated) != path
+            or git(*args, "status", "--porcelain", "--untracked-files=no")
+        ):
+            raise ValueError("The reviewed Windows test snapshot must be the only change.")
+        return {
+            "test_commit": updated, "product_commit": parent, "snapshot": path,
+            "original_sha256": digest(ROOT / path),
+            "expected_sha256": digest(ROOT / "snapshot-source" / path),
+        }
+
     def acceptance(self) -> None:
         environment = self.native_environment()
+        snapshot = self.snapshot_source() if os.environ.get("HOSTED_PHASE") else None
         checks = {
             "v8-x64-poc-cppgc": ["--target", "x86_64-pc-windows-msvc", "-p", "codex-v8-poc", "--run-ignored", "all"],
             "windows-product-regressions": ["--target", "x86_64-pc-windows-msvc", "-p", "codex-code-mode-runtime", "-p", "codex-account-registry", "-p", "codex-account-selection", "-p", "codex-private-storage", "-p", "codex-usage", "-p", "codex-login"],
@@ -760,7 +782,13 @@ class Producer:
             command = ["just", "test", "--locked", "--test-threads", "4", *arguments]
             if name != "v8-x64-poc-cppgc":
                 command[2:2] = ["--config-file", os.environ["CODEX_WINDOWS_NEXTEST_CONFIG_FILE"]]
+            if snapshot and name.startswith("windows-core-"):
+                command[1:1] = ["--justfile", str(ROOT / "snapshot-source" / "justfile")]
             self.run(name, command, environment=environment)
+        if snapshot:
+            if snapshot != self.snapshot_source():
+                raise ValueError("The reviewed Windows snapshot changed during testing.")
+            self.record_check("windows-snapshot-source", json.dumps(snapshot, sort_keys=True))
 
     def package(self, target: str) -> None:
         environment = self.native_environment() if target.startswith("x86_64") else dict(os.environ)
@@ -839,7 +867,8 @@ class Producer:
         required = {"git-longpaths", "cargo-source-metadata", "v8-x64-poc-cppgc", "windows-product-regressions", "v8-arm64-published-pair", "v8-arm64-compile-link", "sdk-arm64-build", "package-x64-version", "package-x64-accounts"}
         required.update(f"{target}-{phase}" for target in TARGETS for phase in ("build", "assemble", "pe-architecture"))
         if os.environ.get("HOSTED_PHASE"):
-            required.update({"windows-core-skills-environment-snapshot", "windows-core-subagent-environment-snapshot"})
+            required.update({"windows-core-skills-environment-snapshot", "windows-core-subagent-environment-snapshot",
+                             "windows-snapshot-source", "windows-package-producers"})
         if not required.issubset({check["name"] for check in checks}) or any(check["exit_code"] != 0 or digest(self.handoff / check["log_path"]) != check["log_sha256"] for check in checks):
             raise ValueError("Successful, unchanged Windows acceptance evidence is required.")
         pairs = [json.loads((self.handoff / f"v8-{target}.json").read_text()) for target in TARGETS]

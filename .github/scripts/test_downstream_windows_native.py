@@ -226,6 +226,12 @@ class WindowsNativeHelperTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "another source or run"):
                         producer.verify_hosted()
 
+            producer.logs = producer.handoff / "logs"
+            producer.logs.mkdir()
+            for target in MODULE.TARGETS:
+                MODULE.write_json(
+                    producer.handoff / f"producer-{target}.json", {"target": target}
+                )
             with patch.object(producer, "finalize") as finalize:
                 for stage in ("acceptance", *MODULE.TARGETS):
                     job = producer.evidence / "inputs" / f"windows-checked-{stage}"
@@ -237,12 +243,30 @@ class WindowsNativeHelperTest(unittest.TestCase):
                 finalize.assert_called_once_with()
                 self.assertEqual(
                     {p.stem for p in (producer.evidence / "checks").glob("*.json")},
-                    {"acceptance", *MODULE.TARGETS},
+                    {"acceptance", "windows-package-producers", *MODULE.TARGETS},
                 )
                 MODULE.write_json(job / "windows-handoff/source.json", {})
                 with self.assertRaisesRegex(ValueError, "Conflicting Windows receipts"):
                     producer.seal_hosted()
                 finalize.assert_called_once_with()
+            snapshot = "reviewed snapshot"
+            with (
+                patch.object(producer, "snapshot_source", return_value=snapshot),
+                patch.dict(os.environ, {"CODEX_WINDOWS_NEXTEST_CONFIG_FILE": "config"}),
+            ):
+                fixture.run.reset_mock()
+                producer.acceptance()
+                self.assertEqual(
+                    [
+                        item.args[0]
+                        for item in fixture.run.call_args_list
+                        if "--justfile" in item.args[1]
+                    ],
+                    [
+                        "windows-core-skills-environment-snapshot",
+                        "windows-core-subagent-environment-snapshot",
+                    ],
+                )
             (producer.evidence / "llvm/bin/clang-cl.exe").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "compiler files differ"):
                 producer.verify_hosted()

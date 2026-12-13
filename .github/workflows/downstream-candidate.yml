@@ -72,7 +72,7 @@ env:
 
 jobs:
   windows-source-pair:
-    name: Verify the original Windows V8 artifact
+    name: Verify the original Windows SDK checks and V8 artifact
     if: >-
       inputs.pipeline_mode == 'github-windows' &&
       github.repository == 'holyglory/codex' &&
@@ -84,49 +84,92 @@ jobs:
       actions: read
     timeout-minutes: 15
     steps:
-      - name: Fetch and authenticate the original source build
+      - name: Fetch and authenticate the exact inputs used by the package producers
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api repos/holyglory/codex/actions/jobs/150796045024 \
-            | jq -e '.run_id == 49025216767 and .run_attempt == 1 and .conclusion == "success"
-                     and .head_sha == "5232949f47a120edc125b7c4d8f29541cad06037"' >/dev/null
-          gh api repos/holyglory/codex/actions/artifacts/16644072049/zip > source.zip
-          echo '3f1d4e699361b1a49c0e5a250747ea26c7469e30e781f3c7341562828fff3a53  source.zip' | sha256sum -c
-          unzip -q source.zip 'v8/*' 'llvm/*' 'checks/v8-*.json' 'windows-handoff/v8-*.json' 'windows-handoff/logs/v8-*.log' -d pair
-          unzip -p source.zip windows-handoff/source.json > pair/original-source.json
+          gh api repos/holyglory/codex/actions/jobs/150861540946 \
+            | jq -e '.run_id == 49045383025 and .run_attempt == 1 and .conclusion == "success"
+                     and .head_sha == "813084e5dc964ced4181041e4c59b17b85b76896"' >/dev/null
+          gh api repos/holyglory/codex/actions/artifacts/16646693098/zip > source.zip
+          echo '696d0c1e0c8331cee364fe6d925fffc496f8bf9a31e9d9cc935fdd53aef5c225  source.zip' | sha256sum -c
+          unzip -q source.zip -d pair
       - name: Transfer the original V8 files and their evidence
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: windows-source-pair
+          name: windows-inputs
           path: pair
           if-no-files-found: error
           retention-days: 7
 
-  windows-v8:
-    needs: windows-source-pair
-    if: inputs.pipeline_mode == 'github-windows'
-    uses: ./.github/workflows/trusted-windows-native.yml
-    with:
-      source_sha: ${{ inputs.native_source_commit }}
-      packaging_sha: ${{ github.sha }}
-      hosted_phase: v8
-
   windows-checks:
-    needs: windows-v8
-    strategy:
-      fail-fast: false
-      matrix:
-        phase: [acceptance, x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    needs: windows-source-pair
     uses: ./.github/workflows/trusted-windows-native.yml
     with:
       source_sha: ${{ inputs.native_source_commit }}
       packaging_sha: ${{ github.sha }}
-      hosted_phase: ${{ matrix.phase }}
+      hosted_phase: acceptance
+
+  windows-packages:
+    needs: windows-checks
+    name: Check both original Windows producer jobs and archive digests
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      checks: read
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: holyglory/codex
+    steps:
+      - name: Wait for the original package jobs
+        run: gh run watch 49045383025 --interval 90
+      - name: Verify both producers and preserve their original bytes
+        shell: python
+        run: |
+          import hashlib, json, subprocess, zipfile
+          from pathlib import Path
+          def read_api(path):
+              return json.loads(subprocess.check_output(["gh", "api", "repos/holyglory/codex/actions/" + path]))
+          files = read_api("runs/49045383025/artifacts?per_page=100")["artifacts"]
+          for target, job_id in (("x86_64-pc-windows-msvc", 150864110699), ("aarch64-pc-windows-msvc", 150864110711)):
+              job = read_api(f"jobs/{job_id}")
+              if (job["run_id"], job["run_attempt"], job["conclusion"], job["head_sha"]) != (49045383025, 1, "success", "813084e5dc964ced4181041e4c59b17b85b76896"):
+                  raise ValueError(f"{target} producer did not pass")
+              name = "windows-checked-" + target
+              artifact, = [a for a in files if a["name"] == name and not a["expired"]]
+              producer = artifact["workflow_run"]
+              if producer["id"] != job["run_id"] or producer["head_sha"] != job["head_sha"] or producer["head_repository_id"] != producer["repository_id"]:
+                  raise ValueError("Unrelated producer")
+              blob = Path(name + ".zip")
+              with blob.open("xb") as f:
+                  subprocess.run(["gh", "api", f"repos/holyglory/codex/actions/artifacts/{artifact['id']}/zip"], stdout=f, check=True)
+              with blob.open("rb") as f:
+                  if blob.stat().st_size != artifact["size_in_bytes"] or "sha256:" + hashlib.file_digest(f, "sha256").hexdigest() != artifact["digest"]:
+                      raise ValueError("Original Windows archive differs")
+              with zipfile.ZipFile(blob) as z:
+                  z.extractall(name)
+              info = {"job_id": job_id, "artifact_id": artifact["id"], "target": target, "producer": producer, "digest": artifact["digest"]}
+              (Path(name) / "windows-handoff" / f"producer-{target}.json").write_text(json.dumps(info, sort_keys=True))
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: windows-checked-x86_64-pc-windows-msvc
+          path: windows-checked-x86_64-pc-windows-msvc
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: windows-checked-aarch64-pc-windows-msvc
+          path: windows-checked-aarch64-pc-windows-msvc
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
 
   windows-handoff:
-    needs: windows-checks
+    needs: windows-packages
     uses: ./.github/workflows/trusted-windows-native.yml
     with:
       source_sha: ${{ inputs.native_source_commit }}
