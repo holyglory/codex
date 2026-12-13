@@ -47,14 +47,7 @@ impl UsageWindow<'_> {
         overrides: &std::collections::BTreeMap<String, crate::OutcomeTimingContext>,
         workstream: Option<&str>,
     ) -> Result<crate::OutcomeTimings> {
-        crate::outcome_timing::from_query(
-            self.reader,
-            &self.query,
-            self.range,
-            self.filter,
-            overrides,
-            workstream,
-        )
+        crate::outcome_timing::from_query(&self.query, self.range, overrides, workstream)
     }
 
     /// Read exact totals and canonical counts from this prepared selection.

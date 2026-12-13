@@ -73,7 +73,7 @@ impl UsageReader {
             &query.connection,
             &format!(
                 "SELECT * FROM ({}) WHERE {} ORDER BY COALESCE(started_at_ms,observed_at_ms),operation_id LIMIT {}",
-                query.operations,
+                query.operation_details,
                 predicates.join(" AND "),
                 limit + 1
             ),

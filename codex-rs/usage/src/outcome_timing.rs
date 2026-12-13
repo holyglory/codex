@@ -7,8 +7,6 @@ use serde_json::json;
 
 use crate::Result;
 use crate::TimeRange;
-use crate::UsageFilter;
-use crate::UsageReader;
 use crate::reader_query::quoted;
 use crate::reader_query::values_source;
 use crate::report_metrics::IntervalMetrics;
@@ -67,10 +65,8 @@ impl OutcomeTimings {
 }
 
 pub(crate) fn from_query(
-    reader: &UsageReader,
     query: &ReportQuery,
     range: TimeRange,
-    filter: &UsageFilter,
     overrides: &BTreeMap<String, OutcomeTimingContext>,
     workstream: Option<&str>,
 ) -> Result<OutcomeTimings> {
@@ -115,16 +111,9 @@ pub(crate) fn from_query(
     } else {
         "outcome_id IS NOT NULL"
     };
-    let descriptor =
-        crate::review_projection::load_review_projection_shared(&reader.root, &reader.manifest)?;
     // Retired detail has no interval endpoints. Completion-hour buckets cannot
     // establish whether execution spanned this window, including lifetime rows.
-    let retired = crate::review_aggregate::retained_statistics_source(
-        &reader.root,
-        descriptor.as_deref(),
-        TimeRange::all(),
-        filter,
-    )?;
+    let retired = &query.lifetime_retained_operation_statistics;
     let operations = format!(
         "WITH declarations AS ({declarations}), operation_sets AS (
             SELECT o.kind,o.started_at_ms,o.ended_at_ms,o.agent_id,o.thread_id,

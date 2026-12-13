@@ -64,17 +64,15 @@ impl UsageReader {
         };
         let outcome_timings = profile.stage("outcome_timing", || {
             crate::outcome_timing::from_query(
-                self,
                 query,
                 range,
-                filter,
                 &Default::default(),
                 /*workstream*/ None,
             )
         })?;
         let intervals = outcome_timings.total();
         let (context_size, cost) = profile.stage("context_cost", || {
-            context_and_cost_metrics(&query.connection, &query.contributions)
+            context_and_cost_metrics(&query.connection, &query.context_and_cost_source)
         })?;
         let exact_token_window = self.manifest.unapplied_retention_corrections == 0
             && self.manifest.unapplied_retention_records == 0

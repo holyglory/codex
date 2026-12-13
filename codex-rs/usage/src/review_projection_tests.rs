@@ -18,6 +18,7 @@ use crate::review_counts::ReviewCounts;
 use crate::review_counts::read_review_counts;
 use crate::review_index::select_review_contribution_files;
 use crate::review_index::select_review_files;
+use crate::review_storage::query_error;
 
 fn limits() -> JournalReadLimits {
     JournalReadLimits {
@@ -800,6 +801,308 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
         .expect("dimension intersection"),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn finite_review_after_raw_retirement_bounds_historical_operation_selection() -> Result<()> {
+    check_retained_window(RetainedWindow::HistoricalOperations)
+}
+
+#[test]
+fn finite_review_after_raw_retirement_bounds_contribution_selection() -> Result<()> {
+    check_retained_window(RetainedWindow::CurrentContributions)
+}
+
+enum RetainedWindow {
+    HistoricalOperations,
+    CurrentContributions,
+}
+
+fn check_retained_window(workload: RetainedWindow) -> Result<()> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(root)?;
+    const DAY: i64 = 86_400_000;
+    journal.append_record(UsageRecord::new_millis(
+        "expired", DAY, /*input_tokens*/ 10, /*output_tokens*/ 0,
+    ))?;
+    publisher.publish_batch(limits())?;
+
+    // A single unresolved operation keeps the partition in the candidate set.
+    // Exercise both old completions and a busy window of provider observations.
+    let mut history = vec![JournalPayload::Record(started("open", "tool", 8 * DAY))];
+    let mut observations = 0;
+    for index in 0..8_192 {
+        let mut record = match workload {
+            RetainedWindow::HistoricalOperations => {
+                let start = started(&format!("old-{index}"), "model_request", 8 * DAY);
+                finished(&start, 8 * DAY + 1, /*duration_ms*/ 1)
+            }
+            RetainedWindow::CurrentContributions => {
+                let mut token = UsageRecord::new_millis(
+                    format!("token-{index}"),
+                    9 * DAY + index,
+                    /*input_tokens*/ 3,
+                    /*output_tokens*/ 2,
+                )
+                .with_repository("repository-a");
+                token.event = Some("token_observation".into());
+                token.provider_total_tokens = Some(5);
+                observations += 1;
+                token
+            }
+        };
+        record.response_id = Some(format!("response-{index:02048}"));
+        history.push(JournalPayload::Record(record));
+    }
+    journal.append_batch(history)?;
+    publisher.publish_batch(JournalReadLimits {
+        max_bytes: 32 * 1024 * 1024,
+        ..limits()
+    })?;
+    let current = started("current", "tool", 9 * DAY);
+    journal.append_record(finished(&current, 9 * DAY + 1, /*duration_ms*/ 1))?;
+    publisher.publish_batch(limits())?;
+    let policy = crate::RetentionPolicy::default();
+    crate::detail_retention::Maintenance::default().advance_admission(root, policy, 10 * DAY)?;
+    crate::token_rollup::compact_one(root, policy, 10 * DAY)?;
+    let reader = crate::UsageReader::open_at(root)?;
+    assert_eq!(reader.manifest().retired_observations, 1);
+    assert_eq!(reader.manifest().retired_review_operations, 0);
+
+    // Scale down the engine budget with the fixture. The selected rows fit,
+    // but sorting a second wide copy of every row exhausts the budget.
+    let connection =
+        crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
+            .map_err(query_error)?;
+    connection
+        .execute_batch("SET memory_limit='32MiB'")
+        .map_err(query_error)?;
+    let filter = UsageFilter::default().for_repository("repository-a");
+    let range = TimeRange::from_millis(9 * DAY, 10 * DAY)?;
+    let query = crate::report_query::ReportQuery::with_connection(
+        &reader,
+        range,
+        &filter,
+        connection,
+        crate::report_query::Materialization::Foreground,
+        /*background_cancellation*/ None,
+    )?;
+    let summary = reader.summary_from_query(range, &filter, &query)?;
+    assert_eq!(summary["records"], observations + 1);
+    assert_eq!(summary["inputTokens"], observations * 3);
+    assert_eq!(summary["outputTokens"], observations * 2);
+    let observed: (u64, u64) = query
+        .connection
+        .query_row(
+            "SELECT count(*), coalesce(sum(provider_total_tokens), 0)::UBIGINT FROM selected_contributions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(query_error)?;
+    assert_eq!(observed, (observations + 1, observations * 5));
+    assert_eq!(
+        summary["counts"],
+        serde_json::json!({"operations":2, "modelRequests":0, "tools":2,
+            "warmups":0, "unfinished":1, "unknownIntervals":1,
+            "unclassified":0, "missingRepository":0})
+    );
+    if matches!(workload, RetainedWindow::CurrentContributions) {
+        drop(query);
+        drop(reader);
+        check_retained_costs(root, &journal, &mut publisher, &filter, 9 * DAY + 60_000)?;
+    }
+    Ok(())
+}
+
+fn check_retained_costs(
+    root: &Path,
+    journal: &UsageJournal,
+    publisher: &mut UsagePublisher,
+    filter: &UsageFilter,
+    start: i64,
+) -> Result<()> {
+    // Cross a partition boundary and use the normal foreground budget. The
+    // first token names an earlier operation, the rest share one response.
+    let observations = REVIEW_PARTITION_SIZE / 2;
+    let mut request = started("priced", "model_request", start);
+    request.response_id = Some("priced-response".into());
+    let mut batch = vec![JournalPayload::Record(finished(
+        &request,
+        start + 1,
+        /*duration_ms*/ 1,
+    ))];
+    for index in 0..observations {
+        let mut token = UsageRecord::new_millis(
+            format!("priced-{index}"),
+            start + 2,
+            /*input_tokens*/ 3,
+            /*output_tokens*/ 2,
+        )
+        .with_repository("repository-a");
+        token.event = Some("token_observation".into());
+        token.provider_total_tokens = Some(5);
+        if index == 0 {
+            token.operation_id = Some("current".into());
+        } else {
+            token.response_id.clone_from(&request.response_id);
+        }
+        token.context_size = Some(crate::UsageContextSize {
+            context_tokens: Some(3),
+            ..Default::default()
+        });
+        token.cost_provenance = Some(crate::UsageCostProvenance {
+            rate_card: Some("fixture".into()),
+            estimated_api_equivalent_cost_micros: Some(7),
+            ..Default::default()
+        });
+        token.actual_billing_micros = Some(6);
+        batch.push(JournalPayload::Record(token));
+    }
+    journal.append_batch(batch)?;
+    publisher.publish_batch(limits())?;
+    let reader = crate::UsageReader::open_at(root)?;
+    assert!(reader.manifest().watermark > REVIEW_PARTITION_SIZE);
+    let range = TimeRange::from_millis(start, start + 3)?;
+    let query = crate::report_query::ReportQuery::new(&reader, range, filter)?;
+    let cache_enabled: bool = query
+        .connection
+        .query_row(
+            "SELECT current_setting('enable_external_file_cache')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(query_error)?;
+    assert!(!cache_enabled);
+    let stored: u64 = query
+        .connection
+        .query_row(
+            "SELECT count(*) FROM duckdb_columns() WHERE table_name='selected_contributions' \
+         AND column_name IN ('context_size','cost_provenance','actual_billing_micros')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(query_error)?;
+    assert_eq!(stored, 0);
+    let linked: (u64, u64) = query.connection.query_row(
+        &format!(
+            "SELECT count(*) FILTER (WHERE record_id='priced-0' AND work_operation_id='current'), \
+                    count(*) FILTER (WHERE response_id='priced-response' AND work_operation_id='priced') \
+             FROM ({})",
+            query.work_contributions()
+        ), [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(query_error)?;
+    assert_eq!(linked, (1, observations - 1));
+    let summary = reader.summary_from_query(range, filter, &query)?;
+    assert_eq!(summary["records"], observations + 1);
+    let report = reader.review_from_query(range, filter, &query)?;
+    let exact = |value: u64| serde_json::json!({"measured":value,"exact":value,"unknown":0});
+    assert_eq!(
+        report["contextSize"]["contextTokens"],
+        exact(observations * 3)
+    );
+    assert_eq!(
+        report["cost"]["estimatedApiEquivalentCostMicros"],
+        exact(observations * 7)
+    );
+    assert_eq!(
+        report["cost"]["actualBillingMicros"],
+        exact(observations * 6)
+    );
+    Ok(())
+}
+
+#[test]
+fn finite_review_deduplicates_reused_ids_before_selecting_token_and_gap_evidence() -> Result<()> {
+    check_reused_ids(/*retire_review*/ false)?;
+    check_reused_ids(/*retire_review*/ true)
+}
+
+fn check_reused_ids(retire_review: bool) -> Result<()> {
+    const DAY: i64 = 86_400_000;
+    let directory = tempdir()?;
+    let root = directory.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(root)?;
+    let token = |id: &str, at: i64, input: u64| {
+        let mut row = UsageRecord::new_millis(id, at, input, /*output_tokens*/ 0)
+            .with_repository("repository-a");
+        row.event = Some("token_observation".into());
+        row.provider_total_tokens = Some(input);
+        row.coverage = Some("recorded".into());
+        row
+    };
+    journal.append_record(token("reused", DAY, /*input*/ 10))?;
+    journal.append_record(token("different", DAY, /*input*/ 4))?;
+    let mut old = started("old", "tool", DAY);
+    old.thread_id = None;
+    journal.append_record(finished(&old, DAY + 1, /*duration_ms*/ 1))?;
+    publisher.publish_batch(limits())?;
+    let policy = crate::RetentionPolicy::default();
+    let mut maintenance = crate::detail_retention::Maintenance::default();
+    maintenance.advance_admission(root, policy, 10 * DAY)?;
+    crate::token_rollup::compact_one(root, policy, 10 * DAY)?;
+    if retire_review {
+        crate::review_retention::maintain(
+            root,
+            policy.raw_cutoff(10 * DAY),
+            policy.inactive_cutoff(10 * DAY),
+        )?;
+    }
+    maintenance.step_index(root, /*max_entries*/ 64)?;
+    journal.append_record(token("reused", 9 * DAY, /*input*/ 21))?;
+    journal.append_record(token("other", 9 * DAY, /*input*/ 5))?;
+    let mut gap = UsageRecord::new_millis(
+        "gap",
+        9 * DAY,
+        /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_repository("repository-a");
+    gap.event = Some("coverage_gap".into());
+    gap.missing_observations = Some(3);
+    journal.append_record(gap)?;
+    journal.append_record(started("unresolved", "tool", 9 * DAY))?;
+    publisher.publish_batch(limits())?;
+    let reader = crate::UsageReader::open_at(root)?;
+    assert_eq!(reader.manifest().retired_review_operations, 1);
+    assert_eq!(
+        reader.manifest().retired_review_contributions,
+        if retire_review { 3 } else { 0 }
+    );
+    let filter = UsageFilter::default().for_repository("repository-a");
+    // Raw aggregates preserve the retired total. Review evidence keeps the
+    // first selected version of a repeated record ID. Once rolled up, the
+    // old tokens have no record IDs and contribute their full totals.
+    for (from, records, input, provider) in [
+        (0, 7, 40, if retire_review { 40 } else { 19 }),
+        (2 * DAY, 4, 26, 26),
+        (9 * DAY, 4, 26, 26),
+    ] {
+        let range = TimeRange::from_millis(from, 10 * DAY)?;
+        let window = reader.prepare_window(range, &filter)?;
+        let summary = window.summary()?;
+        assert_eq!(summary, reader.summary(range, &filter)?);
+        assert_eq!(summary["records"], records);
+        assert_eq!(summary["inputTokens"], input);
+        assert_eq!(
+            summary["counts"]["operations"],
+            if from == 0 { 2 } else { 1 }
+        );
+        assert_eq!(summary["counts"]["unfinished"], 1);
+        let review = window.performance_review()?;
+        assert_eq!(review["tokens"][0]["measuredTokens"], provider);
+        assert_eq!(
+            review["coverage"]["coverageEvents"][0]["missingObservations"],
+            3
+        );
+        assert_eq!(
+            review["timing"]["unknownReasons"],
+            serde_json::json!({"tool:retired_interval":1,"tool:missing_end":1})
+        );
+    }
+    Ok(())
 }
 
 #[test]

@@ -31,6 +31,8 @@ use crate::review_storage::CLASSIFICATION_COLUMNS;
 use crate::review_storage::CONTRIBUTION_COLUMNS;
 use crate::review_storage::OPERATION_COLUMNS;
 
+#[path = "report_selection.rs"]
+mod selection;
 #[path = "report_tail.rs"]
 mod tail;
 #[path = "report_work_lookup.rs"]
@@ -57,13 +59,19 @@ pub(crate) struct ReportQuery {
     pub(crate) background_cancellation:
         Option<std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>>,
     pub(crate) operations: String,
+    pub(crate) operation_details: String,
     pub(crate) operation_statistics: String,
     pub(crate) retained_operation_statistics: String,
+    pub(crate) lifetime_retained_operation_statistics: String,
     pub(crate) contributions: String,
+    pub(crate) context_and_cost_source: String,
     work_operations: String,
     pub(crate) complete_from_sequence: u64,
     pub(crate) work_assignment_coverage: crate::WorkAssignmentCoverage,
     pub(crate) complete_observations: bool,
+    /// Exact pre-filter observation count when the retained window has been
+    /// reduced to token and coverage facts for the remaining report queries.
+    pub(crate) selected_record_count: Option<u64>,
     /// Only the default outcome timing of this immutable prepared selection.
     pub(crate) default_outcome_timings: OnceLock<crate::OutcomeTimings>,
 }
@@ -111,6 +119,16 @@ impl ReportQuery {
         };
         check()?;
         let table = materialization.table();
+        let finite_report =
+            range != TimeRange::all() && matches!(materialization, Materialization::Foreground);
+        let large_selection = finite_report
+            && reader.manifest.retired_observations != 0
+            && reader.manifest.watermark > crate::review_state::REVIEW_PARTITION_SIZE;
+        if large_selection {
+            // This private in-memory database already retains the selected
+            // facts. Do not retain source file buffers across query stages.
+            execute("SET enable_external_file_cache = false")?;
+        }
         let descriptor = load_review_projection(&reader.root, &reader.manifest)?;
         let directory = reader.root.join("segments");
         let operation_columns = sql_columns(OPERATION_COLUMNS);
@@ -142,19 +160,39 @@ impl ReportQuery {
             }
             classification_files.clone_from(&descriptor.classification_files);
         }
-        // Current complete publications contain one row per operation and one
-        // first-write record per contribution. Retained and partial families
-        // keep the conservative deduplication path.
-        let canonical = reader.manifest.retired_observations == 0
-            && reader.manifest.retired_review_operations == 0
-            && reader.manifest.retired_review_contributions == 0
+        // Raw observation retirement does not change the operation index.
+        // A single open operation can keep an old partition eligible. Sorting
+        // all of its completed operations before clipping the interval would
+        // make a short report pay for the repository's entire history.
+        // A current exact operation index excludes retired addresses. A
+        // subsequent operation with a reused ID has a new first sequence.
+        let canonical_operations = descriptor.as_ref().is_some_and(|value| {
+            value.complete_from_sequence == 1
+                && (value.operation_id_index_file.is_some()
+                    || (reader.manifest.retired_review_operations == 0
+                        && value.retired_operation_rows == 0
+                        && value.operation_rollup_files.is_empty()))
+        });
+        // Even when older raw detail has retired, the exact ID index keeps
+        // every observation at or after the admission cutoff. An older copy
+        // of a reused ID is outside this scope before duplicate selection.
+        let exact_record_ids = reader.manifest.retired_observations == 0
+            || reader
+                .manifest
+                .raw_admission_cutoff_at_ms
+                .is_some_and(|cutoff| range.start_ms() >= cutoff);
+        let complete_contributions = reader.manifest.retired_review_contributions == 0
             && descriptor.as_ref().is_some_and(|value| {
                 value.complete_from_sequence == 1
-                    && value.retired_operation_rows == 0
                     && value.retired_contribution_rows == 0
-                    && value.operation_rollup_files.is_empty()
                     && value.contribution_rollup_files.is_empty()
             });
+        let weighted_contributions = descriptor.as_ref().is_some_and(|value| {
+            value.complete_from_sequence == 1
+                && value.retired_contribution_rows > 0
+                && value.retired_contribution_rows == reader.manifest.retired_review_contributions
+                && !value.contribution_rollup_files.is_empty()
+        });
         check()?;
         let tail = canonical_tail(reader, &connection)?;
         let operation_ids = tail
@@ -259,7 +297,7 @@ impl ReportQuery {
         // predicates stay after latest so an older open state cannot reappear.
         let operation_source = format!("SELECT * FROM ({operation_source}) AS r WHERE {predicate}");
         let operation_tail = format!("SELECT * FROM ({operation_tail}) AS r WHERE {predicate}");
-        let latest = if canonical {
+        let latest = if canonical_operations {
             if states.is_empty() {
                 operation_source
             } else {
@@ -335,18 +373,51 @@ impl ReportQuery {
             &reader.corrections,
         )?;
         let eligible = crate::reader_query::eligible_corrections(&reader.manifest);
-        let facts = if canonical {
+        let mut selected_record_count = None;
+        let mut complete_selection = complete_contributions && exact_record_ids;
+        let facts = if complete_selection {
             // UsageReader has already removed published IDs from its bounded
             // tail, or withheld that entire overlay when proof is unavailable.
-            format!("{contribution_source} UNION ALL {contribution_tail}")
+            let source = format!("{contribution_source} UNION ALL {contribution_tail}");
+            if large_selection {
+                selected_record_count = Some(
+                    connection
+                        .query_row(
+                            &format!("SELECT count(*)::UBIGINT FROM ({source})"),
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(query_error)?,
+                );
+            }
+            source
+        } else if (complete_contributions || weighted_contributions) && finite_report {
+            let scoped = selection::select(
+                &connection,
+                format!("{contribution_source} UNION ALL {contribution_tail}"),
+                weighted_contributions,
+            )?;
+            complete_selection = scoped.unique;
+            selected_record_count = Some(scoped.records);
+            scoped.facts
         } else {
             format!(
                 "SELECT * FROM ({contribution_source} UNION ALL {contribution_tail}) \
                  QUALIFY row_number() OVER (PARTITION BY record_id ORDER BY source_sequence) = 1"
             )
         };
-        let contributions = format!(
-            "WITH facts AS ({facts}), \
+        let contributions = if reader.manifest.correction_files.is_empty()
+            && reader.corrections.is_empty()
+        {
+            format!(
+                "SELECT * REPLACE (input_tokens::HUGEINT AS input_tokens, \
+                    cached_input_tokens::HUGEINT AS cached_input_tokens, \
+                    output_tokens::HUGEINT AS output_tokens, \
+                    reasoning_output_tokens::HUGEINT AS reasoning_output_tokens) FROM ({facts})"
+            )
+        } else {
+            format!(
+                "WITH facts AS ({facts}), \
              corrections AS (SELECT * FROM ({correction_source} UNION ALL {correction_tail}) \
              WHERE {eligible} \
              QUALIFY row_number() OVER (PARTITION BY id ORDER BY observed_at) = 1), \
@@ -358,7 +429,19 @@ impl ReportQuery {
                     r.output_tokens::HUGEINT + COALESCE(d.o,0) output_tokens, \
                     r.reasoning_output_tokens::HUGEINT + COALESCE(d.r,0) reasoning_output_tokens \
              FROM facts r LEFT JOIN deltas d USING(record_id) WHERE {predicate}"
-        );
+            )
+        };
+        // Lifecycle-only events count towards the summary. All other report
+        // queries consume only corrected token measurements and coverage gaps.
+        let contributions = if selected_record_count.is_some() {
+            format!(
+                "SELECT * FROM ({contributions}) WHERE ({}) OR event='coverage_gap' \
+                 OR missing_observations IS NOT NULL OR missing_observations_sum IS NOT NULL",
+                crate::review_aggregate::TOKEN_PREDICATE,
+            )
+        } else {
+            contributions
+        };
         let operation_statistics = crate::review_aggregate::statistics_source(
             &reader.root,
             descriptor.as_deref(),
@@ -366,23 +449,68 @@ impl ReportQuery {
             range,
             filter,
         )?;
-        let retained_operation_statistics = crate::review_aggregate::retained_statistics_source(
-            &reader.root,
-            descriptor.as_deref(),
-            range,
-            filter,
-        )?;
+        // Build both SQL sources while the pinned descriptor is available.
+        // Timing needs every retired interval, even for a finite window.
+        let retained = |range| {
+            crate::review_aggregate::retained_statistics_source(
+                &reader.root,
+                descriptor.as_deref(),
+                range,
+                filter,
+            )
+        };
+        let retained_operation_statistics = retained(range)?;
+        let lifetime_retained_operation_statistics = retained(TimeRange::all())?;
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
+        let operation_details = if large_selection && canonical_operations {
+            selection::materialize_operations(&connection, &operations)?;
+            operations
+        } else {
+            execute(&format!(
+                "CREATE {table} selected_operations AS {operations}"
+            ))?;
+            "SELECT * FROM selected_operations".into()
+        };
+        // Detail-only statistics read the already selected operation table.
+        // Keep immutable rollups materialized for reuse across report facets.
+        let statistics = if matches!(materialization, Materialization::Foreground)
+            && descriptor
+                .as_ref()
+                .is_none_or(|value| value.operation_rollup_files.is_empty())
+        {
+            "TEMP VIEW"
+        } else {
+            table
+        };
         execute(&format!(
-            "CREATE {table} selected_operations AS {operations}"
+            "CREATE {statistics} selected_operation_statistics AS {operation_statistics}"
         ))?;
-        execute(&format!(
-            "CREATE {table} selected_operation_statistics AS {operation_statistics}"
-        ))?;
-        execute(&format!(
-            "CREATE {table} selected_contributions AS {contributions}"
-        ))?;
+        let contributions = if finite_report {
+            selection::contribution_projection(
+                &connection,
+                &contributions,
+                states.iter().any(|state| state.response_id.is_some()),
+            )?
+        } else {
+            contributions
+        };
+        // Only the context and cost aggregate uses these large per-request
+        // payloads. Read those columns from the exact same pinned, corrected
+        // selection on demand instead of retaining a copy beside every link.
+        let context_and_cost_source = if large_selection && selected_record_count.is_some() {
+            execute(&format!(
+                "CREATE {table} selected_contributions AS \
+                 SELECT * EXCLUDE (context_size,cost_provenance,actual_billing_micros) \
+                 FROM ({contributions})"
+            ))?;
+            contributions
+        } else {
+            execute(&format!(
+                "CREATE {table} selected_contributions AS {contributions}"
+            ))?;
+            "SELECT * FROM selected_contributions".into()
+        };
         execute(&format!(
             "CREATE {table} selected_classifications AS {classifications}"
         ))?;
@@ -404,37 +532,51 @@ impl ReportQuery {
             )?;
         }
         check()?;
-        let names = operation_columns
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<Vec<_>>()
-            .join(", ");
+        // The lookup contains exactly one row per requested ID missing from
+        // selected_operations. Only a journal overlay can duplicate these IDs.
+        let names = "operation_id,source_sequence,response_id,work_native_project_id,workstream_id,work_outcome_id";
         let work_operations = format!(
-            "SELECT * FROM (SELECT {names} FROM selected_operations UNION ALL \
-             {operation_tail} UNION ALL SELECT * FROM work_operation_lookup) \
-             QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC)=1"
+            "SELECT {names} FROM selected_operations UNION ALL \
+             SELECT {names} FROM work_operation_lookup"
         );
+        let work_operations = if states.is_empty() {
+            work_operations
+        } else {
+            format!(
+                "SELECT * FROM ({work_operations} UNION ALL SELECT {names} FROM ({operation_tail})) \
+                 QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC)=1"
+            )
+        };
+        let complete_observations = complete_selection
+            && reader.manifest.unapplied_retention_records == 0
+            && reader.manifest.unapplied_retention_corrections == 0
+            && ((reader.manifest.retired_observations == 0 && !weighted_contributions)
+                || (reader.manifest.correction_files.is_empty()
+                    && reader.corrections.is_empty()
+                    && selection::covers_rollups(
+                        &connection,
+                        reader,
+                        range,
+                        &predicate,
+                        weighted_contributions,
+                    )?));
         Ok(Self {
             connection,
             materialization,
             background_cancellation,
             operations: "SELECT * FROM selected_operations".into(),
+            operation_details,
             operation_statistics: "SELECT * FROM selected_operation_statistics".into(),
             retained_operation_statistics,
+            lifetime_retained_operation_statistics,
             contributions: "SELECT * FROM selected_contributions".into(),
+            context_and_cost_source,
             work_operations,
             complete_from_sequence,
             work_assignment_coverage,
             default_outcome_timings: OnceLock::new(),
-            complete_observations: complete_from_sequence == 1
-                && reader.manifest.retired_observations == 0
-                && reader.manifest.retired_review_contributions == 0
-                && reader.manifest.unapplied_retention_records == 0
-                && reader.manifest.unapplied_retention_corrections == 0
-                && descriptor.as_ref().is_some_and(|value| {
-                    value.retired_contribution_rows == 0
-                        && value.contribution_rollup_files.is_empty()
-                }),
+            complete_observations,
+            selected_record_count,
         })
     }
 

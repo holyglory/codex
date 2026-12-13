@@ -114,7 +114,7 @@ impl UsageReader {
                             cached_input_tokens: row.get(1)?,
                             output_tokens: row.get(2)?,
                             reasoning_output_tokens: row.get(3)?,
-                            records: row.get(4)?,
+                            records: query.selected_record_count.unwrap_or(row.get(4)?),
                         })
                     },
                 )
