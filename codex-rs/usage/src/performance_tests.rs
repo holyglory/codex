@@ -687,11 +687,9 @@ fn retained_model_total_coverage_plan() {
     );
     fs::create_dir(&evidence).expect("new immutable diagnostic directory");
     let root = artifact.join("codex-home").join(USAGE_DIRECTORY_NAME);
-    let _pin =
-        crate::reclamation::SnapshotPin::acquire(&root).expect("pin retained immutable files");
-    let manifest = ManifestStore::new(root.join("manifest.json"))
-        .load()
-        .expect("retained manifest");
+    let (_pin, parsed) =
+        crate::reclamation::SnapshotPin::load(&root).expect("pin retained immutable files");
+    let manifest = parsed.value;
     let projection = load_review_projection(&root, &manifest)
         .expect("retained projection")
         .expect("published operations");

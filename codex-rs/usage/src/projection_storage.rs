@@ -1,7 +1,7 @@
 //! Bound obsolete review descriptors independently of the full segment sweep.
-//! All three producers reserve and install under .snapshot.lock. Readers pin
-//! before loading the manifest. A name is reused only after all older readers
-//! have gone, and create_new never overwrites a file, even after a crash.
+//! All three producers reserve and install under .snapshot.lock. A retired
+//! name can be reused as soon as its own readers finish. The fixed lock files
+//! stay outside segments so unlinking a descriptor never replaces its lock.
 use std::fs;
 use std::fs::TryLockError;
 use std::io;
@@ -18,6 +18,27 @@ const SLOTS: usize = 64;
 const GIB: u64 = 1 << 30;
 const MAX_RETIRED_BYTES: u64 = GIB;
 const FREE_RESERVE: u64 = GIB;
+pub(crate) const ADMISSION_LOCK: &str = ".projection-admission.lock";
+
+fn slot_lock(root: &Path, index: usize) -> Result<fs::File> {
+    storage_file::open_read_write(&root.join(format!(".review-projection-slot-{index:02}.pin")))
+}
+
+/// Unique names outside the fixed slots are covered by the full sweep's
+/// reader lock. Never derive an arbitrary lock path from manifest contents.
+pub(crate) fn pin(root: &Path, name: &str) -> Result<Option<fs::File>> {
+    let Some(index) = name
+        .strip_prefix("review-projection-slot-")
+        .and_then(|suffix| suffix.strip_suffix(".json"))
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .filter(|index| *index < SLOTS)
+    else {
+        return Ok(None);
+    };
+    let file = slot_lock(root, index)?;
+    file.lock_shared()?;
+    Ok(Some(file))
+}
 
 pub(crate) struct ProjectionSlot {
     name: String,
@@ -43,8 +64,7 @@ impl ProjectionSlot {
             }
             match fs::symlink_metadata(root.join("segments").join(&name)) {
                 Ok(metadata) if metadata.is_file() => {
-                    bytes = bytes.saturating_add(metadata.len());
-                    retired.push(name);
+                    retired.push((index, name, metadata.len()));
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -53,20 +73,29 @@ impl ProjectionSlot {
                 Err(error) => return Err(error.into()),
             }
         }
-        // The fixed inventory avoids enumerating millions of unrelated files.
-        // Retry on each publication, including after a failed maintenance pass.
+        // A reader that lost an admission race can briefly close pruning while
+        // it pins a fresh manifest. Neither this guard nor any slot is waited on.
         if !retired.is_empty() {
-            let readers = storage_file::open_read_write(&root.join(".readers.lock"))?;
-            match readers.try_lock() {
-                Ok(()) => {
-                    for name in retired {
-                        fs::remove_file(root.join("segments").join(&name))?;
-                        vacant.get_or_insert(name);
-                    }
-                    bytes = 0;
-                }
-                Err(TryLockError::WouldBlock) => {}
+            let admission = storage_file::open_read_write(&root.join(ADMISSION_LOCK))?;
+            let prune = match admission.try_lock() {
+                Ok(()) => true,
+                Err(TryLockError::WouldBlock) => false,
                 Err(TryLockError::Error(error)) => return Err(error.into()),
+            };
+            for (index, name, len) in retired {
+                if prune {
+                    let pin = slot_lock(root, index)?;
+                    match pin.try_lock() {
+                        Ok(()) => {
+                            fs::remove_file(root.join("segments").join(&name))?;
+                            vacant.get_or_insert(name);
+                            continue;
+                        }
+                        Err(TryLockError::WouldBlock) => {}
+                        Err(TryLockError::Error(error)) => return Err(error.into()),
+                    }
+                }
+                bytes = bytes.saturating_add(len);
             }
         }
         // Allow one replacement of a live descriptor larger than the normal

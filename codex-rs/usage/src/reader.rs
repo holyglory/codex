@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use crate::Freshness;
 use crate::JournalCheckpoint;
 use crate::JournalPayload;
-use crate::ManifestStore;
 use crate::Result;
 use crate::StorageError;
 use crate::TimeRange;
@@ -141,8 +140,7 @@ impl UsageReader {
     /// Pin published metadata and a bounded, complete journal tail.
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        let pin = crate::reclamation::SnapshotPin::acquire(&root)?;
-        let parsed = ManifestStore::new(root.join("manifest.json")).load_shared()?;
+        let (pin, parsed) = crate::reclamation::SnapshotPin::load(&root)?;
         let metadata_revision = parsed.revision;
         let metadata_identity = parsed.identity;
         let manifest = parsed.value;

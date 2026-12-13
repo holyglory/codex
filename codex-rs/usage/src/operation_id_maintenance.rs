@@ -47,10 +47,9 @@ impl Maintenance {
         if max_entries == 0 {
             return Err(invalid("operation-id step needs a positive budget"));
         }
-        let pin = SnapshotPin::acquire(root)?;
+        let (pin, parsed) = SnapshotPin::load(root)?;
         let store = ManifestStore::new(root.join("manifest.json"));
-        let manifest = store.load()?;
-        let Some(source) = review_projection::load_review_projection_shared(root, &manifest)?
+        let Some(source) = review_projection::load_review_projection_shared(root, &parsed.value)?
         else {
             return Ok(false);
         };

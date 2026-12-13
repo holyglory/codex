@@ -40,7 +40,7 @@ const SEGMENTS_DIRECTORY_NAME: &str = "segments";
 /// segments and an in-memory snapshot/tail query view.
 #[derive(Debug)]
 pub struct UsageStore {
-    _pin: crate::reclamation::SnapshotPin,
+    pin: crate::reclamation::SnapshotPin,
     root: PathBuf,
     journal: UsageJournal,
     manifest_store: ManifestStore,
@@ -59,10 +59,10 @@ impl UsageStore {
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         storage_file::ensure_usage_directory(&root)?;
-        let pin = crate::reclamation::SnapshotPin::acquire(&root)?;
+        let (pin, parsed) = crate::reclamation::SnapshotPin::load(&root)?;
         let journal = UsageJournal::new(root.join(JOURNAL_FILE_NAME));
         let manifest_store = ManifestStore::new(root.join(MANIFEST_FILE_NAME));
-        let mut manifest = manifest_store.load()?;
+        let mut manifest = std::sync::Arc::unwrap_or_clone(parsed.value);
         if manifest.format_version != MANIFEST_FORMAT_VERSION {
             return Err(StorageError::InvalidData(format!(
                 "unsupported usage manifest version {}",
@@ -84,7 +84,7 @@ impl UsageStore {
             manifest.add_pending_correction(correction.id.clone());
         }
         Ok(Self {
-            _pin: pin,
+            pin,
             root,
             journal,
             manifest_store,
@@ -363,6 +363,7 @@ impl UsageStore {
         manifest.segment_files = segment_files;
         self.manifest_store.save(&manifest)?;
         self.manifest = manifest.clone();
+        self.pin.release_projection();
         self.memory
             .install_snapshot(UsageSnapshot::new(manifest.clone(), segments)?);
         let _ = self.memory.take_tail();

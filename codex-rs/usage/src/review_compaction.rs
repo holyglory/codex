@@ -348,13 +348,12 @@ pub fn compact_one(root: &Path) -> Result<bool> {
         Err(TryLockError::WouldBlock) => return Ok(false),
         Err(TryLockError::Error(error)) => return Err(error.into()),
     }
-    let _pin = SnapshotPin::acquire(root)?;
-    let manifest = ManifestStore::new(root.join("manifest.json"))
-        .load_shared()?
-        .value;
-    let Some(descriptor) = load_review_projection_shared(root, &manifest)? else {
+    let (mut pin, parsed) = SnapshotPin::load(root)?;
+    let Some(descriptor) = load_review_projection_shared(root, &parsed.value)? else {
         return Ok(false);
     };
+    // The merge uses the decoded descriptor and the globally pinned raw files.
+    pin.release_projection();
     let canonical = descriptor
         .contribution_fragments
         .iter()

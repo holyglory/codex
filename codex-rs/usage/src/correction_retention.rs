@@ -42,9 +42,9 @@ impl Maintenance {
     /// Inspect at most 32 file names and one bounded capture sidecar. Cursor
     /// movement persists without reporting retirement or advancing generation.
     pub(crate) fn step(&mut self, root: &Path) -> Result<bool> {
-        let _pin = crate::reclamation::SnapshotPin::acquire(root)?;
+        let (mut pin, parsed) = crate::reclamation::SnapshotPin::load(root)?;
         let store = ManifestStore::new(root.join("manifest.json"));
-        let source = store.load()?;
+        let source = parsed.value;
         let Some(cutoff) = source.raw_admission_cutoff_at_ms else {
             return Ok(false);
         };
@@ -62,22 +62,23 @@ impl Maintenance {
                     hour.saturating_mul(1_000).saturating_add(3_600_000) <= cutoff
                 })
             });
-        let mut candidate = source.clone();
+        let mut candidate = source.as_ref().clone();
         candidate.correction_retention_scan_offset =
             selected.map_or((start + scanned) % count, |i| (i + 1) % count);
         let Some(index) = selected else {
             return install_candidate(root, &store, &source, candidate, Change::Cursor);
         };
         let file = &source.correction_files[index];
-        let review_files = crate::review_projection::load_review_projection(root, &source)?
+        let review_files = crate::review_projection::load_review_projection_shared(root, &source)?
             .map(|review| {
                 review
                     .contribution_fragments
-                    .into_iter()
-                    .map(|fragment| fragment.file)
+                    .iter()
+                    .map(|fragment| fragment.file.clone())
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        pin.release_projection();
         let live_files = source
             .segment_files
             .iter()

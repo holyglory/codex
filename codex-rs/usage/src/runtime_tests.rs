@@ -246,11 +246,15 @@ fn full_projection_slots_retry_without_another_capture_after_readers_leave() -> 
     ))?;
     let first = UsagePublisher::open_at(root)?.publish_batch(PUBLICATION_LIMITS)?;
     let reader = crate::UsageReader::open_at(root)?;
+    // Populate the other slots without running another 63 Parquet exports.
+    // Each descriptor needs its own reader to create genuine slot pressure.
+    let segments = root.join("segments");
+    let original = segments.join(first.review_projection_file.as_ref().expect("first slot"));
+    let mut pins = Vec::new();
     for index in 1..64 {
-        std::fs::write(
-            root.join(format!("segments/review-projection-slot-{index:02}.json")),
-            b"{",
-        )?;
+        let name = format!("review-projection-slot-{index:02}.json");
+        std::fs::copy(&original, segments.join(&name))?;
+        pins.push(crate::projection_storage::pin(root, &name)?.expect("pinned slot"));
     }
     journal.append_record(crate::UsageRecord::new(
         "two", /*observed_at*/ 2, /*input_tokens*/ 3, /*output_tokens*/ 1,
@@ -277,7 +281,9 @@ fn full_projection_slots_retry_without_another_capture_after_readers_leave() -> 
         crate::reclamation::reclaim(root)?,
         crate::reclamation::Reclamation::default()
     );
-    drop(reader);
+    // Release just one middle slot. Neither the oldest reader nor the
+    // remaining 62 pins should prevent a retry without a new capture.
+    drop(pins.remove(/*index*/ 31));
     request.completion.send(()).expect("retry");
     ready
         .recv_timeout(Duration::from_secs(20))
@@ -290,6 +296,17 @@ fn full_projection_slots_retry_without_another_capture_after_readers_leave() -> 
         journal.checkpoint()?.sequence
     );
     assert_eq!(recovered.manifest().snapshot_totals.input_tokens, 5);
+    assert_eq!(
+        recovered.manifest().review_projection_file.as_deref(),
+        Some("review-projection-slot-32.json")
+    );
+    assert_eq!(
+        crate::review_projection::load_review_projection_shared(root, reader.manifest())?
+            .expect("oldest reader")
+            .watermark
+            .sequence,
+        first.watermark
+    );
     Ok(())
 }
 

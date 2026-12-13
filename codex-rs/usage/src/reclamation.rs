@@ -1,6 +1,5 @@
-//! Retire obsolete snapshot files after every older reader has released its pin.
-//! Publication owns the snapshot lock; the short reader admission lock only
-//! establishes that new readers can reference the current manifest exclusively.
+//! The full sweep waits for raw segment and journal readers. Reusable projection
+//! slots can be reclaimed independently while those readers are still active.
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::fs::TryLockError;
@@ -11,14 +10,48 @@ use crate::JournalCheckpoint;
 use crate::ManifestStore;
 use crate::Result;
 use crate::UsageManifest;
+use crate::metadata_cache::Identity;
+use crate::metadata_cache::Parsed;
+use crate::projection_storage;
 use crate::storage_file;
 
 #[derive(Debug)]
 pub(crate) struct SnapshotPin {
     _file: File,
+    projection: Option<File>,
 }
 
 impl SnapshotPin {
+    /// Keep raw files and journal offsets stable before opening the manifest.
+    /// The publisher can recycle a slot between reading its name and pinning
+    /// it, even at the same watermark. Verify the opened manifest's identity
+    /// after locking. On a race, prevent pruning for just one fresh read.
+    pub(crate) fn load(root: &Path) -> Result<(Self, Parsed<UsageManifest>)> {
+        let mut pin = Self::acquire(root)?;
+        let store = ManifestStore::new(root.join("manifest.json"));
+        let mut parsed = store.load_shared()?;
+        if let Some(name) = parsed.value.review_projection_file.as_deref()
+            && let Some(slot) = projection_storage::pin(root, name)?
+        {
+            let current = Identity::from_metadata(&std::fs::metadata(store.path())?);
+            if parsed.identity.as_ref() == Some(&current) {
+                pin.projection = Some(slot);
+            } else {
+                drop(slot);
+                let _admission = Self::lock(root, projection_storage::ADMISSION_LOCK)?;
+                parsed = store.load_shared()?;
+                if let Some(name) = parsed.value.review_projection_file.as_deref() {
+                    pin.projection = projection_storage::pin(root, name)?;
+                }
+            }
+        }
+        Ok((pin, parsed))
+    }
+
+    pub(crate) fn release_projection(&mut self) {
+        self.projection = None;
+    }
+
     pub(crate) fn acquire(root: &Path) -> Result<Self> {
         Self::lock(root, ".readers.lock")
     }
@@ -33,7 +66,10 @@ impl SnapshotPin {
     fn lock(root: &Path, name: &str) -> Result<Self> {
         let file = storage_file::open_read_write(&root.join(name))?;
         file.lock_shared()?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            projection: None,
+        })
     }
 }
 

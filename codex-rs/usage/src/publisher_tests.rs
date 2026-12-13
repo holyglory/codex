@@ -29,6 +29,17 @@ fn limits() -> JournalReadLimits {
     }
 }
 
+fn projection_slots(segments: &Path) -> io::Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(segments)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with("review-projection-slot-") && name.ends_with(".json") {
+            names.insert(name);
+        }
+    }
+    Ok(names)
+}
+
 fn assert_private_store(root: &Path, manifest: &UsageManifest) {
     for directory in [root.to_path_buf(), root.join("segments")] {
         codex_private_storage::verify_private_directory(&directory)
@@ -1346,7 +1357,7 @@ fn crash_orphans_are_not_read_or_overwritten_and_open_is_metadata_only() {
 }
 
 #[test]
-fn concurrent_publishers_reload_under_the_publisher_lock() {
+fn concurrent_publishers_reload_under_the_publisher_lock() -> Result<()> {
     let directory = tempdir().expect("directory");
     let root = directory.path().to_path_buf();
     let journal = UsageJournal::new(root.join("events.jsonl"));
@@ -1354,9 +1365,12 @@ fn concurrent_publishers_reload_under_the_publisher_lock() {
     // than the trigger number of runs. Keep the smallest fixture that reaches
     // that path while retaining one-entry publications for lock contention.
     let record_count = crate::id_index_compaction::ID_COMPACTION_TRIGGER + 3;
+    journal.append_record(record("record-0", /*at*/ 5, /*input*/ 1))?;
+    let first = UsagePublisher::open_at(&root)?.publish_batch(limits())?;
+    let oldest = UsageReader::open_at(&root)?;
     journal
         .append_batch(
-            (0..record_count)
+            (1..record_count)
                 .map(|index| {
                     JournalPayload::Record(record(
                         &format!("record-{index}"),
@@ -1373,15 +1387,28 @@ fn concurrent_publishers_reload_under_the_publisher_lock() {
             let root = root.clone();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
-                let mut publisher = UsagePublisher::open_at(root).expect("publisher");
+                let mut publisher = UsagePublisher::open_at(&root).expect("publisher");
                 barrier.wait();
-                for _ in 0..record_count {
+                let mut rotating = UsageReader::open_at(&root).expect("initial view");
+                for step in 0..record_count {
                     let manifest = publisher
                         .publish_batch(JournalReadLimits {
                             max_entries: 1,
                             ..limits()
                         })
                         .expect("concurrent publication");
+                    // The oldest reader spans more than two full slot cycles.
+                    // Open the next view before releasing the previous one.
+                    if step.is_multiple_of(16) {
+                        let next = UsageReader::open_at(&root).expect("overlapping view");
+                        crate::review_projection::load_review_projection_shared(
+                            &root,
+                            rotating.manifest(),
+                        )
+                        .expect("still readable after concurrent publication")
+                        .expect("published projection");
+                        rotating = next;
+                    }
                     if manifest.watermark == record_count as u64 {
                         return;
                     }
@@ -1437,6 +1464,30 @@ fn concurrent_publishers_reload_under_the_publisher_lock() {
             ..UsageTotals::default()
         }
     );
+    // Both rotating readers have gone. Only the two still-pinned descriptors
+    // and the new current descriptor should survive another publication.
+    journal.append_record(record("after-merge", /*at*/ 6, /*input*/ 1))?;
+    let latest = UsagePublisher::open_at(&root)?.publish_batch(limits())?;
+    assert_eq!(
+        projection_slots(&root.join("segments"))?,
+        BTreeSet::from([
+            first.review_projection_file.expect("oldest slot"),
+            reader
+                .manifest()
+                .review_projection_file
+                .clone()
+                .expect("merged slot"),
+            latest.review_projection_file.expect("current slot"),
+        ])
+    );
+    let original = crate::review_projection::load_review_projection_shared(&root, oldest.manifest())?
+        .expect("lazy access to the first generation");
+    assert_eq!(original.watermark.sequence, 1);
+    assert_eq!(
+        oldest.totals(TimeRange::all(), &UsageFilter::default())?,
+        first.snapshot_totals
+    );
+    Ok(())
 }
 
 #[test]
@@ -1518,10 +1569,12 @@ fn projection_pressure_keeps_the_pinned_snapshot_and_resumes_from_the_journal() 
     let pinned = UsageReader::open_at(root)?;
     let snapshot = crate::review_projection::load_review_projection(root, &first)?;
     let segments = root.join("segments");
-    // Simulate an interrupted write filling the byte budget without allocating
-    // a gigabyte of test data. A count-only guard would still admit a write.
-    let orphan = segments.join("review-projection-slot-63.json");
+    // Keep an independent read lock on a sparse descriptor that fills the
+    // retired byte budget. An unpinned orphan must not block publication.
+    let name = "review-projection-slot-63.json";
+    let orphan = segments.join(name);
     fs::File::create_new(&orphan)?.set_len(1 << 30)?;
+    let pressure = crate::projection_storage::pin(root, name)?.expect("pinned large slot");
     journal.append_record(record("second", /*at*/ 2, /*input*/ 3))?;
     let inventory = || {
         fs::read_dir(&segments)
@@ -1552,9 +1605,13 @@ fn projection_pressure_keeps_the_pinned_snapshot_and_resumes_from_the_journal() 
     );
     let total = UsageReader::open_at(root)?.totals(TimeRange::all(), &UsageFilter::default())?;
     assert_eq!((total.records, total.input_tokens), (2, 5));
-    drop(pinned);
+    drop(pressure);
     let current = UsagePublisher::open_at(root)?.publish_batch(limits())?;
     assert!(!orphan.exists());
+    assert_eq!(
+        crate::review_projection::load_review_projection(root, pinned.manifest())?,
+        snapshot
+    );
     assert_eq!(current.watermark, journal.checkpoint()?.sequence);
     assert_eq!(current.snapshot_totals, total);
     assert_eq!(publisher.publish_batch(limits())?, current);
@@ -1572,17 +1629,6 @@ fn headline_import_does_not_pin_obsolete_descriptors_during_concurrent_publicati
     let reader = UsageReader::open_at(root)?;
     let old = crate::review_projection::load_review_projection(root, &first)?;
     let segments = root.join("segments");
-    let count = || {
-        fs::read_dir(&segments)
-            .unwrap()
-            .filter_map(std::result::Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("review-projection-")
-            })
-            .count()
-    };
     let publish_pair = || -> Result<()> {
         std::thread::scope(|scope| {
             let publish = || {
@@ -1602,7 +1648,7 @@ fn headline_import_does_not_pin_obsolete_descriptors_during_concurrent_publicati
         journal.append_record(record(&format!("record-{i}"), i, /*input*/ 1))?;
     }
     publish_pair()?;
-    assert_eq!(count(), 3);
+    assert_eq!(projection_slots(&segments)?.len(), 3);
     assert_eq!(
         crate::review_projection::load_review_projection(root, reader.manifest())?,
         old
@@ -1612,7 +1658,7 @@ fn headline_import_does_not_pin_obsolete_descriptors_during_concurrent_publicati
         journal.append_record(record(&format!("record-{i}"), i, /*input*/ 1))?;
     }
     publish_pair()?;
-    assert_eq!(count(), 2);
+    assert_eq!(projection_slots(&segments)?.len(), 2);
     assert_eq!(
         crate::reclamation::reclaim(root)?,
         crate::reclamation::Reclamation::default()

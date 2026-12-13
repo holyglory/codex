@@ -34,7 +34,7 @@ const MAX_ROLLUP_INPUTS: usize = 8;
 struct ReviewRetentionJob {
     _pin: SnapshotPin,
     root: PathBuf,
-    source: UsageManifest,
+    source: std::sync::Arc<UsageManifest>,
     prepared: UsageManifest,
     projection: Option<ReviewProjectionDescriptor>,
     progress: bool,
@@ -42,8 +42,8 @@ struct ReviewRetentionJob {
 
 impl ReviewRetentionJob {
     fn prepare(root: &Path, cutoff: i64, inactive_cutoff: i64) -> Result<Option<Self>> {
-        let pin = SnapshotPin::acquire(root)?;
-        let source = ManifestStore::new(root.join("manifest.json")).load()?;
+        let (mut pin, parsed) = SnapshotPin::load(root)?;
+        let source = parsed.value;
         if UsageJournal::new(root.join("events.jsonl"))
             .checkpoint()?
             .sequence
@@ -51,7 +51,7 @@ impl ReviewRetentionJob {
         {
             return Ok(None);
         }
-        let mut prepared = source.clone();
+        let mut prepared = source.as_ref().clone();
         let stamp = format!(
             "{}-{}",
             std::process::id(),
@@ -61,8 +61,9 @@ impl ReviewRetentionJob {
                 .as_nanos()
         );
         let (progress, projection) = retire(root, &mut prepared, cutoff, inactive_cutoff, &stamp)?;
+        pin.release_projection();
         Ok(
-            (prepared != source || projection.is_some()).then_some(Self {
+            (prepared != *source || projection.is_some()).then_some(Self {
                 _pin: pin,
                 root: root.to_path_buf(),
                 source,
@@ -83,7 +84,7 @@ impl ReviewRetentionJob {
         let store = ManifestStore::new(self.root.join("manifest.json"));
         // Compare the complete source, including metadata-only maintenance
         // changes that do not advance snapshot_generation.
-        if store.load()? != self.source {
+        if store.load()? != *self.source {
             return Ok(false);
         }
         // The snapshot lock now protects both the source and unpublished
