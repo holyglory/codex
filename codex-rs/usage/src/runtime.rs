@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 
 use crate::JournalCheckpoint;
 use crate::JournalReadLimits;
@@ -20,6 +21,8 @@ const PUBLICATION_LIMITS: JournalReadLimits = JournalReadLimits {
     max_bytes: 16 * 1024 * 1024,
     max_entries: 16_384,
 };
+const RETENTION_INTERVAL: Duration = Duration::from_secs(/*secs*/ 60);
+const COALESCE_INTERVAL: Duration = Duration::from_secs(/*secs*/ 5);
 
 struct PublisherRegistration {
     owner: Weak<PublisherOwner>,
@@ -159,7 +162,8 @@ impl UsagePublisherRuntime {
             .name("codex-usage-retention".into())
             .spawn(move || {
                 let mut retention_maintenance = crate::retention::Maintenance::default();
-                while let Ok(request) = maintain.recv() {
+                let mut pending = None;
+                while let Some(request) = pending.take().or_else(|| maintain.recv().ok()) {
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -180,8 +184,18 @@ impl UsagePublisherRuntime {
                         ),
                     };
                     if matches!(request.kind, MaintenanceKind::Retention) && result.is_ok() {
-                        let started = std::time::Instant::now();
+                        let started = Instant::now();
                         while started.elapsed() < Duration::from_secs(10) {
+                            // Yield between compactions to publication recovery
+                            // or shutdown, even if there is more optional work.
+                            match maintain.try_recv() {
+                                Ok(next) => {
+                                    pending = Some(next);
+                                    break;
+                                }
+                                Err(mpsc::TryRecvError::Disconnected) => return,
+                                Err(mpsc::TryRecvError::Empty) => {}
+                            }
                             match crate::review_compaction::compact_one(&maintenance_root) {
                                 Ok(true) => {}
                                 Ok(false) => break,
@@ -256,185 +270,166 @@ fn publish_loop(
     headline: mpsc::SyncSender<()>,
     global: mpsc::SyncSender<()>,
 ) {
-    let mut had_failure = false;
-    let mut pause_until = std::time::Instant::now();
-    let mut coalescing = None::<JournalCheckpoint>;
-    let mut catch_up = false;
+    publish_until_shutdown(
+        root,
+        receiver,
+        warm,
+        maintenance,
+        headline,
+        global,
+        Instant::now() + RETENTION_INTERVAL,
+    );
+}
+
+fn publish_until_shutdown(
+    root: PathBuf,
+    receiver: mpsc::Receiver<()>,
+    warm: mpsc::Sender<()>,
+    maintenance: mpsc::SyncSender<MaintenanceRequest>,
+    headline: mpsc::SyncSender<()>,
+    global: mpsc::SyncSender<()>,
+    mut next_maintenance: Instant,
+) {
+    let journal = crate::UsageJournal::new(root.join("events.jsonl"));
     let mut warm = Some(warm);
-    let mut handoff: Option<(MaintenanceKind, mpsc::Receiver<()>)> = None;
-    let mut shutdown_requested = false;
-    let mut pending_wake = false;
-    // Keep ordinary startup/prewarming on its established periodic cadence;
-    // publication errors request maintenance immediately below.
-    let mut next_maintenance = std::time::Instant::now() + Duration::from_secs(60);
+    let mut retention = None::<mpsc::Receiver<()>>;
+    let mut recovery = None::<mpsc::Receiver<()>>;
+    let mut failure = None;
+    let mut settled = None::<JournalCheckpoint>;
+    let mut pause_until = Instant::now();
+    let mut next_check = pause_until;
+
     loop {
-        if let Some((kind, completion)) = handoff.as_ref() {
-            let kind = *kind;
-            match completion.try_recv() {
-                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
-                    handoff = None;
-                    catch_up = true;
-                    if matches!(kind, MaintenanceKind::Retention) {
-                        next_maintenance = std::time::Instant::now() + Duration::from_secs(60);
-                    }
-                    if shutdown_requested && pending_wake {
-                        let _ = UsagePublisher::open_at(&root)
-                            .and_then(|mut publisher| publisher.publish_batch(PUBLICATION_LIMITS));
-                        return;
-                    }
-                    continue;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    match receiver.try_recv() {
-                        Ok(()) => {
-                            pending_wake = true;
-                            std::thread::sleep(Duration::from_millis(/*millis*/ 10));
-                            continue;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => {
-                            std::thread::sleep(Duration::from_millis(/*millis*/ 10));
-                            continue;
-                        }
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            shutdown_requested = true;
-                            pending_wake = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        // Drain notifications during backoff so a busy capture stream cannot
-        // force immediate retries. Keep shutdown interruptible. Large snapshots
-        // batch small updates, but leave room for the bounded report tail.
-        let remaining = pause_until.saturating_duration_since(std::time::Instant::now());
-        if !remaining.is_zero() {
-            match receiver.recv_timeout(remaining) {
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Ok(()) => {
-                    let Some(start) = coalescing else {
-                        continue;
-                    };
-                    if crate::UsageJournal::new(root.join("events.jsonl"))
-                        .checkpoint()
-                        .is_ok_and(|end| can_coalesce(start, end))
-                    {
-                        continue;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            catch_up = true;
-        }
-        // Polling while catching up observes channel closure between batches;
-        // continuous capture cannot keep a dropped runtime alive indefinitely.
-        let wait = if catch_up {
-            Duration::ZERO
-        } else {
-            Duration::from_secs(1)
-        };
+        // Check for shutdown even when catching up batch after batch. A busy
+        // stream of wakes never pushes back the coalescing or retry deadline.
+        let wait = next_check.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(wait) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        pause_until = std::time::Instant::now();
-        coalescing = None;
-        let maintenance_due = std::time::Instant::now() >= next_maintenance;
-        let result = UsagePublisher::open_at(&root)
-            .and_then(|mut publisher| publisher.publish_batch(PUBLICATION_LIMITS));
-        let mut maintenance_requested = maintenance_due.then_some(MaintenanceKind::Retention);
-        match result {
+        let now = Instant::now();
+        if let Some(start) = settled {
+            if let Ok(end) = journal.checkpoint() {
+                if now < pause_until && can_coalesce(start, end) {
+                    continue;
+                }
+                // Independent writers need no notification. Check their cheap
+                // journal frontier without reopening a large idle manifest.
+                if end == start && now < next_maintenance {
+                    next_check = now + Duration::from_secs(/*secs*/ 1);
+                    continue;
+                }
+            }
+        } else if now < pause_until {
+            continue;
+        }
+
+        let result = UsagePublisher::new(root.clone()).publish_batch(PUBLICATION_LIMITS);
+        let now = Instant::now();
+        let maintenance_requested = match result {
             Ok(manifest) => {
                 let _ = headline.try_send(());
                 let _ = global.try_send(());
-                let end = crate::UsageJournal::new(root.join("events.jsonl")).checkpoint();
-                catch_up = end
-                    .as_ref()
-                    .is_ok_and(|end| end.sequence > manifest.watermark);
-                // The worker warms immutable metadata after publication. Reads
-                // can always fall back independently if warming fails.
-                let _ = crate::ManifestStore::new(root.join("manifest.json")).load_shared();
-                let large = manifest
-                    .review_projection_file
-                    .as_deref()
-                    .and_then(|name| crate::review_storage::segment_path(&root, name).ok())
-                    .and_then(|path| std::fs::metadata(path).ok())
-                    .is_some_and(|meta| meta.len() >= 16 * 1024 * 1024);
                 let start = JournalCheckpoint {
                     sequence: manifest.watermark,
                     byte_offset: manifest.journal_byte_offset,
                 };
+                let end = journal.checkpoint();
+                let catch_up = end.as_ref().is_ok_and(|end| end.sequence > start.sequence);
+                settled = (manifest.pending_corrections.is_empty()
+                    && manifest.summaries_include_corrections)
+                    .then_some(start);
+                // Incremental descriptors can be tiny even for large stores.
+                // File size is only a scheduling hint. A descriptor must never
+                // be decoded here without a pin after the writer lock drops.
+                let large = manifest.segment_files.len() >= 512
+                    || manifest.review_segment_contributions.len() >= 512
+                    || manifest
+                        .review_projection_file
+                        .as_deref()
+                        .and_then(|name| crate::review_storage::segment_path(&root, name).ok())
+                        .and_then(|path| std::fs::metadata(path).ok())
+                        .is_some_and(|meta| meta.len() >= 16 * 1024 * 1024);
                 if large && end.is_ok_and(|end| can_coalesce(start, end)) {
-                    coalescing = Some(start);
-                    pause_until = std::time::Instant::now() + Duration::from_secs(30);
-                } else if !large {
-                    let _ =
-                        crate::review_projection::load_review_projection_shared(&root, &manifest);
+                    pause_until = now + COALESCE_INTERVAL;
+                    next_check = pause_until;
+                } else {
+                    pause_until = now;
+                    next_check = if catch_up {
+                        now
+                    } else {
+                        now + Duration::from_secs(/*secs*/ 1)
+                    };
                 }
                 if !catch_up && let Some(warm) = warm.take() {
                     let _ = warm.send(());
                 }
-                had_failure = false;
+                failure = None;
+                (now >= next_maintenance).then_some(MaintenanceKind::Retention)
             }
             Err(error) => {
-                catch_up = false;
-                // Under disk pressure, skip maintenance that would produce
-                // more derived files. Reclaim directly and retry even if
-                // there is no further capture notification.
-                maintenance_requested = Some(match error {
-                    StorageError::OperationIndexAtCapacity => MaintenanceKind::PublicationRecovery,
+                // Leave the journal intact, give maintenance a chance to take
+                // the writer lock, and retry even without a new capture.
+                let (kind, delay) = match error {
+                    StorageError::OperationIndexAtCapacity => (
+                        MaintenanceKind::PublicationRecovery,
+                        Duration::from_millis(/*millis*/ 100),
+                    ),
                     StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::StorageFull => {
-                        pause_until = std::time::Instant::now() + Duration::from_secs(5);
-                        MaintenanceKind::Reclaim
+                        (MaintenanceKind::Reclaim, Duration::from_secs(/*secs*/ 5))
                     }
                     StorageError::Io(_)
                     | StorageError::Json(_)
                     | StorageError::InvalidData(_)
                     | StorageError::UnsupportedFormat(_)
-                    | StorageError::Columnar(_) => MaintenanceKind::Retention,
-                });
-                if !had_failure {
+                    | StorageError::Columnar(_) => {
+                        (MaintenanceKind::Retention, Duration::from_secs(/*secs*/ 1))
+                    }
+                };
+                if failure.is_none() {
                     tracing::warn!(
                         "usage snapshot publication failed; durable journal remains available"
                     );
-                    had_failure = true;
                 }
+                settled = None;
+                pause_until = now + delay;
+                next_check = pause_until;
+                let previous = failure.replace(kind);
+                (kind != MaintenanceKind::Retention
+                    || previous != Some(kind)
+                    || now >= next_maintenance)
+                    .then_some(kind)
             }
+        };
+        let Some(kind) = maintenance_requested else {
+            continue;
+        };
+
+        // One in-flight routine pass and one urgent request are enough.
+        // Never block publication on queue space or a periodic retention pass.
+        let slot = match kind {
+            MaintenanceKind::Retention => {
+                next_maintenance = now + RETENTION_INTERVAL;
+                &mut retention
+            }
+            MaintenanceKind::PublicationRecovery | MaintenanceKind::Reclaim => &mut recovery,
+        };
+        if slot
+            .as_ref()
+            .is_none_or(|done| done.try_recv() != Err(mpsc::TryRecvError::Empty))
+        {
+            let (completion, completed) = mpsc::sync_channel(/*bound*/ 1);
+            let request = MaintenanceRequest { kind, completion };
+            *slot = maintenance.try_send(request).ok().map(|()| completed);
         }
-        if let Some(kind) = maintenance_requested {
-            // Queue only after publication has released its lock, then wait
-            // for one recovery step or a scheduled retention pass. Recovery
-            // releases publication as soon as one merge frees run capacity.
-            // Capture and report readers remain independent of this handoff.
-            let (completion, completed) = mpsc::sync_channel(/*bound*/ 0);
-            let mut request = MaintenanceRequest { kind, completion };
-            loop {
-                match maintenance.try_send(request) {
-                    Ok(()) => {
-                        handoff = Some((kind, completed));
-                        break;
-                    }
-                    Err(mpsc::TrySendError::Full(requested)) => {
-                        request = requested;
-                        match receiver.try_recv() {
-                            Ok(()) => pending_wake = true,
-                            Err(mpsc::TryRecvError::Empty) => {}
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                shutdown_requested = true;
-                                pending_wake = true;
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(/*millis*/ 10));
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        catch_up = true;
-                        if matches!(kind, MaintenanceKind::Retention) {
-                            next_maintenance = std::time::Instant::now() + Duration::from_secs(60);
-                        }
-                        break;
-                    }
-                }
-            }
+        // Only a failed publication yields to its recovery step. Bound that
+        // wait too, since an earlier retention pass might still be running.
+        if failure.is_some()
+            && let Some(done) = slot.as_ref()
+            && done.recv_timeout(Duration::from_secs(/*secs*/ 1))
+                != Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            *slot = None;
         }
     }
 }
@@ -463,6 +458,10 @@ fn prewarm_recent_chats(root: PathBuf, signal: Weak<PublisherOwner>) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_fairness_tests.rs"]
+mod fairness_tests;
 
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
