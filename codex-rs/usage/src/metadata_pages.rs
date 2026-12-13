@@ -34,8 +34,17 @@ pub(crate) const REVIEW_PAGES: &str = "review-pages";
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Index {
-    #[serde(default)]
     metadata_pages: Vec<Vec<String>>,
+}
+
+/// Retirement must distinguish a small inline snapshot from an incomplete
+/// paged header. A malformed header never authorizes deleting any pages.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct References {
+    #[serde(alias = "formatVersion")]
+    version: u32,
+    metadata_pages: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Serialize)]
@@ -156,10 +165,28 @@ pub(crate) fn sweep(directory: &Path, headers: &[PathBuf]) -> Result<u64> {
     }
     let mut retained = BTreeSet::new();
     for path in headers {
-        let index: Index = serde_json::from_slice(&fs::read(path)?)?;
-        retained.extend(index.metadata_pages.into_iter().flatten());
+        let input = io::BufReader::new(fs::File::open(path)?);
+        let header: References = serde_json::from_reader(input)?;
+        let expected = match (
+            directory.file_name().and_then(|s| s.to_str()),
+            header.version,
+        ) {
+            (Some(REVIEW_PAGES), 1) | (Some(MANIFEST_PAGES), MANIFEST_FORMAT_VERSION) => 0,
+            (Some(REVIEW_PAGES), PAGED_REVIEW) => 2,
+            (Some(MANIFEST_PAGES), PAGED_MANIFEST) => 3,
+            _ => return Err(invalid("unknown usage page owner")),
+        };
+        let pages = header.metadata_pages.unwrap_or_default();
+        if pages.len() != expected {
+            return Err(invalid("incomplete usage page references"));
+        }
+        for name in pages.into_iter().flatten() {
+            blake3::Hash::from_hex(&name).map_err(|_| invalid("invalid usage page reference"))?;
+            retained.insert(name);
+        }
     }
     let mut live_bytes = 0u64;
+    let mut obsolete = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -167,11 +194,17 @@ pub(crate) fn sweep(directory: &Path, headers: &[PathBuf]) -> Result<u64> {
         if blake3::Hash::from_hex(name).is_err() || !entry.file_type()?.is_file() {
             continue;
         }
-        if retained.contains(name) {
+        if retained.remove(name) {
             live_bytes = live_bytes.saturating_add(entry.metadata()?.len());
         } else {
-            fs::remove_file(entry.path())?;
+            obsolete.push(entry.path());
         }
+    }
+    if !retained.is_empty() {
+        return Err(invalid("missing live usage page"));
+    }
+    for path in obsolete {
+        fs::remove_file(path)?;
     }
     Ok(live_bytes)
 }

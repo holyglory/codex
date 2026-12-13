@@ -188,6 +188,18 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     assert_eq!(load_review_projection(root, &store.load()?)?, Some(review));
     let bytes = fs::read(store.path())?;
     let index: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let damaged = root.join("incomplete.json");
+    let mut truncated = index.clone();
+    truncated.as_object_mut().unwrap().remove("metadataPages");
+    fs::write(&damaged, serde_json::to_vec(&truncated)?)?;
+    let directory = root.join(metadata_pages::MANIFEST_PAGES);
+    let before = metadata_files(root)?;
+    assert!(metadata_pages::sweep(&directory, std::slice::from_ref(&damaged)).is_err());
+    truncated = index.clone();
+    truncated["metadataPages"][0][0] = "f".repeat(64).into();
+    fs::write(&damaged, serde_json::to_vec(&truncated)?)?;
+    assert!(metadata_pages::sweep(&directory, &[damaged]).is_err());
+    assert_eq!(metadata_files(root)?, before);
     let path = root
         .join(metadata_pages::MANIFEST_PAGES)
         .join(index["metadataPages"][0][0].as_str().unwrap());

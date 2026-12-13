@@ -129,8 +129,13 @@ impl ProjectionSlot {
                 bytes = bytes.saturating_add(len);
             }
         }
-        let page_bytes =
-            metadata_pages::sweep(&root.join(metadata_pages::REVIEW_PAGES), &retained)?;
+        // Defer traversal of oversized pinned inputs until their readers
+        // leave. No additional page can be admitted in the meantime.
+        let page_bytes = if bytes != 0 && bytes.saturating_add(current_bytes) > MAX_RETIRED_BYTES {
+            0
+        } else {
+            metadata_pages::sweep(&root.join(metadata_pages::REVIEW_PAGES), &retained)?
+        };
         Ok(Inventory {
             vacant,
             retired_bytes: bytes,
