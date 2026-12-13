@@ -76,12 +76,14 @@ for item in partitions:
     for key in ("file", "operationIndexFile", "membershipFile"):
         copy(item[key])
 PY
+  # Retain binding history until the copy covers the captured journal.
+  cp "$source_root/events.jsonl" "$root"
+  for data in work-bindings.jsonl work-binding-store; do
+    if [[ -e "$source_root/$data" ]]; then cp -R "$source_root/$data" "$root/"; fi
+  done
 )
-cp "$source_root/events.jsonl" "$root"
-for data in work-bindings.jsonl work-binding-store; do
-  if [[ -e "$source_root/$data" ]]; then cp -R "$source_root/$data" "$root/"; fi
-done
 flock -u 9
 touch "$root/.private-replay"
+export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1
 CODEX_USAGE_REPLAY_ROOT="$root" just test --locked -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
   --success-output immediate -E 'test(private_replay_keeps_reports_advancing)'

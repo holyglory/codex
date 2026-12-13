@@ -227,3 +227,10 @@ threads-required = "num-test-threads"
 # ceiling on the shared build volume; query latency has separate scale assertions.
 filter = 'package(codex-usage) & test(=review_retention::tests::work_tests::job_totals_survive_hourly_lifetime_restart_and_resumed_work)'
 slow-timeout = { period = "1m", terminate-after = 3 }
+
+[[profile.local.overrides]]
+# Only the explicitly selected, ignored replay reads a private production
+# snapshot and drains an entire backlog. Match its one-hour progress bound.
+filter = 'package(codex-usage) & test(=projection_storage::tests::private_replay_keeps_reports_advancing)'
+slow-timeout = { period = "1m", terminate-after = 60 }
+retries = 0
