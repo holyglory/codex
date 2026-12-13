@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 arrow-array = "60.1.0"
 arrow-schema = "60.1.0"
+blake3 = { workspace = true }
 bytes = { workspace = true }
 codex-private-storage = { workspace = true }
 duckdb = { workspace = true }
