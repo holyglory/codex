@@ -59,10 +59,21 @@ pub(crate) struct ProjectionSlot {
     manifest_bytes: u64,
 }
 
+struct Inventory {
+    vacant: Option<String>,
+    retired_bytes: u64,
+    current_bytes: u64,
+    page_bytes: u64,
+}
+
 impl ProjectionSlot {
-    /// Call before producing any sidecars. Account for the current descriptor
-    /// becoming obsolete on commit, even if a reader arrives during the write.
-    pub(crate) fn reserve(root: &Path, manifest: &UsageManifest) -> Result<Self> {
+    /// Also run on an idle maintenance pass, when no subsequent publication
+    /// would otherwise notice the departure of an old reader.
+    pub(crate) fn reclaim(root: &Path, manifest: &UsageManifest) -> Result<()> {
+        Self::prune(root, manifest).map(|_| ())
+    }
+
+    fn prune(root: &Path, manifest: &UsageManifest) -> Result<Inventory> {
         let current = manifest.review_projection_file.as_deref();
         let mut retained = Vec::new();
         let current_bytes = if let Some(file) = current {
@@ -120,6 +131,23 @@ impl ProjectionSlot {
         }
         let page_bytes =
             metadata_pages::sweep(&root.join(metadata_pages::REVIEW_PAGES), &retained)?;
+        Ok(Inventory {
+            vacant,
+            retired_bytes: bytes,
+            current_bytes,
+            page_bytes,
+        })
+    }
+
+    /// Call before producing any sidecars. Account for the current descriptor
+    /// becoming obsolete on commit, even if a reader arrives during the write.
+    pub(crate) fn reserve(root: &Path, manifest: &UsageManifest) -> Result<Self> {
+        let Inventory {
+            vacant,
+            retired_bytes: bytes,
+            current_bytes,
+            page_bytes,
+        } = Self::prune(root, manifest)?;
         // Allow one replacement of a live descriptor larger than the normal
         // budget. Further replacements wait for that predecessor to retire.
         if bytes != 0

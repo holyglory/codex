@@ -1367,6 +1367,20 @@ fn concurrent_publishers_reload_under_the_publisher_lock() -> Result<()> {
     let record_count = crate::id_index_compaction::ID_COMPACTION_TRIGGER + 3;
     journal.append_record(record("record-0", /*at*/ 5, /*input*/ 1))?;
     let first = UsagePublisher::open_at(&root)?.publish_batch(limits())?;
+    // Include a reusable slot in the sweep's first inventory, then let the
+    // publisher fill it again while the much larger raw sweep is outstanding.
+    let segments = root.join("segments");
+    let orphan = segments.join("segment-abandoned.parquet");
+    fs::write(&orphan, b"abandoned")?;
+    fs::write(
+        segments.join("review-projection-slot-01.json"),
+        b"interrupted",
+    )?;
+    let sweep = crate::reclamation::ReclamationPlan::prepare(&root)?.expect("admitted sweep");
+    assert!(crate::reclamation::ReclamationPlan::prepare(&root)?.is_none());
+    storage_file::open_read_write(&root.join(".snapshot.lock"))?
+        .try_lock()
+        .expect("deleting old files does not hold the publication lock");
     let oldest = UsageReader::open_at(&root)?;
     journal
         .append_batch(
@@ -1468,6 +1482,16 @@ fn concurrent_publishers_reload_under_the_publisher_lock() -> Result<()> {
     // and the new current descriptor should survive another publication.
     journal.append_record(record("after-merge", /*at*/ 6, /*input*/ 1))?;
     let latest = UsagePublisher::open_at(&root)?.publish_batch(limits())?;
+    assert_eq!(sweep.reclaim()?.files_removed, 1);
+    assert!(!orphan.exists());
+    assert_eq!(UsageReader::open_at(&root)?.manifest(), &latest);
+    assert_eq!(
+        crate::review_projection::load_review_projection_shared(&root, &latest)?
+            .expect("latest projection after reclamation")
+            .watermark
+            .sequence,
+        latest.watermark
+    );
     assert_eq!(
         projection_slots(&root.join("segments"))?,
         BTreeSet::from([
@@ -1480,8 +1504,9 @@ fn concurrent_publishers_reload_under_the_publisher_lock() -> Result<()> {
             latest.review_projection_file.expect("current slot"),
         ])
     );
-    let original = crate::review_projection::load_review_projection_shared(&root, oldest.manifest())?
-        .expect("lazy access to the first generation");
+    let original =
+        crate::review_projection::load_review_projection_shared(&root, oldest.manifest())?
+            .expect("lazy access to the first generation");
     assert_eq!(original.watermark.sequence, 1);
     assert_eq!(
         oldest.totals(TimeRange::all(), &UsageFilter::default())?,

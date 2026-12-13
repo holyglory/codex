@@ -87,10 +87,11 @@ pub(crate) fn reclaim(root: &Path) -> Result<Reclamation> {
     }
 }
 
-/// A closed set of candidates collected before off-lock workers can acquire a
-/// new snapshot pin. Publication stays locked until deletion has finished.
+/// The inventory closes before we sample the live graph. All producers of
+/// immutable names that could appear in that inventory must have finished
+/// before admission. Only one sweep may have an outstanding inventory.
 pub(crate) struct ReclamationPlan {
-    _publisher: File,
+    _sweep: File,
     root: PathBuf,
     checkpoint: JournalCheckpoint,
     candidates: Vec<std::fs::DirEntry>,
@@ -98,21 +99,39 @@ pub(crate) struct ReclamationPlan {
 }
 
 impl ReclamationPlan {
+    fn raw_files_idle(root: &Path) -> Result<bool> {
+        let readers = storage_file::open_read_write(&root.join(".readers.lock"))?;
+        let segments = storage_file::open_read_write(&root.join(".segment-readers.lock"))?;
+        for guard in [&readers, &segments] {
+            match guard.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn prepare(root: &Path) -> Result<Option<Self>> {
+        let sweep = storage_file::open_read_write(&root.join(".reclamation.lock"))?;
+        match sweep.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        // A busy store can contain millions of immutable files. Neither listing
+        // them nor deleting unreachable ones requires the publication lock.
+        let candidates = if Self::raw_files_idle(root)? {
+            match std::fs::read_dir(root.join("segments")) {
+                Ok(entries) => Some(entries.collect::<std::io::Result<Vec<_>>>()?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
         let publisher = storage_file::open_read_write(&root.join(".snapshot.lock"))?;
         match publisher.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-        let readers = storage_file::open_read_write(&root.join(".readers.lock"))?;
-        match readers.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-        let segments = storage_file::open_read_write(&root.join(".segment-readers.lock"))?;
-        match segments.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -123,17 +142,28 @@ impl ReclamationPlan {
         if manifest.snapshot_generation == 0 {
             return Ok(None);
         }
-        // Every immutable producer holds the publisher lock or a snapshot pin.
-        // Collect names while both admission paths are closed, then let new
-        // readers and workers proceed during sidecar reads and deletion. Their
-        // unique output names cannot belong to this completed directory list.
-        let candidates =
-            std::fs::read_dir(root.join("segments"))?.collect::<std::io::Result<Vec<_>>>()?;
-        drop(segments);
-        drop(readers);
-        let retained = retained_files(root, &manifest)?;
+        projection_storage::ProjectionSlot::reclaim(root, &manifest)?;
+        let Some(candidates) = candidates else {
+            return Ok(None);
+        };
+        // The pre-scan check was only an optimization. Readers and producers
+        // may have started during the inventory. Check again under the lock.
+        if !Self::raw_files_idle(root)? {
+            return Ok(None);
+        }
+        // Later publishers use unique names. Freeze the independently updated
+        // compaction index and protect the only reusable name before unlocking.
+        let compaction = crate::review_compaction::retained_files(root)?;
+        let _slot = manifest
+            .review_projection_file
+            .as_deref()
+            .map(|name| projection_storage::pin(root, name))
+            .transpose()?;
+        drop(publisher);
+        let mut retained = retained_files(root, &manifest)?;
+        retained.extend(compaction);
         Ok(Some(Self {
-            _publisher: publisher,
+            _sweep: sweep,
             root: root.to_path_buf(),
             checkpoint: JournalCheckpoint {
                 sequence: manifest.watermark,
@@ -151,7 +181,7 @@ impl ReclamationPlan {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if entry.file_type()?.is_file()
+            if !name.starts_with("review-projection-slot-")
                 && !self.retained.contains(name)
                 && [
                     "segment-",
@@ -165,10 +195,18 @@ impl ReclamationPlan {
                 ]
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
+                && entry.file_type()?.is_file()
             {
                 std::fs::remove_file(entry.path())?;
                 result.files_removed += 1;
             }
+        }
+        // Newer readers can only need offsets at or beyond this checkpoint.
+        let publisher = storage_file::open_read_write(&self.root.join(".snapshot.lock"))?;
+        match publisher.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(result),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         result.journal_rotated = crate::journal_rotation::rotate_prefix(
             &self.root.join("events.jsonl"),
@@ -188,7 +226,6 @@ fn retained_files(root: &Path, manifest: &UsageManifest) -> Result<BTreeSet<Stri
     files.extend(manifest.lineage_file.iter().cloned());
     files.extend(manifest.id_index_file.iter().cloned());
     files.extend(manifest.review_projection_file.iter().cloned());
-    files.extend(crate::review_compaction::retained_files(root)?);
     if let Some(file) = &manifest.id_index_file {
         let index = crate::load_id_index(
             root,

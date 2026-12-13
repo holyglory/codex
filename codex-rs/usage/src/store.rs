@@ -517,11 +517,13 @@ fn replay_journal_range(
 }
 
 fn segment_file_name(generation: u64, hour: i64) -> String {
-    format!("segment-{generation:020}-{hour}.parquet")
+    let stamp = crate::detail_retention::stamp();
+    format!("segment-{generation:020}_{stamp}-{hour}.parquet")
 }
 
 fn correction_file_name(generation: u64, hour: i64) -> String {
-    format!("correction-{generation:020}-{hour}.parquet")
+    let stamp = crate::detail_retention::stamp();
+    format!("correction-{generation:020}_{stamp}-{hour}.parquet")
 }
 
 fn write_segment_file(root: &Path, file_name: &str, segment: &UsageSegment) -> Result<()> {
