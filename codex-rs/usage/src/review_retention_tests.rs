@@ -78,8 +78,9 @@ fn descriptor(root: &Path) -> crate::review_projection::ReviewProjectionDescript
 fn advances_review_cutoff_without_a_projection() {
     let directory = tempdir().expect("directory");
     let mut manifest = UsageManifest::default();
-    assert!(
-        !retire(directory.path(), &mut manifest, 123, 456, "cutoff-test").expect("cutoff metadata")
+    assert_eq!(
+        retire(directory.path(), &mut manifest, 123, 456, "cutoff-test").expect("cutoff metadata"),
+        (false, None)
     );
     assert_eq!(manifest.review_retention_cutoff_at_ms, Some(123));
 }

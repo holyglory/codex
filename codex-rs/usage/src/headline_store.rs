@@ -85,7 +85,7 @@ impl UsageHeadlinePublisher {
             &root.join("headline-segments").join(".private"),
         )?);
         reclaim_outputs(&root)?;
-        let pin = SnapshotPin::acquire(&root)?;
+        let pin = SnapshotPin::segments_only(&root)?;
         let manifest_path = root.join("manifest.json");
         let source = match File::open(&manifest_path) {
             Ok(source) => source,

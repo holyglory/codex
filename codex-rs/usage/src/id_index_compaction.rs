@@ -98,7 +98,7 @@ impl IdCompactionJob {
     /// Open input readers and create private orphan-safe output files. No
     /// metadata pointer changes until [`install_id_compaction`] is called.
     pub fn start(root: &Path, plan: IdCompactionPlan, stamp: &str) -> Result<Self> {
-        let pin = crate::reclamation::SnapshotPin::acquire(root)?;
+        let pin = crate::reclamation::SnapshotPin::segments_only(root)?;
         if plan.inputs.is_empty() || plan.inputs.len() > MAX_COMPACTION_INPUTS {
             return Err(invalid("invalid record-id compaction input count"));
         }

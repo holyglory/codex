@@ -445,7 +445,8 @@ fn old_v3_missing_columns_and_terminal_first_late_starts_remain_unattributed() {
     projection.contribution_fragments[0].file = old_file.into();
     let store = ManifestStore::new(root.join("manifest.json"));
     let mut manifest = store.load().expect("manifest");
-    write_json(&root, "old-v3-projection.json", &projection).expect("legacy descriptor");
+    crate::review_storage::write_json(&root, "old-v3-projection.json", &projection)
+        .expect("legacy descriptor");
     manifest.review_projection_file = Some("old-v3-projection.json".into());
     store.save(&manifest).expect("publish legacy fixture");
     let reader = UsageReader::open_at(&root).expect("legacy restart");

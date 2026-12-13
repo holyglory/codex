@@ -333,7 +333,7 @@ fn run_cap_preserves_capture_and_snapshot_until_bounded_maintenance_unblocks_pub
     invalid.runs.push(index.runs[0].clone());
     assert!(operation_id_index::write(root, &invalid, "over-cap").is_err());
     let review_file = "review-projection-at-cap.json";
-    write_json(root, review_file, &review).expect("descriptor");
+    crate::review_storage::write_json(root, review_file, &review).expect("descriptor");
     manifest.review_projection_file = Some(review_file.into());
     ManifestStore::new(root.join("manifest.json"))
         .save(&manifest)

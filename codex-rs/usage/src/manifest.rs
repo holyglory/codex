@@ -291,6 +291,14 @@ impl ManifestStore {
 
     /// Atomically write one manifest generation.
     pub fn save(&self, manifest: &UsageManifest) -> Result<()> {
+        self.save_with_writer(manifest, fs::File::write_all)
+    }
+
+    pub(super) fn save_with_writer(
+        &self,
+        manifest: &UsageManifest,
+        write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<()> {
         if self.path.exists() {
             storage_file::protect_existing(&self.path)?;
         }
@@ -299,12 +307,13 @@ impl ManifestStore {
         let temporary =
             self.path
                 .with_extension(format!("tmp-{}-{}", std::process::id(), unix_now_nanos()));
+        // Only a successful exclusive create gives us a temporary file to remove.
         let mut file = storage_file::create_new(&temporary)?;
-        file.write_all(&encoded)?;
-        file.flush()?;
-        file.sync_all()?;
+        let saved = write(&mut file, &encoded)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all());
         drop(file);
-        if let Err(error) = fs::rename(&temporary, &self.path) {
+        if let Err(error) = saved.and_then(|()| fs::rename(&temporary, &self.path)) {
             let _ = fs::remove_file(&temporary);
             return Err(StorageError::Io(error));
         }

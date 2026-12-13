@@ -657,3 +657,16 @@ command = [
     "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4",
     "-p", "codex-core", "-p", "codex-account-registry", "-p", "codex-cli", "-p", "codex-app-server",
 ]
+
+[test.usage-projection]
+timeout_seconds = 11000
+[test.usage-projection.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
+INSTA_UPDATE = "no"
+[[test.usage-projection.check]]
+name = "journal-publication-retention-recovery"
+tier = "release"
+timeout_seconds = 10800
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--retries", "0", "--test-threads", "4"]

@@ -18,6 +18,7 @@ use crate::id_index::id_hash;
 use crate::operation_id_index;
 use crate::operation_id_index::OperationIdEntry;
 use crate::operation_id_index::OperationIdIndex;
+use crate::projection_storage::ProjectionSlot;
 use crate::review_counts::ReviewCounts;
 use crate::review_counts::ReviewCountsUpdate;
 use crate::review_counts::read_review_counts_map;
@@ -39,7 +40,6 @@ use crate::review_storage::query_rows;
 use crate::review_storage::query_rows_with_provenance;
 use crate::review_storage::quoted;
 use crate::review_storage::segment_path;
-use crate::review_storage::write_json;
 use crate::review_storage::write_rows;
 use crate::storage_file;
 
@@ -222,6 +222,14 @@ pub(crate) fn load_review_projection_shared(
     Ok(descriptor)
 }
 
+pub(crate) struct PublishedProjection {
+    pub file: String,
+    pub counts: BTreeMap<String, ReviewCounts>,
+    // A batch appends at most one fragment. Returning it directly avoids
+    // decoding two complete historical indexes to rediscover its name.
+    pub contribution: Option<String>,
+}
+
 pub(crate) fn publish_review_projection(
     root: &Path,
     manifest: &UsageManifest,
@@ -229,13 +237,14 @@ pub(crate) fn publish_review_projection(
     stamp: &str,
     records: &[(u64, UsageRecord)],
     connection: &Connection,
-) -> Result<(String, BTreeMap<String, ReviewCounts>)> {
+) -> Result<PublishedProjection> {
     #[cfg(test)]
     let mut profile = crate::performance_tests::RecoveryProfile::new("review-projection");
     let prior = JournalCheckpoint {
         sequence: manifest.watermark,
         byte_offset: manifest.journal_byte_offset,
     };
+    let slot = ProjectionSlot::reserve(root, manifest)?;
     let mut descriptor =
         load_review_projection(root, manifest)?.unwrap_or_else(|| ReviewProjectionDescriptor {
             version: 1,
@@ -559,6 +568,7 @@ pub(crate) fn publish_review_projection(
     descriptor.counts_file = counts.finish(stamp, &mut cached_counts)?;
     #[cfg(test)]
     profile.mark("operation-counts");
+    let mut contribution = None;
     if !contributions.is_empty() {
         contributions.sort_by(|a, b| {
             (&a.repository_id, a.observed_at_ms, &a.record_id).cmp(&(
@@ -589,6 +599,7 @@ pub(crate) fn publish_review_projection(
         let max_ended_at_ms = bounds
             .max_ended_at_ms
             .ok_or_else(|| invalid("contribution membership has no end bound"))?;
+        contribution = Some(file.clone());
         descriptor
             .contribution_fragments
             .push(ReviewContributionFragment {
@@ -622,11 +633,14 @@ pub(crate) fn publish_review_projection(
     }
     #[cfg(test)]
     profile.mark("contributions-and-classifications");
-    let file = format!("review-projection-{stamp}.json");
-    write_json(root, &file, &descriptor)?;
+    let file = slot.write(root, &descriptor)?;
     #[cfg(test)]
     profile.mark("descriptor-write");
-    Ok((file, cached_counts))
+    Ok(PublishedProjection {
+        file,
+        counts: cached_counts,
+        contribution,
+    })
 }
 
 #[derive(Deserialize, Serialize)]

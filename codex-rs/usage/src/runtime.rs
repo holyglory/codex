@@ -28,6 +28,7 @@ struct PublisherRegistration {
 enum MaintenanceKind {
     PublicationRecovery,
     Retention,
+    Reclaim,
 }
 
 struct MaintenanceRequest {
@@ -166,6 +167,9 @@ impl UsagePublisherRuntime {
                         MaintenanceKind::PublicationRecovery => retention_maintenance
                             .resume_publication(&maintenance_root)
                             .map(|_| ()),
+                        MaintenanceKind::Reclaim => {
+                            crate::reclamation::reclaim(&maintenance_root).map(|_| ())
+                        }
                         MaintenanceKind::Retention => crate::retention::maintain(
                             &maintenance_root,
                             policy,
@@ -242,6 +246,8 @@ fn publish_loop(
     global: mpsc::SyncSender<()>,
 ) {
     let mut had_failure = false;
+    let mut pause_until = std::time::Instant::now();
+    let mut coalescing = None::<crate::JournalCheckpoint>;
     let mut catch_up = false;
     let mut warm = Some(warm);
     let mut handoff: Option<(MaintenanceKind, mpsc::Receiver<()>)> = None;
@@ -287,6 +293,32 @@ fn publish_loop(
                 }
             }
         }
+        // Drain notifications during backoff so a busy capture stream cannot
+        // force immediate retries. Keep shutdown interruptible. Large snapshots
+        // batch small updates, but leave room for the bounded report tail.
+        let remaining = pause_until.saturating_duration_since(std::time::Instant::now());
+        if !remaining.is_zero() {
+            match receiver.recv_timeout(remaining) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(()) => {
+                    let Some(start) = coalescing else {
+                        continue;
+                    };
+                    if crate::UsageJournal::new(root.join("events.jsonl"))
+                        .checkpoint()
+                        .is_ok_and(|end| {
+                            end.sequence.saturating_sub(start.sequence) < 2048
+                                && end.byte_offset.saturating_sub(start.byte_offset)
+                                    < 4 * 1024 * 1024
+                        })
+                    {
+                        continue;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            catch_up = true;
+        }
         // Polling while catching up observes channel closure between batches;
         // continuous capture cannot keep a dropped runtime alive indefinitely.
         let wait = if catch_up {
@@ -298,6 +330,8 @@ fn publish_loop(
             Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
+        pause_until = std::time::Instant::now();
+        coalescing = None;
         let maintenance_due = std::time::Instant::now() >= next_maintenance;
         let result = UsagePublisher::open_at(&root)
             .and_then(|mut publisher| publisher.publish_batch(PUBLICATION_LIMITS));
@@ -312,7 +346,22 @@ fn publish_loop(
                 // The worker warms immutable metadata after publication. Reads
                 // can always fall back independently if warming fails.
                 let _ = crate::ManifestStore::new(root.join("manifest.json")).load_shared();
-                let _ = crate::review_projection::load_review_projection_shared(&root, &manifest);
+                let large = manifest
+                    .review_projection_file
+                    .as_deref()
+                    .and_then(|name| crate::review_storage::segment_path(&root, name).ok())
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .is_some_and(|meta| meta.len() >= 16 * 1024 * 1024);
+                if large && !catch_up {
+                    coalescing = Some(crate::JournalCheckpoint {
+                        sequence: manifest.watermark,
+                        byte_offset: manifest.journal_byte_offset,
+                    });
+                    pause_until = std::time::Instant::now() + Duration::from_secs(30);
+                } else if !large {
+                    let _ =
+                        crate::review_projection::load_review_projection_shared(&root, &manifest);
+                }
                 if !catch_up && let Some(warm) = warm.take() {
                     let _ = warm.send(());
                 }
@@ -320,11 +369,15 @@ fn publish_loop(
             }
             Err(error) => {
                 catch_up = false;
-                // Only a full operation index can use the short recovery
-                // handoff. Other failures retain full maintenance, including
-                // retention and reclamation, before publication retries.
+                // Under disk pressure, skip maintenance that would produce
+                // more derived files. Reclaim directly and retry even if
+                // there is no further capture notification.
                 maintenance_requested = Some(match error {
                     StorageError::OperationIndexAtCapacity => MaintenanceKind::PublicationRecovery,
+                    StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::StorageFull => {
+                        pause_until = std::time::Instant::now() + Duration::from_secs(5);
+                        MaintenanceKind::Reclaim
+                    }
                     StorageError::Io(_)
                     | StorageError::Json(_)
                     | StorageError::InvalidData(_)

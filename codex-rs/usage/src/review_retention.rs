@@ -11,10 +11,12 @@ use crate::Result;
 use crate::StorageError;
 use crate::UsageJournal;
 use crate::UsageManifest;
+use crate::projection_storage::ProjectionSlot;
 use crate::reclamation::SnapshotPin;
 use crate::review_index::IndexedInterval;
 use crate::review_index::write_membership;
 use crate::review_operation_storage::write_operation_rows;
+use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_projection::load_review_projection;
 use crate::review_projection::operation_bloom;
 use crate::review_state::REVIEW_PARTITION_SIZE;
@@ -24,7 +26,6 @@ use crate::review_storage::parquet_source;
 use crate::review_storage::query_error;
 use crate::review_storage::query_rows_with_provenance;
 use crate::review_storage::quoted;
-use crate::review_storage::write_json;
 use crate::review_storage::write_query;
 use crate::storage_file;
 
@@ -35,6 +36,7 @@ struct ReviewRetentionJob {
     root: PathBuf,
     source: UsageManifest,
     prepared: UsageManifest,
+    projection: Option<ReviewProjectionDescriptor>,
     progress: bool,
 }
 
@@ -58,17 +60,20 @@ impl ReviewRetentionJob {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let progress = retire(root, &mut prepared, cutoff, inactive_cutoff, &stamp)?;
-        Ok((prepared != source).then_some(Self {
-            _pin: pin,
-            root: root.to_path_buf(),
-            source,
-            prepared,
-            progress,
-        }))
+        let (progress, projection) = retire(root, &mut prepared, cutoff, inactive_cutoff, &stamp)?;
+        Ok(
+            (prepared != source || projection.is_some()).then_some(Self {
+                _pin: pin,
+                root: root.to_path_buf(),
+                source,
+                prepared,
+                projection,
+                progress,
+            }),
+        )
     }
 
-    fn install(self) -> Result<bool> {
+    fn install(mut self) -> Result<bool> {
         let lock = storage_file::open_read_write(&self.root.join(".snapshot.lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -80,6 +85,16 @@ impl ReviewRetentionJob {
         // changes that do not advance snapshot_generation.
         if store.load()? != self.source {
             return Ok(false);
+        }
+        // The snapshot lock now protects both the source and unpublished
+        // sidecars. Do not let our own pin block reclaim, or write a full
+        // descriptor for a job whose source was already superseded.
+        drop(self._pin);
+        if let Some(projection) = self.projection {
+            let slot = ProjectionSlot::reserve(&self.root, &self.source)?;
+            self.prepared.review_projection_file = Some(slot.write(&self.root, &projection)?);
+            #[cfg(unix)]
+            std::fs::File::open(self.root.join("segments"))?.sync_all()?;
         }
         let journal_lock = storage_file::open_read_write(&self.root.join("events.lock"))?;
         match journal_lock.try_lock() {
@@ -103,7 +118,6 @@ impl ReviewRetentionJob {
         let progress = self.progress;
         drop(journal_lock);
         drop(lock);
-        drop(self._pin);
         let pruned = coverage
             .and_then(|sequence| crate::work_binding_store::prune_before(&root, sequence).ok())
             .unwrap_or(false);
@@ -127,13 +141,13 @@ fn retire(
     cutoff_at_ms: i64,
     inactive_cutoff_at_ms: i64,
     stamp: &str,
-) -> Result<bool> {
+) -> Result<(bool, Option<ReviewProjectionDescriptor>)> {
     let cutoff = manifest
         .review_retention_cutoff_at_ms
         .map_or(cutoff_at_ms, |previous| previous.max(cutoff_at_ms));
     let Some(mut descriptor) = load_review_projection(root, manifest)? else {
         manifest.review_retention_cutoff_at_ms = Some(cutoff);
-        return Ok(false);
+        return Ok((false, None));
     };
     let original = descriptor.clone();
     if descriptor.work_assignment_coverage_sequence.is_none()
@@ -539,13 +553,6 @@ fn retire(
         .retired_contribution_rows
         .checked_add(retired_contributions)
         .ok_or_else(|| StorageError::InvalidData("retired contribution rows overflow".into()))?;
-    if descriptor != original {
-        let file = format!("review-projection-retained-{stamp}.json");
-        write_json(root, &file, &descriptor)?;
-        #[cfg(unix)]
-        std::fs::File::open(root.join("segments"))?.sync_all()?;
-        manifest.review_projection_file = Some(file);
-    }
     manifest.review_retention_cutoff_at_ms = Some(cutoff);
     manifest.retired_review_operations = manifest
         .retired_review_operations
@@ -570,7 +577,7 @@ fn retire(
             .ok_or_else(|| StorageError::InvalidData("snapshot generation exhausted".into()))?;
         manifest.mark_snapshot(manifest.watermark, manifest.freshness);
     }
-    Ok(progress)
+    Ok((progress, (descriptor != original).then_some(descriptor)))
 }
 
 fn hour_bucket() -> &'static str {

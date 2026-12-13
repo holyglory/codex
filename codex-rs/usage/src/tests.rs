@@ -1,3 +1,6 @@
+use std::io::ErrorKind;
+use std::io::Write;
+
 use pretty_assertions::assert_eq;
 use tempfile::tempdir;
 
@@ -91,9 +94,32 @@ fn manifest_round_trip_tracks_generation_and_pending_corrections() {
     assert!(std::sync::Arc::ptr_eq(&first.value, &repeated.value));
     assert_eq!(first.revision, repeated.revision);
 
+    // Fail after a partial write while the old generation is pinned. Only the
+    // failing writer's temporary file can be discarded.
+    manifest.snapshot_totals.input_tokens = 123;
+    let sibling = store.path().with_extension("tmp-123-456");
+    std::fs::write(&sibling, b"other writer").expect("independent temporary file");
+    let error = store
+        .save_with_writer(&manifest, |file, encoded| {
+            file.write_all(&encoded[..encoded.len() / 2])?;
+            Err(ErrorKind::StorageFull.into())
+        })
+        .expect_err("out of space during manifest replacement");
+    assert!(matches!(error, StorageError::Io(error) if error.kind() == ErrorKind::StorageFull));
+    assert_eq!(store.load().expect("read last committed manifest"), loaded);
+    assert_eq!(
+        std::fs::read(&sibling).expect("other writer"),
+        b"other writer"
+    );
+    assert_eq!(
+        std::fs::read_dir(directory.path())
+            .expect("store files")
+            .count(),
+        2
+    );
+
     // A reset or replaced store can reuse its generation/watermark. Its cache
     // identity must still change, and old pinned readers must remain valid.
-    manifest.snapshot_totals.input_tokens = 123;
     store.save(&manifest).expect("replace same generation");
     let replaced = store.load_shared().expect("reload changed identity");
     assert_eq!(replaced.value.as_ref(), &manifest);

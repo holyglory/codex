@@ -20,7 +20,18 @@ pub(crate) struct SnapshotPin {
 
 impl SnapshotPin {
     pub(crate) fn acquire(root: &Path) -> Result<Self> {
-        let file = storage_file::open_read_write(&root.join(".readers.lock"))?;
+        Self::lock(root, ".readers.lock")
+    }
+
+    /// Imports and streaming merges need their raw files for many wakes,
+    /// but never reopen a prior review descriptor. Keep the full sweep out
+    /// without preventing retirement of just the obsolete descriptors.
+    pub(crate) fn segments_only(root: &Path) -> Result<Self> {
+        Self::lock(root, ".segment-readers.lock")
+    }
+
+    fn lock(root: &Path, name: &str) -> Result<Self> {
+        let file = storage_file::open_read_write(&root.join(name))?;
         file.lock_shared()?;
         Ok(Self { _file: file })
     }
@@ -64,6 +75,12 @@ impl ReclamationPlan {
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
+        let segments = storage_file::open_read_write(&root.join(".segment-readers.lock"))?;
+        match segments.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
         let manifest = ManifestStore::new(root.join("manifest.json"))
             .load_shared()?
             .value;
@@ -76,6 +93,7 @@ impl ReclamationPlan {
         // unique output names cannot belong to this completed directory list.
         let candidates =
             std::fs::read_dir(root.join("segments"))?.collect::<std::io::Result<Vec<_>>>()?;
+        drop(segments);
         drop(readers);
         let retained = retained_files(root, &manifest)?;
         Ok(Some(Self {

@@ -34,6 +34,7 @@ mod model;
 mod operation_id_index;
 mod operation_id_maintenance;
 mod outcome_timing;
+mod projection_storage;
 mod publisher;
 mod query;
 mod rate_card;

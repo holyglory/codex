@@ -60,7 +60,7 @@ impl UsagePublisher {
         })
     }
 
-    /// Publish one bounded journal prefix, retaining every previous immutable file.
+    /// Publish one bounded journal prefix, retaining every pinned immutable file.
     /// A failed attempt leaves its files unreferenced and its journal entries intact.
     pub fn publish_batch(&mut self, limits: JournalReadLimits) -> Result<UsageManifest> {
         #[cfg(test)]
@@ -183,19 +183,7 @@ impl UsagePublisher {
         }
         let records = records.into_values().collect::<Vec<_>>();
         let index_candidates = records.clone();
-        let prior_contribution_files =
-            crate::review_projection::load_review_projection(&self.root, &manifest)?
-                .map(|descriptor| {
-                    descriptor
-                        .contribution_fragments
-                        .into_iter()
-                        .map(|fragment| fragment.file)
-                        .collect::<BTreeSet<_>>()
-                })
-                .unwrap_or_default();
-        #[cfg(test)]
-        profile.mark("prior-projection-metadata");
-        let (review_file, review_counts) = publish_review_projection(
+        let projection = publish_review_projection(
             &self.root,
             &manifest,
             batch.next,
@@ -205,28 +193,9 @@ impl UsagePublisher {
         )?;
         #[cfg(test)]
         profile.mark("review-projection-publication");
-        manifest.review_projection_file = Some(review_file);
-        manifest.review_counts = review_counts;
+        manifest.review_projection_file = Some(projection.file);
+        manifest.review_counts = projection.counts;
         manifest.review_counts_watermark = Some(batch.next.sequence);
-        let mut published_projection_manifest = manifest.clone();
-        published_projection_manifest.watermark = batch.next.sequence;
-        published_projection_manifest.journal_byte_offset = batch.next.byte_offset;
-        let new_contribution_files = crate::review_projection::load_review_projection(
-            &self.root,
-            &published_projection_manifest,
-        )?
-        .map(|descriptor| {
-            descriptor
-                .contribution_fragments
-                .into_iter()
-                .filter_map(|fragment| {
-                    (!prior_contribution_files.contains(&fragment.file)).then_some(fragment.file)
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-        #[cfg(test)]
-        profile.mark("new-projection-metadata");
         let mut touched = BTreeMap::<i64, Vec<UsageRecord>>::new();
         let mut lineage = Vec::new();
         for (_, record) in records {
@@ -284,12 +253,12 @@ impl UsagePublisher {
                 }
             }
             manifest.segment_files.push(file.clone());
-            if !new_contribution_files.is_empty() {
+            if let Some(contribution) = &projection.contribution {
                 manifest
                     .review_segment_contributions
                     .entry(file.clone())
                     .or_default()
-                    .extend(new_contribution_files.iter().cloned());
+                    .push(contribution.clone());
             }
             segment_by_hour.insert(hour, file);
         }

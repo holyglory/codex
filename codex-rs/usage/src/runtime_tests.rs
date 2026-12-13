@@ -235,3 +235,60 @@ fn global_analytics_owner_drop_interrupts_duckdb_and_releases_private_candidate(
         previous
     );
 }
+
+#[test]
+fn full_projection_slots_retry_without_another_capture_after_readers_leave() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let journal = crate::UsageJournal::new(root.join("events.jsonl"));
+    journal.append_record(crate::UsageRecord::new(
+        "one", /*observed_at*/ 1, /*input_tokens*/ 2, /*output_tokens*/ 0,
+    ))?;
+    let first = UsagePublisher::open_at(root)?.publish_batch(PUBLICATION_LIMITS)?;
+    let reader = crate::UsageReader::open_at(root)?;
+    for index in 1..64 {
+        std::fs::write(
+            root.join(format!("segments/review-projection-slot-{index:02}.json")),
+            b"{",
+        )?;
+    }
+    journal.append_record(crate::UsageRecord::new(
+        "two", /*observed_at*/ 2, /*input_tokens*/ 3, /*output_tokens*/ 1,
+    ))?;
+    let (wake, receiver) = mpsc::channel();
+    let (warm, ready) = mpsc::channel();
+    let (maintenance, requests) = mpsc::sync_channel(/*bound*/ 1);
+    let (headline, _headlines) = mpsc::sync_channel(/*bound*/ 1);
+    let (global, _globals) = mpsc::sync_channel(/*bound*/ 1);
+    let path = root.to_path_buf();
+    let worker = std::thread::spawn(move || {
+        publish_loop(path, receiver, warm, maintenance, headline, global)
+    });
+    wake.send(()).expect("capture wake");
+    let request = requests
+        .recv_timeout(Duration::from_secs(10))
+        .expect("reclaim request");
+    assert_eq!(request.kind, MaintenanceKind::Reclaim);
+    assert_eq!(
+        ManifestStore::new(root.join("manifest.json")).load()?,
+        first
+    );
+    assert_eq!(
+        crate::reclamation::reclaim(root)?,
+        crate::reclamation::Reclamation::default()
+    );
+    drop(reader);
+    request.completion.send(()).expect("retry");
+    ready
+        .recv_timeout(Duration::from_secs(20))
+        .expect("background catch-up");
+    drop(wake);
+    worker.join().expect("publisher stopped");
+    let recovered = crate::UsageReader::open_at(root)?;
+    assert_eq!(
+        recovered.manifest().watermark,
+        journal.checkpoint()?.sequence
+    );
+    assert_eq!(recovered.manifest().snapshot_totals.input_tokens, 5);
+    Ok(())
+}

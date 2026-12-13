@@ -16,12 +16,12 @@ use crate::operation_id_index::OperationIdEntry;
 use crate::operation_id_index::OperationIdIndex;
 use crate::operation_id_index::OperationIdRun;
 use crate::operation_id_index::{self};
+use crate::projection_storage::ProjectionSlot;
 use crate::reclamation::SnapshotPin;
 use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_projection::{self};
 use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::invalid;
-use crate::review_storage::write_json;
 use crate::storage_file;
 
 #[derive(Default)]
@@ -68,8 +68,15 @@ impl Maintenance {
             let Some(inputs) = select_inputs(&index, source.retired_operation_rows) else {
                 return Ok(false);
             };
-            self.job = Some(Job::start(root, source, inputs, pin)?);
+            self.job = Some(Job::start(
+                root,
+                source,
+                inputs,
+                SnapshotPin::segments_only(root)?,
+            )?);
         }
+        // Source is decoded and the run files are protected by the job.
+        drop(pin);
         let Some(job) = self.job.as_mut() else {
             return Ok(false);
         };
@@ -109,11 +116,10 @@ impl Maintenance {
                 retired_through: job.source.retired_operation_rows,
             });
         }
+        let slot = ProjectionSlot::reserve(root, &current)?;
         let stamp = stamp();
         review.operation_id_index_file = Some(operation_id_index::write(root, &index, &stamp)?);
-        let file = format!("review-projection-{stamp}.json");
-        write_json(root, &file, &review)?;
-        current.review_projection_file = Some(file);
+        current.review_projection_file = Some(slot.write(root, &review)?);
         #[cfg(unix)]
         std::fs::File::open(root.join("segments"))?.sync_all()?;
         current.mark_snapshot(current.watermark, current.freshness);

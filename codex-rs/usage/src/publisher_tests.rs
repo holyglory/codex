@@ -1506,3 +1506,126 @@ fn private_usage_v2_publish_batch_diagnostic() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
+
+#[test]
+fn projection_pressure_keeps_the_pinned_snapshot_and_resumes_from_the_journal() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(root)?;
+    journal.append_record(record("first", /*at*/ 1, /*input*/ 2))?;
+    let first = publisher.publish_batch(limits())?;
+    let pinned = UsageReader::open_at(root)?;
+    let snapshot = crate::review_projection::load_review_projection(root, &first)?;
+    let segments = root.join("segments");
+    // Simulate an interrupted write filling the byte budget without allocating
+    // a gigabyte of test data. A count-only guard would still admit a write.
+    let orphan = segments.join("review-projection-slot-63.json");
+    fs::File::create_new(&orphan)?.set_len(1 << 30)?;
+    journal.append_record(record("second", /*at*/ 2, /*input*/ 3))?;
+    let inventory = || {
+        fs::read_dir(&segments)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = inventory();
+    for _ in 0..2 {
+        let mut restarted = UsagePublisher::open_at(root)?;
+        assert!(matches!(restarted.publish_batch(limits()),
+            Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::StorageFull));
+    }
+    assert_eq!(inventory(), before);
+    assert_eq!(
+        ManifestStore::new(root.join("manifest.json")).load()?,
+        first
+    );
+    assert_eq!(
+        crate::review_projection::load_review_projection(root, pinned.manifest())?,
+        snapshot
+    );
+    assert_eq!(
+        pinned
+            .totals(TimeRange::all(), &UsageFilter::default())?
+            .input_tokens,
+        2
+    );
+    let total = UsageReader::open_at(root)?.totals(TimeRange::all(), &UsageFilter::default())?;
+    assert_eq!((total.records, total.input_tokens), (2, 5));
+    drop(pinned);
+    let current = UsagePublisher::open_at(root)?.publish_batch(limits())?;
+    assert!(!orphan.exists());
+    assert_eq!(current.watermark, journal.checkpoint()?.sequence);
+    assert_eq!(current.snapshot_totals, total);
+    assert_eq!(publisher.publish_batch(limits())?, current);
+    Ok(())
+}
+
+#[test]
+fn headline_import_does_not_pin_obsolete_descriptors_during_concurrent_publication() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    journal.append_record(record("first", /*at*/ 1, /*input*/ 1))?;
+    let first = UsagePublisher::open_at(root)?.publish_batch(limits())?;
+    let mut headline = crate::UsageHeadlinePublisher::open_at(root)?.expect("pending import");
+    let reader = UsageReader::open_at(root)?;
+    let old = crate::review_projection::load_review_projection(root, &first)?;
+    let segments = root.join("segments");
+    let count = || {
+        fs::read_dir(&segments)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("review-projection-")
+            })
+            .count()
+    };
+    let publish_pair = || -> Result<()> {
+        std::thread::scope(|scope| {
+            let publish = || {
+                UsagePublisher::open_at(root)?.publish_batch(JournalReadLimits {
+                    max_entries: 1,
+                    ..limits()
+                })
+            };
+            let one = scope.spawn(publish);
+            let two = scope.spawn(publish);
+            one.join().expect("first publisher")?;
+            two.join().expect("second publisher")?;
+            Ok(())
+        })
+    };
+    for i in 2..=3 {
+        journal.append_record(record(&format!("record-{i}"), i, /*input*/ 1))?;
+    }
+    publish_pair()?;
+    assert_eq!(count(), 3);
+    assert_eq!(
+        crate::review_projection::load_review_projection(root, reader.manifest())?,
+        old
+    );
+    drop(reader);
+    for i in 4..=5 {
+        journal.append_record(record(&format!("record-{i}"), i, /*input*/ 1))?;
+    }
+    publish_pair()?;
+    assert_eq!(count(), 2);
+    assert_eq!(
+        crate::reclamation::reclaim(root)?,
+        crate::reclamation::Reclamation::default()
+    );
+    assert!(segments.join(&first.segment_files[0]).exists());
+    while !headline.step()? {}
+    let latest = UsageReader::open_at(root)?;
+    assert_eq!(latest.manifest().watermark, 5);
+    assert_eq!(
+        latest
+            .totals(TimeRange::all(), &UsageFilter::default())?
+            .records,
+        5
+    );
+    Ok(())
+}
