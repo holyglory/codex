@@ -688,3 +688,15 @@ command = [
     "just", "test", "--locked", "-p", "codex-usage", "--run-ignored", "ignored-only",
     "--no-tests=fail", "--retries", "0", "-E", "test(constrained_volume_defers_projection)",
 ]
+
+[test.usage-freshness-replay]
+timeout_seconds = 9600
+[test.usage-freshness-replay.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
+[[test.usage-freshness-replay.check]]
+name = "replay-private-journal-and-measure-index-writes"
+tier = "release"
+timeout_seconds = 9400
+command = ["bash", "scripts/run_usage_projection_replay.sh", "/mnt/build-storage/codex/rebase173-tmp"]
