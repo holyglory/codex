@@ -292,3 +292,30 @@ fn full_projection_slots_retry_without_another_capture_after_readers_leave() -> 
     assert_eq!(recovered.manifest().snapshot_totals.input_tokens, 5);
     Ok(())
 }
+
+#[test]
+fn captures_during_publication_coalesce_only_with_room_for_the_report_tail() {
+    let start = JournalCheckpoint {
+        sequence: 4_000_000,
+        byte_offset: 2_500_000_000,
+    };
+    let small_tail = JournalCheckpoint {
+        sequence: start.sequence + 1,
+        byte_offset: start.byte_offset + 1024,
+    };
+    assert!(can_coalesce(start, small_tail));
+    assert!(!can_coalesce(
+        start,
+        JournalCheckpoint {
+            sequence: start.sequence + REPORT_TAIL_LIMITS.max_entries as u64 / 2,
+            ..small_tail
+        }
+    ));
+    assert!(!can_coalesce(
+        start,
+        JournalCheckpoint {
+            byte_offset: start.byte_offset + REPORT_TAIL_LIMITS.max_bytes / 2,
+            ..small_tail
+        }
+    ));
+}

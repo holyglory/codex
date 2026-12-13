@@ -20,7 +20,7 @@ use crate::reader_query::SnapshotQuery;
 
 /// Maximum journal work a foreground reader may perform. A larger backlog is
 /// left to the publisher; the last consistent snapshot remains available.
-const REPORT_TAIL_LIMITS: JournalReadLimits = JournalReadLimits {
+pub(crate) const REPORT_TAIL_LIMITS: JournalReadLimits = JournalReadLimits {
     max_bytes: 8 * 1024 * 1024,
     max_entries: 4096,
 };

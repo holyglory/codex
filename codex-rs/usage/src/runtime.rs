@@ -8,11 +8,13 @@ use std::sync::Weak;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::JournalCheckpoint;
 use crate::JournalReadLimits;
 use crate::Result;
 use crate::StorageError;
 use crate::USAGE_DIRECTORY_NAME;
 use crate::UsagePublisher;
+use crate::reader::REPORT_TAIL_LIMITS;
 
 const PUBLICATION_LIMITS: JournalReadLimits = JournalReadLimits {
     max_bytes: 16 * 1024 * 1024,
@@ -237,6 +239,15 @@ pub(crate) fn notify_publisher(codex_home: &Path) {
     }
 }
 
+// Even a few events captured during a slow write leave the journal ahead
+// of the manifest. Batch those small tails too, otherwise a busy daemon
+// immediately rewrites the entire index again. Keep half the reader budget
+// available for new captures while publication is in progress.
+fn can_coalesce(start: JournalCheckpoint, end: JournalCheckpoint) -> bool {
+    end.sequence.saturating_sub(start.sequence) < REPORT_TAIL_LIMITS.max_entries as u64 / 2
+        && end.byte_offset.saturating_sub(start.byte_offset) < REPORT_TAIL_LIMITS.max_bytes / 2
+}
+
 fn publish_loop(
     root: PathBuf,
     receiver: mpsc::Receiver<()>,
@@ -247,7 +258,7 @@ fn publish_loop(
 ) {
     let mut had_failure = false;
     let mut pause_until = std::time::Instant::now();
-    let mut coalescing = None::<crate::JournalCheckpoint>;
+    let mut coalescing = None::<JournalCheckpoint>;
     let mut catch_up = false;
     let mut warm = Some(warm);
     let mut handoff: Option<(MaintenanceKind, mpsc::Receiver<()>)> = None;
@@ -306,11 +317,7 @@ fn publish_loop(
                     };
                     if crate::UsageJournal::new(root.join("events.jsonl"))
                         .checkpoint()
-                        .is_ok_and(|end| {
-                            end.sequence.saturating_sub(start.sequence) < 2048
-                                && end.byte_offset.saturating_sub(start.byte_offset)
-                                    < 4 * 1024 * 1024
-                        })
+                        .is_ok_and(|end| can_coalesce(start, end))
                     {
                         continue;
                     }
@@ -340,8 +347,9 @@ fn publish_loop(
             Ok(manifest) => {
                 let _ = headline.try_send(());
                 let _ = global.try_send(());
-                catch_up = crate::UsageJournal::new(root.join("events.jsonl"))
-                    .checkpoint()
+                let end = crate::UsageJournal::new(root.join("events.jsonl")).checkpoint();
+                catch_up = end
+                    .as_ref()
                     .is_ok_and(|end| end.sequence > manifest.watermark);
                 // The worker warms immutable metadata after publication. Reads
                 // can always fall back independently if warming fails.
@@ -352,11 +360,12 @@ fn publish_loop(
                     .and_then(|name| crate::review_storage::segment_path(&root, name).ok())
                     .and_then(|path| std::fs::metadata(path).ok())
                     .is_some_and(|meta| meta.len() >= 16 * 1024 * 1024);
-                if large && !catch_up {
-                    coalescing = Some(crate::JournalCheckpoint {
-                        sequence: manifest.watermark,
-                        byte_offset: manifest.journal_byte_offset,
-                    });
+                let start = JournalCheckpoint {
+                    sequence: manifest.watermark,
+                    byte_offset: manifest.journal_byte_offset,
+                };
+                if large && end.is_ok_and(|end| can_coalesce(start, end)) {
+                    coalescing = Some(start);
                     pause_until = std::time::Instant::now() + Duration::from_secs(30);
                 } else if !large {
                     let _ =

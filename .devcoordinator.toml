@@ -670,3 +670,21 @@ name = "journal-publication-retention-recovery"
 tier = "release"
 timeout_seconds = 10800
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--retries", "0", "--test-threads", "4"]
+
+[test.usage-constrained-volume]
+timeout_seconds = 7500
+[test.usage-constrained-volume.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
+[[test.usage-constrained-volume.check]]
+name = "journal-survives-small-filesystem"
+tier = "release"
+timeout_seconds = 7200
+command = [
+    "bwrap", "--unshare-user", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
+    "--tmpfs", "/tmp", "--size", "67108864", "--tmpfs", "/tmp/usage-small",
+    "--setenv", "CODEX_USAGE_SMALL_VOLUME", "/tmp/usage-small", "--",
+    "just", "test", "--locked", "-p", "codex-usage", "--run-ignored", "ignored-only",
+    "--no-tests=fail", "--retries", "0", "-E", "test(constrained_volume_defers_projection)",
+]

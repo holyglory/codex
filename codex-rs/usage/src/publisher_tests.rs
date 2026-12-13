@@ -1629,3 +1629,28 @@ fn headline_import_does_not_pin_obsolete_descriptors_during_concurrent_publicati
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CODEX_USAGE_SMALL_VOLUME on a disposable filesystem smaller than the reserve"]
+fn constrained_volume_defers_projection_but_preserves_capture_through_restart() -> Result<()> {
+    let dir = tempfile::tempdir_in(env::var_os("CODEX_USAGE_SMALL_VOLUME").expect("small volume"))?;
+    let root = dir.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    journal.append_record(record("captured", /*at*/ 1, /*input*/ 3))?;
+    let saved = journal.checkpoint()?;
+    let mut publisher = UsagePublisher::open_at(root)?;
+    assert!(matches!(publisher.publish_batch(limits()),
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::StorageFull));
+    assert_eq!(fs::read_dir(root.join("segments"))?.count(), 0);
+    assert!(!root.join("manifest.json").exists());
+    drop(publisher);
+    assert_eq!(UsageJournal::new(journal.path()).checkpoint()?, saved);
+    let overlay = UsageReader::open_at(root)?.totals(TimeRange::all(), &UsageFilter::default())?;
+    assert_eq!((overlay.records, overlay.input_tokens), (1, 3));
+    let recovered = tempdir()?;
+    fs::copy(journal.path(), recovered.path().join("events.jsonl"))?;
+    let published = UsagePublisher::open_at(recovered.path())?.publish_batch(limits())?;
+    assert_eq!(published.snapshot_totals, overlay);
+    assert_eq!(published.watermark, saved.sequence);
+    Ok(())
+}
