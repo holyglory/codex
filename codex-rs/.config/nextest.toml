@@ -234,3 +234,10 @@ slow-timeout = { period = "1m", terminate-after = 3 }
 filter = 'package(codex-usage) & test(=projection_storage::tests::private_replay_keeps_reports_advancing)'
 slow-timeout = { period = "1m", terminate-after = 60 }
 retries = 0
+
+[[profile.local.overrides]]
+# This opt-in scale test seeds ten million records before importing a full
+# batch and reopening the writer. Keep ordinary usage test limits unchanged.
+filter = 'package(codex-usage) & test(=headline::tests::large_headline_index_reuses_files_and_replaces_only_changed_observations)'
+slow-timeout = { period = "1m", terminate-after = 60 }
+retries = 0

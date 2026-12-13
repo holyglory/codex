@@ -93,7 +93,7 @@ RUSTUP_TOOLCHAIN = "1.99.1"
 V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi4-v8-gnu"
 GNU_VOICE_INPUTS_DIR = "codex-rs/target/stable177-3-voice-gnu"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
-CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-rust"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi4-workspace"
 PYTHONDONTWRITEBYTECODE = "1"
 INSTA_UPDATE = "no"
 [[test.stable177-3-workspace.check]]
@@ -700,3 +700,16 @@ name = "replay-private-journal-and-measure-index-writes"
 tier = "release"
 timeout_seconds = 9400
 command = ["bash", "scripts/run_usage_projection_replay.sh", "/mnt/build-storage/codex/rebase173-tmp"]
+
+[test.usage-headline-scale]
+timeout_seconds = 11000
+[test.usage-headline-scale.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi4-usage"
+INSTA_UPDATE = "no"
+[[test.usage-headline-scale.check]]
+name = "replay-full-batch-and-resume"
+tier = "release"
+timeout_seconds = 10800
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--lib", "--run-ignored", "ignored-only", "--no-tests=fail", "--retries", "0", "--test-threads", "1", "-E", "test(=headline::tests::large_headline_index_reuses_files_and_replaces_only_changed_observations)"]

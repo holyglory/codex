@@ -1,12 +1,47 @@
 use pretty_assertions::assert_eq;
 use tempfile::tempdir;
 
+use super::Publication;
 use super::UsageHeadlinePublisher;
+use super::new_failure;
 use crate::JournalReadLimits;
+use crate::StorageError;
 use crate::UsageHeadlineReader;
 use crate::UsageJournal;
 use crate::UsagePublisher;
 use crate::UsageRecord;
+
+#[test]
+fn retry_warnings_only_emit_fixed_labels_on_failure_changes_or_after_recovery() {
+    let mut previous = None;
+    let memory = || {
+        Err(StorageError::Columnar(
+            "headline export: Out of Memory Error: private fixture text".into(),
+        ))
+    };
+    let warning = Some(("export", "memory_limit"));
+    assert_eq!(new_failure(&mut previous, memory()), warning);
+    assert_eq!(new_failure(&mut previous, memory()), None);
+    assert_eq!(new_failure(&mut previous, Ok(Publication::Skipped)), None);
+    assert_eq!(new_failure(&mut previous, memory()), None);
+    let spill = Err(StorageError::Columnar(
+        "headline export: Out of Memory Error: max_temp_directory_size".into(),
+    ));
+    assert_eq!(
+        new_failure(&mut previous, spill),
+        Some(("export", "spill_limit"))
+    );
+    let untrusted = Err(StorageError::Columnar(
+        "headline private text: fixture".into(),
+    ));
+    assert_eq!(
+        new_failure(&mut previous, untrusted),
+        Some(("database", "database"))
+    );
+    assert_eq!(new_failure(&mut previous, memory()), warning);
+    assert_eq!(new_failure(&mut previous, Ok(Publication::Published)), None);
+    assert_eq!(new_failure(&mut previous, memory()), warning);
+}
 
 #[test]
 fn interrupted_writer_releases_lock_with_duplicated_descriptor() {

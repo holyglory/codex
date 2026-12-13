@@ -195,7 +195,34 @@ fn incremental_reconciliation_survives_interruption_and_preserves_pinned_publica
     journal
         .append_record(observation("two", /*at_ms*/ 1_001, Some(101)))
         .expect("capture");
-    publish(&root);
+    let updated = publish(&root);
+    let store = crate::ManifestStore::new(root.join("manifest.json"));
+    // Validate even previously indexed names before retiring any files.
+    for rejected in [
+        updated.segment_files[0].clone(),
+        "../outside.parquet".into(),
+    ] {
+        let mut malformed = updated.clone();
+        malformed.correction_files.push(rejected);
+        store.save(&malformed).expect("malformed fixture");
+        assert!(matches!(
+            UsageHeadlinePublisher::open_at(&root),
+            Err(StorageError::InvalidData(_))
+        ));
+    }
+    {
+        // The new observation and the missing correction share one batch.
+        // A failed read must roll both back and keep the old descriptor.
+        let mut unavailable = updated.clone();
+        unavailable.correction_files.push("missing.parquet".into());
+        store.save(&unavailable).expect("unavailable correction");
+        let mut failed = UsageHeadlinePublisher::open_at(&root)
+            .expect("writer")
+            .expect("pending files");
+        assert!(failed.step().is_err());
+        assert_eq!(failed.imported_files(), 0);
+    }
+    store.save(&updated).expect("restore complete prefix");
     {
         let mut interrupted = UsageHeadlinePublisher::open_at(&root)
             .expect("writer")
@@ -424,6 +451,160 @@ fn bootstrap_commits_bounded_batches_and_resumes_without_redecoding() {
             .expect("exact")
             .provider_total_tokens,
         Some(65)
+    );
+}
+
+#[test]
+#[ignore = "10M-fact headline catch-up; requires governed scratch storage"]
+fn large_headline_index_reuses_files_and_replaces_only_changed_observations() {
+    const FILE_COUNT: u64 = 320_000;
+    const TOKENS_PER_FILE: u64 = 3;
+    const BATCH: u64 = 64;
+    let home = tempdir().expect("home");
+    // Include a realistic private replay prefix. Absolute paths are much
+    // wider than the stable source names in the committed file inventory.
+    let root = home
+        .path()
+        .join("isolated-usage-replay")
+        .join("published-snapshot-00000000000000320000")
+        .join("candidate-headline-writer")
+        .join(crate::USAGE_DIRECTORY_NAME);
+    crate::storage_file::ensure_usage_directory(&root).expect("owned directory");
+    let store = crate::ManifestStore::new(root.join("manifest.json"));
+    let mut manifest = UsageManifest {
+        segment_files: vec!["retired.parquet".into(), "unchanged.parquet".into()],
+        ..UsageManifest::default()
+    };
+    for (name, value) in [("retired", 13), ("unchanged", 19)] {
+        let segment = UsageSegment::new(
+            /*segment_hour*/ 0,
+            vec![observation(name, /*at_ms*/ 1_000, Some(value))],
+        )
+        .expect("segment");
+        std::fs::write(
+            root.join("segments").join(format!("{name}.parquet")),
+            ParquetSegmentCodec.encode(&segment).expect("encode"),
+        )
+        .expect("immutable fixture");
+    }
+    manifest.mark_snapshot(/*watermark*/ 0, Freshness::Fresh);
+    store.save(&manifest).expect("initial source");
+    assert_eq!(index(&root), 2);
+
+    // Seed committed facts without creating hundreds of thousands of files.
+    // The writer must reuse them and import only the new Parquet files.
+    {
+        let config = duckdb::Config::default()
+            .enable_autoload_extension(/*enabled*/ false)
+            .expect("no downloads")
+            .threads(/*thread_num*/ 1)
+            .expect("one writer")
+            .max_memory("128MB")
+            .expect("memory limit")
+            .with("max_temp_directory_size", "256MB")
+            .expect("spill limit");
+        let writer =
+            duckdb::Connection::open_with_flags(root.join("headline-writer.duckdb"), config)
+                .expect("open existing private index");
+        let mut files = writer.appender("files").expect("indexed files");
+        for generation in 0..FILE_COUNT {
+            let stamp = 1_790_000_000_000_000_000 + generation * 1_000_000;
+            let file = format!("segment-{generation:020}_1234567_{stamp}-1790000000.parquet");
+            files
+                .append_row([file.as_str(), "observations"])
+                .expect("seed key");
+            manifest.segment_files.push(file);
+            if generation % 4096 == 4095 {
+                files.flush().expect("commit indexed batch");
+            }
+        }
+        files.flush().expect("commit indexed files");
+        drop(files);
+        writer
+            .execute_batch(
+                "INSERT INTO observations(source_file,id,at_ms,event)
+             SELECT 'retired.parquet','retired-' || i,1000,'tool_finished' FROM range(3938) t(i)",
+            )
+            .expect("seed retired facts");
+        // Bounded inserts isolate the publisher's memory/spill limits from
+        // setup. Only a fraction of the source rows carry token observations.
+        for start in (0..FILE_COUNT + 2).step_by(4096) {
+            let end = start + 4096;
+            writer.execute_batch(&format!(
+                "INSERT INTO observations
+                 SELECT file,md5(file || slot),1790000000000 + f.rowid*32 + slot,
+                    'benchmark-account-' || (f.rowid % 16),md5((f.rowid % 32768)::VARCHAR),
+                    'repository-' || md5((f.rowid % 97)::VARCHAR),'benchmark-model-' || (f.rowid % 3),
+                    IF(token,'token_observation','tool_finished'),IF(token,11,0),IF(token,4,0),
+                    IF(token,3,0),IF(token,2,0),IF(token,97,NULL),IF(token,5,NULL),0
+                 FROM files f CROSS JOIN (SELECT i slot,i < {TOKENS_PER_FILE} AS token FROM range(32) t(i)) slots
+                 WHERE f.rowid >= {start} AND f.rowid < {end} AND starts_with(file,'segment-')"
+            )).expect("seed token and lifecycle observations");
+        }
+    }
+    // A one-row input lets the optimizer build the join on that tiny side.
+    // Use a full batch of populated Parquet files plus one for the restart.
+    // Only the replacement carries a token value, so the exact sum also
+    // checks that lifecycle facts neither count as tokens nor hide unknowns.
+    manifest.segment_files.swap_remove(0);
+    for generation in FILE_COUNT..=FILE_COUNT + BATCH {
+        let stamp = 1_790_000_000_000_000_000 + generation * 1_000_000;
+        let file = format!("segment-{generation:020}_1234567_{stamp}-0.parquet");
+        let mut records = (0..4096)
+            .map(|row| {
+                let mut record = UsageRecord::new_millis(
+                    format!("lifecycle-{generation:020}-{row:08}"),
+                    1_000 + row,
+                    /*input_tokens*/ 0,
+                    /*output_tokens*/ 0,
+                )
+                .with_repository("repository-00000000000000000000000000000001")
+                .with_thread("00000000-0000-0000-0000-000000000001")
+                .with_account("benchmark-account-01")
+                .with_model("benchmark-model-1");
+                record.event = Some("tool_finished".into());
+                record
+            })
+            .collect::<Vec<_>>();
+        if generation == FILE_COUNT {
+            records[0] = observation("new", /*at_ms*/ 1_000, Some(29));
+        }
+        let segment = UsageSegment::new(/*segment_hour*/ 0, records).expect("catch-up segment");
+        std::fs::write(
+            root.join("segments").join(&file),
+            ParquetSegmentCodec
+                .encode(&segment)
+                .expect("encode catch-up batch"),
+        )
+        .expect("write catch-up input");
+        manifest.segment_files.push(file);
+    }
+    manifest.mark_snapshot(/*watermark*/ 0, Freshness::Fresh);
+    store.save(&manifest).expect("updated source");
+    drop(manifest);
+    {
+        let mut writer = UsageHeadlinePublisher::open_at(&root)
+            .expect("reconcile committed file inventory")
+            .expect("catch-up pending");
+        assert!(
+            !writer
+                .step()
+                .expect("import a full batch at the writer memory limit")
+        );
+        assert_eq!(writer.imported_files(), BATCH as usize);
+    }
+    assert_eq!(index(&root), 1);
+    let reader = UsageHeadlineReader::open_at(&root)
+        .expect("headline reader")
+        .expect("updated publication");
+    let totals = reader
+        .totals(TimeRange::all(), &UsageFilter::default())
+        .expect("tokens")
+        .expect("exact");
+    let retained = FILE_COUNT * TOKENS_PER_FILE;
+    assert_eq!(
+        (totals.token_observations, totals.provider_total_tokens),
+        (retained + 2, Some(retained * 97 + 48))
     );
 }
 

@@ -41,15 +41,17 @@ fn require(condition: bool, reason: &'static str) -> Result<()> {
 fn storage<T>(result: codex_usage::Result<T>) -> Result<T> {
     result.map_err(|error| -> Box<dyn std::error::Error> {
         // Keep content, SQL, paths, and identity values out of governed progress.
-        match error {
-            StorageError::Io(_) => "usage_storage_io_failed",
-            StorageError::Json(_) => "usage_storage_json_failed",
-            StorageError::InvalidData(_) => "usage_storage_invariant_failed",
-            StorageError::OperationIndexAtCapacity => "usage_operation_index_at_capacity",
-            StorageError::UnsupportedFormat(_) => "usage_storage_format_unavailable",
-            StorageError::Columnar(_) => "usage_columnar_publication_failed",
-        }
-        .into()
+        let (operation, category) = UsageHeadlinePublisher::failure_diagnostic(&error);
+        let stage = if matches!(error, StorageError::Columnar(_)) {
+            "headline_database_failed"
+        } else {
+            "headline_storage_failed"
+        };
+        eprintln!(
+            "{}",
+            json!({"stage":stage,"operation":operation,"category":category})
+        );
+        Box::new(error)
     })
 }
 

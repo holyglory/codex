@@ -1,5 +1,6 @@
 //! Persistent canonical-file reconciliation. Only additions/replacements are
 //! decoded; immutable foreground publications never enumerate capture fragments.
+use std::collections::HashMap;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io::Write;
@@ -12,6 +13,10 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use duckdb::Connection;
+use duckdb::arrow::array::StringArray;
+use duckdb::arrow::datatypes::DataType;
+use duckdb::arrow::datatypes::Field;
+use duckdb::arrow::datatypes::Schema;
 
 use crate::JournalCheckpoint;
 use crate::Result;
@@ -22,12 +27,14 @@ use crate::headline::Descriptor;
 use crate::headline::METRICS;
 use crate::reader_query::milliseconds_expression;
 use crate::reclamation::SnapshotPin;
-use crate::review_storage::query_error;
+use crate::review_state::invalid;
 use crate::review_storage::quoted;
 use crate::review_storage::segment_path;
 use crate::storage_file;
 
 const FILE_BATCH: usize = 64;
+const RETIRE_BATCH: usize = 2_048;
+const TABLES: [&str; 3] = ["observations", "corrections", "rollups"];
 const DIMENSIONS: &str = "account_id, thread_id, repository_id, model";
 const COMPONENTS: &[&str] = &[
     "input_tokens",
@@ -35,6 +42,10 @@ const COMPONENTS: &[&str] = &[
     "output_tokens",
     "reasoning_output_tokens",
 ];
+
+fn query_error(stage: &'static str) -> impl Fn(duckdb::Error) -> StorageError {
+    move |error| StorageError::Columnar(format!("headline {stage}: {error}"))
+}
 
 struct WriterLock {
     file: File,
@@ -55,6 +66,107 @@ impl Drop for SpillDirectory {
     }
 }
 
+// Borrow relative names from the manifest. Streaming the file inventory
+// avoids indexing full paths and joining every historical fact to every
+// candidate, even when the new prefix just appends a single file.
+fn reconcile_files(
+    connection: &mut Connection,
+    root: &Path,
+    manifest: &UsageManifest,
+) -> Result<Vec<(String, &'static str)>> {
+    let mut pending = HashMap::with_capacity(
+        manifest.segment_files.len()
+            + manifest.correction_files.len()
+            + manifest.token_rollup_files.len(),
+    );
+    for (table, files) in [
+        ("observations", &manifest.segment_files),
+        ("corrections", &manifest.correction_files),
+        ("rollups", &manifest.token_rollup_files),
+    ] {
+        for file in files {
+            segment_path(root, file)?;
+            if pending.insert(file.as_str(), table).is_some() {
+                return Err(invalid("duplicate token headline source file"));
+            }
+        }
+    }
+
+    let mut retired = Vec::new();
+    {
+        let expected: u64 = connection
+            .query_row("SELECT count(*)::UBIGINT FROM files", [], |row| row.get(0))
+            .map_err(query_error("inventory"))?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("file", DataType::Utf8, /*nullable*/ false),
+            Field::new("kind", DataType::Utf8, /*nullable*/ true),
+        ]));
+        let mut statement = connection
+            .prepare("SELECT file,kind FROM files")
+            .map_err(query_error("inventory"))?;
+        let stream = statement
+            .stream_arrow([], schema)
+            .map_err(query_error("inventory"))?;
+        let mut consumed = 0_u64;
+        for batch in stream {
+            let column = |index| {
+                batch
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| invalid("invalid token headline file index"))
+            };
+            let files = column(0)?;
+            let tables = column(1)?;
+            for (file, table) in files.iter().zip(tables.iter()) {
+                let file = file.ok_or_else(|| invalid("missing token headline file name"))?;
+                let table = TABLES
+                    .into_iter()
+                    .find(|name| Some(*name) == table)
+                    .ok_or_else(|| invalid("invalid token headline file kind"))?;
+                if pending.get(file) == Some(&table) {
+                    pending.remove(file);
+                } else {
+                    retired.push((file.to_owned(), table));
+                }
+                consumed += 1;
+            }
+        }
+        // DuckDB's Arrow stream can reach EOF on a fetch error.
+        if consumed != expected {
+            return Err(invalid("incomplete token headline file inventory"));
+        }
+    }
+    // Retire facts and their file keys together. The old immutable publication
+    // remains valid even when a catch-up is interrupted between transactions.
+    for batch in retired.chunks(RETIRE_BATCH) {
+        let names = batch
+            .iter()
+            .map(|(file, _)| quoted(file))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tx = connection.transaction().map_err(query_error("begin"))?;
+        for table in TABLES {
+            if batch.iter().any(|(_, kind)| *kind == table) {
+                tx.execute_batch(&format!(
+                    "DELETE FROM {table} WHERE source_file IN ({names})"
+                ))
+                .map_err(query_error("retire"))?;
+            }
+        }
+        tx.execute_batch(&format!("DELETE FROM files WHERE file IN ({names})"))
+            .map_err(query_error("retire"))?;
+        tx.commit().map_err(query_error("commit"))?;
+    }
+    let mut pending = pending
+        .into_iter()
+        .map(|(file, kind)| (file.to_owned(), kind))
+        .collect::<Vec<_>>();
+    // Import old generations first, consuming the end without shifting the list.
+    pending.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    Ok(pending)
+}
+
 /// One resumable background reconciliation. Each step imports at most 64 source
 /// files. Committed batches survive restart; only complete candidates publish.
 pub struct UsageHeadlinePublisher {
@@ -66,11 +178,59 @@ pub struct UsageHeadlinePublisher {
     _pin: SnapshotPin,
     root: PathBuf,
     manifest: Arc<UsageManifest>,
+    pending: Vec<(String, &'static str)>,
     source_manifest_identity: crate::metadata_cache::Identity,
     imported_files: usize,
 }
 
 impl UsageHeadlinePublisher {
+    /// Return the operation and cause as fixed labels safe for diagnostics.
+    /// Raw storage errors may include source paths, query text or record values.
+    pub fn failure_diagnostic(error: &StorageError) -> (&'static str, &'static str) {
+        match error {
+            StorageError::Io(error) => (
+                "storage",
+                match error.kind() {
+                    std::io::ErrorKind::StorageFull => "storage_full",
+                    std::io::ErrorKind::PermissionDenied => "permission_denied",
+                    std::io::ErrorKind::NotFound => "missing_file",
+                    _ => "io",
+                },
+            ),
+            StorageError::Json(_) => ("metadata", "invalid_json"),
+            StorageError::InvalidData(_) => ("metadata", "invalid_data"),
+            StorageError::OperationIndexAtCapacity => ("storage", "index_capacity"),
+            StorageError::UnsupportedFormat(_) => ("storage", "unsupported_format"),
+            StorageError::Columnar(message) => {
+                let operation = [
+                    "configure",
+                    "open",
+                    "initialize",
+                    "inventory",
+                    "applied",
+                    "retire",
+                    "begin",
+                    "import",
+                    "index",
+                    "commit",
+                    "export",
+                    "checkpoint",
+                ]
+                .into_iter()
+                .find(|stage| message.starts_with(&format!("headline {stage}:")))
+                .unwrap_or("database");
+                let category = if message.contains("max_temp_directory_size") {
+                    "spill_limit"
+                } else if message.contains("Out of Memory Error") {
+                    "memory_limit"
+                } else {
+                    "database"
+                };
+                (operation, category)
+            }
+        }
+    }
+
     /// None means another process owns the writer or this prefix is published.
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Option<Self>> {
         let root = root.into();
@@ -124,13 +284,17 @@ impl UsageHeadlinePublisher {
         drop(storage_file::open_read_write(&spill.0.join(".private"))?);
         let config = duckdb::Config::default()
             .enable_autoload_extension(/*enabled*/ false)
-            .map_err(query_error)?;
+            .and_then(|config| config.threads(/*thread_num*/ 1))
+            .and_then(|config| config.max_memory("128MB"))
+            .and_then(|config| config.with("temp_directory", spill.0.to_string_lossy()))
+            .and_then(|config| config.with("max_temp_directory_size", "256MB"))
+            .map_err(query_error("configure"))?;
         let path = root.join("headline-writer.duckdb");
-        let connection = Connection::open_with_flags(&path, config).map_err(query_error)?;
+        let mut connection =
+            Connection::open_with_flags(&path, config).map_err(query_error("open"))?;
         storage_file::protect_existing(&path)?;
-        connection.execute_batch(&format!(
-            "SET threads=1; SET memory_limit='128MB'; SET preserve_insertion_order=false; SET temp_directory={}; \
-             SET max_temp_directory_size='256MB'; SET wal_autocheckpoint='16MB'; \
+        connection.execute_batch(
+            "SET preserve_insertion_order=false; SET wal_autocheckpoint='16MB'; \
              CREATE TABLE IF NOT EXISTS files(file VARCHAR PRIMARY KEY, kind VARCHAR); \
              CREATE TABLE IF NOT EXISTS observations(source_file VARCHAR NOT NULL, id VARCHAR, at_ms BIGINT, \
                 account_id VARCHAR, thread_id VARCHAR, repository_id VARCHAR, model VARCHAR, event VARCHAR, \
@@ -143,44 +307,20 @@ impl UsageHeadlinePublisher {
                 input_tokens HUGEINT, cached_input_tokens HUGEINT, output_tokens HUGEINT, reasoning_output_tokens HUGEINT, \
                 token_observations UBIGINT, known_provider_total_tokens HUGEINT, provider_total_unknowns UBIGINT, \
                 known_cache_write_input_tokens HUGEINT, cache_write_unknowns UBIGINT, missing_observations UBIGINT); \
-             CREATE TEMP TABLE wanted(file VARCHAR PRIMARY KEY, kind VARCHAR, path VARCHAR); \
-             CREATE TEMP TABLE applied(id VARCHAR PRIMARY KEY);",
-            quoted(&spill.0.to_string_lossy())
-        )).map_err(query_error)?;
-        {
-            let mut appender = connection
-                .appender_to_catalog_and_db("wanted", "temp", "main")
-                .map_err(query_error)?;
-            for (kind, files) in [
-                ("observations", &manifest.segment_files),
-                ("corrections", &manifest.correction_files),
-                ("rollups", &manifest.token_rollup_files),
-            ] {
-                for file in files {
-                    let path = segment_path(&root, file)?;
-                    appender
-                        .append_row([file.as_str(), kind, path.to_string_lossy().as_ref()])
-                        .map_err(query_error)?;
-                }
-            }
-            appender.flush().map_err(query_error)?;
-        }
+             CREATE TEMP TABLE applied(id VARCHAR NOT NULL);"
+        ).map_err(query_error("initialize"))?;
+        let pending = reconcile_files(&mut connection, &root, &manifest)?;
         {
             let mut appender = connection
                 .appender_to_catalog_and_db("applied", "temp", "main")
-                .map_err(query_error)?;
+                .map_err(query_error("applied"))?;
             for id in &manifest.applied_correction_ids {
-                appender.append_row([id.as_str()]).map_err(query_error)?;
+                appender
+                    .append_row([id.as_str()])
+                    .map_err(query_error("applied"))?;
             }
-            appender.flush().map_err(query_error)?;
+            appender.flush().map_err(query_error("applied"))?;
         }
-        connection.execute_batch(
-            "BEGIN; DELETE FROM observations WHERE source_file NOT IN (SELECT file FROM wanted); \
-             DELETE FROM corrections WHERE source_file NOT IN (SELECT file FROM wanted); \
-             DELETE FROM rollups WHERE source_file NOT IN (SELECT file FROM wanted); \
-             DELETE FROM files WHERE file NOT IN (SELECT file FROM wanted); COMMIT; \
-             CREATE TEMP TABLE pending AS SELECT w.* FROM wanted w ANTI JOIN files f USING(file);"
-        ).map_err(query_error)?;
         Ok(Some(Self {
             connection,
             _spill: spill,
@@ -188,6 +328,7 @@ impl UsageHeadlinePublisher {
             _pin: pin,
             root,
             manifest,
+            pending,
             source_manifest_identity,
             imported_files: 0,
         }))
@@ -200,106 +341,86 @@ impl UsageHeadlinePublisher {
 
     /// Returns true only after the complete immutable candidate is installed.
     pub fn step(&mut self) -> Result<bool> {
-        let connection = &self.connection;
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT file,kind,path FROM pending LIMIT {FILE_BATCH}"
-            ))
-            .map_err(query_error)?;
-        let files = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(query_error)?
-            .collect::<duckdb::Result<Vec<_>>>()
-            .map_err(query_error)?;
-        drop(statement);
-        if files.is_empty() {
+        if self.pending.is_empty() {
             self.publish()?;
             return Ok(true);
         }
-        connection.execute_batch("BEGIN").map_err(query_error)?;
-        let result = (|| -> Result<()> {
-            for (kind, columns) in [
-                (
-                    "observations",
-                    format!(
-                        "w.file,id,{} AS at_ms,{DIMENSIONS},event,{},provider_total_tokens,cache_write_input_tokens,missing_observations",
-                        milliseconds_expression("observed_at"),
-                        COMPONENTS.join(",")
-                    ),
+        let start = self.pending.len().saturating_sub(FILE_BATCH);
+        let files = &self.pending[start..];
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(query_error("begin"))?;
+        for (kind, columns) in [
+            (
+                "observations",
+                format!(
+                    "w.file,id,{} AS at_ms,{DIMENSIONS},event,{},provider_total_tokens,cache_write_input_tokens,missing_observations",
+                    milliseconds_expression("observed_at"),
+                    COMPONENTS.join(",")
                 ),
-                (
-                    "corrections",
-                    format!(
-                        "w.file,id,record_id,{}",
-                        COMPONENTS
-                            .iter()
-                            .map(|name| format!("{name}_delta"))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ),
+            ),
+            (
+                "corrections",
+                format!(
+                    "w.file,id,record_id,{}",
+                    COMPONENTS
+                        .iter()
+                        .map(|name| format!("{name}_delta"))
+                        .collect::<Vec<_>>()
+                        .join(",")
                 ),
-                (
-                    "rollups",
-                    format!(
-                        "w.file,first_at_ms,last_at_ms,{DIMENSIONS},{},token_observations,COALESCE(provider_total_tokens,0),provider_total_unknowns,COALESCE(cache_write_input_tokens,0),cache_write_unknowns,COALESCE(missing_observations,0)",
-                        COMPONENTS.join(",")
-                    ),
+            ),
+            (
+                "rollups",
+                format!(
+                    "w.file,first_at_ms,last_at_ms,{DIMENSIONS},{},token_observations,COALESCE(provider_total_tokens,0),provider_total_unknowns,COALESCE(cache_write_input_tokens,0),cache_write_unknowns,COALESCE(missing_observations,0)",
+                    COMPONENTS.join(",")
                 ),
-            ] {
-                let paths = files
-                    .iter()
-                    .filter(|(_, k, _)| k == kind)
-                    .map(|(_, _, path)| quoted(path))
-                    .collect::<Vec<_>>();
-                if paths.is_empty() {
-                    continue;
+            ),
+        ] {
+            // Map only this batch's absolute paths to stable, relative
+            // identities. An unmatched filename violates source_file NOT NULL.
+            let mut paths = Vec::new();
+            let mut routing = Vec::new();
+            for (file, table) in files {
+                if *table == kind {
+                    let path = quoted(&segment_path(&self.root, file)?.to_string_lossy());
+                    routing.push(format!("({path},{})", quoted(file)));
+                    paths.push(path);
                 }
-                let source = format!(
-                    "read_parquet([{}], filename=true, union_by_name=true)",
-                    paths.join(",")
-                );
-                connection.execute_batch(&format!("INSERT INTO {kind} SELECT {columns} FROM {source} p LEFT JOIN wanted w ON p.filename=w.path")).map_err(query_error)?;
             }
-            let mut appender = connection.appender("files").map_err(query_error)?;
-            for (file, kind, _) in &files {
-                appender
-                    .append_row([file.as_str(), kind.as_str()])
-                    .map_err(query_error)?;
+            if paths.is_empty() {
+                continue;
             }
-            appender.flush().map_err(query_error)?;
-            drop(appender);
-            let imported = files
-                .iter()
-                .map(|(file, _, _)| quoted(file))
-                .collect::<Vec<_>>()
-                .join(",");
-            connection
-                .execute_batch(&format!("DELETE FROM pending WHERE file IN ({imported})"))
-                .map_err(query_error)?;
-            connection.execute_batch("COMMIT").map_err(query_error)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = connection.execute_batch("ROLLBACK");
+            let source = format!(
+                "read_parquet([{}], filename=true, union_by_name=true)",
+                paths.join(",")
+            );
+            let routes = routing.join(",");
+            tx.execute_batch(&format!(
+                "INSERT INTO {kind} SELECT {columns} FROM {source} p \
+                     LEFT JOIN (VALUES {routes}) w(path,file) ON p.filename=w.path"
+            ))
+            .map_err(query_error("import"))?;
         }
-        result?;
+        {
+            let mut appender = tx.appender("files").map_err(query_error("index"))?;
+            for (file, kind) in files {
+                appender
+                    .append_row([file.as_str(), *kind])
+                    .map_err(query_error("index"))?;
+            }
+            appender.flush().map_err(query_error("index"))?;
+        }
+        tx.commit().map_err(query_error("commit"))?;
         self.imported_files += files.len();
+        self.pending.truncate(start);
         Ok(false)
     }
 
     fn publish(&self) -> Result<()> {
         let connection = &self.connection;
-        // Import routing can contain hundreds of thousands of paths and an ART
-        // index. Release it before sorting the much smaller token publication.
-        connection
-            .execute_batch("DROP TABLE wanted; DROP TABLE pending")
-            .map_err(query_error)?;
         // Long-lived reader pins may defer global reclamation. Keep publication
         // fanout bounded while capture and private incremental reconciliation continue.
         let mut outputs = 0;
@@ -376,13 +497,13 @@ impl UsageHeadlinePublisher {
                 "COPY ({query}) TO {} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 2048)",
                 quoted(&target.to_string_lossy())
             ))
-            .map_err(query_error)?;
+            .map_err(query_error("export"))?;
         storage_file::finish_generated(&target)?;
         // Reclaim deleted pages for reuse and bound the private writer's WAL
         // before advancing the last successfully published source identity.
         connection
             .execute_batch("CHECKPOINT")
-            .map_err(query_error)?;
+            .map_err(query_error("checkpoint"))?;
         let snapshot = UsageHeadlineSnapshot {
             snapshot_id: id.clone(),
             source_snapshot_generation: manifest.snapshot_generation,
@@ -487,8 +608,34 @@ fn stamp() -> String {
     )
 }
 
+enum Publication {
+    Skipped,
+    Published,
+}
+
+// Neither a busy writer nor shutdown proves the failed refresh recovered.
+fn new_failure(
+    previous: &mut Option<(&'static str, &'static str)>,
+    result: Result<Publication>,
+) -> Option<(&'static str, &'static str)> {
+    match result {
+        Ok(Publication::Skipped) => None,
+        Ok(Publication::Published) => {
+            if previous.take().is_some() {
+                tracing::info!("usage token headline publication recovered");
+            }
+            None
+        }
+        Err(error) => {
+            let failure = UsageHeadlinePublisher::failure_diagnostic(&error);
+            (previous.replace(failure) != Some(failure)).then_some(failure)
+        }
+    }
+}
+
 pub(crate) fn run(root: PathBuf, receiver: mpsc::Receiver<()>) {
     let mut pending = false;
+    let mut previous = None;
     loop {
         if !pending
             && matches!(
@@ -509,23 +656,27 @@ pub(crate) fn run(root: PathBuf, receiver: mpsc::Receiver<()>) {
                 return;
             }
         }
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Publication> {
             let Some(mut build) = UsageHeadlinePublisher::open_at(&root)? else {
-                return Ok(());
+                return Ok(Publication::Skipped);
             };
             loop {
                 match receiver.try_recv() {
                     Ok(()) => pending = true,
-                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(Publication::Skipped),
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
                 if build.step()? {
-                    return Ok(());
+                    return Ok(Publication::Published);
                 }
             }
         })();
-        if result.is_err() {
-            tracing::debug!("usage token headline publication deferred after failure");
+        if let Some((operation, category)) = new_failure(&mut previous, result) {
+            tracing::warn!(
+                operation,
+                category,
+                "usage token headline publication failed"
+            );
         }
     }
 }
