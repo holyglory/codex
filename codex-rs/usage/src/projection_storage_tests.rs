@@ -1,3 +1,5 @@
+use pretty_assertions::assert_eq;
+
 use super::*;
 
 // This boundary is independent of the host filesystem's actual capacity.
@@ -28,7 +30,7 @@ fn metadata_files(root: &Path) -> Result<std::collections::BTreeMap<std::path::P
 }
 
 #[test]
-#[ignore = "requires an isolated copy-on-write usage snapshot"]
+#[ignore = "requires isolated copies of the journal and publisher inputs"]
 fn private_replay_keeps_reports_advancing() -> Result<()> {
     use crate::JournalReadLimits;
     use crate::UsageJournal;
@@ -104,5 +106,98 @@ fn private_replay_keeps_reports_advancing() -> Result<()> {
         let review = load_review_projection_shared(&root, reader.manifest())?.unwrap();
         assert_eq!(review.watermark.sequence, reader.manifest().watermark);
     }
+    Ok(())
+}
+
+#[test]
+fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()> {
+    use crate::ManifestStore;
+    use crate::UsageJournal;
+    use crate::UsagePublisher;
+    use crate::UsageReader;
+    use crate::UsageRecord;
+    use crate::review_projection::load_review_projection;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    journal.append_record(UsageRecord::new(
+        "seed", /*observed_at*/ 1, /*input_tokens*/ 2, /*output_tokens*/ 0,
+    ))?;
+    let store = ManifestStore::new(root.join("manifest.json"));
+    let mut manifest = UsagePublisher::open_at(root)?.publish_batch(crate::JournalReadLimits {
+        max_bytes: 4096,
+        max_entries: 1,
+    })?;
+    let mut review = load_review_projection(root, &manifest)?.expect("published review");
+    // Grow only routing metadata. No row query can hide an incorrectly decoded
+    // file list, and this needs neither thousands of databases nor a huge log.
+    let fragment = review.contribution_fragments[0].clone();
+    let extend = |m: &mut UsageManifest, projection: &mut ReviewProjectionDescriptor, i| {
+        let segment = format!("segment-{i:020}.parquet");
+        let mut row = fragment.clone();
+        row.file = format!("review-contribution-{i:020}.parquet");
+        row.membership_file = format!("review-contribution-membership-{i:020}.parquet");
+        m.review_segment_contributions
+            .insert(segment.clone(), vec![row.file.clone()]);
+        m.segment_files.push(segment);
+        m.membership_files
+            .push(format!("membership-{i:020}.parquet"));
+        projection.contribution_fragments.push(row);
+    };
+    for i in 0..16_384 {
+        extend(&mut manifest, &mut review, i);
+    }
+    let publish =
+        |manifest: &mut UsageManifest, review: &ReviewProjectionDescriptor| -> Result<()> {
+            let slot = ProjectionSlot::reserve(root, manifest)?;
+            manifest.review_projection_file = Some(slot.write(root, review.clone())?);
+            store.save_in_place(manifest)
+        };
+    publish(&mut manifest, &review)?;
+    let first = UsageReader::open_at(root)?;
+    assert_eq!(first.manifest(), &manifest);
+    let initial = metadata_files(root)?;
+    let prior = review.clone();
+    extend(&mut manifest, &mut review, 16_384);
+    let failure = store.save_with_writer(&manifest, |file, bytes| {
+        file.write_all(&bytes[..bytes.len() / 2])?;
+        Err(io::Error::from(io::ErrorKind::StorageFull))
+    });
+    assert!(
+        matches!(failure, Err(crate::StorageError::Io(error)) if error.kind() == io::ErrorKind::StorageFull)
+    );
+    assert_eq!(&store.load()?, first.manifest());
+    let crash_page = root.join(metadata_pages::REVIEW_PAGES).join("0".repeat(64));
+    fs::write(&crash_page, b"partial")?;
+    publish(&mut manifest, &review)?;
+    assert!(!crash_page.exists());
+    let after = metadata_files(root)?;
+    let added = after
+        .keys()
+        .filter(|name| !initial.contains_key(*name))
+        .count();
+    assert!(
+        (1..=4).contains(&added),
+        "unexpected number of new pages {added}"
+    );
+    assert!(added < initial.len() / 2);
+    assert_eq!(load_review_projection(root, first.manifest())?, Some(prior));
+    drop(first);
+    publish(&mut manifest, &review)?;
+    assert_eq!(load_review_projection(root, &store.load()?)?, Some(review));
+    let bytes = fs::read(store.path())?;
+    let index: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let path = root
+        .join(metadata_pages::MANIFEST_PAGES)
+        .join(index["metadataPages"][0][0].as_str().unwrap());
+    // Simulate fresh processes so the immutable metadata cache cannot mask
+    // damaged data. Neither case may synthesize a default empty manifest.
+    fs::write(&path, b"[]")?;
+    assert!(metadata_pages::decode_manifest(store.path(), &bytes).is_err());
+    fs::remove_file(path)?;
+    let reopened = ManifestStore::new(root.join("reopened.json"));
+    fs::write(reopened.path(), bytes)?;
+    assert!(reopened.load().is_err());
     Ok(())
 }
