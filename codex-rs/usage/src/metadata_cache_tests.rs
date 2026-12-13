@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
+use pretty_assertions::assert_eq;
 use tempfile::tempdir;
 
 use super::JsonCache;
@@ -23,6 +24,20 @@ fn snapshot_metadata_caches_large_files_and_evicts_prior_snapshot_without_enlarg
     std::fs::write(&other, b"\"other snapshot\"").expect("second snapshot");
     {
         let cache = JsonCache::<String>::for_snapshot_metadata();
+        // Force two cold loads to finish in the opposite order, just like
+        // startup and a foreground reader opening the same paged snapshot.
+        let mut warm = None;
+        let foreground = cache
+            .load_with(&other, |bytes| {
+                warm = Some(cache.load_with(&other, |bytes| {
+                    Ok((serde_json::from_slice(bytes)?, 96 * 1024 * 1024))
+                })?);
+                Ok((serde_json::from_slice(bytes)?, 96 * 1024 * 1024))
+            })
+            .expect("concurrent metadata load");
+        let warm = warm.expect("startup load");
+        assert_eq!(foreground.revision, warm.revision);
+        assert!(Arc::ptr_eq(&foreground.value, &warm.value));
         let first = cache.load(&large).expect("large snapshot");
         let same = cache.load(&large).expect("reuse parsed large snapshot");
         assert!(Arc::ptr_eq(&first.value, &same.value));
@@ -40,7 +55,6 @@ fn snapshot_metadata_caches_large_files_and_evicts_prior_snapshot_without_enlarg
 
 #[test]
 fn parsed_metadata_keeps_opened_file_identity_when_path_is_replaced_during_decode() {
-    use pretty_assertions::assert_eq;
     use serde::Deserialize;
 
     #[derive(Debug)]

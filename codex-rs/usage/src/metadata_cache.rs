@@ -87,13 +87,13 @@ impl<T: DeserializeOwned> JsonCache<T> {
     }
 
     /// Used only for the canonical manifest and review descriptor: one entry
-    /// each, at most 128 MiB encoded across those two caches. Caller-owned pins
-    /// have their separate lifetime and admission bounds.
+    /// each, at most 256 MiB encoded across those two caches. Include the
+    /// referenced pages in this limit, even when the header is tiny.
     pub const fn for_snapshot_metadata() -> Self {
         Self {
             entries: Mutex::new(VecDeque::new()),
             max_entries: 1,
-            max_encoded_bytes: 64 * 1024 * 1024,
+            max_encoded_bytes: 128 * 1024 * 1024,
         }
     }
 
@@ -140,6 +140,14 @@ impl<T: DeserializeOwned> JsonCache<T> {
         if encoded_bytes <= self.max_encoded_bytes
             && let Ok(mut entries) = self.entries.lock()
         {
+            // Foreground reads and startup warmup can miss together. Reuse
+            // the first completed decode, including its summary-cache key.
+            if let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.path == path && entry.identity == identity)
+            {
+                return Ok(entry.parsed.clone());
+            }
             entries.retain(|entry| entry.path != path);
             entries.push_back(Entry {
                 path: path.to_path_buf(),
