@@ -1,7 +1,6 @@
 //! Bounded correction retirement with scan progress separate from snapshot work.
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
-use std::fs::TryLockError;
 use std::io::Write;
 use std::path::Path;
 
@@ -200,37 +199,19 @@ fn install_candidate(
     if &candidate == source {
         return Ok(false);
     }
-    let lock = storage_file::open_read_write(&root.join(".snapshot.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(false),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
-    if store.load()? != *source {
+    let Some(_lock) = store.lock_if_current(source)? else {
         return Ok(false);
-    }
-    let _writer = match change {
-        Change::Cursor => None,
+    };
+    match change {
+        Change::Cursor => {
+            store.save_in_place(&mut candidate)?;
+            Ok(false)
+        }
         Change::Detail => {
-            let writer = storage_file::open_read_write(&root.join("events.lock"))?;
-            match writer.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Ok(false),
-                Err(TryLockError::Error(error)) => return Err(error.into()),
-            }
-            if crate::UsageJournal::new(root.join("events.jsonl"))
-                .checkpoint()?
-                .sequence
-                != source.watermark
-            {
-                return Ok(false);
-            }
             #[cfg(unix)]
             std::fs::File::open(root.join("segments"))?.sync_all()?;
             candidate.mark_snapshot(candidate.watermark, candidate.freshness);
-            Some(writer)
+            store.save_if_drained(&mut candidate)
         }
-    };
-    store.save(&candidate)?;
-    Ok(matches!(change, Change::Detail))
+    }
 }

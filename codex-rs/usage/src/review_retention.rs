@@ -2,7 +2,6 @@
 //! publication lock. Weighted summaries keep observation totals after detail
 //! expires; operation counts already live in independent manifest summaries.
 use std::collections::BTreeSet;
-use std::fs::TryLockError;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -27,7 +26,6 @@ use crate::review_storage::query_error;
 use crate::review_storage::query_rows_with_provenance;
 use crate::review_storage::quoted;
 use crate::review_storage::write_query;
-use crate::storage_file;
 
 const MAX_ROLLUP_INPUTS: usize = 8;
 
@@ -75,18 +73,10 @@ impl ReviewRetentionJob {
     }
 
     fn install(mut self) -> Result<bool> {
-        let lock = storage_file::open_read_write(&self.root.join(".snapshot.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(false),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
         let store = ManifestStore::new(self.root.join("manifest.json"));
-        // Compare the complete source, including metadata-only maintenance
-        // changes that do not advance snapshot_generation.
-        if store.load()? != *self.source {
+        let Some(lock) = store.lock_if_current(&self.source)? else {
             return Ok(false);
-        }
+        };
         // The snapshot lock now protects both the source and unpublished
         // sidecars. Do not let our own pin block reclaim, or write a full
         // descriptor for a job whose source was already superseded.
@@ -97,27 +87,15 @@ impl ReviewRetentionJob {
             #[cfg(unix)]
             std::fs::File::open(self.root.join("segments"))?.sync_all()?;
         }
-        let journal_lock = storage_file::open_read_write(&self.root.join("events.lock"))?;
-        match journal_lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(false),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-        if UsageJournal::new(self.root.join("events.jsonl"))
-            .checkpoint()?
-            .sequence
-            != self.source.watermark
-        {
-            return Ok(false);
-        }
         let coverage = crate::review_projection::work_assignment_coverage_sequence(
             &self.root,
             &self.prepared,
         )?;
-        store.save(&self.prepared)?;
+        if !store.save_if_drained(&mut self.prepared)? {
+            return Ok(false);
+        }
         let root = self.root.clone();
         let progress = self.progress;
-        drop(journal_lock);
         drop(lock);
         let pruned = coverage
             .and_then(|sequence| crate::work_binding_store::prune_before(&root, sequence).ok())

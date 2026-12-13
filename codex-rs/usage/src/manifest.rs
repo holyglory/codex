@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
+use std::fs::TryLockError;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -20,14 +21,14 @@ use crate::model::UsageTotals;
 use crate::review_counts::ReviewCounts;
 use crate::storage_file;
 
-/// Current on-disk manifest schema version.
+/// Logical manifest version. Large on-disk documents externalize the file lists.
 pub const MANIFEST_FORMAT_VERSION: u32 = 3;
 
 /// Metadata describing the materialized usage snapshot.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageManifest {
-    /// Schema version for this manifest JSON object.
+    /// Schema version after resolving any immutable metadata pages.
     pub format_version: u32,
     /// Monotonic generation of the materialized snapshot.
     pub snapshot_generation: SnapshotGeneration,
@@ -299,6 +300,19 @@ impl ManifestStore {
         Ok(std::sync::Arc::unwrap_or_clone(self.load_shared()?.value))
     }
 
+    /// Revalidate a maintenance plan after its scans and writes. A concurrent
+    /// publication or even a cursor-only edit supersedes the plan.
+    pub(crate) fn lock_if_current(&self, source: &UsageManifest) -> Result<Option<fs::File>> {
+        let lock = storage_file::open_read_write(&self.path.with_file_name(".snapshot.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let current = self.load_shared()?.value;
+        Ok((std::ptr::eq(current.as_ref(), source) || current.as_ref() == source).then_some(lock))
+    }
+
     /// Atomically write one manifest generation.
     pub fn save(&self, manifest: &UsageManifest) -> Result<()> {
         self.save_with_writer(manifest, fs::File::write_all)
@@ -314,19 +328,34 @@ impl ManifestStore {
         } else {
             serde_json::to_vec(manifest)?
         };
-        self.install(encoded, write)
+        self.install(encoded, write, /*require_drained_at*/ None)
+            .map(|_| ())
     }
 
     pub(crate) fn save_in_place(&self, manifest: &mut UsageManifest) -> Result<()> {
         let encoded = metadata_pages::encode_manifest(&self.path, manifest)?;
-        self.install(encoded, fs::File::write_all)
+        self.install(
+            encoded,
+            fs::File::write_all,
+            /*require_drained_at*/ None,
+        )
+        .map(|_| ())
+    }
+
+    /// Retire details only if every captured correction is already published.
+    /// The caller holds the snapshot lock. Prepare and sync metadata before
+    /// the brief journal writer barrier, so capture stays responsive.
+    pub(crate) fn save_if_drained(&self, manifest: &mut UsageManifest) -> Result<bool> {
+        let encoded = metadata_pages::encode_manifest(&self.path, manifest)?;
+        self.install(encoded, fs::File::write_all, Some(manifest.watermark))
     }
 
     fn install(
         &self,
         mut encoded: Vec<u8>,
         write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
-    ) -> Result<()> {
+        require_drained_at: Option<JournalSequence>,
+    ) -> Result<bool> {
         if self.path.exists() {
             storage_file::protect_existing(&self.path)?;
         }
@@ -340,9 +369,30 @@ impl ManifestStore {
             .and_then(|()| file.flush())
             .and_then(|()| file.sync_all());
         drop(file);
-        if let Err(error) = saved.and_then(|()| fs::rename(&temporary, &self.path)) {
+        let committed = (|| -> Result<bool> {
+            saved?;
+            let _guard = if let Some(expected) = require_drained_at {
+                let writer =
+                    storage_file::open_read_write(&self.path.with_file_name("events.lock"))?;
+                match writer.try_lock() {
+                    Ok(()) => {}
+                    Err(TryLockError::WouldBlock) => return Ok(false),
+                    Err(TryLockError::Error(error)) => return Err(error.into()),
+                }
+                let journal = crate::UsageJournal::new(self.path.with_file_name("events.jsonl"));
+                if journal.checkpoint()?.sequence != expected {
+                    return Ok(false);
+                }
+                Some(writer)
+            } else {
+                None
+            };
+            fs::rename(&temporary, &self.path)?;
+            Ok(true)
+        })();
+        if !matches!(committed, Ok(true)) {
             let _ = fs::remove_file(&temporary);
-            return Err(StorageError::Io(error));
+            return committed;
         }
         #[cfg(unix)]
         fs::File::open(
@@ -352,7 +402,7 @@ impl ManifestStore {
                 .unwrap_or_else(|| Path::new(".")),
         )?
         .sync_all()?;
-        Ok(())
+        Ok(true)
     }
 }
 

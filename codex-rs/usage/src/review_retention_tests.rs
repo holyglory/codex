@@ -777,6 +777,24 @@ fn prepared_retirement_rejects_unpublished_corrections_and_same_generation_chang
         .append_record(token("old", DAY, "active", /*input*/ 10))
         .expect("capture");
     let original = publish(&root);
+    let guard = crate::storage_file::open_read_write(&root.join("events.lock")).expect("writer");
+    guard.lock().expect("capture in progress");
+    let job = ReviewRetentionJob::prepare(&root, 5 * DAY, /*inactive_cutoff*/ 0)
+        .expect("prepare during capture")
+        .expect("old detail");
+    assert!(!job.install().expect("yield to the active journal writer"));
+    drop(guard);
+    let store = ManifestStore::new(root.join("manifest.json"));
+    assert_eq!(store.load().expect("original remains installed"), original);
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("staged files")
+            .all(|entry| !entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with("manifest.tmp-"))
+    );
     let job = ReviewRetentionJob::prepare(&root, 5 * DAY, /*inactive_cutoff*/ 0)
         .expect("prepare pinned retirement")
         .expect("old detail");
@@ -806,7 +824,6 @@ fn prepared_retirement_rejects_unpublished_corrections_and_same_generation_chang
     let job = ReviewRetentionJob::prepare(&root, 5 * DAY, /*inactive_cutoff*/ 0)
         .expect("prepare again")
         .expect("old detail remains");
-    let store = ManifestStore::new(root.join("manifest.json"));
     let mut changed = store.load().expect("source");
     changed.correction_retention_cutoff_at_ms = Some(7 * DAY);
     store

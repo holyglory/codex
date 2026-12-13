@@ -1,7 +1,6 @@
 //! Immutable token aggregates. A background pass retires one bounded capture
 //! segment, retaining hourly totals or lifetime totals for inactive chats.
 use std::collections::BTreeSet;
-use std::fs::TryLockError;
 use std::path::Path;
 
 use duckdb::Connection;
@@ -47,14 +46,12 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
         policy.raw_cutoff(now_ms),
         policy.inactive_cutoff(now_ms),
     )?;
-    let lock = storage_file::open_read_write(&root.join(".snapshot.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(review_changed),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
+    // Keep the immutable inputs and new outputs alive during DuckDB scans
+    // without holding up the publisher. Validate the complete source at install.
+    let _pin = crate::reclamation::SnapshotPin::segments_only(root)?;
     let store = ManifestStore::new(root.join("manifest.json"));
-    let mut manifest = store.load()?;
+    let source_manifest = store.load_shared()?.value;
+    let mut manifest = source_manifest.as_ref().clone();
     if crate::UsageJournal::new(root.join("events.jsonl"))
         .checkpoint()?
         .sequence
@@ -71,7 +68,10 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
     }
     if manifest.snapshot_generation == 0 || manifest.segment_files.is_empty() {
         if cutoff_changed || review_changed {
-            store.save(&manifest)?;
+            let Some(_lock) = store.lock_if_current(&source_manifest)? else {
+                return Ok(review_changed);
+            };
+            store.save_in_place(&mut manifest)?;
         }
         return Ok(review_changed);
     }
@@ -136,7 +136,10 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
         let next_offset = (scan_start + scan_count) % count;
         if cutoff_changed || review_changed || manifest.retention_scan_offset != next_offset {
             manifest.retention_scan_offset = next_offset;
-            store.save(&manifest)?;
+            let Some(_lock) = store.lock_if_current(&source_manifest)? else {
+                return Ok(review_changed);
+            };
+            store.save_in_place(&mut manifest)?;
         }
         return Ok(review_changed || scan_count < count);
     };
@@ -281,25 +284,12 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
             crate::StorageError::InvalidData("retired observation count overflow".into())
         })?;
     manifest.mark_snapshot(manifest.watermark, manifest.freshness);
-    // Capture remains independent during Parquet work. Only installation needs
-    // the writer barrier, so an earlier durable correction cannot lose its target.
-    let writer = storage_file::open_read_write(&root.join("events.lock"))?;
-    match writer.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(review_changed),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
-    if crate::UsageJournal::new(root.join("events.jsonl"))
-        .checkpoint()?
-        .sequence
-        != manifest.watermark
-    {
-        return Ok(review_changed);
-    }
     #[cfg(unix)]
     std::fs::File::open(&directory)?.sync_all()?;
-    store.save(&manifest)?;
-    Ok(true)
+    let Some(_lock) = store.lock_if_current(&source_manifest)? else {
+        return Ok(review_changed);
+    };
+    Ok(store.save_if_drained(&mut manifest)? || review_changed)
 }
 
 pub(crate) fn source(

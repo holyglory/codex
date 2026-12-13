@@ -38,20 +38,9 @@ impl Maintenance {
         now_ms: i64,
     ) -> Result<bool> {
         storage_file::ensure_usage_directory(root)?;
-        let lock = storage_file::open_read_write(&root.join(".snapshot.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(false),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-        let writer = storage_file::open_read_write(&root.join("events.lock"))?;
-        match writer.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(false),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
         let store = ManifestStore::new(root.join("manifest.json"));
-        let mut manifest = store.load()?;
+        let source = store.load_shared()?.value;
+        let mut manifest = source.as_ref().clone();
         if UsageJournal::new(root.join("events.jsonl"))
             .checkpoint()?
             .sequence
@@ -75,8 +64,10 @@ impl Maintenance {
         }
         manifest.raw_admission_cutoff_at_ms = Some(cutoff);
         manifest.mark_snapshot(manifest.watermark, manifest.freshness);
-        store.save(&manifest)?;
-        Ok(true)
+        let Some(_lock) = store.lock_if_current(&source)? else {
+            return Ok(false);
+        };
+        store.save_if_drained(&mut manifest)
     }
 
     /// Consume at most `max_entries` IDs. New publication does not discard this
