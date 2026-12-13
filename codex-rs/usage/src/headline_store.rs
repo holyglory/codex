@@ -87,13 +87,10 @@ impl UsageHeadlinePublisher {
         reclaim_outputs(&root)?;
         let pin = SnapshotPin::segments_only(&root)?;
         let manifest_path = root.join("manifest.json");
-        let source = match File::open(&manifest_path) {
-            Ok(source) => source,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let source = crate::ManifestStore::new(&manifest_path).load_shared()?;
+        let Some(source_manifest_identity) = source.identity else {
+            return Ok(None);
         };
-        let source_manifest_identity =
-            crate::metadata_cache::Identity::from_metadata(&source.metadata()?);
         if previous_descriptor(&root)?
             .is_some_and(|d| d.source_manifest_identity == format!("{source_manifest_identity:?}"))
         {
@@ -101,8 +98,7 @@ impl UsageHeadlinePublisher {
         }
         // The opened inode fixes source identity even if publication atomically
         // replaces manifest.json during decoding. Its graph is protected by pin.
-        let manifest: Arc<UsageManifest> =
-            Arc::new(serde_json::from_reader(std::io::BufReader::new(source))?);
+        let manifest = source.value;
         if manifest.format_version != crate::MANIFEST_FORMAT_VERSION {
             return Err(crate::StorageError::InvalidData(format!(
                 "unsupported headline source manifest version {}",

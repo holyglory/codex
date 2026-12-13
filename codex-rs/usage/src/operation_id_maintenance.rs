@@ -118,7 +118,7 @@ impl Maintenance {
         let slot = ProjectionSlot::reserve(root, &current)?;
         let stamp = stamp();
         review.operation_id_index_file = Some(operation_id_index::write(root, &index, &stamp)?);
-        current.review_projection_file = Some(slot.write(root, &review)?);
+        current.review_projection_file = Some(slot.write(root, review)?);
         #[cfg(unix)]
         std::fs::File::open(root.join("segments"))?.sync_all()?;
         current.mark_snapshot(current.watermark, current.freshness);

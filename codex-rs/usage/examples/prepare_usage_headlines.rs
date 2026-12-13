@@ -4,7 +4,6 @@
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -12,6 +11,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use codex_usage::MANIFEST_FORMAT_VERSION;
+use codex_usage::ManifestStore;
 use codex_usage::StorageError;
 use codex_usage::USAGE_DIRECTORY_NAME;
 use codex_usage::UsageHeadlinePublisher;
@@ -22,14 +22,6 @@ use serde_json::Value;
 use serde_json::json;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ManifestHeader {
-    format_version: u32,
-    snapshot_generation: u64,
-    watermark: u64,
-}
 
 #[derive(Deserialize)]
 struct Published {
@@ -61,11 +53,8 @@ fn storage<T>(result: codex_usage::Result<T>) -> Result<T> {
     })
 }
 
-fn header(root: &Path) -> Result<ManifestHeader> {
-    // Ignore the large file graph while streaming the current manifest. The
-    // producer separately opens and validates its exact source inode normally.
-    let value: ManifestHeader =
-        serde_json::from_reader(BufReader::new(File::open(root.join("manifest.json"))?))?;
+fn header(root: &Path) -> Result<(u64, u64)> {
+    let value = storage(ManifestStore::new(root.join("manifest.json")).load())?;
     require(
         value.format_version == MANIFEST_FORMAT_VERSION,
         "current_usage_format_required",
@@ -74,7 +63,7 @@ fn header(root: &Path) -> Result<ManifestHeader> {
         value.snapshot_generation != 0,
         "canonical_publication_required",
     )?;
-    Ok(value)
+    Ok((value.snapshot_generation, value.watermark))
 }
 
 fn published(root: &Path) -> Result<UsageHeadlineSnapshot> {
@@ -166,11 +155,11 @@ fn run() -> Result<()> {
     )?;
     let output = output_parent.join(output.file_name().ok_or("receipt_filename_required")?);
     let started = Instant::now();
-    let initial = header(&root)?;
+    let (generation, watermark) = header(&root)?;
     println!(
         "{}",
-        json!({"stage":"headline_preparation_started","canonicalGeneration":initial.snapshot_generation,
-        "canonicalWatermark":initial.watermark,"maximumPublications":3})
+        json!({"stage":"headline_preparation_started","canonicalGeneration":generation,
+        "canonicalWatermark":watermark,"maximumPublications":3})
     );
     let mut imported = 0usize;
     let mut next_progress = 4_096usize;

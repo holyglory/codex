@@ -51,13 +51,17 @@ impl UsagePublisher {
     /// Validate published metadata without decoding historical operation rows.
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        let manifests = ManifestStore::new(root.join("manifest.json"));
-        validate_manifest(&manifests.load()?)?;
-        Ok(Self {
+        let publisher = Self::new(root);
+        validate_manifest(&publisher.manifests.load_shared()?.value)?;
+        Ok(publisher)
+    }
+
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self {
             journal: UsageJournal::new(root.join("events.jsonl")),
+            manifests: ManifestStore::new(root.join("manifest.json")),
             root,
-            manifests,
-        })
+        }
     }
 
     /// Publish one bounded journal prefix, retaining every pinned immutable file.
@@ -511,7 +515,7 @@ impl UsagePublisher {
         manifest.journal_byte_offset = batch.next.byte_offset;
         #[cfg(unix)]
         std::fs::File::open(&directory)?.sync_all()?;
-        self.manifests.save(&manifest)?;
+        self.manifests.save_in_place(&mut manifest)?;
         #[cfg(test)]
         profile.mark("corrections-membership-and-manifest-save");
         Ok(manifest)

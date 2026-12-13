@@ -10,6 +10,7 @@ use std::path::Path;
 
 use crate::Result;
 use crate::UsageManifest;
+use crate::metadata_pages;
 use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_storage::segment_path;
 use crate::storage_file;
@@ -19,6 +20,19 @@ const GIB: u64 = 1 << 30;
 const MAX_RETIRED_BYTES: u64 = GIB;
 const FREE_RESERVE: u64 = GIB;
 pub(crate) const ADMISSION_LOCK: &str = ".projection-admission.lock";
+
+pub(crate) fn check_reserve(root: &Path, bytes: u64) -> Result<()> {
+    check_space(available_space(root)?, bytes)
+}
+
+fn check_space(available: u64, bytes: u64) -> Result<()> {
+    if available < FREE_RESERVE.saturating_add(bytes) {
+        return Err(
+            io::Error::new(io::ErrorKind::StorageFull, "usage projection disk reserve").into(),
+        );
+    }
+    Ok(())
+}
 
 fn slot_lock(root: &Path, index: usize) -> Result<fs::File> {
     storage_file::open_read_write(&root.join(format!(".review-projection-slot-{index:02}.pin")))
@@ -50,9 +64,14 @@ impl ProjectionSlot {
     /// becoming obsolete on commit, even if a reader arrives during the write.
     pub(crate) fn reserve(root: &Path, manifest: &UsageManifest) -> Result<Self> {
         let current = manifest.review_projection_file.as_deref();
-        let current_bytes = match current {
-            Some(file) => fs::metadata(segment_path(root, file)?)?.len(),
-            None => 0,
+        let mut retained = Vec::new();
+        let current_bytes = if let Some(file) = current {
+            let path = segment_path(root, file)?;
+            let bytes = fs::metadata(&path)?.len();
+            retained.push(path);
+            bytes
+        } else {
+            0
         };
         let mut vacant = None;
         let mut retired = Vec::new();
@@ -95,12 +114,20 @@ impl ProjectionSlot {
                         Err(TryLockError::Error(error)) => return Err(error.into()),
                     }
                 }
+                retained.push(root.join("segments").join(name));
                 bytes = bytes.saturating_add(len);
             }
         }
+        let page_bytes =
+            metadata_pages::sweep(&root.join(metadata_pages::REVIEW_PAGES), &retained)?;
         // Allow one replacement of a live descriptor larger than the normal
         // budget. Further replacements wait for that predecessor to retire.
-        if bytes != 0 && bytes.saturating_add(current_bytes) > MAX_RETIRED_BYTES {
+        if bytes != 0
+            && bytes
+                .saturating_add(current_bytes)
+                .saturating_add(page_bytes)
+                > MAX_RETIRED_BYTES
+        {
             return Err(
                 io::Error::new(io::ErrorKind::StorageFull, "usage projection byte limit").into(),
             );
@@ -122,26 +149,15 @@ impl ProjectionSlot {
     }
 
     fn check_space(&self, available: u64, bytes: u64) -> Result<()> {
-        if available
-            < FREE_RESERVE
-                .saturating_add(self.manifest_bytes)
-                .saturating_add(bytes)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "usage projection disk reserve",
-            )
-            .into());
-        }
-        Ok(())
+        check_space(available, self.manifest_bytes.saturating_add(bytes))
     }
 
     pub(crate) fn write(
         self,
         root: &Path,
-        descriptor: &ReviewProjectionDescriptor,
+        descriptor: ReviewProjectionDescriptor,
     ) -> Result<String> {
-        let mut encoded = serde_json::to_vec(descriptor)?;
+        let mut encoded = metadata_pages::encode_review(root, descriptor)?;
         encoded.push(b'\n');
         self.check_space(available_space(root)?, encoded.len() as u64)?;
         let path = segment_path(root, &self.name)?;

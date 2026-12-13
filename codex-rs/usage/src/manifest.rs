@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::error::StorageError;
+use crate::metadata_pages;
 use crate::model::Freshness;
 use crate::model::JournalSequence;
 use crate::model::SnapshotGeneration;
@@ -257,8 +258,23 @@ impl ManifestStore {
     pub(crate) fn load_shared(&self) -> Result<crate::metadata_cache::Parsed<UsageManifest>> {
         static CACHE: crate::metadata_cache::JsonCache<UsageManifest> =
             crate::metadata_cache::JsonCache::for_snapshot_metadata();
-        match CACHE.load(&self.path) {
+        let load = || {
+            CACHE.load_with(&self.path, |bytes| {
+                metadata_pages::decode_manifest(&self.path, bytes)
+            })
+        };
+        match load() {
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.path.try_exists()? {
+                    // A second publication may have retired pages since we
+                    // opened the header. Retry under a short page sweep guard.
+                    // A genuinely missing page must never mean an empty store.
+                    let guard = storage_file::open_read_write(
+                        &self.path.with_file_name(".manifest-pages.lock"),
+                    )?;
+                    guard.lock_shared()?;
+                    return load();
+                }
                 Ok(crate::metadata_cache::Parsed {
                     value: std::sync::Arc::default(),
                     revision: 0,
@@ -280,13 +296,7 @@ impl ManifestStore {
 
     /// Load the manifest, returning defaults when no manifest has been written.
     pub fn load(&self) -> Result<UsageManifest> {
-        if !self.path.exists() {
-            return Ok(UsageManifest::default());
-        }
-        storage_file::protect_existing(&self.path)?;
-        let contents = fs::read_to_string(&self.path)?;
-        let manifest = serde_json::from_str(&contents)?;
-        Ok(manifest)
+        Ok(std::sync::Arc::unwrap_or_clone(self.load_shared()?.value))
     }
 
     /// Atomically write one manifest generation.
@@ -299,10 +309,27 @@ impl ManifestStore {
         manifest: &UsageManifest,
         write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
     ) -> Result<()> {
+        let encoded = if metadata_pages::large_manifest(manifest) {
+            metadata_pages::encode_manifest(&self.path, &mut manifest.clone())?
+        } else {
+            serde_json::to_vec(manifest)?
+        };
+        self.install(encoded, write)
+    }
+
+    pub(crate) fn save_in_place(&self, manifest: &mut UsageManifest) -> Result<()> {
+        let encoded = metadata_pages::encode_manifest(&self.path, manifest)?;
+        self.install(encoded, fs::File::write_all)
+    }
+
+    fn install(
+        &self,
+        mut encoded: Vec<u8>,
+        write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<()> {
         if self.path.exists() {
             storage_file::protect_existing(&self.path)?;
         }
-        let mut encoded = serde_json::to_vec(manifest)?;
         encoded.push(b'\n');
         let temporary =
             self.path

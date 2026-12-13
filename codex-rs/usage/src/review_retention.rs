@@ -93,7 +93,7 @@ impl ReviewRetentionJob {
         drop(self._pin);
         if let Some(projection) = self.projection {
             let slot = ProjectionSlot::reserve(&self.root, &self.source)?;
-            self.prepared.review_projection_file = Some(slot.write(&self.root, &projection)?);
+            self.prepared.review_projection_file = Some(slot.write(&self.root, projection)?);
             #[cfg(unix)]
             std::fs::File::open(self.root.join("segments"))?.sync_all()?;
         }

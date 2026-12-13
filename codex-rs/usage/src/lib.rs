@@ -30,6 +30,7 @@ mod journal_rotation;
 mod lineage;
 mod manifest;
 mod metadata_cache;
+mod metadata_pages;
 mod model;
 mod operation_id_index;
 mod operation_id_maintenance;

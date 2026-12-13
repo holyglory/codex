@@ -98,6 +98,16 @@ impl<T: DeserializeOwned> JsonCache<T> {
     }
 
     pub fn load(&self, path: &Path) -> Result<Parsed<T>> {
+        self.load_with(path, |bytes| {
+            Ok((serde_json::from_slice(bytes)?, bytes.len()))
+        })
+    }
+
+    pub(crate) fn load_with(
+        &self,
+        path: &Path,
+        decode: impl FnOnce(&[u8]) -> Result<(T, usize)>,
+    ) -> Result<Parsed<T>> {
         storage_file::protect_existing(path)?;
         let identity = Identity::from_metadata(&std::fs::metadata(path)?);
         if let Ok(mut entries) = self.entries.lock()
@@ -116,7 +126,7 @@ impl<T: DeserializeOwned> JsonCache<T> {
         let identity = Identity::from_metadata(&file.metadata()?);
         let mut contents = Vec::new();
         std::io::Read::read_to_end(&mut &file, &mut contents)?;
-        let value = serde_json::from_slice(&contents)?;
+        let (value, encoded_bytes) = decode(&contents)?;
         let parsed = Parsed {
             value: Arc::new(value),
             revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
@@ -127,13 +137,13 @@ impl<T: DeserializeOwned> JsonCache<T> {
                 "usage metadata changed while decoding".into(),
             ));
         }
-        if identity.bytes <= self.max_encoded_bytes as u64
+        if encoded_bytes <= self.max_encoded_bytes
             && let Ok(mut entries) = self.entries.lock()
         {
             entries.retain(|entry| entry.path != path);
             entries.push_back(Entry {
                 path: path.to_path_buf(),
-                encoded_bytes: identity.bytes as usize,
+                encoded_bytes,
                 identity,
                 parsed: parsed.clone(),
             });

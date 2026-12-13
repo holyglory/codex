@@ -96,6 +96,24 @@ fn snapshot(root: &Path, destination: &Path, reader: &UsageReader) -> Result<()>
             serde_json::from_slice(&fs::read(root.join("segments").join(file))?)?;
         let mut references = BTreeSet::new();
         referenced_files(&descriptor, &mut references);
+        // The manifest above is already decoded. The copied review slot still
+        // names immutable pages, protected by this same reader's slot pin.
+        if let Some(pages) = descriptor.get("metadataPages") {
+            let directory = destination.join("review-pages");
+            fs::create_dir_all(&directory)?;
+            for name in serde_json::from_value::<Vec<Vec<String>>>(pages.clone())?
+                .into_iter()
+                .flatten()
+            {
+                let expected = blake3::Hash::from_hex(&name)?;
+                let bytes = fs::read(root.join("review-pages").join(&name))?;
+                if blake3::hash(&bytes) != expected {
+                    return Err("snapshot metadata checksum mismatch".into());
+                }
+                referenced_files(&serde_json::from_slice(&bytes)?, &mut references);
+                fs::write(directory.join(name), bytes)?;
+            }
+        }
         for reference in references {
             if files.insert(reference.clone()) && reference.ends_with(".json") {
                 pending.push(reference);
@@ -144,7 +162,7 @@ fn snapshot(root: &Path, destination: &Path, reader: &UsageReader) -> Result<()>
                     let length = fs::copy(root.join("segments").join(file), destination.join("segments").join(file))?;
                     bytes.fetch_add(length, Ordering::Relaxed);
                     let count = copied.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count % 10_000 == 0 {
+                    if count.is_multiple_of(10_000) {
                         println!("{}", json!({"stage":"snapshot_copy","copiedFiles":count,"totalFiles":total,
                             "bytes":bytes.load(Ordering::Relaxed),"elapsedMs":started.elapsed().as_secs_f64()*1000.0}));
                     }

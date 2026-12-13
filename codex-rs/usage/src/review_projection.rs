@@ -633,7 +633,7 @@ pub(crate) fn publish_review_projection(
     }
     #[cfg(test)]
     profile.mark("contributions-and-classifications");
-    let file = slot.write(root, &descriptor)?;
+    let file = slot.write(root, descriptor)?;
     #[cfg(test)]
     profile.mark("descriptor-write");
     Ok(PublishedProjection {
@@ -796,7 +796,11 @@ fn load_descriptor(root: &Path, file: &str) -> Result<std::sync::Arc<ReviewProje
     static CACHE: crate::metadata_cache::JsonCache<ReviewProjectionDescriptor> =
         crate::metadata_cache::JsonCache::for_snapshot_metadata();
     let path = segment_path(root, file)?;
-    let descriptor = CACHE.load(&path)?.value;
+    let descriptor = CACHE
+        .load_with(&path, |bytes| {
+            crate::metadata_pages::decode_review(root, bytes)
+        })?
+        .value;
     if descriptor.version != 1 || descriptor.complete_from_sequence == 0 {
         return Err(invalid("unsupported review projection descriptor"));
     }
