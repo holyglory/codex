@@ -655,14 +655,16 @@ class Producer:
         return str(self.evidence / "llvm" / "bin")
 
     def verify_hosted(self) -> None:
-        """Bind each hosted job to its own run and to the public product checkout."""
+        """Verify the original source pair and separately pinned producer identity."""
         target = "x86_64-pc-windows-msvc"
         pair = json.loads((self.handoff / f"v8-{target}.json").read_text())
         if (
             json.loads((self.handoff / "source.json").read_text()) != self.identity
             or pair["source_commit"] != self.identity["source_commit"]
-            or pair["producer_run_id"] != os.environ["GITHUB_RUN_ID"]
-            or pair["packaging_commit"] != os.environ["GITHUB_SHA"]
+            or json.loads((self.evidence / "original-source.json").read_text()) != self.identity
+            or pair["producer_run_id"] != os.environ["HOSTED_V8_RUN"]
+            or pair["producer_run_attempt"] != os.environ["HOSTED_V8_ATTEMPT"]
+            or pair["packaging_commit"] != os.environ["HOSTED_V8_PACKAGING"]
         ):
             raise ValueError("Windows inputs belong to another source or run.")
         directory = Path(self.compiler_directory(pair))
@@ -696,7 +698,7 @@ class Producer:
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(path, dest)
         write_json(self.evidence / "runner.json", {
-            "runner": "windows-2025", "controller_commit": os.environ["GITHUB_SHA"],
+            "runner": "windows-2022", "controller_commit": os.environ["GITHUB_SHA"],
             "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
         })
         self.finalize()

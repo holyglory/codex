@@ -207,11 +207,24 @@ class WindowsNativeHelperTest(unittest.TestCase):
             producer.evidence = original.with_name("download")
             original.rename(producer.evidence)
             producer.handoff = producer.evidence / "windows-handoff"
-            os.environ["HOSTED_PHASE"] = "seal"
+            MODULE.write_json(
+                producer.evidence / "original-source.json", producer.identity
+            )
+            os.environ.update(
+                {
+                    "HOSTED_PHASE": "seal",
+                    "HOSTED_V8_RUN": "42",
+                    "HOSTED_V8_ATTEMPT": "1",
+                    "HOSTED_V8_PACKAGING": "e" * 40,
+                    "GITHUB_RUN_ID": "43",
+                    "GITHUB_SHA": "f" * 40,
+                }
+            )
             producer.verify_hosted()
-            with patch.dict(os.environ, {"GITHUB_RUN_ID": "43"}):
-                with self.assertRaisesRegex(ValueError, "another source or run"):
-                    producer.verify_hosted()
+            for field in ("HOSTED_V8_RUN", "HOSTED_V8_ATTEMPT", "HOSTED_V8_PACKAGING"):
+                with patch.dict(os.environ, {field: "different"}):
+                    with self.assertRaisesRegex(ValueError, "another source or run"):
+                        producer.verify_hosted()
 
             with patch.object(producer, "finalize") as finalize:
                 for stage in ("acceptance", *MODULE.TARGETS):

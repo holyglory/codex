@@ -71,7 +71,41 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
+  windows-source-pair:
+    name: Verify the original Windows V8 artifact
+    if: >-
+      inputs.pipeline_mode == 'github-windows' &&
+      github.repository == 'holyglory/codex' &&
+      github.actor == 'holyglory' && github.triggering_actor == 'holyglory' &&
+      github.ref == 'refs/heads/codex/github-windows-1773-c89371a3ef' &&
+      inputs.native_source_commit == 'c89371a3efcd9ae9bdf66e21c5f980256d92a5d4'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    timeout-minutes: 15
+    steps:
+      - name: Fetch and authenticate the original source build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/holyglory/codex/actions/jobs/150796045024 \
+            | jq -e '.run_id == 49025216767 and .run_attempt == 1 and .conclusion == "success"
+                     and .head_sha == "5232949f47a120edc125b7c4d8f29541cad06037"' >/dev/null
+          gh api repos/holyglory/codex/actions/artifacts/16644072049/zip > source.zip
+          echo '3f1d4e699361b1a49c0e5a250747ea26c7469e30e781f3c7341562828fff3a53  source.zip' | sha256sum -c
+          unzip -q source.zip 'v8/*' 'llvm/*' 'checks/v8-*.json' 'windows-handoff/v8-*.json' 'windows-handoff/logs/v8-*.log' -d pair
+          unzip -p source.zip windows-handoff/source.json > pair/original-source.json
+      - name: Transfer the original V8 files and their evidence
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: windows-source-pair
+          path: pair
+          if-no-files-found: error
+          retention-days: 7
+
   windows-v8:
+    needs: windows-source-pair
     if: inputs.pipeline_mode == 'github-windows'
     uses: ./.github/workflows/trusted-windows-native.yml
     with:

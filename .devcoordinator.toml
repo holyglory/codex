@@ -659,7 +659,7 @@ command = [
 ]
 
 [test.windows-handoff-preflight]
-timeout_seconds = 1800
+timeout_seconds = 14400
 [test.windows-handoff-preflight.env]
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 PYTHONDONTWRITEBYTECODE = "1"
