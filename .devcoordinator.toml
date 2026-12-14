@@ -715,6 +715,25 @@ tier = "release"
 timeout_seconds = 9400
 command = ["bash", "scripts/run_usage_projection_replay.sh", "/mnt/build-storage/codex/rebase173-tmp", "global"]
 
+[test.usage-global-scale]
+timeout_seconds = 28800
+[test.usage-global-scale.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi6-usage"
+CODEX_USAGE_SCALE_ARTIFACT_ROOT = "/mnt/build-storage/projects/codexmulti/builds"
+CODEX_USAGE_PROFILE_REPORT = "1"
+[[test.usage-global-scale.check]]
+name = "global-review-and-recovery-on-fifteen-million-facts"
+tier = "release"
+timeout_seconds = 28200
+command = [
+    "bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp",
+    "just", "test", "--release", "--locked", "-p", "codex-usage", "--lib",
+    "--run-ignored", "ignored-only", "--no-tests=fail", "--retries", "0",
+    "--success-output", "immediate", "-E", "test(=performance_tests::synthetic_scale_acceptance)",
+]
+
 [test.usage-headline-scale]
 timeout_seconds = 11000
 [test.usage-headline-scale.env]
