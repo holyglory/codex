@@ -27,6 +27,7 @@ use crate::global_review::MAX_PUBLICATION_BYTES;
 use crate::global_review::PUBLICATION;
 use crate::global_review::Publication;
 use crate::global_review_cancel::GlobalReviewCancellation;
+use crate::projection_storage::check_reserve;
 use crate::reader_query::query_error;
 use crate::review_storage::FOOTER_BUDGET;
 use crate::review_storage::segment_path;
@@ -61,7 +62,9 @@ pub struct GlobalReviewPublisher {
 impl GlobalReviewPublisher {
     /// None means another builder owns the lock or the exact prefix is current.
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Option<Self>> {
-        Self::open_cancellable(root.into(), Arc::default())
+        let root = root.into();
+        let cancellation = GlobalReviewCancellation::for_store(&root);
+        Self::open_cancellable(root, cancellation)
     }
 
     pub(crate) fn open_cancellable(
@@ -102,6 +105,8 @@ impl GlobalReviewPublisher {
         }) {
             return Ok(None);
         }
+        // Always reclaim abandoned candidates first, even on a full disk.
+        check_reserve(&root, /*bytes*/ 0)?;
         let work = WorkDirectory(root.join(format!(
             "global-review-work-{}-{}",
             std::process::id(),
@@ -127,7 +132,7 @@ impl GlobalReviewPublisher {
         // fragments. The ordinary derived index preserves progress across wakes.
         let started = Instant::now();
         for _ in 0..64 {
-            self.cancellation.check()?;
+            self.cancellation.check_stage()?;
             if started.elapsed() >= Duration::from_secs(10)
                 || !crate::review_compaction::compact_one(&self.root)?
             {
@@ -140,6 +145,7 @@ impl GlobalReviewPublisher {
         if !planning_ready(&self.reader, &self.cancellation)? {
             return Ok(GlobalReviewPublication::AwaitingCompaction);
         }
+        check_reserve(&self.root, /*bytes*/ 0)?;
         let spill = self.work.0.join("spill");
         drop(storage_file::open_read_write(&spill.join(".private"))?);
         let database = self.work.0.join("report.duckdb");
@@ -198,6 +204,8 @@ impl GlobalReviewPublisher {
                 "global analytics publication would regress its prefix".into(),
             ));
         }
+        // The serialized length is not known until the streaming write ends.
+        check_reserve(&self.root, MAX_PUBLICATION_BYTES)?;
         let temporary = self.work.0.join("candidate.json");
         let mut file = storage_file::create_new(&temporary)?;
         serde_json::to_writer(
@@ -214,6 +222,7 @@ impl GlobalReviewPublisher {
         )?;
         file.sync_all()?;
         drop(file);
+        check_reserve(&self.root, /*bytes*/ 0)?;
         self.cancellation.commit(|| {
             std::fs::rename(temporary, self.root.join(PUBLICATION))?;
             Ok(())

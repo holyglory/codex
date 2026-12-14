@@ -1704,6 +1704,11 @@ fn headline_import_does_not_pin_obsolete_descriptors_during_concurrent_publicati
 #[test]
 #[ignore = "requires CODEX_USAGE_SMALL_VOLUME on a disposable filesystem smaller than the reserve"]
 fn constrained_volume_defers_projection_but_preserves_capture_through_restart() -> Result<()> {
+    use crate::GlobalReviewPublication;
+    use crate::GlobalReviewPublisher;
+    use crate::GlobalReviewReader;
+    use crate::global_review::PUBLICATION;
+
     let dir = tempfile::tempdir_in(env::var_os("CODEX_USAGE_SMALL_VOLUME").expect("small volume"))?;
     let root = dir.path();
     let journal = UsageJournal::new(root.join("events.jsonl"));
@@ -1723,5 +1728,66 @@ fn constrained_volume_defers_projection_but_preserves_capture_through_restart() 
     let published = UsagePublisher::open_at(recovered.path())?.publish_batch(limits())?;
     assert_eq!(published.snapshot_totals, overlay);
     assert_eq!(published.watermark, saved.sequence);
+
+    // Move a completed snapshot to the constrained mount. A failed refresh
+    // must release abandoned private work and preserve the readable prefix.
+    assert_eq!(
+        GlobalReviewPublisher::open_at(recovered.path())?
+            .expect("first global review")
+            .publish()?,
+        GlobalReviewPublication::Published
+    );
+    let constrained = tempfile::tempdir_in(root)?;
+    let small = constrained.path();
+    copy_private_tree(recovered.path(), small)?;
+    let previous = fs::read(small.join(PUBLICATION))?;
+    let orphan = small.join("global-review-work-interrupted");
+    fs::create_dir(&orphan)?;
+    fs::write(orphan.join("report.duckdb"), b"abandoned")?;
+    let journal = UsageJournal::new(small.join("events.jsonl"));
+    journal.append_record(record("during-pressure", /*at*/ 2, /*input*/ 5))?;
+    let captured = journal.checkpoint()?;
+    assert!(matches!(GlobalReviewPublisher::open_at(small),
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::StorageFull));
+    for entry in fs::read_dir(small)? {
+        assert!(
+            !entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with("global-review-work-")
+        );
+    }
+    assert_eq!(fs::read(small.join(PUBLICATION))?, previous);
+    assert_eq!(UsageJournal::new(journal.path()).checkpoint()?, captured);
+    let stale = GlobalReviewReader::open_at(small)?.expect("last good snapshot");
+    assert_eq!(
+        (
+            stale.snapshot().included_journal_watermark,
+            stale.snapshot().pending_entries
+        ),
+        (saved.sequence, 1)
+    );
+
+    let retry = tempdir()?;
+    copy_private_tree(small, retry.path())?;
+    assert_eq!(
+        GlobalReviewPublisher::open_at(retry.path())?
+            .expect("retry with available space")
+            .publish()?,
+        GlobalReviewPublication::Published
+    );
+    let current = GlobalReviewReader::open_at(retry.path())?.expect("recovered global review");
+    assert_eq!(
+        (
+            current.snapshot().included_journal_watermark,
+            current.snapshot().pending_entries
+        ),
+        (captured.sequence, 0)
+    );
+    assert_eq!(
+        current.report(),
+        &UsageReader::open_at(retry.path())?
+            .performance_review(TimeRange::all(), &UsageFilter::default())?
+    );
     Ok(())
 }

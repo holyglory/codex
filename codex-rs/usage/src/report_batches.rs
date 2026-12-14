@@ -51,7 +51,7 @@ impl Inputs<'_> {
     ) -> Result<()> {
         let check = || {
             self.cancellation
-                .map_or(Ok(()), GlobalReviewCancellation::check)
+                .map_or(Ok(()), GlobalReviewCancellation::check_stage)
         };
         let count = |name| {
             check()?;

@@ -432,7 +432,9 @@ impl ReportQuery {
         };
         let contribution_tail = scope(&contribution_tail);
         let batch_source = |files: &[String], first_batch: bool| -> Result<String> {
-            check()?;
+            if let Some(cancellation) = inputs.cancellation {
+                cancellation.check_stage()?;
+            }
             let mut rows = if let Some(hourly) = &hourly_contribution_source {
                 scope(hourly)
             } else {

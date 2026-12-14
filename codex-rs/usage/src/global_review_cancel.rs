@@ -1,4 +1,6 @@
-//! Runtime-owned cancellation for one background analytics publisher connection.
+//! Runtime-owned admission and cancellation for one background analytics publisher.
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -12,6 +14,7 @@ use crate::StorageError;
 
 #[derive(Default)]
 pub(crate) struct GlobalReviewCancellation {
+    storage_root: Option<PathBuf>,
     cancelled: AtomicBool,
     commit_gate: Mutex<()>,
     active: Mutex<Option<Arc<InterruptHandle>>>,
@@ -27,6 +30,13 @@ impl std::fmt::Debug for GlobalReviewCancellation {
 }
 
 impl GlobalReviewCancellation {
+    pub(crate) fn for_store(root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            storage_root: Some(root.to_path_buf()),
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn cancel(&self) {
         {
             let _gate = self
@@ -61,10 +71,19 @@ impl GlobalReviewCancellation {
         Ok(())
     }
 
+    /// Sample free space at statement and batch boundaries. Keep the much
+    /// more frequent cancellation checks in scan and interval loops cheap.
+    pub(crate) fn check_stage(&self) -> Result<()> {
+        if let Some(root) = &self.storage_root {
+            crate::projection_storage::check_reserve(root, /*bytes*/ 0)?;
+        }
+        self.check()
+    }
+
     /// An idle interrupt does not survive DuckDB's next query startup. Check
     /// the durable flag again before admitting each background query stage.
     pub(crate) fn run_stage<T>(&self, stage: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.check()?;
+        self.check_stage()?;
         stage()
     }
 

@@ -25,7 +25,7 @@ pub(crate) fn background_grouped_interval_metrics(
     end_ms: i64,
     cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<BTreeMap<String, IntervalMetrics>> {
-    let check = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check);
+    let check = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check_stage);
     check()?;
     let projection = interval_rows_query(operations, start_ms, end_ms);
     connection.execute_batch(&format!(
@@ -51,7 +51,9 @@ pub(crate) fn background_grouped_interval_metrics(
                     AND interval_owner IS NOT NULL"
     ).map_err(|error| query_error_at("persist_spans", error))?;
     check()?;
-    background_spans(connection, &mut metrics, check)?;
+    background_spans(connection, &mut metrics, || {
+        cancellation.map_or(Ok(()), GlobalReviewCancellation::check)
+    })?;
     Ok(metrics)
 }
 

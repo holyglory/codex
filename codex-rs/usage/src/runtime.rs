@@ -131,7 +131,7 @@ impl UsagePublisherRuntime {
         });
         let owner = Arc::new(PublisherOwner {
             signal: Arc::clone(&signal),
-            global_cancel: Arc::default(),
+            global_cancel: crate::global_review_cancel::GlobalReviewCancellation::for_store(&root),
             workers: Mutex::default(),
         });
         let (warm, ready) = mpsc::channel();

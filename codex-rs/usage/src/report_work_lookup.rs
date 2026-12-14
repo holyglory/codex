@@ -7,6 +7,7 @@ use std::path::Path;
 use duckdb::Connection;
 
 use crate::Result;
+use crate::global_review_cancel::GlobalReviewCancellation;
 use crate::operation_id_index;
 use crate::reader_query::parquet_source;
 use crate::reader_query::query_error;
@@ -24,16 +25,12 @@ pub(super) fn populate(
     descriptor: &ReviewProjectionDescriptor,
     connection: &Connection,
     materialization: Materialization,
-    cancellation: Option<&crate::global_review_cancel::GlobalReviewCancellation>,
+    cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<()> {
-    let check = || {
-        cancellation.map_or(
-            Ok(()),
-            crate::global_review_cancel::GlobalReviewCancellation::check,
-        )
-    };
+    let check = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check);
+    let check_stage = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check_stage);
     let table = materialization.table();
-    check()?;
+    check_stage()?;
     connection
         .execute_batch(&format!(
             "CREATE {table} work_operation_references AS \
@@ -110,7 +107,7 @@ pub(super) fn populate(
     }
     let files = files.into_iter().collect::<Vec<_>>();
     for batch in parquet_batches(root, &files, check)? {
-        check()?;
+        check_stage()?;
         let source = parquet_source(
             &root.join("segments"),
             batch,

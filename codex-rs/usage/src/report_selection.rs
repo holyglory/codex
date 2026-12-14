@@ -166,7 +166,7 @@ pub(super) fn materialize_contributions(
     measurements: impl Fn(String, bool) -> String,
     cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<u64> {
-    let check = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check);
+    let check = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check_stage);
     // The background database is already disk-backed. Write its ordinary
     // tables directly and let DuckDB checkpoint them as needed.
     let facts_table = if cancellation.is_some() {
@@ -434,7 +434,7 @@ pub(super) fn select(
     };
     for shard in 0..shards {
         if let Some(cancellation) = cancellation {
-            cancellation.check()?;
+            cancellation.check_stage()?;
         }
         let write = if shard == 0 {
             "CREATE TEMP TABLE contribution_keys AS"
@@ -494,7 +494,7 @@ pub(super) fn select(
             .map_err(query_error)?;
     }
     if let Some(cancellation) = cancellation {
-        cancellation.check()?;
+        cancellation.check_stage()?;
     }
     connection
         .execute_batch(
