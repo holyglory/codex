@@ -1,5 +1,7 @@
 //! Real publication through the same request/cache boundary used by the tool.
 use super::*;
+use crate::tools::handlers::usage_stats::global_review::read;
+use crate::tools::handlers::usage_stats::tests::collect_review;
 use codex_usage::GlobalReviewPublication;
 use codex_usage::GlobalReviewPublisher;
 use codex_usage::GlobalReviewReader;
@@ -200,6 +202,126 @@ fn completed_global_review_keeps_its_prefix_across_capture_restart_and_paginatio
     assert_ne!(newer["sourceSnapshotId"], first["sourceSnapshotId"]);
     assert!(newer["snapshotGeneration"].as_u64().unwrap() > source.source_snapshot_generation);
     assert_eq!(newer["outcomes"]["totalRows"], 4);
+}
+
+#[test]
+fn large_global_and_chat_reviews_page_all_sections_across_new_publication() {
+    let home = tempdir().expect("home");
+    let root = home.path().join(codex_usage::USAGE_DIRECTORY_NAME);
+    for ordinal in 0..3 {
+        capture_outcome(home.path(), ordinal);
+    }
+    let facts = (0..72)
+        .map(|index| {
+            let at = 2_000 + index * 100;
+            let mut record = UsageRecord::new_millis(
+                format!("request-{index}"),
+                at,
+                /*input_tokens*/ 10,
+                /*output_tokens*/ 2,
+            )
+            .with_operation(format!("request-{index}"))
+            .with_thread(format!("thread-{}", index % 2))
+            .with_activity(
+                format!("activity-{index}-{}", "x".repeat(/*n*/ 256)),
+                "implementation",
+            );
+            record.parent_thread_id = (index % 2 == 1).then(|| "thread-0".into());
+            record.event = Some("model_request_finished".into());
+            record.started_at_ms = Some(at - 10);
+            record.ended_at_ms = Some(at);
+            record.duration_ms = Some(10);
+            record.outcome = Some(UsageOutcome::Completed);
+            record.provider_total_tokens = Some(12);
+            record.cost_provenance = Some(codex_usage::UsageCostProvenance {
+                rate_card: Some(format!("observed-{index}")),
+                rate_card_version: Some("1".into()),
+                pricing_basis: Some("api_equivalent".into()),
+                estimated_api_equivalent_cost_micros: (index % 3 != 0).then_some(10),
+                ..Default::default()
+            });
+            JournalPayload::Record(record)
+        })
+        .collect();
+    UsageJournal::new(root.join("events.jsonl"))
+        .append_batch(facts)
+        .expect("busy conversations");
+    let publish_review = || {
+        publish(home.path());
+        assert_eq!(
+            GlobalReviewPublisher::open_at(&root)
+                .expect("publisher")
+                .expect("candidate")
+                .publish()
+                .expect("publication"),
+            GlobalReviewPublication::Published,
+        );
+    };
+    publish_review();
+
+    let context = UsageStatsContext {
+        codex_home: home.path().to_owned(),
+        thread_id: "thread-0".into(),
+        cwd: home.path().to_owned(),
+    };
+    let cache = SnapshotCache::new(LIFETIME);
+    let request = |params: &Value| {
+        cache
+            .execute_request(
+                &context,
+                serde_json::from_value(params.clone()).expect("request"),
+            )
+            .expect("bounded page")
+    };
+    let mut cases = Vec::new();
+    for (params, count) in [
+        (
+            json!({"action":"performance_review","scope":"all","outcome_limit":1}),
+            3,
+        ),
+        (
+            json!({"action":"performance_review","scope":"current_chat","from_at_ms":0,"to_at_ms":300_000,"outcome_limit":1}),
+            1,
+        ),
+        (
+            json!({"action":"performance_review","scope":"current_chat","include_descendants":true,"from_at_ms":0,"to_at_ms":86_400_000,"outcome_limit":1}),
+            2,
+        ),
+    ] {
+        let args = serde_json::from_value(params.clone()).expect("request");
+        let expected = if params["scope"] == "all" {
+            read(&context, &args).expect("published review")
+        } else {
+            let reader = UsageReader::open(home.path()).expect("reader");
+            let filter = query_filters::resolve(&context, &args).expect("filter");
+            execute(&reader, &context, args, filter).expect("native review")
+        };
+        assert_eq!(expected["outcomes"]["totalRows"], count);
+        assert!(
+            serde_json::to_vec(&expected["tokensByActivity"])
+                .expect("activities")
+                .len()
+                > 8_192
+        );
+        let first = request(&params);
+        assert_eq!(
+            first["outcomes"]["rows"][0],
+            expected["outcomes"]["rows"][0]
+        );
+        assert_eq!(first["outcomes"]["totals"], expected["outcomes"]["totals"]);
+        assert!(first["outcomes"]["nextCursor"].is_string());
+        cases.push((params, first, expected));
+    }
+    capture_outcome(home.path(), /*ordinal*/ 3);
+    publish_review();
+    assert_eq!(request(&cases[0].0)["outcomes"]["totalRows"], 4);
+    for (mut params, first, expected) in cases {
+        let collected = collect_review(first, |cursor| {
+            params["outcome_cursor"] = json!(cursor);
+            request(&params)
+        });
+        assert_eq!(collected, expected);
+    }
 }
 
 #[test]

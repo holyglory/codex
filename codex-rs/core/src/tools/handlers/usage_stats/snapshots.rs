@@ -20,7 +20,7 @@ struct Pinned {
     query: Value,
     filter: UsageFilter,
     reader: Option<Arc<UsageReader>>,
-    review: Option<Arc<Value>>,
+    review: Option<Arc<outcomes::Review>>,
 }
 
 #[derive(Default)]
@@ -113,7 +113,7 @@ impl SnapshotCache {
         let continuation = outcome
             .map(|(id, _)| (id, None))
             .or_else(|| continuation.map(|(id, row)| (id, Some(row))));
-        let (reader, filter, retained_review, snapshot) = if let Some((id, row)) = continuation {
+        let (reader, filter, snapshot) = if let Some((id, row)) = continuation {
             let retained = self
                 .state
                 .entries
@@ -127,25 +127,24 @@ impl SnapshotCache {
             if entry.context != owner || entry.query != signature {
                 return Err(tool_error("usage cursor does not match this query"));
             }
-            if args.outcome_cursor.is_some() && entry.review.is_none() {
-                return Err(tool_error("usage cursor does not match this query"));
+            if args.outcome_cursor.is_some() {
+                let review = entry
+                    .review
+                    .clone()
+                    .ok_or_else(|| tool_error("usage cursor does not match this query"))?;
+                drop(retained);
+                return review.page(&id, outcome_offset, outcome_limit);
             }
             args.cursor_id = row;
             (
                 entry.reader.clone(),
                 entry.filter.clone(),
-                entry.review.clone(),
                 Some((id, entry.created)),
             )
         } else {
             let filter = query_filters::resolve(context, &args)?;
             if global_review::selects(&args, &filter) {
-                (
-                    None,
-                    filter,
-                    Some(Arc::new(global_review::read(context, &args)?)),
-                    None,
-                )
+                (None, filter, None)
             } else {
                 (
                     Some(Arc::new(
@@ -153,26 +152,19 @@ impl SnapshotCache {
                     )),
                     filter,
                     None,
-                    None,
                 )
             }
         };
-        let mut value = if let Some(report) = retained_review.as_deref() {
-            report.clone()
+        let mut value = if let Some(reader) = reader.as_deref() {
+            execute(reader, context, args, filter.clone())?
         } else {
-            execute(
-                reader.as_deref().ok_or_else(storage_error)?,
-                context,
-                args,
-                filter.clone(),
-            )?
+            global_review::read(context, &args)?
         };
         let (id, created) =
             snapshot.unwrap_or_else(|| (uuid::Uuid::new_v4().simple().to_string(), Instant::now()));
         let review = if is_review {
-            let page = outcomes::page(&value, &id, outcome_offset, outcome_limit)?;
-            let report = retained_review.unwrap_or_else(|| Arc::new(value));
-            value = page;
+            let report = Arc::new(outcomes::Review::new(value)?);
+            value = report.page(&id, outcome_offset, outcome_limit)?;
             Some(report)
         } else {
             None
@@ -225,7 +217,8 @@ impl SnapshotCache {
                         context: owner,
                         query: signature,
                         filter,
-                        reader,
+                        // Reviews retain their exact result and never reopen the source.
+                        reader: if is_review { None } else { reader },
                         review,
                     });
                 }

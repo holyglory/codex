@@ -162,7 +162,10 @@ fn outcome_continuation_freezes_report_filters_and_original_lease() {
     );
     report["outcomes"]["totalRows"] = json!(12);
     let snapshot = uuid::Uuid::new_v4().simple().to_string();
-    let first = outcomes::page(&report, &snapshot, /*offset*/ 0, /*limit*/ 1).expect("first page");
+    let report = Arc::new(outcomes::Review::new(report).expect("frozen report"));
+    let first = report
+        .page(&snapshot, /*offset*/ 0, /*limit*/ 1)
+        .expect("first page");
     let created = Instant::now() - Duration::from_secs(/*secs*/ 1);
     let cache = SnapshotCache::new(Duration::from_secs(/*secs*/ 60));
     cache
@@ -182,7 +185,7 @@ fn outcome_continuation_freezes_report_filters_and_original_lease() {
             query,
             filter,
             reader: Some(reader),
-            review: Some(Arc::new(report.clone())),
+            review: Some(Arc::clone(&report)),
         });
     store
         .append_record(
@@ -207,7 +210,8 @@ fn outcome_continuation_freezes_report_filters_and_original_lease() {
         .expect("same snapshot");
     assert_eq!(
         second,
-        outcomes::page(&report, &snapshot, /*offset*/ 1, /*limit*/ 1)
+        report
+            .page(&snapshot, /*offset*/ 1, /*limit*/ 1)
             .expect("expected frozen report")
     );
     let mut default_limit = continuation.clone();
@@ -222,7 +226,9 @@ fn outcome_continuation_freezes_report_filters_and_original_lease() {
                 serde_json::from_value(default_limit).expect("default")
             )
             .expect("default page"),
-        outcomes::page(&report, &snapshot, /*offset*/ 1, /*limit*/ 8).expect("eight rows")
+        report
+            .page(&snapshot, /*offset*/ 1, /*limit*/ 8)
+            .expect("eight rows")
     );
     let mut final_page = continuation.clone();
     final_page["outcome_limit"] = json!(50);
@@ -233,7 +239,9 @@ fn outcome_continuation_freezes_report_filters_and_original_lease() {
                 serde_json::from_value(final_page).expect("larger limit")
             )
             .expect("remaining rows"),
-        outcomes::page(&report, &snapshot, /*offset*/ 1, /*limit*/ 50).expect("complete remainder")
+        report
+            .page(&snapshot, /*offset*/ 1, /*limit*/ 50)
+            .expect("complete remainder")
     );
     assert_eq!(
         cache

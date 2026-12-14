@@ -148,17 +148,15 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
     }
 }
 
-fn bounded_output(mut value: Value) -> Result<UsageStatsOutput, FunctionCallError> {
-    while serde_json::to_vec(&value)
+fn bounded_output(value: Value) -> Result<UsageStatsOutput, FunctionCallError> {
+    if serde_json::to_vec(&value)
         .map_err(|_| storage_error())?
         .len()
         > MAX_OUTPUT_BYTES
     {
-        if !presentation::coalesce_operation_facet(&mut value)? {
-            return Err(tool_error(
-                "usage_stats result exceeds the safe response bound; narrow the scope or time range",
-            ));
-        }
+        return Err(tool_error(
+            "usage_stats result exceeds the safe response bound; narrow the scope or time range",
+        ));
     }
     Ok(UsageStatsOutput(value))
 }

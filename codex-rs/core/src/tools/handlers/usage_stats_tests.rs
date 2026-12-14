@@ -386,6 +386,85 @@ fn dimension_actions_expose_recorded_rows() {
     );
 }
 
+/// Reassemble the public JSON alone, checking bounds, progress and the frozen
+/// headline on every page, even after the last outcome row.
+pub(super) fn collect_review(mut page: Value, mut next: impl FnMut(&str) -> Value) -> Value {
+    let mut result = Value::Null;
+    let mut headline = Value::Null;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut totals = BTreeMap::new();
+    loop {
+        page = bounded_output(page).expect("bounded response").0;
+        let cursor = page["outcomes"]["nextCursor"].take();
+        let rows = std::mem::take(page["outcomes"]["rows"].as_array_mut().expect("rows"));
+        let sections = page
+            .as_object_mut()
+            .expect("review")
+            .remove("reportSections")
+            .expect("sections");
+        if headline.is_null() {
+            headline = page.clone();
+            result = page;
+        } else {
+            assert_eq!(page, headline);
+        }
+        let sections = sections.as_array().expect("section list");
+        assert!(!rows.is_empty() || !sections.is_empty());
+        result["outcomes"]["rows"]
+            .as_array_mut()
+            .expect("collected rows")
+            .extend(rows);
+        for section in sections {
+            let path = section["path"].as_str().expect("JSON pointer");
+            let (parent, key) = path.rsplit_once('/').expect("absolute path");
+            let parent = result.pointer_mut(parent).expect("parent received first");
+            let target = if parent.is_array() {
+                &mut parent[key.parse::<usize>().expect("array index")]
+            } else {
+                &mut parent[key.replace("~1", "/").replace("~0", "~")]
+            };
+            if let Some(value) = section.get("value") {
+                assert!(target.is_null());
+                *target = value.clone();
+                continue;
+            }
+            let total = section["total"].as_u64().expect("section total");
+            if let Some(previous) = totals.insert(path.to_owned(), total) {
+                assert_eq!(total, previous);
+            }
+            if let Some(items) = section["items"].as_array() {
+                if target.is_null() {
+                    *target = json!([]);
+                }
+                let array = target.as_array_mut().expect("collected array");
+                assert_eq!(array.len(), section["offset"]);
+                array.extend_from_slice(items);
+            } else {
+                let text = section["text"].as_str().expect("text chunk");
+                let prefix = target.as_str().unwrap_or_default();
+                assert_eq!(prefix.len(), section["offset"]);
+                *target = json!(format!("{prefix}{text}"));
+            }
+        }
+        let Some(cursor) = cursor.as_str() else { break };
+        assert!(seen.insert(cursor.to_owned()), "cursor repeated");
+        page = next(cursor);
+    }
+    for (path, total) in totals {
+        let value = result.pointer(&path).expect("completed section");
+        let length = value
+            .as_array()
+            .map(Vec::len)
+            .or_else(|| value.as_str().map(str::len));
+        assert_eq!(length, Some(total as usize));
+    }
+    assert_eq!(
+        result["outcomes"]["rows"].as_array().expect("rows").len(),
+        result["outcomes"]["totalRows"]
+    );
+    result
+}
+
 #[test]
 fn performance_review_facets_keep_all_measurements_within_the_response_bound() {
     let directory = tempdir().expect("temporary directory");
@@ -452,10 +531,13 @@ fn performance_review_facets_keep_all_measurements_within_the_response_bound() {
         thread_id: "thread-1".into(),
         cwd: directory.path().to_path_buf(),
     };
-    let mut request = args(UsageStatsAction::PerformanceReview);
-    request.repository = Some("repo-1".into());
-    let report = snapshots::execute_request(&context, request)
-        .expect("more than128 operation groups remain reportable");
+    let request = || {
+        let mut request = args(UsageStatsAction::PerformanceReview);
+        request.repository = Some("repo-1".into());
+        request
+    };
+    let reader = UsageReader::open(directory.path()).expect("reader");
+    let report = execute(&reader, &context, request()).expect("complete native review");
     let expected = [count, interval_sum, unknown_intervals, count];
     let measurements = |rows: &Value| {
         rows.as_array()
@@ -488,48 +570,22 @@ fn performance_review_facets_keep_all_measurements_within_the_response_bound() {
         );
     }
     assert!(serde_json::to_vec(&report).expect("original JSON").len() > MAX_OUTPUT_BYTES);
-    let bounded = bounded_output(report.clone())
-        .expect("complete bounded response")
-        .0;
-    assert!(serde_json::to_vec(&bounded).expect("bounded JSON").len() <= MAX_OUTPUT_BYTES);
-    assert_eq!(bounded["counts"]["operations"], json!(count));
-    assert_eq!(bounded["counts"]["interval_sum_ms"], json!(interval_sum));
+    assert!(bounded_output(report.clone()).is_err());
+    let first = snapshots::execute_request(&context, request()).expect("zero-outcome first page");
+    assert_eq!(first["outcomes"]["rows"], json!([]));
+    assert!(first["outcomes"]["nextCursor"].is_string());
+    let collected = collect_review(first, |cursor| {
+        let mut next = request();
+        next.outcome_cursor = Some(cursor.to_owned());
+        snapshots::execute_request(&context, next).expect("next facet page")
+    });
+    assert_eq!(collected["counts"]["operations"], json!(count));
+    assert_eq!(collected["counts"]["interval_sum_ms"], json!(interval_sum));
     assert_eq!(
-        bounded["counts"]["unknown_intervals"],
+        collected["counts"]["unknown_intervals"],
         json!(unknown_intervals)
     );
-    let mut original_totals = report.clone();
-    let mut bounded_totals = bounded.clone();
-    let mut reduced = false;
-    for facet in ["tools", "operationsByActivity"] {
-        assert_eq!(measurements(&bounded[facet]), expected);
-        let rows = bounded[facet].as_array().expect("bounded facet");
-        let remainder = rows
-            .iter()
-            .find(|row| row["remainder"] == true)
-            .expect("explicit complete remainder");
-        assert!(remainder["mergedGroups"].as_u64().expect("merged groups") > 1);
-        reduced |= rows.len() < report[facet].as_array().expect("original facet").len();
-        original_totals
-            .as_object_mut()
-            .expect("report")
-            .remove(facet);
-        bounded_totals
-            .as_object_mut()
-            .expect("report")
-            .remove(facet);
-    }
-    assert!(
-        reduced,
-        "variable labels require additional coalescing at the final boundary"
-    );
-    assert_eq!(bounded_totals, original_totals);
-    let mut oversized_base = report;
-    oversized_base["interpretation"] = json!("x".repeat(MAX_OUTPUT_BYTES));
-    assert!(
-        bounded_output(oversized_base).is_err(),
-        "existing oversized report fields still fail"
-    );
+    assert_eq!(collected, report);
 }
 
 #[test]

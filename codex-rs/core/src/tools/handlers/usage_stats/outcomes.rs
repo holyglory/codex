@@ -1,12 +1,15 @@
-//! Page captured outcome rows without changing their report or inventing bindings.
+//! Freeze one review. The cursor counts outcome rows followed by ordered report sections.
 use super::*;
+use std::collections::VecDeque;
 
 const PREFIX: &str = "usage-outcomes-v1:";
 const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+const MAX_CURSOR_BYTES: usize = 96;
+const HEADLINE_BYTES: usize = 6 * 1024;
 
 pub(super) fn cursor(value: &str) -> Result<(String, usize), FunctionCallError> {
     let invalid = || tool_error("performance review outcome cursor is invalid");
-    if value.len() > 96 {
+    if value.len() > MAX_CURSOR_BYTES {
         return Err(invalid());
     }
     let (snapshot, offset) = value
@@ -23,43 +26,248 @@ pub(super) fn cursor(value: &str) -> Result<(String, usize), FunctionCallError> 
     Ok((snapshot.to_string(), index))
 }
 
-pub(super) fn page(
-    report: &Value,
-    snapshot: &str,
-    offset: usize,
-    limit: usize,
-) -> Result<Value, FunctionCallError> {
-    let rows = report
-        .pointer("/outcomes/rows")
-        .and_then(Value::as_array)
-        .ok_or_else(storage_error)?;
-    if offset != 0 && offset >= rows.len() {
-        return Err(tool_error("performance review outcome cursor is invalid"));
-    }
-    // An unobserved outcome set stays empty and uses the normal report bound.
-    if rows.is_empty() {
-        return Ok(report.clone());
-    }
-    if serde_json::to_writer(SnapshotBound { bytes: 0 }, report).is_err() {
-        return Err(tool_error(
-            "performance review outcome snapshot exceeds the safe bound; narrow the scope or time range",
-        ));
-    }
-    let mut value = report.clone();
-    let mut end = offset.saturating_add(limit).min(rows.len());
-    loop {
-        value["outcomes"]["rows"] = json!(&rows[offset..end]);
-        value["outcomes"]["nextCursor"] = if end < rows.len() {
-            json!(format!("{PREFIX}{snapshot}:{end}"))
+/// Split once, before admission to the cursor cache. A continuation copies only
+/// the fixed headline and the parts that fit in this response.
+pub(super) struct Review {
+    headline: Value,
+    capacity: usize,
+    row_count: usize,
+    parts: Vec<(usize, Value)>,
+}
+
+impl Review {
+    pub(super) fn new(mut headline: Value) -> Result<Self, FunctionCallError> {
+        let total = bytes(&headline)?;
+        let rows = std::mem::take(
+            headline
+                .pointer_mut("/outcomes/rows")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(storage_error)?,
+        );
+        let row_count = rows.len();
+        let mut parts = rows
+            .into_iter()
+            .map(|row| Ok((bytes(&row)?, row)))
+            .collect::<Result<Vec<_>, FunctionCallError>>()?;
+        // A single, complete response needs no space for a continuation.
+        let cursor = if total > MAX_OUTPUT_BYTES || row_count > 1 {
+            MAX_CURSOR_BYTES
         } else {
-            Value::Null
+            0
         };
-        match bounded_output(value.clone()) {
-            Ok(output) => return Ok(output.0),
-            Err(_) if end > offset + 1 => end -= 1,
-            Err(error) => return Err(error),
+        let base = bytes(&headline)? + cursor;
+        let mut pending = VecDeque::new();
+        // Keep the normal wire shape when row pagination alone works. Also
+        // compact very large results whose repeated header crowds out the rows.
+        if base > MAX_OUTPUT_BYTES
+            || parts.iter().any(|(size, _)| base + size > MAX_OUTPUT_BYTES)
+            || (total > 2 * MAX_OUTPUT_BYTES && base > MAX_OUTPUT_BYTES / 2)
+        {
+            headline["reportSections"] = json!([]);
+            fit(&mut headline, "", HEADLINE_BYTES, &mut pending)?;
+        }
+
+        let capacity = MAX_OUTPUT_BYTES - bytes(&headline)? - cursor;
+        for (index, (size, row)) in parts.iter_mut().enumerate() {
+            if *size > capacity {
+                fit(
+                    row,
+                    &format!("/outcomes/rows/{index}"),
+                    capacity,
+                    &mut pending,
+                )?;
+                *size = bytes(row)?;
+            }
+        }
+        while let Some((path, value)) = pending.pop_front() {
+            // Size the wrapper at the largest possible source offset. Children
+            // of a split element go to the back so their parent arrives first.
+            let overhead = bytes(
+                &json!({"path":path, "offset":MAX_SNAPSHOT_BYTES, "total":MAX_SNAPSHOT_BYTES, "items":[]}),
+            )?;
+            let budget = capacity
+                .checked_sub(overhead + 2)
+                .filter(|n| *n >= 24)
+                .ok_or_else(storage_error)?;
+            let mut add = |part: Value| -> Result<(), FunctionCallError> {
+                parts.push((bytes(&part)?, part));
+                Ok(())
+            };
+            match value {
+                Value::Array(values) => {
+                    let total = values.len();
+                    let mut offset = 0;
+                    let mut used = 0;
+                    let mut items = Vec::new();
+                    for (index, mut item) in values.into_iter().enumerate() {
+                        let mut size = bytes(&item)? + 1;
+                        if size > budget {
+                            fit(
+                                &mut item,
+                                &format!("{path}/{index}"),
+                                budget - 1,
+                                &mut pending,
+                            )?;
+                            size = bytes(&item)? + 1;
+                        }
+                        if used + size > budget {
+                            add(
+                                json!({"path":path, "offset":offset, "total":total, "items":items}),
+                            )?;
+                            offset = index;
+                            items.clear();
+                            used = 0;
+                        }
+                        items.push(item);
+                        used += size;
+                    }
+                    add(json!({"path":path, "offset":offset, "total":total, "items":items}))?;
+                }
+                Value::String(text) if bytes(&text)? > budget => {
+                    // A control byte may need six JSON bytes. Chunk only on
+                    // UTF-8 boundaries and publish offsets in unescaped bytes.
+                    let total = text.len();
+                    let mut offset = 0;
+                    while offset < total {
+                        let end = text.floor_char_boundary(offset + budget / 6);
+                        add(
+                            json!({"path":path, "offset":offset, "total":total, "text":&text[offset..end]}),
+                        )?;
+                        offset = end;
+                    }
+                }
+                mut value => {
+                    fit(&mut value, &path, budget, &mut pending)?;
+                    add(json!({"path":path, "value":value}))?;
+                }
+            }
+        }
+        Ok(Self {
+            headline,
+            capacity,
+            row_count,
+            parts,
+        })
+    }
+
+    pub(super) fn page(
+        &self,
+        snapshot: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, FunctionCallError> {
+        if offset != 0 && offset >= self.parts.len() {
+            return Err(tool_error("performance review outcome cursor is invalid"));
+        }
+        let mut page = self.headline.clone();
+        let mut remaining = self.capacity;
+        let mut end = offset;
+        for (size, part) in &self.parts[offset..] {
+            // Commas separate adjacent parts only within the same array.
+            let size = size + usize::from(end > offset && end != self.row_count);
+            if size > remaining || (end < self.row_count && end - offset >= limit) {
+                break;
+            }
+            let target = if end < self.row_count {
+                &mut page["outcomes"]["rows"]
+            } else {
+                &mut page["reportSections"]
+            };
+            target
+                .as_array_mut()
+                .ok_or_else(storage_error)?
+                .push(part.clone());
+            remaining -= size;
+            end += 1;
+        }
+        if end < self.parts.len() {
+            if end == offset {
+                return Err(storage_error());
+            }
+            page["outcomes"]["nextCursor"] = json!(format!("{PREFIX}{snapshot}:{end}"));
+        }
+        Ok(page)
+    }
+}
+
+/// Remove entire fields until an object fits. Children are addressed by JSON
+/// Pointer in the original document, independent of the requested page size.
+fn fit(
+    value: &mut Value,
+    path: &str,
+    budget: usize,
+    pending: &mut VecDeque<(String, Value)>,
+) -> Result<(), FunctionCallError> {
+    let mut size = bytes(value)?;
+    if size <= budget {
+        return Ok(());
+    }
+    // Array elements must keep their absolute index. A nested array or
+    // string element is filled by appending its own sections at that index.
+    if value.is_string() || value.is_array() {
+        let empty = if value.is_string() {
+            json!("")
+        } else {
+            json!([])
+        };
+        pending.push_back((path.to_owned(), std::mem::replace(value, empty)));
+        return Ok(());
+    }
+
+    let mut candidates = Vec::new();
+    for parent in ["", "/cost", "/outcomes"] {
+        if !path.is_empty() && !parent.is_empty() {
+            continue;
+        }
+        let Some(fields) = value.pointer(parent).and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, field) in fields {
+            let priority = if path.is_empty() {
+                match (parent, key.as_str()) {
+                    ("", "outcomes" | "cost" | "window" | "retention" | "reportSections")
+                    | ("/outcomes", "rows" | "nextCursor" | "totalRows" | "totals" | "coverage") => {
+                        continue;
+                    }
+                    ("", "counts" | "tokens") => 2,
+                    ("", _) if !field.is_object() && !field.is_array() && bytes(field)? < 512 => {
+                        continue;
+                    }
+                    ("/cost", _) if !field.is_object() && !field.is_array() => 2,
+                    ("/outcomes", "attributed" | "unattributed" | "unattributedReasons")
+                    | ("", "timing" | "coverage") => 1,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let saved = bytes(key)? + 1 + bytes(field)?;
+            candidates.push((priority, std::cmp::Reverse(saved), parent, key.clone()));
         }
     }
+    candidates.sort_unstable();
+    for (_, std::cmp::Reverse(saved), parent, key) in candidates {
+        let fields = value
+            .pointer_mut(parent)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(storage_error)?;
+        let field = fields.remove(&key).ok_or_else(storage_error)?;
+        let escaped = key.replace('~', "~0").replace('/', "~1");
+        pending.push_back((format!("{path}{parent}/{escaped}"), field));
+        size -= saved + usize::from(!fields.is_empty());
+        if size <= budget {
+            return Ok(());
+        }
+    }
+    Err(storage_error())
+}
+
+fn bytes(value: &impl serde::Serialize) -> Result<usize, FunctionCallError> {
+    let mut bound = SnapshotBound { bytes: 0 };
+    serde_json::to_writer(&mut bound, value).map_err(|_| tool_error(
+        "performance review outcome snapshot exceeds the safe bound; narrow the scope or time range",
+    ))?;
+    Ok(bound.bytes)
 }
 
 // Count serialization bytes without allocating an oversized serialized copy.
