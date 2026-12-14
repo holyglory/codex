@@ -933,6 +933,22 @@ fn check_retained_costs(
         start + 1,
         /*duration_ms*/ 1,
     ))];
+    // Two overlapping operations share the request's first millisecond.
+    // Only the second thread contributes another concurrent owner.
+    for (id, thread) in [("same", "thread-a"), ("concurrent", "thread-b")] {
+        let operation = started(id, "tool", start).with_thread(thread);
+        batch.push(JournalPayload::Record(finished(
+            &operation,
+            start + 2,
+            /*duration_ms*/ 2,
+        )));
+    }
+    let wait = started("delay", "retry_wait", start + 1);
+    batch.push(JournalPayload::Record(finished(
+        &wait,
+        start + 2,
+        /*duration_ms*/ 1,
+    )));
     for index in 0..observations {
         let mut token = UsageRecord::new_millis(
             format!("priced-{index}"),
@@ -960,12 +976,17 @@ fn check_retained_costs(
         token.actual_billing_micros = Some(6);
         batch.push(JournalPayload::Record(token));
     }
+    // Keep one response-linked measurement in the journal overlay. It must
+    // appear once in the stored facts and once in the parsed cost totals.
+    let tail = batch.pop().expect("last priced observation");
     journal.append_batch(batch)?;
     publisher.publish_batch(limits())?;
+    journal.append(tail)?;
     let reader = crate::UsageReader::open_at(root)?;
     assert!(reader.manifest().watermark > REVIEW_PARTITION_SIZE);
     let range = TimeRange::from_millis(start, start + 3)?;
-    let query = crate::report_query::ReportQuery::new(&reader, range, filter)?;
+    let mut query = crate::report_query::ReportQuery::new(&reader, range, filter)?;
+    assert!(query.large_selection && query.compressed_metrics);
     let cache_enabled: bool = query
         .connection
         .query_row(
@@ -975,11 +996,24 @@ fn check_retained_costs(
         )
         .map_err(query_error)?;
     assert!(!cache_enabled);
+    let compressed_in_memory: bool = query
+        .connection
+        .query_row(
+            "SELECT path IS NULL AND EXISTS ( \
+                SELECT 1 FROM pragma_storage_info('report_slice.main.token_facts') \
+                WHERE segment_type <> 'VALIDITY' AND compression <> 'Uncompressed' \
+             ) FROM duckdb_databases() WHERE database_name = 'report_slice'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(query_error)?;
+    assert!(compressed_in_memory);
     let stored: u64 = query
         .connection
         .query_row(
-            "SELECT count(*) FROM duckdb_columns() WHERE table_name='selected_contributions' \
-         AND column_name IN ('context_size','cost_provenance','actual_billing_micros')",
+            "SELECT count(*) FROM duckdb_columns() \
+             WHERE table_name IN ('selected_contributions','token_facts') \
+             AND column_name IN ('context_size','cost_provenance','actual_billing_micros')",
             [],
             |row| row.get(0),
         )
@@ -995,9 +1029,50 @@ fn check_retained_costs(
     ).map_err(query_error)?;
     assert_eq!(linked, (1, observations - 1));
     let summary = reader.summary_from_query(range, filter, &query)?;
-    assert_eq!(summary["records"], observations + 1);
+    assert_eq!(summary["records"], observations + 4);
     let report = reader.review_from_query(range, filter, &query)?;
     let exact = |value: u64| serde_json::json!({"measured":value,"exact":value,"unknown":0});
+    assert_eq!(report["timing"]["elapsedMs"]["measured"], 2);
+    assert_eq!(report["timing"]["activeMs"]["measured"], 4);
+    assert_eq!(report["timing"]["waitMs"], exact(1));
+    assert_eq!(report["timing"]["unknownReasons"]["tool:missing_end"], 1);
+    let overrides = [
+        ("priced", "a"),
+        ("same", "a"),
+        ("concurrent", "b"),
+        ("delay", "a"),
+    ]
+    .into_iter()
+    .map(|(id, outcome)| {
+        (
+            id.to_string(),
+            crate::OutcomeTimingContext {
+                native_project_id: Some("fixture".into()),
+                workstream_id: Some("stream".into()),
+                outcome_id: Some(outcome.into()),
+            },
+        )
+    })
+    .collect();
+    let timings = |query: &crate::report_query::ReportQuery| -> Result<_> {
+        let mut value = serde_json::json!({"totals":{},"attributed":{},"unattributed":{},"rows":[
+            {"nativeProjectId":"fixture","workstreamId":"stream","outcomeId":"a","effort":{}},
+            {"nativeProjectId":"fixture","workstreamId":"stream","outcomeId":"b","effort":{}}
+        ]});
+        crate::outcome_timing::from_query(query, range, &overrides, Some("stream"))?
+            .apply(&mut value);
+        Ok(value)
+    };
+    let streamed = timings(&query)?;
+    assert_eq!(streamed["attributed"]["activeAgentMs"], exact(4));
+    assert_eq!(
+        streamed["rows"][0]["effort"]["elapsedExecutionMs"],
+        exact(2)
+    );
+    // Compare the same pinned operations and declarations with the SQL
+    // interval union used by small windows, without rebuilding the fixture.
+    query.large_selection = false;
+    assert_eq!(streamed, timings(&query)?);
     assert_eq!(
         report["contextSize"]["contextTokens"],
         exact(observations * 3)

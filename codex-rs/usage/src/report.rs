@@ -72,7 +72,11 @@ impl UsageReader {
         })?;
         let intervals = outcome_timings.total();
         let (context_size, cost) = profile.stage("context_cost", || {
-            context_and_cost_metrics(&query.connection, &query.context_and_cost_source)
+            context_and_cost_metrics(
+                &query.connection,
+                &query.contributions,
+                query.compressed_metrics,
+            )
         })?;
         let exact_token_window = self.manifest.unapplied_retention_corrections == 0
             && self.manifest.unapplied_retention_records == 0
@@ -167,22 +171,22 @@ impl UsageReader {
         let by_activity = profile.stage("token_activity", || query_rows::<Value>(
             &query.connection,
             &format!(
-                "WITH response_links AS (SELECT response_id, min(operation_id) operation_id \
-             FROM ({ops}) WHERE response_id IS NOT NULL GROUP BY response_id HAVING count(*) = 1), \
-             attributed AS (SELECT f.*, COALESCE(d.operation_id, l.operation_id) linked_operation \
-             FROM ({facts}) f LEFT JOIN ({ops}) d ON f.operation_id = d.operation_id \
-             LEFT JOIN response_links l ON f.response_id = l.response_id) \
-             SELECT COALESCE(c.phase,o.phase,f.phase,'unknown') phase, \
-                    COALESCE(c.activity,o.activity,f.activity,'unknown') activity, \
-                    COALESCE(c.classification,o.classification,f.classification,'unknown') provenance, \
+                "WITH ops AS (SELECT operation_id,response_id,phase,activity,classification FROM ({ops})), \
+             response_links AS (SELECT response_id, min(operation_id) operation_id, \
+                 min(phase) phase, min(activity) activity, min(classification) classification \
+             FROM ops WHERE response_id IS NOT NULL GROUP BY response_id HAVING count(*) = 1) \
+             SELECT COALESCE(c.phase,IF(d.operation_id IS NULL,l.phase,d.phase),f.phase,'unknown') phase, \
+                    COALESCE(c.activity,IF(d.operation_id IS NULL,l.activity,d.activity),f.activity,'unknown') activity, \
+                    COALESCE(c.classification,IF(d.operation_id IS NULL,l.classification,d.classification),f.classification,'unknown') provenance, \
                     COALESCE(sum(f.provider_total_tokens),0)::UBIGINT \"measuredTokens\", \
                     COALESCE(sum(CASE WHEN f.provider_total_unknowns IS NOT NULL THEN f.provider_total_unknowns \
                                       WHEN f.provider_total_tokens IS NULL THEN COALESCE(f.observation_count,1) ELSE 0 END),0)::UBIGINT \"unknownObservations\" \
-             FROM attributed f LEFT JOIN ({ops}) o ON f.linked_operation = o.operation_id \
-             LEFT JOIN selected_classifications c ON COALESCE(f.linked_operation,f.operation_id) = c.operation_id \
+             FROM ({facts}) f LEFT JOIN ops d ON f.operation_id = d.operation_id \
+             LEFT JOIN response_links l ON f.response_id = l.response_id \
+             LEFT JOIN selected_classifications c ON COALESCE(d.operation_id,l.operation_id,f.operation_id) = c.operation_id \
              WHERE f.event = 'token_observation' OR f.provider_total_tokens IS NOT NULL \
              GROUP BY ALL ORDER BY phase,activity,provenance",
-                ops = query.operations,
+                ops = query.activity_operations,
                 facts = query.contributions
             ),
             128,
@@ -345,13 +349,25 @@ impl UsageReader {
 }
 
 /// Optional content-free diagnostics for the unchanged report query groups.
-struct ReportProfile<'a> {
+pub(crate) struct ReportProfile<'a> {
     enabled: bool,
     cancellation: Option<&'a crate::global_review_cancel::GlobalReviewCancellation>,
 }
 
 impl ReportProfile<'_> {
-    fn stage<T>(&self, stage: &'static str, build: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn preparation() -> Self {
+        Self {
+            enabled: std::env::var_os("CODEX_USAGE_PROFILE_REPORT")
+                .is_some_and(|value| value == "1"),
+            cancellation: None,
+        }
+    }
+
+    pub(crate) fn stage<T>(
+        &self,
+        stage: &'static str,
+        build: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let started = std::time::Instant::now();
         if self.enabled {
             eprintln!(

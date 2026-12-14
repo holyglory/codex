@@ -11,10 +11,12 @@ use crate::review_storage::query_rows;
 
 #[path = "report_metrics_sql.rs"]
 mod sql;
+pub(crate) use sql::context_rows_query;
 
 #[path = "report_intervals.rs"]
 mod intervals;
 pub(crate) use intervals::background_grouped_interval_metrics;
+pub(crate) use intervals::finite_interval_metrics;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct IntervalMetrics {
@@ -90,10 +92,11 @@ fn measurement(measured: u64, unknown: u64, observations: u64) -> Value {
 pub(crate) fn context_and_cost_metrics(
     connection: &Connection,
     contributions: &str,
+    compressed_metrics: bool,
 ) -> Result<(Value, Value)> {
     let totals = query_rows::<Value>(
         connection,
-        &sql::context_and_cost_query(contributions),
+        &sql::context_and_cost_query(contributions, compressed_metrics),
         /*max_rows*/ 1,
     )?
     .remove(0);

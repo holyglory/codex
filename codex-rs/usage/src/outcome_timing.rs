@@ -114,25 +114,42 @@ pub(crate) fn from_query(
     // Retired detail has no interval endpoints. Completion-hour buckets cannot
     // establish whether execution spanned this window, including lifetime rows.
     let retired = &query.lifetime_retained_operation_statistics;
+    let (assignments, join) = if overrides.is_empty() {
+        (
+            "o.work_native_project_id native_project_id,o.workstream_id,o.work_outcome_id outcome_id",
+            "",
+        )
+    } else {
+        (
+            "CASE WHEN d.operation_id IS NOT NULL THEN d.native_project_id ELSE o.work_native_project_id END native_project_id,
+             CASE WHEN d.operation_id IS NOT NULL THEN d.workstream_id ELSE o.workstream_id END workstream_id,
+             CASE WHEN d.operation_id IS NOT NULL THEN d.outcome_id ELSE o.work_outcome_id END outcome_id",
+            "LEFT JOIN declarations d USING(operation_id)",
+        )
+    };
     let operations = format!(
         "WITH declarations AS ({declarations}), operation_sets AS (
             SELECT o.kind,o.started_at_ms,o.ended_at_ms,o.agent_id,o.thread_id,
-                1::UBIGINT observation_weight,false retired_interval,
-                CASE WHEN d.operation_id IS NOT NULL THEN d.native_project_id ELSE o.work_native_project_id END native_project_id,
-                CASE WHEN d.operation_id IS NOT NULL THEN d.workstream_id ELSE o.workstream_id END workstream_id,
-                CASE WHEN d.operation_id IS NOT NULL THEN d.outcome_id ELSE o.work_outcome_id END outcome_id
-            FROM ({operations}) o LEFT JOIN declarations d USING(operation_id)
+                1::UBIGINT observation_weight,false retired_interval,{assignments}
+            FROM ({operations}) o {join}
             UNION ALL
             SELECT kind,NULL::BIGINT,NULL::BIGINT,NULL::VARCHAR,thread_id,
                 operation_count::UBIGINT,true,work_native_project_id,workstream_id,work_outcome_id
             FROM ({retired}) WHERE operation_count>0
-        ) SELECT * FROM operation_sets WHERE {scope}", operations=query.operations,
+        ) SELECT * FROM operation_sets WHERE {scope}",
+        operations = query.operations,
     );
     let background = matches!(
         query.materialization,
         crate::report_query::Materialization::Background
     );
-    let source = if background {
+    let source = if query.large_selection {
+        format!(
+            "SELECT CASE WHEN {attributed} THEN \
+             'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR \
+             ELSE 'unattributed' END timing_group,* FROM ({operations})"
+        )
+    } else if background {
         format!(
             "SELECT unnest(CASE WHEN {attributed} THEN \
             ['totals','attributed','group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR] \
@@ -149,7 +166,14 @@ pub(crate) fn from_query(
     )
     };
     let timings = OutcomeTimings {
-        groups: if background {
+        groups: if query.large_selection {
+            crate::report_metrics::finite_interval_metrics(
+                &query.connection,
+                &source,
+                range.start_ms(),
+                range.end_ms(),
+            )?
+        } else if background {
             crate::report_metrics::background_grouped_interval_metrics(
                 &query.connection,
                 &source,

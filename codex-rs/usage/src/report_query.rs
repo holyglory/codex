@@ -55,16 +55,18 @@ impl Materialization {
 
 pub(crate) struct ReportQuery {
     pub(crate) connection: Connection,
+    pub(crate) large_selection: bool,
     pub(crate) materialization: Materialization,
     pub(crate) background_cancellation:
         Option<std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>>,
     pub(crate) operations: String,
+    pub(crate) activity_operations: String,
     pub(crate) operation_details: String,
     pub(crate) operation_statistics: String,
     pub(crate) retained_operation_statistics: String,
     pub(crate) lifetime_retained_operation_statistics: String,
     pub(crate) contributions: String,
-    pub(crate) context_and_cost_source: String,
+    pub(crate) compressed_metrics: bool,
     work_operations: String,
     pub(crate) complete_from_sequence: u64,
     pub(crate) work_assignment_coverage: crate::WorkAssignmentCoverage,
@@ -128,8 +130,12 @@ impl ReportQuery {
             // This private in-memory database already retains the selected
             // facts. Do not retain source file buffers across query stages.
             execute("SET enable_external_file_cache = false")?;
+            execute("ATTACH ':memory:' AS report_slice (COMPRESS)")?;
         }
-        let descriptor = load_review_projection(&reader.root, &reader.manifest)?;
+        let profile = crate::report::ReportProfile::preparation();
+        let descriptor = profile.stage("review_projection", || {
+            load_review_projection(&reader.root, &reader.manifest)
+        })?;
         let directory = reader.root.join("segments");
         let operation_columns = sql_columns(OPERATION_COLUMNS);
         let contribution_columns = sql_columns(CONTRIBUTION_COLUMNS);
@@ -151,11 +157,14 @@ impl ReportQuery {
         if let Some(descriptor) = &descriptor {
             complete_from_sequence = descriptor.complete_from_sequence;
             check()?;
-            operation_files = select_review_files(&reader.root, descriptor, range, filter)?;
+            operation_files = profile.stage("operation_selection", || {
+                select_review_files(&reader.root, descriptor, range, filter)
+            })?;
             if hourly_contribution_source.is_none() {
                 check()?;
-                contribution_files =
-                    select_review_contribution_files(&reader.root, descriptor, range, filter)?;
+                contribution_files = profile.stage("review_contribution_selection", || {
+                    select_review_contribution_files(&reader.root, descriptor, range, filter)
+                })?;
                 contribution_files.extend(descriptor.contribution_rollup_files.iter().cloned());
             }
             classification_files.clone_from(&descriptor.classification_files);
@@ -237,11 +246,6 @@ impl ReportQuery {
                 });
             }
         }
-        let operation_source = if operation_files.is_empty() {
-            empty_source(&operation_columns)
-        } else {
-            parquet_source(&directory, &operation_files, &operation_columns)?
-        };
         // Tail facts from other scopes must not trigger their binding-history
         // lookups or contaminate availability for the requested scope.
         let (mut states, unrelated): (Vec<_>, Vec<_>) = states.into_values().partition(|state| {
@@ -291,51 +295,59 @@ impl ReportQuery {
             "SELECT * FROM ({classification_source} UNION ALL {classification_tail}) \
              QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
         );
+        profile.stage("selected_classifications", || {
+            execute(&format!(
+                "CREATE {table} selected_classifications AS {classifications}"
+            ))
+        })?;
         let predicate = dimension_predicate(filter);
         // Identity fields are first-write immutable after a lifecycle accepts
         // them. Push only those fields before latest-state selection; interval
         // predicates stay after latest so an older open state cannot reappear.
-        let operation_source = format!("SELECT * FROM ({operation_source}) AS r WHERE {predicate}");
         let operation_tail = format!("SELECT * FROM ({operation_tail}) AS r WHERE {predicate}");
-        let latest = if canonical_operations {
-            if states.is_empty() {
-                operation_source
+        let operation_batch = |files: &[String], first_batch: bool| -> Result<String> {
+            let operation_source = parquet_source(&directory, files, &operation_columns)?;
+            let operation_source =
+                format!("SELECT * FROM ({operation_source}) AS r WHERE {predicate}");
+            let latest = if canonical_operations {
+                if states.is_empty() {
+                    operation_source
+                } else {
+                    // Tail states were merged once per explicit operation in Rust.
+                    // Replace the immutable state before applying interval bounds.
+                    let include_tail = if first_batch {
+                        "UNION ALL SELECT * FROM tail_states"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "WITH tail_states AS MATERIALIZED ({operation_tail}) \
+                         SELECT r.* FROM ({operation_source}) r \
+                         ANTI JOIN tail_states t USING(operation_id) \
+                         {include_tail}"
+                    )
+                }
             } else {
-                // Tail states were merged once per explicit operation in Rust.
-                // Replace the immutable state before applying interval bounds.
                 format!(
-                    "WITH tail_states AS MATERIALIZED ({operation_tail}) \
-                     SELECT r.* FROM ({operation_source}) r \
-                     ANTI JOIN tail_states t USING(operation_id) \
-                     UNION ALL SELECT * FROM tail_states"
+                    "SELECT * FROM ({operation_source} UNION ALL {operation_tail}) \
+                     QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
                 )
-            }
-        } else {
-            format!(
-                "SELECT * FROM ({operation_source} UNION ALL {operation_tail}) \
-                 QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
-            )
+            };
+            Ok(format!(
+                "WITH latest AS ({latest}) \
+                 SELECT r.* EXCLUDE (phase, activity, classification), \
+                        COALESCE(c.phase,r.phase) phase, COALESCE(c.activity,r.activity) activity, \
+                        COALESCE(c.classification,r.classification) classification \
+                 FROM latest r LEFT JOIN selected_classifications c USING (operation_id) \
+                 WHERE {predicate} AND (started_at_ms IS NULL OR started_at_ms < {}) \
+                 AND (ended_at_ms IS NULL OR ended_at_ms > {} \
+                      OR (started_at_ms = ended_at_ms AND ended_at_ms = {}))",
+                range.end_ms(),
+                range.start_ms(),
+                range.start_ms()
+            ))
         };
-        let operations = format!(
-            "WITH latest AS ({latest}), \
-             classifications AS ({classifications}) \
-             SELECT r.* EXCLUDE (phase, activity, classification), \
-                    COALESCE(c.phase,r.phase) phase, COALESCE(c.activity,r.activity) activity, \
-                    COALESCE(c.classification,r.classification) classification \
-             FROM latest r LEFT JOIN classifications c USING (operation_id) \
-             WHERE {predicate} AND (started_at_ms IS NULL OR started_at_ms < {}) \
-             AND (ended_at_ms IS NULL OR ended_at_ms > {} \
-                  OR (started_at_ms = ended_at_ms AND ended_at_ms = {}))",
-            range.end_ms(),
-            range.start_ms(),
-            range.start_ms()
-        );
-        let contribution_source =
-            hourly_contribution_source.unwrap_or(if contribution_files.is_empty() {
-                empty_source(&contribution_columns)
-            } else {
-                parquet_source(&directory, &contribution_files, &contribution_columns)?
-            });
+        let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
         let contribution_tail = tail_tables.write(
             "journal_tail_contributions",
             &contribution_columns,
@@ -345,19 +357,32 @@ impl ReportQuery {
         // first-write publication. Push the finite scope before record-id
         // deduplication so a repository read does not materialize unrelated
         // token rows from otherwise shared compacted runs.
-        let contribution_predicate = dimension_predicate(filter);
-        let contribution_source = format!(
-            "SELECT * FROM ({contribution_source}) AS r WHERE {contribution_predicate} \
-             AND observed_at_ms >= {} AND observed_at_ms < {}",
-            range.start_ms(),
-            range.end_ms()
-        );
-        let contribution_tail = format!(
-            "SELECT * FROM ({contribution_tail}) AS r WHERE {contribution_predicate} \
-             AND observed_at_ms >= {} AND observed_at_ms < {}",
-            range.start_ms(),
-            range.end_ms()
-        );
+        let scope = |source: &str| {
+            format!(
+                "SELECT * FROM ({source}) AS r WHERE {predicate} \
+                 AND observed_at_ms >= {} AND observed_at_ms < {}",
+                range.start_ms(),
+                range.end_ms()
+            )
+        };
+        let contribution_tail = scope(&contribution_tail);
+        let batch_source = |files: &[String], first_batch: bool| -> Result<String> {
+            let mut rows = if let Some(hourly) = &hourly_contribution_source {
+                scope(hourly)
+            } else {
+                scope(&parquet_source(&directory, files, &contribution_columns)?)
+            };
+            if first_batch {
+                rows.push_str(" UNION ALL ");
+                rows.push_str(&contribution_tail);
+            }
+            Ok(rows)
+        };
+        let batches = if large_selection && (complete_contributions || weighted_contributions) {
+            selection::batches(&reader.root, &contribution_files)?
+        } else {
+            vec![contribution_files.as_slice()]
+        };
         let correction_source = if reader.manifest.correction_files.is_empty() {
             empty_source(CORRECTION_COLUMNS)
         } else {
@@ -375,72 +400,69 @@ impl ReportQuery {
         let eligible = crate::reader_query::eligible_corrections(&reader.manifest);
         let mut selected_record_count = None;
         let mut complete_selection = complete_contributions && exact_record_ids;
-        let facts = if complete_selection {
-            // UsageReader has already removed published IDs from its bounded
-            // tail, or withheld that entire overlay when proof is unavailable.
-            let source = format!("{contribution_source} UNION ALL {contribution_tail}");
-            if large_selection {
-                selected_record_count = Some(
-                    connection
-                        .query_row(
-                            &format!("SELECT count(*)::UBIGINT FROM ({source})"),
-                            [],
-                            |row| row.get(0),
-                        )
-                        .map_err(query_error)?,
-                );
-            }
-            source
-        } else if (complete_contributions || weighted_contributions) && finite_report {
-            let scoped = selection::select(
-                &connection,
-                format!("{contribution_source} UNION ALL {contribution_tail}"),
-                weighted_contributions,
-            )?;
+        let mut repeated = false;
+        // With exact IDs the batch reader can count the rows it already
+        // reads. Only older windows require an independent uniqueness pass.
+        if !complete_selection
+            && (complete_contributions || weighted_contributions)
+            && finite_report
+        {
+            let scoped = profile.stage("contribution_keys", || {
+                selection::select(&connection, &batches, &batch_source, weighted_contributions)
+            })?;
             complete_selection = scoped.unique;
             selected_record_count = Some(scoped.records);
-            scoped.facts
-        } else {
-            format!(
-                "SELECT * FROM ({contribution_source} UNION ALL {contribution_tail}) \
-                 QUALIFY row_number() OVER (PARTITION BY record_id ORDER BY source_sequence) = 1"
-            )
-        };
-        let contributions = if reader.manifest.correction_files.is_empty()
-            && reader.corrections.is_empty()
-        {
-            format!(
-                "SELECT * REPLACE (input_tokens::HUGEINT AS input_tokens, \
-                    cached_input_tokens::HUGEINT AS cached_input_tokens, \
-                    output_tokens::HUGEINT AS output_tokens, \
-                    reasoning_output_tokens::HUGEINT AS reasoning_output_tokens) FROM ({facts})"
-            )
-        } else {
-            format!(
-                "WITH facts AS ({facts}), \
-             corrections AS (SELECT * FROM ({correction_source} UNION ALL {correction_tail}) \
-             WHERE {eligible} \
-             QUALIFY row_number() OVER (PARTITION BY id ORDER BY observed_at) = 1), \
-             deltas AS (SELECT record_id, SUM(input_tokens_delta) i, SUM(cached_input_tokens_delta) c, \
-                       SUM(output_tokens_delta) o, SUM(reasoning_output_tokens_delta) r FROM corrections GROUP BY record_id) \
-             SELECT r.* EXCLUDE (input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens), \
-                    r.input_tokens::HUGEINT + COALESCE(d.i,0) input_tokens, \
-                    r.cached_input_tokens::HUGEINT + COALESCE(d.c,0) cached_input_tokens, \
-                    r.output_tokens::HUGEINT + COALESCE(d.o,0) output_tokens, \
-                    r.reasoning_output_tokens::HUGEINT + COALESCE(d.r,0) reasoning_output_tokens \
-             FROM facts r LEFT JOIN deltas d USING(record_id) WHERE {predicate}"
-            )
-        };
-        // Lifecycle-only events count towards the summary. All other report
-        // queries consume only corrected token measurements and coverage gaps.
-        let contributions = if selected_record_count.is_some() {
-            format!(
-                "SELECT * FROM ({contributions}) WHERE ({}) OR event='coverage_gap' \
-                 OR missing_observations IS NOT NULL OR missing_observations_sum IS NOT NULL",
-                crate::review_aggregate::TOKEN_PREDICATE,
-            )
-        } else {
-            contributions
+            repeated = scoped.repeated;
+        }
+        let compressed_metrics =
+            large_selection && (complete_selection || selected_record_count.is_some());
+        let measurements = |source: String, first_batch: bool| {
+            let facts = if repeated {
+                selection::deduplicate(&source, first_batch)
+            } else if complete_selection {
+                source
+            } else {
+                format!(
+                    "SELECT * FROM ({source}) \
+                     QUALIFY row_number() OVER (PARTITION BY record_id ORDER BY source_sequence) = 1"
+                )
+            };
+            let contributions = if reader.manifest.correction_files.is_empty()
+                && reader.corrections.is_empty()
+            {
+                format!(
+                    "SELECT * REPLACE (input_tokens::HUGEINT AS input_tokens, \
+                        cached_input_tokens::HUGEINT AS cached_input_tokens, \
+                        output_tokens::HUGEINT AS output_tokens, \
+                        reasoning_output_tokens::HUGEINT AS reasoning_output_tokens) FROM ({facts})"
+                )
+            } else {
+                format!(
+                    "WITH facts AS ({facts}), \
+                     corrections AS (SELECT * FROM ({correction_source} UNION ALL {correction_tail}) \
+                     WHERE {eligible} \
+                     QUALIFY row_number() OVER (PARTITION BY id ORDER BY observed_at) = 1), \
+                     deltas AS (SELECT record_id, SUM(input_tokens_delta) i, SUM(cached_input_tokens_delta) c, \
+                               SUM(output_tokens_delta) o, SUM(reasoning_output_tokens_delta) r FROM corrections GROUP BY record_id) \
+                     SELECT r.* EXCLUDE (input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens), \
+                            r.input_tokens::HUGEINT + COALESCE(d.i,0) input_tokens, \
+                            r.cached_input_tokens::HUGEINT + COALESCE(d.c,0) cached_input_tokens, \
+                            r.output_tokens::HUGEINT + COALESCE(d.o,0) output_tokens, \
+                            r.reasoning_output_tokens::HUGEINT + COALESCE(d.r,0) reasoning_output_tokens \
+                     FROM facts r LEFT JOIN deltas d USING(record_id) WHERE {predicate}"
+                )
+            };
+            // Lifecycle-only events count towards the summary. All other report
+            // queries consume only corrected token measurements and coverage gaps.
+            if selected_record_count.is_some() && !compressed_metrics {
+                format!(
+                    "SELECT * FROM ({contributions}) WHERE ({}) OR event='coverage_gap' \
+                     OR missing_observations IS NOT NULL OR missing_observations_sum IS NOT NULL",
+                    crate::review_aggregate::TOKEN_PREDICATE,
+                )
+            } else {
+                contributions
+            }
         };
         let operation_statistics = crate::review_aggregate::statistics_source(
             &reader.root,
@@ -464,7 +486,9 @@ impl ReportQuery {
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
         let operation_details = if large_selection && canonical_operations {
-            selection::materialize_operations(&connection, &operations)?;
+            profile.stage("selected_operations", || {
+                selection::materialize_operations(&connection, &operation_files, operation_batch)
+            })?;
             operations
         } else {
             execute(&format!(
@@ -483,37 +507,36 @@ impl ReportQuery {
         } else {
             table
         };
-        execute(&format!(
-            "CREATE {statistics} selected_operation_statistics AS {operation_statistics}"
-        ))?;
-        let contributions = if finite_report {
-            selection::contribution_projection(
-                &connection,
-                &contributions,
-                states.iter().any(|state| state.response_id.is_some()),
-            )?
-        } else {
-            contributions
-        };
-        // Only the context and cost aggregate uses these large per-request
-        // payloads. Read those columns from the exact same pinned, corrected
-        // selection on demand instead of retaining a copy beside every link.
-        let context_and_cost_source = if large_selection && selected_record_count.is_some() {
+        profile.stage("selected_operation_statistics", || {
             execute(&format!(
-                "CREATE {table} selected_contributions AS \
-                 SELECT * EXCLUDE (context_size,cost_provenance,actual_billing_micros) \
-                 FROM ({contributions})"
-            ))?;
-            contributions
+                "CREATE {statistics} selected_operation_statistics AS {operation_statistics}"
+            ))
+        })?;
+        if compressed_metrics {
+            // A late explicit link in another batch can make a response
+            // relevant here. Keep complete IDs without an extra file pass.
+            let columns = selection::measurement_columns(/*has_response*/ true);
+            let records = profile.stage("selected_contributions", || {
+                selection::materialize_contributions(&connection, &batches, |files, first_batch| {
+                    let source = batch_source(files, first_batch)?;
+                    let rows = measurements(source, first_batch);
+                    Ok(format!("SELECT {columns} FROM ({rows})"))
+                })
+            })?;
+            selected_record_count = Some(selected_record_count.unwrap_or(records));
         } else {
-            execute(&format!(
-                "CREATE {table} selected_contributions AS {contributions}"
-            ))?;
-            "SELECT * FROM selected_contributions".into()
-        };
-        execute(&format!(
-            "CREATE {table} selected_classifications AS {classifications}"
-        ))?;
+            let source = batch_source(&contribution_files, /*first_batch*/ true)?;
+            let mut rows = measurements(source, /*first_batch*/ true);
+            if finite_report {
+                let columns = selection::contribution_columns(
+                    &connection,
+                    &rows,
+                    states.iter().any(|state| state.response_id.is_some()),
+                )?;
+                rows = format!("SELECT {columns} FROM ({rows})");
+            }
+            execute(&format!("CREATE {table} selected_contributions AS {rows}"))?;
+        }
         // Late tokens can name an operation outside the operation-time slice.
         // Resolve only those explicit IDs through the immutable exact index;
         // provider-only response IDs never trigger a canonical history scan.
@@ -521,23 +544,38 @@ impl ReportQuery {
             "CREATE {table} work_operation_lookup AS {}",
             empty_source(&operation_columns)
         ))?;
-        if let Some(descriptor) = &descriptor {
+        let links = if compressed_metrics {
+            profile.stage("operation_link_selection", || {
+                selection::linked_operations(&connection)
+            })?
+        } else {
+            selection::Links {
+                operations: "SELECT * FROM selected_operations".into(),
+                needs_lookup: true,
+            }
+        };
+        if links.needs_lookup
+            && let Some(descriptor) = &descriptor
+        {
             check()?;
-            work_lookup::populate(
-                &reader.root,
-                descriptor,
-                &connection,
-                materialization,
-                background_cancellation.as_deref(),
-            )?;
+            profile.stage("work_operation_lookup", || {
+                work_lookup::populate(
+                    &reader.root,
+                    descriptor,
+                    &connection,
+                    materialization,
+                    background_cancellation.as_deref(),
+                )
+            })?;
         }
         check()?;
         // The lookup contains exactly one row per requested ID missing from
         // selected_operations. Only a journal overlay can duplicate these IDs.
         let names = "operation_id,source_sequence,response_id,work_native_project_id,workstream_id,work_outcome_id";
         let work_operations = format!(
-            "SELECT {names} FROM selected_operations UNION ALL \
-             SELECT {names} FROM work_operation_lookup"
+            "SELECT {names} FROM ({}) UNION ALL \
+             SELECT {names} FROM work_operation_lookup",
+            links.operations
         );
         let work_operations = if states.is_empty() {
             work_operations
@@ -562,15 +600,17 @@ impl ReportQuery {
                     )?));
         Ok(Self {
             connection,
+            large_selection,
             materialization,
             background_cancellation,
             operations: "SELECT * FROM selected_operations".into(),
+            activity_operations: links.operations,
             operation_details,
             operation_statistics: "SELECT * FROM selected_operation_statistics".into(),
             retained_operation_statistics,
             lifetime_retained_operation_statistics,
             contributions: "SELECT * FROM selected_contributions".into(),
-            context_and_cost_source,
+            compressed_metrics,
             work_operations,
             complete_from_sequence,
             work_assignment_coverage,
