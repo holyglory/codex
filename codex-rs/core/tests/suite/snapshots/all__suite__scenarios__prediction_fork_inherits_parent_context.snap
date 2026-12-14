@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=c9c742f6a4091a88):
-        - namespace/functions; hash=c0a7eadba6be86c6
+00:additional_tools/developer (2; hash=7674d613a2ab7344):
+        - namespace/functions; hash=5d914a93e4f66f38
           - function/exec_command
           - function/write_stdin
           - function/usage_stats
@@ -103,8 +103,8 @@ Settings:
 ## Window 2 (after request 3: input repeated)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=c9c742f6a4091a88):
-        - namespace/functions; hash=c0a7eadba6be86c6
+00:additional_tools/developer (2; hash=7674d613a2ab7344):
+        - namespace/functions; hash=5d914a93e4f66f38
           - function/exec_command
           - function/write_stdin
           - function/usage_stats

@@ -6,8 +6,8 @@ Scenario: Available file references pass through. A later request replaces missi
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=76893e241e1b2c61):
-        - namespace/functions; hash=05aec9bdb7d4dfca
+00:additional_tools/developer (3; hash=c3898d5618b80455):
+        - namespace/functions; hash=ebeedeed8440da08
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -46,8 +46,8 @@ Scenario: Available file references pass through. A later request replaces missi
 
 ## Window 2 (after request 1: input diverged at item 06)
 -- request 2 (turn) --
-00:additional_tools/developer (3; hash=76893e241e1b2c61):
-        - namespace/functions; hash=05aec9bdb7d4dfca
+00:additional_tools/developer (3; hash=c3898d5618b80455):
+        - namespace/functions; hash=ebeedeed8440da08
           - custom/exec
           - function/wait
           - function/request_user_input_async

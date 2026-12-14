@@ -6,8 +6,8 @@ Scenario: A V3 worker finishes without sending an automatic result. After evicti
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=77b377782eae67c1):
-        - namespace/functions; hash=92d8e504c9ab2a24
+00:additional_tools/developer (2; hash=03bfec8b2630d26d):
+        - namespace/functions; hash=d741b883f18e1c2e
           - custom/exec
           - function/wait
           - function/list_agent_models
@@ -52,8 +52,8 @@ Scenario: A V3 worker finishes without sending an automatic result. After evicti
 
 ## Window 2 (after request 6: input diverged at item 03)
 -- request 7 (turn) --
-00:additional_tools/developer (2; hash=77b377782eae67c1):
-        - namespace/functions; hash=92d8e504c9ab2a24
+00:additional_tools/developer (2; hash=03bfec8b2630d26d):
+        - namespace/functions; hash=d741b883f18e1c2e
           - custom/exec
           - function/wait
           - function/list_agent_models

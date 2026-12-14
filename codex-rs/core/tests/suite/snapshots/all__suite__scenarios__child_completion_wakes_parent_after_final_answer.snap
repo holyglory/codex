@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=b97a14ca1caa0d7d):
-        - namespace/functions; hash=cf25b9047e08a066
+00:additional_tools/developer (3; hash=177f1e87a32c9be9):
+        - namespace/functions; hash=30d6f7ff5951253c
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -59,8 +59,8 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=45cc71ea22605b66):
-        - namespace/functions; hash=6c480f29a8f37171
+00:additional_tools/developer (3; hash=10959d8b6f183f9a):
+        - namespace/functions; hash=026c13bc2603d5e3
           - custom/exec
           - function/wait
           - function/list_agent_models

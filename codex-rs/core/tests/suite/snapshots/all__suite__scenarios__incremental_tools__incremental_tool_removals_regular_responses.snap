@@ -18,8 +18,8 @@ Settings:
   tools (1; hash=f359ca6f02a419d6):
     - web_search; hash=f103e327c6870a46
 -- request 1 (turn) --
-00:additional_tools/developer (4; hash=9402f60956cd89a2):
-        - namespace/functions; hash=ec6989ab91d77497
+00:additional_tools/developer (4; hash=dcf7d429eb148384):
+        - namespace/functions; hash=0e52dccfa520efa3
           - function/exec_command
           - function/write_stdin
           - function/list_mcp_resources

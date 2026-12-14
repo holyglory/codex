@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn; Initial policy A) --
-00:additional_tools/developer (3; hash=76893e241e1b2c61):
-        - namespace/functions; hash=05aec9bdb7d4dfca
+00:additional_tools/developer (3; hash=c3898d5618b80455):
+        - namespace/functions; hash=ebeedeed8440da08
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -115,8 +115,8 @@ Settings:
 ## Window 2 (after request 4: input diverged at item 02)
 Settings: unavailable (items only)
 -- request 5 (items; Stored replacement before next turn) --
-00:additional_tools/developer (3; hash=76893e241e1b2c61):
-        - namespace/functions; hash=05aec9bdb7d4dfca
+00:additional_tools/developer (3; hash=c3898d5618b80455):
+        - namespace/functions; hash=ebeedeed8440da08
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -198,8 +198,8 @@ Settings: unavailable (items only)
 ## Window 3 (after request 5)
 Settings: same as window 1
 -- request 6 (turn; Unchanged policy C after compaction) --
-00:additional_tools/developer (3; hash=76893e241e1b2c61):
-        - namespace/functions; hash=05aec9bdb7d4dfca
+00:additional_tools/developer (3; hash=c3898d5618b80455):
+        - namespace/functions; hash=ebeedeed8440da08
           - custom/exec
           - function/wait
           - function/request_user_input_async

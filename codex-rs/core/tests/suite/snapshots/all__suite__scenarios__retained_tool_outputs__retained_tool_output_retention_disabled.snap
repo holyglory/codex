@@ -6,8 +6,8 @@ Scenario: With retention disabled, the client can still send retain=true. Tool o
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=76893e241e1b2c61):
-        - namespace/functions; hash=05aec9bdb7d4dfca
+00:additional_tools/developer (3; hash=c3898d5618b80455):
+        - namespace/functions; hash=ebeedeed8440da08
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -49,8 +49,8 @@ Scenario: With retention disabled, the client can still send retain=true. Tool o
 
 ## Window 2 (after request 3: input diverged at item 11)
 -- request 4 (compaction) --
-00:additional_tools/developer (3; hash=76893e241e1b2c61):
-        - namespace/functions; hash=05aec9bdb7d4dfca
+00:additional_tools/developer (3; hash=c3898d5618b80455):
+        - namespace/functions; hash=ebeedeed8440da08
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -92,8 +92,8 @@ Scenario: With retention disabled, the client can still send retain=true. Tool o
 
 ## Window 3 (after request 4: input diverged at item 05)
 -- request 5 (turn) --
-00:additional_tools/developer (3; hash=76893e241e1b2c61):
-        - namespace/functions; hash=05aec9bdb7d4dfca
+00:additional_tools/developer (3; hash=c3898d5618b80455):
+        - namespace/functions; hash=ebeedeed8440da08
           - custom/exec
           - function/wait
           - function/request_user_input_async

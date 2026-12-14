@@ -6,8 +6,8 @@ Scenario: Persistent keeps standing guidance across turns and renews the deadlin
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (4; hash=24fd653a73bc74b5):
-        - namespace/functions; hash=432398c9e72248a1
+00:additional_tools/developer (4; hash=031ce5ec71e61ffb):
+        - namespace/functions; hash=decfa26479849c15
           - function/exec_command
           - function/write_stdin
           - function/request_user_input_async

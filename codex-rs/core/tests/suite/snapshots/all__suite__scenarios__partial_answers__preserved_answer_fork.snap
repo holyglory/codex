@@ -6,8 +6,8 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=412697c79415b80f):
-        - namespace/functions; hash=fca8ff2817218dc0
+00:additional_tools/developer (2; hash=c1034f1d02cae913):
+        - namespace/functions; hash=ef180665799a2b6a
           - custom/exec
           - function/wait
           - function/new_context
@@ -65,8 +65,8 @@ Scenario: A worker inherits the parent prefix, then receives its own window hint
 
 ## Window 2 (after request 3: input diverged at item 13)
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=412697c79415b80f):
-        - namespace/functions; hash=fca8ff2817218dc0
+00:additional_tools/developer (2; hash=c1034f1d02cae913):
+        - namespace/functions; hash=ef180665799a2b6a
           - custom/exec
           - function/wait
           - function/new_context
