@@ -35,6 +35,7 @@ use crate::review_state::lifecycle;
 use crate::review_storage::CLASSIFICATION_COLUMNS;
 use crate::review_storage::CONTRIBUTION_COLUMNS;
 use crate::review_storage::OPERATION_INDEX_COLUMNS;
+use crate::review_storage::parquet_batches;
 use crate::review_storage::parquet_source;
 use crate::review_storage::query_rows;
 use crate::review_storage::query_rows_with_provenance;
@@ -337,6 +338,7 @@ pub(crate) fn publish_review_projection(
         updates.keys().cloned().collect(),
         operation_index.as_ref(),
         connection,
+        || Ok(()),
     )?;
     #[cfg(test)]
     profile.mark("operation-address-lookup");
@@ -656,6 +658,7 @@ pub(crate) fn find_addresses(
     ids: Vec<String>,
     operation_index: Option<&OperationIdIndex>,
     connection: &Connection,
+    check: impl Fn() -> Result<()>,
 ) -> Result<BTreeMap<String, u64>> {
     if let Some(index) = operation_index {
         return operation_id_index::find_addresses(
@@ -697,25 +700,27 @@ pub(crate) fn find_addresses(
     if candidate_partitions.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let source = parquet_source(
-        root,
-        &candidate_partitions
-            .iter()
-            .map(|p| p.operation_index_file.clone())
-            .collect::<Vec<_>>(),
-    )?;
+    let files = candidate_partitions
+        .iter()
+        .map(|p| p.operation_index_file.clone())
+        .collect::<Vec<_>>();
     let candidates = ids
         .iter()
         .map(|id| quoted(id))
         .collect::<Vec<_>>()
         .join(", ");
-    let rows = query_rows::<OperationAddress>(
-        connection,
-        &format!(
-            "SELECT operation_id, first_sequence FROM {source} WHERE operation_id IN ({candidates})"
-        ),
-        ids.len(),
-    )?;
+    let mut rows = Vec::new();
+    for batch in parquet_batches(root, &files)? {
+        check()?;
+        let source = parquet_source(root, batch)?;
+        rows.extend(query_rows::<OperationAddress>(
+            connection,
+            &format!(
+                "SELECT operation_id, first_sequence FROM {source} WHERE operation_id IN ({candidates})"
+            ),
+            ids.len() - rows.len(),
+        )?);
+    }
     #[cfg(test)]
     profile.mark("exact-index-query");
     let mut found = BTreeMap::new();
@@ -738,6 +743,16 @@ pub(crate) fn load_review_operations(
     ids: &BTreeSet<String>,
     connection: &Connection,
 ) -> Result<Vec<ReviewOperation>> {
+    load_review_operations_checked(root, descriptor, ids, connection, || Ok(()))
+}
+
+pub(crate) fn load_review_operations_checked(
+    root: &Path,
+    descriptor: &ReviewProjectionDescriptor,
+    ids: &BTreeSet<String>,
+    connection: &Connection,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<ReviewOperation>> {
     let partitions = descriptor
         .partitions
         .iter()
@@ -751,6 +766,7 @@ pub(crate) fn load_review_operations(
         ids.iter().cloned().collect(),
         index.as_ref(),
         connection,
+        &check,
     )?;
     if addresses.is_empty() {
         return Ok(Vec::new());
@@ -765,17 +781,21 @@ pub(crate) fn load_review_operations(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let source = parquet_source(root, &files)?;
     let candidates = addresses
         .keys()
         .map(|id| quoted(id))
         .collect::<Vec<_>>()
         .join(", ");
-    let rows = query_rows_with_provenance::<ReviewOperation>(
-        connection,
-        &format!("SELECT * FROM {source} WHERE operation_id IN ({candidates})"),
-        ids.len(),
-    )?;
+    let mut rows = Vec::new();
+    for batch in parquet_batches(root, &files)? {
+        check()?;
+        let source = parquet_source(root, batch)?;
+        rows.extend(query_rows_with_provenance::<ReviewOperation>(
+            connection,
+            &format!("SELECT * FROM {source} WHERE operation_id IN ({candidates})"),
+            ids.len() - rows.len(),
+        )?);
+    }
     let mut found = BTreeSet::new();
     for row in &rows {
         if addresses.get(&row.operation_id) != Some(&row.first_sequence)

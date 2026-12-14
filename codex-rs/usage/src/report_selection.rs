@@ -1,4 +1,4 @@
-//! Finite reports that span the raw record-ID retention boundary.
+//! Bounded report selection across the raw record-ID retention boundary.
 use std::collections::BTreeMap;
 
 use duckdb::Connection;
@@ -6,6 +6,7 @@ use duckdb::Connection;
 use crate::Result;
 use crate::TimeRange;
 use crate::UsageReader;
+use crate::global_review_cancel::GlobalReviewCancellation;
 use crate::reader_query::query_error;
 use crate::review_aggregate::TOKEN_PREDICATE;
 use crate::review_projection::ReviewProjectionDescriptor;
@@ -164,7 +165,16 @@ pub(super) fn materialize_contributions(
     selected_count: Option<u64>,
     batch_source: impl Fn(&[String], bool) -> Result<String>,
     measurements: impl Fn(String, bool) -> String,
+    cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<u64> {
+    let check = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check);
+    // The background database is already disk-backed. Write its ordinary
+    // tables directly and let DuckDB checkpoint them as needed.
+    let facts_table = if cancellation.is_some() {
+        "selected_contributions"
+    } else {
+        "report_slice.token_facts"
+    };
     let metric_rows = crate::report_metrics::context_rows_query("SELECT * FROM selected_batch");
     // A later batch can supply a direct operation ID that makes an earlier
     // response link relevant. Keep all response IDs on the retained rows.
@@ -188,11 +198,13 @@ pub(super) fn materialize_contributions(
                 .ok_or_else(|| invalid("selected observation count overflow"))?;
         }
         let rows = measurements(source, index == 0);
+        check()?;
         connection
             .execute_batch(&format!(
                 "CREATE TEMP TABLE selected_batch AS SELECT {columns} FROM ({rows})"
             ))
             .map_err(query_error)?;
+        check()?;
         let (facts, metrics): (u64, u64) = connection
             .query_row(
                 &format!(
@@ -212,13 +224,14 @@ pub(super) fn materialize_contributions(
         // both schemas. Subsequent empty batches simply insert no rows.
         let write = |table: &str| {
             if index == 0 {
-                format!("CREATE TABLE report_slice.{table} AS")
+                format!("CREATE TABLE {table} AS")
             } else {
-                format!("INSERT INTO report_slice.{table} BY NAME")
+                format!("INSERT INTO {table} BY NAME")
             }
         };
-        let write_facts = write("token_facts");
-        let write_metrics = write("token_metrics");
+        let write_facts = write(facts_table);
+        let write_metrics = write("report_slice.token_metrics");
+        check()?;
         connection
             .execute_batch(&format!(
                 "{write_facts} SELECT * EXCLUDE (context_size,cost_provenance,actual_billing_micros) \
@@ -230,20 +243,23 @@ pub(super) fn materialize_contributions(
             .execute_batch("DROP TABLE selected_batch")
             .map_err(query_error)?;
         pending += facts;
-        if pending >= REVIEW_PARTITION_SIZE {
+        if cancellation.is_none() && pending >= REVIEW_PARTITION_SIZE {
             checkpoint(connection)?;
             pending = 0;
         }
     }
-    if pending > 0 {
+    if cancellation.is_none() && pending > 0 {
         checkpoint(connection)?;
     }
     // The full observation count is independent of evidence selection.
     // Never return it alongside partially materialized token or cost data.
+    check()?;
     let stored: (u64, u64) = connection
         .query_row(
-            "SELECT (SELECT count(*) FROM report_slice.token_facts), \
-                    (SELECT count(*) FROM report_slice.token_metrics)",
+            &format!(
+                "SELECT (SELECT count(*) FROM {facts_table}), \
+                        (SELECT count(*) FROM report_slice.token_metrics)"
+            ),
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -251,42 +267,15 @@ pub(super) fn materialize_contributions(
     if stored != (expected_facts, expected_metrics) {
         return Err(invalid("incomplete selected token or metric evidence"));
     }
-    let facts = wide_tokens("SELECT * FROM report_slice.token_facts");
-    connection
-        .execute_batch(&format!(
-            "CREATE TEMP VIEW selected_contributions AS {facts}"
-        ))
-        .map_err(query_error)?;
-    Ok(records)
-}
-
-/// Bound simultaneous Parquet schemas for tiny publications and keep large
-/// compressed runs separate. File sizes only guide batching, never selection.
-pub(super) fn batches<'a>(
-    root: &std::path::Path,
-    files: &'a [String],
-) -> Result<Vec<&'a [String]>> {
-    const MAX_FILES: usize = 128;
-    const TARGET_BYTES: u64 = 4 * 1024 * 1024;
-    let mut groups = Vec::new();
-    let mut start = 0;
-    let mut bytes = 0u64;
-    for (index, file) in files.iter().enumerate() {
-        let size = crate::review_storage::segment_path(root, file)?
-            .metadata()?
-            .len();
-        if start < index
-            && (index - start >= MAX_FILES || bytes.saturating_add(size) > TARGET_BYTES)
-        {
-            groups.push(&files[start..index]);
-            bytes = 0;
-            start = index;
-        }
-        bytes = bytes.saturating_add(size);
+    if cancellation.is_none() {
+        let facts = wide_tokens("SELECT * FROM report_slice.token_facts");
+        connection
+            .execute_batch(&format!(
+                "CREATE TEMP VIEW selected_contributions AS {facts}"
+            ))
+            .map_err(query_error)?;
     }
-    // Empty immutable input can still have journal rows.
-    groups.push(&files[start..]);
-    Ok(groups)
+    Ok(records)
 }
 
 /// Provider response IDs only serve equality links to operations. A late
@@ -398,6 +387,7 @@ pub(super) fn select(
     batches: &[&[String]],
     source: &impl Fn(&[String], bool) -> Result<String>,
     weighted: bool,
+    cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<Selection> {
     // Keep at most a digest and an optional weight per input while the
     // engine releases each batch's Parquet readers and schema metadata.
@@ -444,6 +434,9 @@ pub(super) fn select(
         1
     };
     for shard in 0..shards {
+        if let Some(cancellation) = cancellation {
+            cancellation.check()?;
+        }
         let write = if shard == 0 {
             "CREATE TEMP TABLE contribution_keys AS"
         } else {
@@ -500,6 +493,9 @@ pub(super) fn select(
                 "{write} SELECT f.* FROM ({rows}) f SEMI JOIN contribution_keys k ON {SAME_HASH}"
             ))
             .map_err(query_error)?;
+    }
+    if let Some(cancellation) = cancellation {
+        cancellation.check()?;
     }
     connection
         .execute_batch(

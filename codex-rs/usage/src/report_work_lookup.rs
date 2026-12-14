@@ -17,6 +17,7 @@ use crate::review_projection::find_addresses;
 use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::invalid;
 use crate::review_storage::OPERATION_COLUMNS;
+use crate::review_storage::parquet_batches;
 
 pub(super) fn populate(
     root: &Path,
@@ -81,7 +82,7 @@ pub(super) fn populate(
         }
         let last_batch = ids.len() < 256;
         check()?;
-        let addresses = find_addresses(root, &partitions, ids, index.as_ref(), connection)?;
+        let addresses = find_addresses(root, &partitions, ids, index.as_ref(), connection, check)?;
         if !addresses.is_empty() {
             check()?;
             let mut appender = connection
@@ -107,18 +108,21 @@ pub(super) fn populate(
     if files.is_empty() {
         return Ok(());
     }
-    let source = parquet_source(
-        &root.join("segments"),
-        &files.into_iter().collect::<Vec<_>>(),
-        &sql_columns(OPERATION_COLUMNS),
-    )?;
-    check()?;
-    connection
-        .execute_batch(&format!(
-            "INSERT INTO work_operation_lookup SELECT o.* FROM ({source}) o \
-         JOIN work_operation_addresses a USING (operation_id)"
-        ))
-        .map_err(query_error)?;
+    let files = files.into_iter().collect::<Vec<_>>();
+    for batch in parquet_batches(root, &files)? {
+        check()?;
+        let source = parquet_source(
+            &root.join("segments"),
+            batch,
+            &sql_columns(OPERATION_COLUMNS),
+        )?;
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO work_operation_lookup SELECT o.* FROM ({source}) o \
+                 JOIN work_operation_addresses a USING (operation_id)"
+            ))
+            .map_err(query_error)?;
+    }
     check()?;
     let (rows, unique, mismatch, expected): (u64, u64, bool, u64) = connection
         .query_row(

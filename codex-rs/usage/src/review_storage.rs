@@ -195,6 +195,34 @@ pub(crate) fn query_rows<T: DeserializeOwned>(
     Ok(result)
 }
 
+/// Bound simultaneous Parquet schemas for tiny publications and keep large
+/// compressed runs separate. File sizes only guide batching, never selection.
+pub(crate) fn parquet_batches<'a>(root: &Path, files: &'a [String]) -> Result<Vec<&'a [String]>> {
+    const MAX_FILES: usize = 128;
+    const TARGET_BYTES: u64 = 4 * 1024 * 1024;
+    // A group with multiple files cannot exceed this many footer bytes
+    // even if every input is almost entirely metadata. A larger file is
+    // scanned alone and must pass the publisher's individual admission.
+    const { assert!(TARGET_BYTES <= crate::global_review_store::FOOTER_BUDGET) }
+    let mut groups = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0u64;
+    for (index, file) in files.iter().enumerate() {
+        let size = segment_path(root, file)?.metadata()?.len();
+        if start < index
+            && (index - start >= MAX_FILES || bytes.saturating_add(size) > TARGET_BYTES)
+        {
+            groups.push(&files[start..index]);
+            bytes = 0;
+            start = index;
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    // Empty immutable input can still have journal rows.
+    groups.push(&files[start..]);
+    Ok(groups)
+}
+
 pub(crate) fn parquet_source(root: &Path, files: &[String]) -> Result<String> {
     if files.is_empty() {
         return Err(invalid("review Parquet source requires at least one file"));

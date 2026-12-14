@@ -32,7 +32,9 @@ use crate::review_storage::segment_path;
 use crate::storage_file;
 
 const COALESCE: Duration = Duration::from_secs(60);
-const FOOTER_BUDGET: u64 = 64 * 1024 * 1024;
+// Admission is per file. Each DuckDB scan opens at most one large file or a
+// bounded group of smaller files (see review_storage::parquet_batches).
+pub(crate) const FOOTER_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// Bounded preparation can advance without attempting a full report build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -283,6 +285,14 @@ fn planning_ready(reader: &UsageReader, cancellation: &GlobalReviewCancellation)
                 .iter()
                 .map(|partition| partition.file.clone()),
         );
+        if descriptor.operation_id_index_file.is_none() {
+            files.extend(
+                descriptor
+                    .partitions
+                    .iter()
+                    .map(|partition| partition.operation_index_file.clone()),
+            );
+        }
         let selected =
             crate::review_compaction::selection(&reader.root, &descriptor, TimeRange::all());
         files.extend(selected.map_or_else(
@@ -300,7 +310,6 @@ fn planning_ready(reader: &UsageReader, cancellation: &GlobalReviewCancellation)
         files.extend(descriptor.contribution_rollup_files.iter().cloned());
     }
     files.extend(reader.manifest.correction_files.iter().cloned());
-    let mut bytes = 0u64;
     for file in files {
         cancellation.check()?;
         let mut input = File::open(segment_path(&reader.root, &file)?)?;
@@ -316,15 +325,12 @@ fn planning_ready(reader: &UsageReader, cancellation: &GlobalReviewCancellation)
         let size = u64::from(u32::from_le_bytes([
             footer[0], footer[1], footer[2], footer[3],
         ]));
-        if &footer[4..] != b"PAR1" || size > length - 12 {
+        if &footer[4..] != b"PAR1" || size == 0 || size > length - 12 {
             return Err(StorageError::InvalidData(
                 "invalid analytics Parquet footer".into(),
             ));
         }
-        bytes = bytes
-            .checked_add(size)
-            .ok_or_else(|| StorageError::InvalidData("analytics footer budget overflow".into()))?;
-        if bytes > FOOTER_BUDGET {
+        if size > FOOTER_BUDGET {
             return Ok(false);
         }
     }

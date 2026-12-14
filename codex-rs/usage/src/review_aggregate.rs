@@ -10,7 +10,6 @@ use crate::UsageFilter;
 use crate::UsageManifest;
 use crate::reader_query::CORRECTION_COLUMNS;
 use crate::reader_query::eligible_corrections;
-use crate::reader_query::empty_source;
 use crate::reader_query::parquet_source as typed_source;
 use crate::reader_query::values_source;
 use crate::report_query::dimension_predicate;
@@ -34,7 +33,7 @@ const METRICS: &[&str] = &[
     "observed_attempts",
     "linked_operations",
 ];
-const COLUMNS: &[(&str, &str)] = &[
+pub(crate) const COLUMNS: &[(&str, &str)] = &[
     ("bucket_at_ms", "BIGINT"),
     ("account_id", "VARCHAR"),
     ("thread_id", "VARCHAR"),
@@ -223,20 +222,15 @@ pub(crate) fn detail_statistics(source: &str, range: TimeRange) -> String {
 }
 
 pub(crate) fn statistics_source(
-    root: &Path,
-    descriptor: Option<&ReviewProjectionDescriptor>,
     operations: &str,
+    retained: &str,
     range: TimeRange,
-    filter: &UsageFilter,
     batched_operations: bool,
-) -> Result<String> {
-    let retained = retained_statistics_source(root, descriptor, range, filter)?;
+) -> String {
     let metrics = METRICS.join(", ");
     let detail = detail_statistics(operations, range);
     if !batched_operations {
-        return Ok(format!(
-            "SELECT {DIMENSIONS}, {metrics} FROM ({detail}) UNION ALL {retained}"
-        ));
+        return format!("SELECT {DIMENSIONS}, {metrics} FROM ({detail}) UNION ALL {retained}");
     }
     // Both sides have already applied the exact scope. Keep only the
     // dimensions used by report counts, facets and work attribution.
@@ -244,28 +238,16 @@ pub(crate) fn statistics_source(
         "thread_id,repository_id,tool,kind,outcome,phase,activity,classification, \
          work_native_project_id,workstream_id,work_outcome_id,{metrics}"
     );
-    Ok(format!(
-        "SELECT {columns} FROM ({detail}) UNION ALL SELECT {columns} FROM ({retained})"
-    ))
+    format!("SELECT {columns} FROM ({detail}) UNION ALL SELECT {columns} FROM ({retained})")
 }
 
 /// Retained-only metrics let exceptional live-operation overrides compose with
 /// immutable totals without counting either source twice.
 pub(crate) fn retained_statistics_source(
-    root: &Path,
-    descriptor: Option<&ReviewProjectionDescriptor>,
+    retained: &str,
     range: TimeRange,
     filter: &UsageFilter,
-) -> Result<String> {
-    let retained = if let Some(descriptor) = descriptor {
-        typed_source(
-            &root.join("segments"),
-            &descriptor.operation_rollup_files,
-            COLUMNS,
-        )?
-    } else {
-        empty_source(COLUMNS)
-    };
+) -> String {
     let time = if range == TimeRange::all() {
         "true".into()
     } else {
@@ -276,11 +258,11 @@ pub(crate) fn retained_statistics_source(
         )
     };
     let metrics = METRICS.join(", ");
-    Ok(format!(
+    format!(
         "SELECT {DIMENSIONS}, {metrics} FROM ({retained}) r \
          WHERE {} AND {time}",
         dimension_predicate(filter)
-    ))
+    )
 }
 
 /// Assign token effort only through captured canonical links. Retained rows

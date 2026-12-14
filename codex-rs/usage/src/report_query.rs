@@ -21,7 +21,7 @@ use crate::reader_query::query_error;
 use crate::reader_query::quoted;
 use crate::review_index::select_review_contribution_files;
 use crate::review_index::select_review_files;
-use crate::review_projection::load_review_operations;
+use crate::review_projection::load_review_operations_checked;
 use crate::review_projection::load_review_projection_shared as load_review_projection;
 use crate::review_state::ReviewClassification;
 use crate::review_state::ReviewContribution;
@@ -30,7 +30,10 @@ use crate::review_state::lifecycle;
 use crate::review_storage::CLASSIFICATION_COLUMNS;
 use crate::review_storage::CONTRIBUTION_COLUMNS;
 use crate::review_storage::OPERATION_COLUMNS;
+use crate::review_storage::parquet_batches;
 
+#[path = "report_batches.rs"]
+mod batches;
 #[path = "report_selection.rs"]
 mod selection;
 #[cfg(test)]
@@ -125,15 +128,25 @@ impl ReportQuery {
         };
         check()?;
         let table = materialization.table();
+        let inputs = batches::Inputs {
+            connection: &connection,
+            root: &reader.root,
+            cancellation: background_cancellation.as_deref(),
+        };
+        let background = inputs.cancellation.is_some();
         let finite_report =
             range != TimeRange::all() && matches!(materialization, Materialization::Foreground);
         let large_selection = finite_report
             && reader.manifest.retired_observations != 0
             && reader.manifest.watermark > crate::review_state::REVIEW_PARTITION_SIZE;
-        if large_selection {
-            // This private in-memory database already retains the selected
-            // facts. Do not retain source file buffers across query stages.
+        if large_selection || background {
+            // Both paths retain the selected facts. Release file buffers
+            // between batches, including during a long background build.
             execute("SET enable_external_file_cache = false")?;
+        }
+        if background {
+            execute("CREATE SCHEMA report_slice")?;
+        } else if large_selection {
             execute("ATTACH ':memory:' AS report_slice (COMPRESS)")?;
         }
         let profile = crate::report::ReportProfile::preparation();
@@ -216,10 +229,16 @@ impl ReportQuery {
             .collect::<BTreeSet<_>>();
         let mut states = if let Some(descriptor) = &descriptor {
             check()?;
-            load_review_operations(&reader.root, descriptor, &operation_ids, &connection)?
-                .into_iter()
-                .map(|row| (row.operation_id.clone(), row))
-                .collect::<BTreeMap<_, _>>()
+            load_review_operations_checked(
+                &reader.root,
+                descriptor,
+                &operation_ids,
+                &connection,
+                check,
+            )?
+            .into_iter()
+            .map(|row| (row.operation_id.clone(), row))
+            .collect::<BTreeMap<_, _>>()
         } else {
             BTreeMap::new()
         };
@@ -278,7 +297,7 @@ impl ReportQuery {
         check()?;
         let work_assignment_coverage =
             crate::assign_work_dimensions(&reader.root, &mut states, &[]);
-        let batched_operations = large_selection && canonical_operations;
+        let batched_operations = (large_selection || background) && canonical_operations;
         // The large canonical path already scoped the merged states. Retain
         // the complete tail for the other paths' latest-state selection.
         let replacements = if batched_operations && let Some(descriptor) = &descriptor {
@@ -294,11 +313,11 @@ impl ReportQuery {
         };
         let operation_tail =
             tail_tables.write("journal_tail_operations", &operation_columns, &states)?;
-        let classification_source = if classification_files.is_empty() {
-            empty_source(&classification_columns)
-        } else {
-            parquet_source(&directory, &classification_files, &classification_columns)?
-        };
+        let classification_source = inputs.source(
+            "classification_versions",
+            &classification_files,
+            &classification_columns,
+        )?;
         let classification_tail = tail_tables.write(
             "journal_tail_classifications",
             &classification_columns,
@@ -319,7 +338,12 @@ impl ReportQuery {
         // predicates stay after latest so an older open state cannot reappear.
         let operation_tail = format!("SELECT * FROM ({operation_tail}) AS r WHERE {predicate}");
         let operation_batch = |files: &[String], first_batch: bool| -> Result<String> {
-            let operation_source = parquet_source(&directory, files, &operation_columns)?;
+            let operation_source = if canonical_operations {
+                parquet_source(&directory, files, &operation_columns)?
+            } else {
+                // Only the complete source can pick one latest version per ID.
+                inputs.source("operation_versions", files, &operation_columns)?
+            };
             let operation_source =
                 format!("SELECT * FROM ({operation_source}) AS r WHERE {predicate}");
             let latest = if batched_operations {
@@ -389,7 +413,6 @@ impl ReportQuery {
                 range.start_ms()
             ))
         };
-        let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
         let contribution_tail = tail_tables.write(
             "journal_tail_contributions",
             &contribution_columns,
@@ -409,6 +432,7 @@ impl ReportQuery {
         };
         let contribution_tail = scope(&contribution_tail);
         let batch_source = |files: &[String], first_batch: bool| -> Result<String> {
+            check()?;
             let mut rows = if let Some(hourly) = &hourly_contribution_source {
                 scope(hourly)
             } else {
@@ -420,20 +444,18 @@ impl ReportQuery {
             }
             Ok(rows)
         };
-        let batches = if large_selection && (complete_contributions || weighted_contributions) {
-            selection::batches(&reader.root, &contribution_files)?
+        let batches = if background
+            || large_selection && (complete_contributions || weighted_contributions)
+        {
+            parquet_batches(&reader.root, &contribution_files)?
         } else {
             vec![contribution_files.as_slice()]
         };
-        let correction_source = if reader.manifest.correction_files.is_empty() {
-            empty_source(CORRECTION_COLUMNS)
-        } else {
-            parquet_source(
-                &directory,
-                &reader.manifest.correction_files,
-                CORRECTION_COLUMNS,
-            )?
-        };
+        let correction_source = inputs.source(
+            "correction_versions",
+            &reader.manifest.correction_files,
+            CORRECTION_COLUMNS,
+        )?;
         let correction_tail = tail_tables.write(
             "journal_tail_corrections",
             CORRECTION_COLUMNS,
@@ -446,18 +468,23 @@ impl ReportQuery {
         // With exact IDs a narrow scope count suffices. Only older windows
         // require an independent uniqueness pass.
         if !complete_selection
-            && (complete_contributions || weighted_contributions)
-            && finite_report
+            && (background || (complete_contributions || weighted_contributions) && finite_report)
         {
             let scoped = profile.stage("contribution_keys", || {
-                selection::select(&connection, &batches, &batch_source, weighted_contributions)
+                selection::select(
+                    &connection,
+                    &batches,
+                    &batch_source,
+                    weighted_contributions,
+                    inputs.cancellation,
+                )
             })?;
             complete_selection = scoped.unique;
             selected_record_count = Some(scoped.records);
             repeated = scoped.repeated;
         }
-        let compressed_metrics =
-            large_selection && (complete_selection || selected_record_count.is_some());
+        let compressed_metrics = background
+            || large_selection && (complete_selection || selected_record_count.is_some());
         let measurements = |source: String, first_batch: bool| {
             let facts = if repeated {
                 selection::deduplicate(&source, first_batch)
@@ -469,7 +496,7 @@ impl ReportQuery {
                      QUALIFY row_number() OVER (PARTITION BY record_id ORDER BY source_sequence) = 1"
                 )
             };
-            let contributions = if uncorrected && compressed_metrics && complete_contributions {
+            let contributions = if uncorrected && large_selection && complete_contributions {
                 // Immutable detail and the journal both use UBIGINT. Widen
                 // after storage, in the facts view and cost aggregates.
                 facts
@@ -503,26 +530,25 @@ impl ReportQuery {
                 contributions
             }
         };
-        let operation_statistics = crate::review_aggregate::statistics_source(
-            &reader.root,
-            descriptor.as_deref(),
-            "SELECT * FROM selected_operations",
-            range,
-            filter,
-            batched_operations,
-        )?;
         // Build both SQL sources while the pinned descriptor is available.
         // Timing needs every retired interval, even for a finite window.
-        let retained = |range| {
-            crate::review_aggregate::retained_statistics_source(
-                &reader.root,
-                descriptor.as_deref(),
-                range,
-                filter,
-            )
-        };
-        let retained_operation_statistics = retained(range)?;
-        let lifetime_retained_operation_statistics = retained(TimeRange::all())?;
+        let rollups = inputs.source(
+            "retained_operations",
+            descriptor
+                .as_ref()
+                .map_or(&[][..], |value| value.operation_rollup_files.as_slice()),
+            crate::review_aggregate::COLUMNS,
+        )?;
+        let retained =
+            |range| crate::review_aggregate::retained_statistics_source(&rollups, range, filter);
+        let retained_operation_statistics = retained(range);
+        let lifetime_retained_operation_statistics = retained(TimeRange::all());
+        let operation_statistics = crate::review_aggregate::statistics_source(
+            "SELECT * FROM selected_operations",
+            &retained_operation_statistics,
+            range,
+            batched_operations,
+        );
         // On this path all winners are resolved before insertion. Pages
         // provide their own order, so inserts need not buffer batches to
         // restore Parquet input order. Leave correction processing unchanged.
@@ -532,7 +558,14 @@ impl ReportQuery {
         }
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
-        let operation_details = if batched_operations {
+        let operation_details = if background && batched_operations {
+            profile.stage("selected_operations", || {
+                let groups = parquet_batches(&reader.root, &operation_files)?;
+                inputs.materialize("selected_operations", &groups, operation_batch)
+            })?;
+            "SELECT * FROM selected_operations".into()
+        } else if batched_operations {
+            let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
             profile.stage("selected_operations", || {
                 selection::materialize_operations(
                     &connection,
@@ -544,6 +577,7 @@ impl ReportQuery {
             })?;
             operations
         } else {
+            let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
             execute(&format!(
                 "CREATE {table} selected_operations AS {operations}"
             ))?;
@@ -573,6 +607,7 @@ impl ReportQuery {
                     selected_record_count,
                     batch_source,
                     measurements,
+                    inputs.cancellation,
                 )
             })?);
         } else {
@@ -598,7 +633,7 @@ impl ReportQuery {
             "CREATE {table} work_operation_lookup AS {}",
             empty_source(&operation_columns)
         ))?;
-        let links = if compressed_metrics {
+        let links = if compressed_metrics && !background {
             profile.stage("operation_link_selection", || {
                 selection::linked_operations(&connection)
             })?
@@ -654,7 +689,10 @@ impl ReportQuery {
                  QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC)=1"
             )
         };
-        let complete_observations = complete_selection
+        // Only a foreground summary can substitute review observations for
+        // the raw summary. A background review never opens raw token rollups.
+        let complete_observations = !background
+            && complete_selection
             && reader.manifest.unapplied_retention_records == 0
             && reader.manifest.unapplied_retention_corrections == 0
             && ((reader.manifest.retired_observations == 0 && !weighted_contributions)

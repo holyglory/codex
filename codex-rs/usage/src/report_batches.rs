@@ -1,0 +1,89 @@
+//! Keep Parquet readers local to one statement on the private report database.
+use std::path::Path;
+
+use duckdb::Connection;
+
+use crate::Result;
+use crate::global_review_cancel::GlobalReviewCancellation;
+use crate::reader_query::parquet_source;
+use crate::reader_query::query_error;
+use crate::review_state::invalid;
+use crate::review_storage::parquet_batches;
+
+pub(super) struct Inputs<'a> {
+    pub(super) connection: &'a Connection,
+    pub(super) root: &'a Path,
+    pub(super) cancellation: Option<&'a GlobalReviewCancellation>,
+}
+
+impl Inputs<'_> {
+    /// Gather a side input before applying any global winners, deltas or
+    /// rollup predicates. Foreground reads retain their lazy Parquet plans.
+    pub(super) fn source(
+        &self,
+        table: &str,
+        files: &[String],
+        columns: &[(&str, &str)],
+    ) -> Result<String> {
+        let directory = self.root.join("segments");
+        if self.cancellation.is_some() && files.len() > 1 {
+            let batches = parquet_batches(self.root, files)?;
+            if batches.len() > 1 {
+                self.materialize(table, &batches, |batch, _| {
+                    parquet_source(&directory, batch, columns)
+                })?;
+                return Ok(format!("SELECT * FROM {table}"));
+            }
+        }
+        parquet_source(&directory, files, columns)
+    }
+
+    /// Materialize only after the caller has resolved any cross-batch
+    /// dependencies. The first batch owns the journal overlay, even if the
+    /// immutable input is empty. CTAS affected-row counts are unreliable.
+    pub(super) fn materialize(
+        &self,
+        table: &str,
+        batches: &[&[String]],
+        source: impl Fn(&[String], bool) -> Result<String>,
+    ) -> Result<()> {
+        let check = || {
+            self.cancellation
+                .map_or(Ok(()), GlobalReviewCancellation::check)
+        };
+        let count = |name| {
+            check()?;
+            self.connection
+                .query_row(&format!("SELECT count(*) FROM {name}"), [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .map_err(query_error)
+        };
+        let mut expected = 0_u64;
+        for (index, batch) in batches.iter().enumerate() {
+            check()?;
+            let rows = source(batch, index == 0)?;
+            self.connection
+                .execute_batch(&format!("CREATE TEMP TABLE input_batch AS {rows}"))
+                .map_err(query_error)?;
+            expected = expected
+                .checked_add(count("input_batch")?)
+                .ok_or_else(|| invalid("report input row count overflow"))?;
+            let write = if index == 0 {
+                format!("CREATE TABLE {table} AS")
+            } else {
+                format!("INSERT INTO {table} BY NAME")
+            };
+            check()?;
+            self.connection
+                .execute_batch(&format!(
+                    "{write} SELECT * FROM input_batch; DROP TABLE input_batch"
+                ))
+                .map_err(query_error)?;
+        }
+        if count(table)? != expected {
+            return Err(invalid("incomplete report input"));
+        }
+        Ok(())
+    }
+}
