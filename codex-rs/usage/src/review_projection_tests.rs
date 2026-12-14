@@ -849,6 +849,19 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
 
 #[test]
 fn finite_review_after_raw_retirement_bounds_historical_operation_selection() -> Result<()> {
+    use crate::report_query::operation_batch_size;
+
+    // Test the production row and file caps independently of the size of
+    // the historical fixture. Sparse files can fill the remaining budget.
+    let partition = REVIEW_PARTITION_SIZE as usize;
+    let tail = crate::reader::REPORT_TAIL_LIMITS.max_entries;
+    assert_eq!(operation_batch_size(0, [None; 9]), 8);
+    assert_eq!(operation_batch_size(tail, [None; 8]), 7);
+    assert_eq!(operation_batch_size(tail, [Some(1); 9]), 8);
+    assert_eq!(
+        operation_batch_size(7 * partition - 1, [None, Some(1), Some(1)]),
+        2
+    );
     check_retained_window(RetainedWindow::HistoricalOperations)
 }
 
@@ -969,11 +982,71 @@ fn check_retained_window(workload: RetainedWindow) -> Result<()> {
             "warmups":0, "unfinished":1, "unknownIntervals":1,
             "unclassified":0, "missingRepository":0})
     );
-    if matches!(workload, RetainedWindow::CurrentContributions) {
-        drop(query);
-        drop(reader);
-        check_retained_costs(root, &journal, &mut publisher, &filter, 9 * DAY + 3_600_000)?;
+    drop(query);
+    drop(reader);
+    let start = 9 * DAY + 3_600_000;
+    match workload {
+        RetainedWindow::CurrentContributions => {
+            check_retained_costs(root, &journal, &mut publisher, &filter, start)
+        }
+        RetainedWindow::HistoricalOperations => {
+            // Advance past the partition boundary without another wide
+            // projection. Replayed observations retain a single identity.
+            let replay = UsageRecord::new_millis(
+                "replay", start, /*input_tokens*/ 0, /*output_tokens*/ 0,
+            );
+            journal.append_batch(vec![
+                JournalPayload::Record(replay);
+                REVIEW_PARTITION_SIZE as usize / 2
+            ])?;
+            publisher.publish_batch(limits())?;
+            check_unsigned_tail(root, &journal, &filter, start)
+        }
     }
+}
+
+fn check_unsigned_tail(
+    root: &Path,
+    journal: &UsageJournal,
+    filter: &UsageFilter,
+    start: i64,
+) -> Result<()> {
+    // The journal can carry an unsigned component that the signed summary
+    // cannot represent. Preserve it exactly up to the final checked cast.
+    let mut token = UsageRecord::new_millis("wide", start, u64::MAX, u64::MAX - 2)
+        .with_repository("repository-a");
+    token.cached_input_tokens = u64::MAX - 1;
+    token.reasoning_output_tokens = u64::MAX - 3;
+    journal.append_record(token)?;
+    let reader = crate::UsageReader::open_at(root)?;
+    let range = TimeRange::from_millis(start, start + 1)?;
+    let query = crate::report_query::ReportQuery::new(&reader, range, filter)?;
+    assert!(query.compressed_metrics && query.complete_observations);
+    for (table, kind) in [
+        ("report_slice.token_facts", "UBIGINT"),
+        ("report_slice.token_metrics", "UBIGINT"),
+        ("selected_contributions", "HUGEINT"),
+    ] {
+        let row: (String, u64, u64, u64, u64) = query.connection.query_row(
+            &format!(
+                "SELECT typeof(input_tokens),input_tokens::UBIGINT,cached_input_tokens::UBIGINT, \
+                 output_tokens::UBIGINT,reasoning_output_tokens::UBIGINT FROM {table}"
+            ),
+            [],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        ).map_err(query_error)?;
+        assert_eq!(
+            row,
+            (
+                kind.to_owned(),
+                u64::MAX,
+                u64::MAX - 1,
+                u64::MAX - 2,
+                u64::MAX - 3
+            )
+        );
+    }
+    assert!(reader.summary_from_query(range, filter, &query).is_err());
     Ok(())
 }
 
@@ -1200,7 +1273,46 @@ fn check_retained_costs(
         exact(observations * 6)
     );
     drop(query);
-    check_retained_batches(&reader, filter, start, observations)
+    check_retained_batches(&reader, filter, start, observations)?;
+    drop(reader);
+
+    // Retirement defers a journal correction until its target is resolved
+    // by the publisher. Both facts and cost metrics must retain signed rows.
+    let mut correction = crate::UsageCorrection::new(
+        "priced-adjustment",
+        "priced-0",
+        start / 1_000,
+        /*input_tokens_delta*/ -7,
+        /*output_tokens_delta*/ -5,
+        "provider adjustment",
+    );
+    correction.cached_input_tokens_delta = -2;
+    correction.reasoning_output_tokens_delta = -1;
+    journal.append_correction(correction)?;
+    publisher.publish_batch(limits())?;
+    let reader = crate::UsageReader::open_at(root)?;
+    let query = crate::report_query::ReportQuery::new(&reader, range, filter)?;
+    assert!(query.compressed_metrics);
+    let corrected: (i64, i64, i64, i64) = query
+        .connection
+        .query_row(
+            "SELECT input_tokens::BIGINT,cached_input_tokens::BIGINT,output_tokens::BIGINT, \
+         reasoning_output_tokens::BIGINT FROM selected_contributions WHERE record_id='priced-0'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(query_error)?;
+    assert_eq!(corrected, (-4, -2, -3, -1));
+    let corrected = reader.review_from_query(range, filter, &query)?;
+    assert_eq!(
+        corrected["providerTokenHours"],
+        report["providerTokenHours"]
+    );
+    assert_eq!(corrected["cost"]["inputTokens"], observations * 3 - 7);
+    assert_eq!(corrected["cost"]["cachedInputTokens"], -2);
+    assert_eq!(corrected["cost"]["outputTokens"], observations * 2 - 5);
+    assert_eq!(corrected["cost"]["reasoningTokens"], -1);
+    Ok(())
 }
 
 fn check_retained_batches(

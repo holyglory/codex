@@ -33,6 +33,8 @@ use crate::review_storage::OPERATION_COLUMNS;
 
 #[path = "report_selection.rs"]
 mod selection;
+#[cfg(test)]
+pub(crate) use selection::operation_batch_size;
 #[path = "report_tail.rs"]
 mod tail;
 #[path = "report_work_lookup.rs"]
@@ -145,8 +147,9 @@ impl ReportQuery {
         let mut operation_files = Vec::new();
         let mut contribution_files = Vec::new();
         let mut classification_files = Vec::new();
-        let hourly_contribution_source = if reader.manifest.correction_files.is_empty()
-            && reader.corrections.is_empty()
+        let uncorrected =
+            reader.manifest.correction_files.is_empty() && reader.corrections.is_empty();
+        let hourly_contribution_source = if uncorrected
             && reader.manifest.review_retention_cutoff_at_ms.is_none()
             && !crate::review_compaction::has_index(&reader.root)
         {
@@ -466,15 +469,12 @@ impl ReportQuery {
                      QUALIFY row_number() OVER (PARTITION BY record_id ORDER BY source_sequence) = 1"
                 )
             };
-            let contributions = if reader.manifest.correction_files.is_empty()
-                && reader.corrections.is_empty()
-            {
-                format!(
-                    "SELECT * REPLACE (input_tokens::HUGEINT AS input_tokens, \
-                        cached_input_tokens::HUGEINT AS cached_input_tokens, \
-                        output_tokens::HUGEINT AS output_tokens, \
-                        reasoning_output_tokens::HUGEINT AS reasoning_output_tokens) FROM ({facts})"
-                )
+            let contributions = if uncorrected && compressed_metrics && complete_contributions {
+                // Immutable detail and the journal both use UBIGINT. Widen
+                // after storage, in the facts view and cost aggregates.
+                facts
+            } else if uncorrected {
+                selection::wide_tokens(&facts)
             } else {
                 format!(
                     "WITH facts AS ({facts}), \
@@ -526,10 +526,7 @@ impl ReportQuery {
         // On this path all winners are resolved before insertion. Pages
         // provide their own order, so inserts need not buffer batches to
         // restore Parquet input order. Leave correction processing unchanged.
-        let stream_inserts = batched_operations
-            && compressed_metrics
-            && reader.manifest.correction_files.is_empty()
-            && reader.corrections.is_empty();
+        let stream_inserts = batched_operations && compressed_metrics && uncorrected;
         if stream_inserts {
             execute("SET preserve_insertion_order = false")?;
         }
@@ -537,7 +534,13 @@ impl ReportQuery {
         // reads for the small aggregate and detail queries that form one report.
         let operation_details = if batched_operations {
             profile.stage("selected_operations", || {
-                selection::materialize_operations(&connection, &operation_files, operation_batch)
+                selection::materialize_operations(
+                    &connection,
+                    &operation_files,
+                    descriptor.as_deref(),
+                    states.len(),
+                    operation_batch,
+                )
             })?;
             operations
         } else {
@@ -622,7 +625,13 @@ impl ReportQuery {
         check()?;
         // The lookup contains exactly one row per requested ID missing from
         // selected_operations. Only a journal overlay can duplicate these IDs.
-        let names = "operation_id,source_sequence,response_id,work_native_project_id,workstream_id,work_outcome_id";
+        // Batched canonical operations already have a single winner. Only
+        // the general journal merge below still orders by source sequence.
+        let names = if batched_operations {
+            "operation_id,response_id,work_native_project_id,workstream_id,work_outcome_id"
+        } else {
+            "operation_id,source_sequence,response_id,work_native_project_id,workstream_id,work_outcome_id"
+        };
         let work_operations = format!(
             "SELECT {names} FROM ({}) UNION ALL \
              SELECT {names} FROM work_operation_lookup",
@@ -649,8 +658,7 @@ impl ReportQuery {
             && reader.manifest.unapplied_retention_records == 0
             && reader.manifest.unapplied_retention_corrections == 0
             && ((reader.manifest.retired_observations == 0 && !weighted_contributions)
-                || (reader.manifest.correction_files.is_empty()
-                    && reader.corrections.is_empty()
+                || (uncorrected
                     && selection::covers_rollups(
                         &connection,
                         reader,

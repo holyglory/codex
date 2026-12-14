@@ -49,22 +49,59 @@ fn checkpoint(connection: &Connection) -> Result<()> {
         .map_err(query_error)
 }
 
-/// Each forced checkpoint closes a DuckDB row group. Avoid repeatedly
-/// merging tiny, partially filled groups when most rows are out of scope.
+const PARTITION_ROWS: usize = REVIEW_PARTITION_SIZE as usize;
+const MAX_OPERATION_FILES: usize = 8;
+const MAX_OPERATION_ROWS: usize = MAX_OPERATION_FILES * PARTITION_ROWS;
+
+/// Bound both open Parquet readers and the uncompressed rows since the
+/// last checkpoint. A missing count costs a full first-sequence partition.
+pub(crate) fn operation_batch_size(
+    pending: usize,
+    counts: impl IntoIterator<Item = Option<usize>>,
+) -> usize {
+    let mut available = MAX_OPERATION_ROWS.saturating_sub(pending);
+    counts
+        .into_iter()
+        .take(MAX_OPERATION_FILES)
+        .take_while(|count| {
+            let rows = count.unwrap_or(PARTITION_ROWS);
+            if rows > available {
+                return false;
+            }
+            available -= rows;
+            true
+        })
+        .count()
+}
+
+/// A forced checkpoint closes a DuckDB row group. Fill most of a group
+/// before checkpointing, reserving room for at least one more file whenever
+/// we defer it. The descriptor counts are upper bounds before scope and time
+/// predicates, while committed counts tell us the actual rows to carry.
 pub(super) fn materialize_operations(
     connection: &Connection,
     files: &[String],
+    descriptor: Option<&ReviewProjectionDescriptor>,
+    tail_rows: usize,
     batch_source: impl Fn(&[String], bool) -> Result<String>,
 ) -> Result<()> {
-    const PARTITION: usize = REVIEW_PARTITION_SIZE as usize;
-    let mut pending = 0_usize;
+    let counts: BTreeMap<_, _> = descriptor
+        .into_iter()
+        .flat_map(|descriptor| &descriptor.partitions)
+        .map(|partition| (partition.file.as_str(), partition.operation_count as usize))
+        .collect();
+    // The first statement also inserts the scoped, merged journal tail.
+    let mut pending = tail_rows;
     let mut checkpointed = 0_usize;
     let mut start = 0;
     loop {
-        // Charge uncheckpointed rows against the same eight-partition cap.
-        // The first batch alone can also contain the bounded journal tail.
-        let capacity = 8 - pending.div_ceil(PARTITION);
-        let end = files.len().min(start + capacity);
+        let remaining = files[start..]
+            .iter()
+            .map(|file| counts.get(file.as_str()).copied());
+        let end = start + operation_batch_size(pending, remaining);
+        if end == start && start < files.len() {
+            return Err(invalid("operation batch exceeds its row budget"));
+        }
         let source = batch_source(&files[start..end], start == 0)?;
         let write = if start == 0 {
             "CREATE TABLE report_slice.operation_facts AS"
@@ -74,7 +111,7 @@ pub(super) fn materialize_operations(
         let insert = format!(
             "{write} SELECT kind,thread_id,repository_id,tool,phase,activity, \
              classification,outcome,agent_id,work_native_project_id,workstream_id, \
-             work_outcome_id,operation_id,source_sequence,response_id,started_at_ms,ended_at_ms, \
+             work_outcome_id,operation_id,response_id,started_at_ms,ended_at_ms, \
              terminal_observed,attempt_number,retry_of_operation_id,rework_of_operation_id FROM ({source})"
         );
         connection.execute_batch(&insert).map_err(query_error)?;
@@ -90,7 +127,7 @@ pub(super) fn materialize_operations(
         pending = total
             .checked_sub(checkpointed)
             .ok_or_else(|| invalid("selected operation count decreased"))?;
-        if pending >= 4 * PARTITION || end == files.len() {
+        if pending >= MAX_OPERATION_ROWS - PARTITION_ROWS || end == files.len() {
             checkpoint(connection)?;
             checkpointed = total;
             pending = 0;
@@ -105,6 +142,17 @@ pub(super) fn materialize_operations(
             "CREATE TEMP VIEW selected_operations AS SELECT * FROM report_slice.operation_facts",
         )
         .map_err(query_error)
+}
+
+/// Keep the report's signed arithmetic, including its full unsigned input
+/// range, even when uncorrected storage can use native 64-bit counters.
+pub(super) fn wide_tokens(source: &str) -> String {
+    format!(
+        "SELECT * REPLACE (input_tokens::HUGEINT AS input_tokens, \
+         cached_input_tokens::HUGEINT AS cached_input_tokens, \
+         output_tokens::HUGEINT AS output_tokens, \
+         reasoning_output_tokens::HUGEINT AS reasoning_output_tokens) FROM ({source})"
+    )
 }
 
 /// Only corrected token observations and coverage evidence need wide rows.
@@ -203,10 +251,11 @@ pub(super) fn materialize_contributions(
     if stored != (expected_facts, expected_metrics) {
         return Err(invalid("incomplete selected token or metric evidence"));
     }
+    let facts = wide_tokens("SELECT * FROM report_slice.token_facts");
     connection
-        .execute_batch(
-            "CREATE TEMP VIEW selected_contributions AS SELECT * FROM report_slice.token_facts",
-        )
+        .execute_batch(&format!(
+            "CREATE TEMP VIEW selected_contributions AS {facts}"
+        ))
         .map_err(query_error)?;
     Ok(records)
 }
