@@ -284,6 +284,14 @@ fn large_global_and_chat_reviews_page_all_sections_across_new_publication() {
             1,
         ),
         (
+            json!({"action":"performance_review","scope":"current_chat","include_descendants":true,"from_at_ms":0,"to_at_ms":300_000,"outcome_limit":1}),
+            2,
+        ),
+        (
+            json!({"action":"performance_review","scope":"current_chat","from_at_ms":0,"to_at_ms":86_400_000,"outcome_limit":1}),
+            1,
+        ),
+        (
             json!({"action":"performance_review","scope":"current_chat","include_descendants":true,"from_at_ms":0,"to_at_ms":86_400_000,"outcome_limit":1}),
             2,
         ),
@@ -316,6 +324,8 @@ fn large_global_and_chat_reviews_page_all_sections_across_new_publication() {
     publish_review();
     assert_eq!(request(&cases[0].0)["outcomes"]["totalRows"], 4);
     for (mut params, first, expected) in cases {
+        // Changing the row limit must also preserve every activity and tool group.
+        params["outcome_limit"] = json!(50);
         let collected = collect_review(first, |cursor| {
             params["outcome_cursor"] = json!(cursor);
             request(&params)
