@@ -1,4 +1,6 @@
 //! Finite reports that span the raw record-ID retention boundary.
+use std::collections::BTreeMap;
+
 use duckdb::Connection;
 
 use crate::Result;
@@ -6,45 +8,97 @@ use crate::TimeRange;
 use crate::UsageReader;
 use crate::reader_query::query_error;
 use crate::review_aggregate::TOKEN_PREDICATE;
+use crate::review_projection::ReviewProjectionDescriptor;
+use crate::review_state::REVIEW_PARTITION_SIZE;
+use crate::review_state::ReviewOperation;
+use crate::review_state::invalid;
 
-/// DuckDB compresses ordinary tables in this private in-memory catalog at
-/// checkpoint. It shares the foreground connection's buffer pool and has no
-/// backing file or spill directory. Commit each write before checkpointing.
-fn store(connection: &Connection, sql: &str) -> Result<()> {
-    connection.execute_batch(sql).map_err(query_error)?;
+/// Each published operation has exactly one validated first-sequence address.
+/// A journal update replaces that address even if the merged interval no
+/// longer overlaps the window. New operations have no address to suppress.
+pub(super) fn replacements<'a>(
+    descriptor: &'a ReviewProjectionDescriptor,
+    states: &[ReviewOperation],
+) -> Result<BTreeMap<&'a str, Vec<u64>>> {
+    let mut replaced = BTreeMap::<&str, Vec<u64>>::new();
+    for state in states {
+        if state.first_sequence > descriptor.watermark.sequence {
+            continue;
+        }
+        let address = state
+            .first_sequence
+            .checked_sub(1)
+            .ok_or_else(|| invalid("zero operation sequence"))?
+            / REVIEW_PARTITION_SIZE;
+        let partition = descriptor
+            .partitions
+            .iter()
+            .find(|partition| partition.partition == address)
+            .ok_or_else(|| invalid("missing operation partition for journal update"))?;
+        replaced
+            .entry(partition.file.as_str())
+            .or_default()
+            .push(state.first_sequence);
+    }
+    Ok(replaced)
+}
+
+fn checkpoint(connection: &Connection) -> Result<()> {
     connection
         .execute_batch("CHECKPOINT report_slice")
         .map_err(query_error)
 }
 
-/// Canonical operation files are disjoint. Compress their selected columns
-/// directly, before reading another bounded set of partitions. This avoids
-/// scanning each Parquet file twice to construct and rejoin a dictionary.
+/// Each forced checkpoint closes a DuckDB row group. Avoid repeatedly
+/// merging tiny, partially filled groups when most rows are out of scope.
 pub(super) fn materialize_operations(
     connection: &Connection,
     files: &[String],
     batch_source: impl Fn(&[String], bool) -> Result<String>,
 ) -> Result<()> {
-    // At most eight 16K-address partitions, typically much less after scope
-    // and time clipping. Even an empty file set can have a journal overlay.
-    for batch in 0..files.len().div_ceil(8).max(1) {
-        let start = batch * 8;
-        let source = batch_source(&files[start..files.len().min(start + 8)], batch == 0)?;
-        let write = if batch == 0 {
+    const PARTITION: usize = REVIEW_PARTITION_SIZE as usize;
+    let mut pending = 0_usize;
+    let mut checkpointed = 0_usize;
+    let mut start = 0;
+    loop {
+        // Charge uncheckpointed rows against the same eight-partition cap.
+        // The first batch alone can also contain the bounded journal tail.
+        let capacity = 8 - pending.div_ceil(PARTITION);
+        let end = files.len().min(start + capacity);
+        let source = batch_source(&files[start..end], start == 0)?;
+        let write = if start == 0 {
             "CREATE TABLE report_slice.operation_facts AS"
         } else {
             "INSERT INTO report_slice.operation_facts BY NAME"
         };
-        store(
-            connection,
-            &format!(
-                "{write} SELECT kind,account_id,thread_id,repository_id,model,tool,phase,activity, \
-                 classification,coverage,outcome,agent_id,work_native_project_id,workstream_id, \
-                 work_outcome_id,operation_id,source_sequence,response_id,started_at_ms,ended_at_ms, \
-                 terminal_observed,attempt_number,retry_of_operation_id,rework_of_operation_id, \
-                 work_binding_start_sequence FROM ({source})"
-            ),
-        )?;
+        let insert = format!(
+            "{write} SELECT kind,thread_id,repository_id,tool,phase,activity, \
+             classification,outcome,agent_id,work_native_project_id,workstream_id, \
+             work_outcome_id,operation_id,source_sequence,response_id,started_at_ms,ended_at_ms, \
+             terminal_observed,attempt_number,retry_of_operation_id,rework_of_operation_id FROM ({source})"
+        );
+        connection.execute_batch(&insert).map_err(query_error)?;
+        // DuckDB can report zero changed rows for CREATE TABLE AS. Measure
+        // the committed table itself, including the first batch and tail.
+        let total: usize = connection
+            .query_row(
+                "SELECT count(*) FROM report_slice.operation_facts",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(query_error)?;
+        pending = total
+            .checked_sub(checkpointed)
+            .ok_or_else(|| invalid("selected operation count decreased"))?;
+        if pending >= 4 * PARTITION || end == files.len() {
+            checkpoint(connection)?;
+            checkpointed = total;
+            pending = 0;
+        }
+        if end == files.len() {
+            break;
+        }
+        start = end;
     }
     connection
         .execute_batch(
@@ -53,67 +107,102 @@ pub(super) fn materialize_operations(
         .map_err(query_error)
 }
 
-/// Keep both typed metric inputs and narrow linkage facts from the same
-/// corrected selection. Only a single batch carries serialized context/cost.
+/// Only corrected token observations and coverage evidence need wide rows.
+/// Count the rest by scanning just the scope and time columns when a prior
+/// uniqueness pass has not already counted the complete selection.
 pub(super) fn materialize_contributions(
     connection: &Connection,
     batches: &[&[String]],
+    selected_count: Option<u64>,
     batch_source: impl Fn(&[String], bool) -> Result<String>,
+    measurements: impl Fn(String, bool) -> String,
 ) -> Result<u64> {
     let metric_rows = crate::report_metrics::context_rows_query("SELECT * FROM selected_batch");
-    let evidence = format!(
-        "({TOKEN_PREDICATE}) OR event='coverage_gap' \
-        OR missing_observations IS NOT NULL OR missing_observations_sum IS NOT NULL"
-    );
-    let mut records = 0u64;
-    let mut pending = 0u64;
+    // A later batch can supply a direct operation ID that makes an earlier
+    // response link relevant. Keep all response IDs on the retained rows.
+    let columns = measurement_columns(/*has_response*/ true);
+    let mut records = selected_count.unwrap_or_default();
+    let mut pending = 0_u64;
+    let mut expected_facts = 0_u64;
+    let mut expected_metrics = 0_u64;
     for (index, group) in batches.iter().enumerate() {
         let source = batch_source(group, index == 0)?;
+        if selected_count.is_none() {
+            // Exact IDs only. Corrections can change evidence membership,
+            // but the one-row-per-ID delta join never changes this count.
+            let count: u64 = connection
+                .query_row(&format!("SELECT count(*) FROM ({source})"), [], |row| {
+                    row.get(0)
+                })
+                .map_err(query_error)?;
+            records = records
+                .checked_add(count)
+                .ok_or_else(|| invalid("selected observation count overflow"))?;
+        }
+        let rows = measurements(source, index == 0);
         connection
-            .execute_batch(&format!("CREATE TEMP TABLE selected_batch AS {source}"))
+            .execute_batch(&format!(
+                "CREATE TEMP TABLE selected_batch AS SELECT {columns} FROM ({rows})"
+            ))
             .map_err(query_error)?;
-        let (count, kept): (u64, u64) = connection
+        let (facts, metrics): (u64, u64) = connection
             .query_row(
-                &format!("SELECT count(*), count(*) FILTER (WHERE {evidence}) FROM selected_batch"),
+                &format!(
+                    "SELECT count(*), count(*) FILTER (WHERE {TOKEN_PREDICATE}) FROM selected_batch"
+                ),
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(query_error)?;
-        records = records
-            .checked_add(count)
-            .ok_or_else(|| crate::review_state::invalid("selected observation count overflow"))?;
-        if index == 0 || kept > 0 {
-            let write = |table: &str| {
-                if index == 0 {
-                    format!("CREATE TABLE report_slice.{table} AS")
-                } else {
-                    format!("INSERT INTO report_slice.{table} BY NAME")
-                }
-            };
-            let facts = write("token_facts");
-            let metrics = write("token_metrics");
-            connection
-                .execute_batch(&format!(
-                    "{facts} SELECT * EXCLUDE (context_size,cost_provenance,actual_billing_micros) \
-                    FROM selected_batch WHERE {evidence}; \
-                 {metrics} {metric_rows}"
-                ))
-                .map_err(query_error)?;
-        }
+        expected_facts = expected_facts
+            .checked_add(facts)
+            .ok_or_else(|| invalid("selected evidence count overflow"))?;
+        expected_metrics = expected_metrics
+            .checked_add(metrics)
+            .ok_or_else(|| invalid("selected metric count overflow"))?;
+        // Always write each batch. An empty first batch still establishes
+        // both schemas. Subsequent empty batches simply insert no rows.
+        let write = |table: &str| {
+            if index == 0 {
+                format!("CREATE TABLE report_slice.{table} AS")
+            } else {
+                format!("INSERT INTO report_slice.{table} BY NAME")
+            }
+        };
+        let write_facts = write("token_facts");
+        let write_metrics = write("token_metrics");
+        connection
+            .execute_batch(&format!(
+                "{write_facts} SELECT * EXCLUDE (context_size,cost_provenance,actual_billing_micros) \
+                 FROM selected_batch; \
+                 {write_metrics} {metric_rows}"
+            ))
+            .map_err(query_error)?;
         connection
             .execute_batch("DROP TABLE selected_batch")
             .map_err(query_error)?;
-        pending += kept;
-        if pending >= crate::review_state::REVIEW_PARTITION_SIZE {
-            connection
-                .execute_batch("CHECKPOINT report_slice")
-                .map_err(query_error)?;
+        pending += facts;
+        if pending >= REVIEW_PARTITION_SIZE {
+            checkpoint(connection)?;
             pending = 0;
         }
     }
-    connection
-        .execute_batch("CHECKPOINT report_slice")
+    if pending > 0 {
+        checkpoint(connection)?;
+    }
+    // The full observation count is independent of evidence selection.
+    // Never return it alongside partially materialized token or cost data.
+    let stored: (u64, u64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM report_slice.token_facts), \
+                    (SELECT count(*) FROM report_slice.token_metrics)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .map_err(query_error)?;
+    if stored != (expected_facts, expected_metrics) {
+        return Err(invalid("incomplete selected token or metric evidence"));
+    }
     connection
         .execute_batch(
             "CREATE TEMP VIEW selected_contributions AS SELECT * FROM report_slice.token_facts",

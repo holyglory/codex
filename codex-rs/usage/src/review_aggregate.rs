@@ -228,12 +228,24 @@ pub(crate) fn statistics_source(
     operations: &str,
     range: TimeRange,
     filter: &UsageFilter,
+    batched_operations: bool,
 ) -> Result<String> {
     let retained = retained_statistics_source(root, descriptor, range, filter)?;
     let metrics = METRICS.join(", ");
     let detail = detail_statistics(operations, range);
+    if !batched_operations {
+        return Ok(format!(
+            "SELECT {DIMENSIONS}, {metrics} FROM ({detail}) UNION ALL {retained}"
+        ));
+    }
+    // Both sides have already applied the exact scope. Keep only the
+    // dimensions used by report counts, facets and work attribution.
+    let columns = format!(
+        "thread_id,repository_id,tool,kind,outcome,phase,activity,classification, \
+         work_native_project_id,workstream_id,work_outcome_id,{metrics}"
+    );
     Ok(format!(
-        "SELECT {DIMENSIONS}, {metrics} FROM ({detail}) UNION ALL {retained}"
+        "SELECT {columns} FROM ({detail}) UNION ALL SELECT {columns} FROM ({retained})"
     ))
 }
 

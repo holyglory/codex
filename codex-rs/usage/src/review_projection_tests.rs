@@ -897,7 +897,24 @@ fn check_retained_window(workload: RetainedWindow) -> Result<()> {
                 token
             }
         };
-        record.response_id = Some(format!("response-{index:02048}"));
+        record.response_id = Some(match workload {
+            RetainedWindow::HistoricalOperations => format!("response-{index:02048}"),
+            RetainedWindow::CurrentContributions => {
+                // Keep the 2 KiB IDs, but give each a deterministic high-
+                // entropy suffix. The real Parquet fragment must cross the
+                // batch size threshold even with Zstd compression.
+                let mut bytes = [0_u8; 1024];
+                blake3::Hasher::new()
+                    .update(&index.to_le_bytes())
+                    .finalize_xof()
+                    .fill(&mut bytes);
+                let suffix: String = bytes
+                    .into_iter()
+                    .map(|byte| char::from(b'@' + byte % 64))
+                    .collect();
+                format!("response-{index:01024}{suffix}")
+            }
+        });
         history.push(JournalPayload::Record(record));
     }
     journal.append_batch(history)?;
@@ -972,11 +989,15 @@ fn check_retained_costs(
     let observations = REVIEW_PARTITION_SIZE / 2;
     let mut request = started("priced", "model_request", start);
     request.response_id = Some("priced-response".into());
-    let mut batch = vec![JournalPayload::Record(finished(
-        &request,
-        start + 1,
-        /*duration_ms*/ 1,
-    ))];
+    let adjacent = started("adjacent", "tool", start - 1);
+    let instant = started("instant", "tool", start);
+    let outside = started("outside", "tool", start + 3);
+    let mut batch = vec![
+        JournalPayload::Record(request.clone()),
+        JournalPayload::Record(adjacent.clone()),
+        JournalPayload::Record(finished(&instant, start, /*duration_ms*/ 0)),
+        JournalPayload::Record(finished(&outside, start + 3, /*duration_ms*/ 0)),
+    ];
     // Two overlapping operations share the request's first millisecond.
     // Only the second thread contributes another concurrent owner.
     for (id, thread) in [("same", "thread-a"), ("concurrent", "thread-b")] {
@@ -1003,6 +1024,11 @@ fn check_retained_costs(
         .with_repository("repository-a");
         token.event = Some("token_observation".into());
         token.provider_total_tokens = Some(5);
+        // The account-scoped window below has no evidence in its first
+        // batch (which includes the journal), only in later publications.
+        if index + 1 < observations {
+            token.account_id = Some("account-a".into());
+        }
         if index == 0 {
             token.operation_id = Some("current".into());
         } else {
@@ -1020,13 +1046,29 @@ fn check_retained_costs(
         token.actual_billing_micros = Some(6);
         batch.push(JournalPayload::Record(token));
     }
-    // Keep one response-linked measurement in the journal overlay. It must
-    // appear once in the stored facts and once in the parsed cost totals.
+    // Both published starts are replaced by the journal. Only one merged
+    // operation overlaps. Keep a response-linked measurement and a pure
+    // coverage gap in the same tail, alongside the lifecycle-only records.
     let tail = batch.pop().expect("last priced observation");
     journal.append_batch(batch)?;
     publisher.publish_batch(limits())?;
-    journal.append(tail)?;
+    let mut gap = UsageRecord::new_millis(
+        "priced-gap",
+        start + 2,
+        /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_repository("repository-a");
+    gap.event = Some("coverage_gap".into());
+    gap.missing_observations = Some(3);
+    journal.append_batch(vec![
+        JournalPayload::Record(finished(&request, start + 1, /*duration_ms*/ 1)),
+        JournalPayload::Record(finished(&adjacent, start, /*duration_ms*/ 1)),
+        JournalPayload::Record(gap),
+        tail,
+    ])?;
     let reader = crate::UsageReader::open_at(root)?;
+    assert_eq!(reader.pending_entries(), 0);
     assert!(reader.manifest().watermark > REVIEW_PARTITION_SIZE);
     let range = TimeRange::from_millis(start, start + 3)?;
     let mut query = crate::report_query::ReportQuery::new(&reader, range, filter)?;
@@ -1073,8 +1115,29 @@ fn check_retained_costs(
     ).map_err(query_error)?;
     assert_eq!(linked, (1, observations - 1));
     let summary = reader.summary_from_query(range, filter, &query)?;
-    assert_eq!(summary["records"], observations + 4);
+    // The adjacent completion is a record in the window, while its
+    // nonzero interval ends exactly at the lower bound and is excluded.
+    assert_eq!(summary["records"], observations + 8);
+    assert_eq!(summary["counts"]["operations"], 5);
+    assert_eq!(summary["counts"]["unfinished"], 1);
+    let page = reader.operation_page_from_query(
+        crate::OperationSelection::All,
+        /*after*/ None,
+        /*limit*/ 50,
+        &query,
+    )?;
+    assert_eq!(
+        page.data
+            .iter()
+            .map(|row| row.operation_id.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["open", "instant", "priced", "same", "concurrent", "delay"])
+    );
     let report = reader.review_from_query(range, filter, &query)?;
+    assert_eq!(
+        report["coverage"]["coverageEvents"][0]["missingObservations"],
+        3
+    );
     assert_eq!(
         report["providerTokenHours"],
         serde_json::json!([
@@ -1136,6 +1199,64 @@ fn check_retained_costs(
         report["cost"]["actualBillingMicros"],
         exact(observations * 6)
     );
+    drop(query);
+    check_retained_batches(&reader, filter, start, observations)
+}
+
+fn check_retained_batches(
+    reader: &crate::UsageReader,
+    filter: &UsageFilter,
+    start: i64,
+    observations: u64,
+) -> Result<()> {
+    // Cover both the exact-ID count and the independent older-window key
+    // pass. The former spans two measured hours. The latter includes only
+    // lifecycle rows in the first batch and priced tokens in the next.
+    let first_hour = start - 3_600_000;
+    for (since, scope, tokens, hours) in [
+        (first_hour, filter.clone(), 2 * observations, 2),
+        (
+            0,
+            filter.clone().for_account("account-a"),
+            observations - 1,
+            1,
+        ),
+    ] {
+        let range = TimeRange::from_millis(since, start + 3)?;
+        // Run the unbatched selection on the exact same pinned snapshot.
+        // Both readers use the foreground memory budget with no spill.
+        let baseline = crate::report_query::ReportQuery::with_connection(
+            reader,
+            range,
+            &scope,
+            crate::duckdb_connection::open_read_in_memory(
+                crate::duckdb_connection::ReadBudget::Report,
+            )
+            .map_err(query_error)?,
+            crate::report_query::Materialization::Background,
+            /*background_cancellation*/ None,
+        )?;
+        assert!(!baseline.compressed_metrics);
+        let expected_summary = reader.summary_from_query(range, &scope, &baseline)?;
+        let expected_report = reader.review_from_query(range, &scope, &baseline)?;
+        drop(baseline);
+        let query = crate::report_query::ReportQuery::new(reader, range, &scope)?;
+        assert!(query.compressed_metrics && query.contribution_batch_count > 1);
+        let summary = reader.summary_from_query(range, &scope, &query)?;
+        let report = reader.review_from_query(range, &scope, &query)?;
+        assert_eq!(summary["records"], tokens + 10);
+        assert_eq!(summary["counts"]["operations"], 7);
+        assert_eq!(summary["inputTokens"], tokens * 3);
+        assert_eq!(summary["outputTokens"], tokens * 2);
+        assert_eq!(report["tokens"][0]["observations"], tokens);
+        assert_eq!(report["tokens"][0]["measuredTokens"], tokens * 5);
+        assert_eq!(
+            report["providerTokenHours"].as_array().map(Vec::len),
+            Some(hours)
+        );
+        assert_eq!(summary, expected_summary);
+        assert_eq!(report, expected_report);
+    }
     Ok(())
 }
 

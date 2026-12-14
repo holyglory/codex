@@ -67,6 +67,8 @@ pub(crate) struct ReportQuery {
     pub(crate) lifetime_retained_operation_statistics: String,
     pub(crate) contributions: String,
     pub(crate) compressed_metrics: bool,
+    #[cfg(test)]
+    pub(crate) contribution_batch_count: usize,
     work_operations: String,
     pub(crate) complete_from_sequence: u64,
     pub(crate) work_assignment_coverage: crate::WorkAssignmentCoverage,
@@ -273,7 +275,15 @@ impl ReportQuery {
         check()?;
         let work_assignment_coverage =
             crate::assign_work_dimensions(&reader.root, &mut states, &[]);
-        states.extend(unrelated);
+        let batched_operations = large_selection && canonical_operations;
+        // The large canonical path already scoped the merged states. Retain
+        // the complete tail for the other paths' latest-state selection.
+        let replacements = if batched_operations && let Some(descriptor) = &descriptor {
+            selection::replacements(descriptor, &states)?
+        } else {
+            states.extend(unrelated);
+            BTreeMap::new()
+        };
         let tail_tables = tail::TailTables {
             connection: &connection,
             materialization,
@@ -309,7 +319,36 @@ impl ReportQuery {
             let operation_source = parquet_source(&directory, files, &operation_columns)?;
             let operation_source =
                 format!("SELECT * FROM ({operation_source}) AS r WHERE {predicate}");
-            let latest = if canonical_operations {
+            let latest = if batched_operations {
+                // A merged journal state supersedes its immutable address
+                // regardless of the merged interval. No other partition
+                // needs to join against the journal. Both single-column
+                // bounds are safe Parquet filters, including a zero-length
+                // operation exactly at the lower bound. Keep the exact
+                // interval predicate below for both sources.
+                let mut selected = format!(
+                    "{operation_source} AND (started_at_ms IS NULL OR started_at_ms < {}) \
+                     AND (ended_at_ms IS NULL OR ended_at_ms >= {})",
+                    range.end_ms(),
+                    range.start_ms()
+                );
+                let excluded = files
+                    .iter()
+                    .filter_map(|file| replacements.get(file.as_str()))
+                    .flatten()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>();
+                if !excluded.is_empty() {
+                    selected.push_str(&format!(
+                        " AND first_sequence NOT IN ({})",
+                        excluded.join(",")
+                    ));
+                }
+                if first_batch && !states.is_empty() {
+                    selected.push_str(&format!(" UNION ALL {operation_tail}"));
+                }
+                selected
+            } else if canonical_operations {
                 if states.is_empty() {
                     operation_source
                 } else {
@@ -401,8 +440,8 @@ impl ReportQuery {
         let mut selected_record_count = None;
         let mut complete_selection = complete_contributions && exact_record_ids;
         let mut repeated = false;
-        // With exact IDs the batch reader can count the rows it already
-        // reads. Only older windows require an independent uniqueness pass.
+        // With exact IDs a narrow scope count suffices. Only older windows
+        // require an independent uniqueness pass.
         if !complete_selection
             && (complete_contributions || weighted_contributions)
             && finite_report
@@ -454,7 +493,7 @@ impl ReportQuery {
             };
             // Lifecycle-only events count towards the summary. All other report
             // queries consume only corrected token measurements and coverage gaps.
-            if selected_record_count.is_some() && !compressed_metrics {
+            if selected_record_count.is_some() || compressed_metrics {
                 format!(
                     "SELECT * FROM ({contributions}) WHERE ({}) OR event='coverage_gap' \
                      OR missing_observations IS NOT NULL OR missing_observations_sum IS NOT NULL",
@@ -470,6 +509,7 @@ impl ReportQuery {
             "SELECT * FROM selected_operations",
             range,
             filter,
+            batched_operations,
         )?;
         // Build both SQL sources while the pinned descriptor is available.
         // Timing needs every retired interval, even for a finite window.
@@ -483,9 +523,19 @@ impl ReportQuery {
         };
         let retained_operation_statistics = retained(range)?;
         let lifetime_retained_operation_statistics = retained(TimeRange::all())?;
+        // On this path all winners are resolved before insertion. Pages
+        // provide their own order, so inserts need not buffer batches to
+        // restore Parquet input order. Leave correction processing unchanged.
+        let stream_inserts = batched_operations
+            && compressed_metrics
+            && reader.manifest.correction_files.is_empty()
+            && reader.corrections.is_empty();
+        if stream_inserts {
+            execute("SET preserve_insertion_order = false")?;
+        }
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
-        let operation_details = if large_selection && canonical_operations {
+        let operation_details = if batched_operations {
             profile.stage("selected_operations", || {
                 selection::materialize_operations(&connection, &operation_files, operation_batch)
             })?;
@@ -513,17 +563,15 @@ impl ReportQuery {
             ))
         })?;
         if compressed_metrics {
-            // A late explicit link in another batch can make a response
-            // relevant here. Keep complete IDs without an extra file pass.
-            let columns = selection::measurement_columns(/*has_response*/ true);
-            let records = profile.stage("selected_contributions", || {
-                selection::materialize_contributions(&connection, &batches, |files, first_batch| {
-                    let source = batch_source(files, first_batch)?;
-                    let rows = measurements(source, first_batch);
-                    Ok(format!("SELECT {columns} FROM ({rows})"))
-                })
-            })?;
-            selected_record_count = Some(selected_record_count.unwrap_or(records));
+            selected_record_count = Some(profile.stage("selected_contributions", || {
+                selection::materialize_contributions(
+                    &connection,
+                    &batches,
+                    selected_record_count,
+                    batch_source,
+                    measurements,
+                )
+            })?);
         } else {
             let source = batch_source(&contribution_files, /*first_batch*/ true)?;
             let mut rows = measurements(source, /*first_batch*/ true);
@@ -536,6 +584,9 @@ impl ReportQuery {
                 rows = format!("SELECT {columns} FROM ({rows})");
             }
             execute(&format!("CREATE {table} selected_contributions AS {rows}"))?;
+        }
+        if stream_inserts {
+            execute("RESET preserve_insertion_order")?;
         }
         // Late tokens can name an operation outside the operation-time slice.
         // Resolve only those explicit IDs through the immutable exact index;
@@ -579,6 +630,15 @@ impl ReportQuery {
         );
         let work_operations = if states.is_empty() {
             work_operations
+        } else if batched_operations {
+            // Both inputs are unique by operation ID. The journal always
+            // wins, including late token links outside the clipped interval.
+            // Preserve all response collisions without a full history sort.
+            format!(
+                "WITH overlay_operations AS MATERIALIZED (SELECT {names} FROM ({operation_tail})) \
+                 SELECT o.* FROM ({work_operations}) o ANTI JOIN overlay_operations USING (operation_id) \
+                 UNION ALL SELECT * FROM overlay_operations"
+            )
         } else {
             format!(
                 "SELECT * FROM ({work_operations} UNION ALL SELECT {names} FROM ({operation_tail})) \
@@ -611,6 +671,8 @@ impl ReportQuery {
             lifetime_retained_operation_statistics,
             contributions: "SELECT * FROM selected_contributions".into(),
             compressed_metrics,
+            #[cfg(test)]
+            contribution_batch_count: batches.len(),
             work_operations,
             complete_from_sequence,
             work_assignment_coverage,
