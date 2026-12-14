@@ -102,6 +102,52 @@ fn published_tokens_preserve_provider_unknowns_signed_corrections_and_exact_mill
     let filter = UsageFilter::default()
         .for_repository("repo")
         .for_account("account");
+    let partial = reader
+        .report(
+            TimeRange::from_millis(0, 1_002).expect("partial hour"),
+            &filter,
+        )
+        .expect("headline")
+        .expect("exact window");
+    assert_eq!(partial.totals.input_tokens, -2);
+    assert_eq!(
+        partial.provider_token_hours,
+        Some(vec![UsageHeadlineHour {
+            start_ms: 0,
+            measured_tokens: 9_007_199_254_740_993,
+            observation_count: 2,
+            unknown_observations: 1,
+        }])
+    );
+    let bounded = reader
+        .report(
+            TimeRange::from_millis(0, 112 * 86_400_000).expect("16 weeks"),
+            &filter,
+        )
+        .expect("bounded report")
+        .expect("exact");
+    assert_eq!(bounded.provider_token_hours.as_ref().map(Vec::len), Some(1));
+    for (end, expected) in [(0, None), (1, Some(Vec::<UsageHeadlineHour>::new()))] {
+        let report = reader
+            .report(
+                TimeRange::from_millis(0, end).expect("empty range"),
+                &filter,
+            )
+            .expect("empty selection")
+            .expect("exact");
+        assert_eq!(report.provider_token_hours, expected);
+    }
+    for range in [
+        TimeRange::from_millis(0, 112 * 86_400_000 + 1).expect("over 16 weeks"),
+        TimeRange::all(),
+    ] {
+        let report = reader
+            .report(range, &filter)
+            .expect("totals")
+            .expect("exact");
+        assert_eq!(report.totals, bounded.totals);
+        assert_eq!(report.provider_token_hours, None);
+    }
     assert_eq!(
         reader
             .totals(
@@ -398,6 +444,47 @@ fn retired_aggregate_boundaries_and_expired_corrections_are_explicit() {
             .input_tokens,
         22
     );
+    let same_hour = reader
+        .report(TimeRange::from_millis(0, 3_000).expect("hour"), &filter)
+        .expect("retained range")
+        .expect("exact");
+    assert_eq!(
+        same_hour.provider_token_hours,
+        Some(vec![UsageHeadlineHour {
+            start_ms: 0,
+            measured_tokens: 198,
+            observation_count: 2,
+            unknown_observations: 0,
+        }])
+    );
+    drop(reader);
+    journal
+        .append_record(observation("later", now + 1_000, Some(17)))
+        .expect("later observation");
+    publish(&root);
+    let policy = RetentionPolicy::default();
+    assert!(crate::token_rollup::compact_one(&root, policy, now * 2).expect("retire later detail"));
+    assert!(
+        crate::rollup_compaction::compact_one(
+            &root,
+            policy,
+            now * 2,
+            crate::rollup_compaction::MergeMode::Available,
+        )
+        .expect("merge inactive lifetime buckets")
+    );
+    assert_eq!(index(&root), 1);
+    let lifetime = UsageHeadlineReader::open_at(&root)
+        .expect("reader")
+        .expect("new publication")
+        .report(
+            TimeRange::from_millis(0, now + 2_000).expect("whole lifetime"),
+            &filter,
+        )
+        .expect("merged range")
+        .expect("whole aggregate is exact");
+    assert_eq!(lifetime.totals.provider_total_tokens, Some(215));
+    assert_eq!(lifetime.provider_token_hours, None);
 }
 
 #[test]

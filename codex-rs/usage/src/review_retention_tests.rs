@@ -503,7 +503,7 @@ fn signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resu
     billed.actual_billing_micros = Some(11);
     let missing_bill = token(
         "billing-missing",
-        DAY + 800,
+        DAY + 3_600_800,
         "billing-only",
         /*input*/ 0,
     );
@@ -565,6 +565,16 @@ fn signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resu
         .summary(TimeRange::all(), &filter)
         .expect("original summary");
     let billing_filter = UsageFilter::default().for_thread("billing-only");
+    let hours = TimeRange::from_millis(DAY, 3 * DAY).expect("retained hours");
+    let original = before
+        .performance_review(hours, &filter)
+        .expect("original hourly evidence");
+    assert_eq!(
+        original["providerTokenHours"],
+        serde_json::json!([
+            {"startMs":DAY,"measuredTokens":7,"observationCount":1,"unknownObservations":0,"phases":{"testing":7}}
+        ])
+    );
     let billing_before = before
         .performance_review(TimeRange::all(), &billing_filter)
         .expect("individual billing observations");
@@ -589,6 +599,11 @@ fn signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resu
     let billing_after = after
         .performance_review(TimeRange::all(), &billing_filter)
         .expect("retained mixed billing availability");
+    let lifetime = after
+        .performance_review(hours, &billing_filter)
+        .expect("lifetime token group");
+    assert_eq!(lifetime["tokens"][0]["measuredTokens"], 2);
+    assert!(lifetime.get("providerTokenHours").is_none());
     assert_eq!(
         billing_after["cost"]["actualBillingMicros"],
         serde_json::json!({"measured":11,"exact":null,"unknown":2})

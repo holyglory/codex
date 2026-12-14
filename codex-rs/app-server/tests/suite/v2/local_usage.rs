@@ -911,6 +911,12 @@ async fn local_usage_summary_reads_published_facts_and_preserves_unattributed_ef
     assert_eq!(result.report["counts"]["operations"], 1);
     assert_eq!(result.summary["inputTokens"], 100);
     assert_eq!(result.report["providerTokens"][0]["measuredTokens"], 120);
+    assert_eq!(
+        result.report["providerTokenHours"],
+        json!([{"startMs":0,"measuredTokens":120,"observationCount":1,
+            "unknownObservations":0,"phases":{"implementation":120}}])
+    );
+    assert!(result.summary.get("providerTokenHours").is_none());
     assert_eq!(result.snapshot.freshness, "fresh");
     assert_eq!(result.snapshot.pending_entries, 0);
     assert_eq!(result.observations.as_ref().map(Vec::len), Some(1));
@@ -1013,6 +1019,7 @@ async fn local_usage_summary_reads_published_facts_and_preserves_unattributed_ef
             .await?;
         assert_eq!(scoped.summary["inputTokens"], 100);
         assert_eq!(scoped.report["counts"], Value::Null);
+        assert!(scoped.report.get("providerTokenHours").is_none());
     }
     let missing_total: LocalUsageSummaryResponse = server
         .request(|request_id| ClientRequest::LocalUsageSummary {
@@ -1039,6 +1046,12 @@ async fn local_usage_summary_reads_published_facts_and_preserves_unattributed_ef
     assert_eq!(
         missing_total.report["providerTokens"][0]["unknownObservations"],
         1
+    );
+    assert_eq!(
+        missing_total.report["providerTokenHours"],
+        json!([
+            {"startMs":0,"measuredTokens":0,"observationCount":1,"unknownObservations":1}
+        ])
     );
     assert_eq!(std::fs::read(legacy)?, b"legacy usage must never be opened");
     Ok(())

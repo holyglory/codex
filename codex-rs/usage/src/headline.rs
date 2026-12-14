@@ -31,6 +31,8 @@ pub(crate) const METRICS: &[&str] = &[
     "missing_observations",
 ];
 pub(crate) const DESCRIPTOR_VERSION: u32 = 2;
+const HOUR_MS: i64 = crate::HOUR_SECONDS * 1_000;
+const MAX_HOURLY_RANGE_MS: i64 = 112 * 24 * HOUR_MS;
 
 /// Exact source prefix of an immutable, published-only token projection.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -69,6 +71,23 @@ pub struct UsageHeadlineTotals {
     /// None when any included token observation lacks this provider value.
     pub provider_total_tokens: Option<u64>,
     pub cache_write_input_tokens: Option<u64>,
+}
+
+/// Provider observations for one UTC hour, clipped to the requested end.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageHeadlineHour {
+    pub start_ms: i64,
+    pub measured_tokens: u64,
+    pub observation_count: u64,
+    pub unknown_observations: u64,
+}
+
+/// Totals and any provable hourly measurements from the same publication.
+#[derive(Debug, Eq, PartialEq)]
+pub struct UsageHeadlineReport {
+    pub totals: UsageHeadlineTotals,
+    pub provider_token_hours: Option<Vec<UsageHeadlineHour>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -157,13 +176,32 @@ impl UsageHeadlineReader {
         range: TimeRange,
         filter: &UsageFilter,
     ) -> Result<Option<UsageHeadlineTotals>> {
-        if range.start_ms() == range.end_ms() {
-            return Ok(Some(UsageHeadlineTotals {
-                provider_total_tokens: Some(0),
-                cache_write_input_tokens: Some(0),
-                ..UsageHeadlineTotals::default()
+        Ok(self.report(range, filter)?.map(|report| report.totals))
+    }
+
+    /// One scan returns the exact selection and sparse hourly observations.
+    /// A retained aggregate spanning hours can still prove a whole-range sum.
+    pub fn report(
+        &self,
+        range: TimeRange,
+        filter: &UsageFilter,
+    ) -> Result<Option<UsageHeadlineReport>> {
+        let start = range.start_ms();
+        let end = range.end_ms();
+        if start == end {
+            return Ok(Some(UsageHeadlineReport {
+                totals: UsageHeadlineTotals {
+                    provider_total_tokens: Some(0),
+                    cache_write_input_tokens: Some(0),
+                    ..UsageHeadlineTotals::default()
+                },
+                provider_token_hours: None,
             }));
         }
+        let hourly = start % HOUR_MS == 0
+            && end != i64::MAX
+            && end.saturating_sub(start) <= MAX_HOURLY_RANGE_MS;
+        let mut provider_token_hours = hourly.then(Vec::new);
         let connection = crate::duckdb_connection::open_read_in_memory(
             crate::duckdb_connection::ReadBudget::TokenHeadline,
         )
@@ -194,53 +232,111 @@ impl UsageHeadlineReader {
                 )
             });
         }
-        predicates.push(format!(
-            "last_at_ms >= {} AND first_at_ms < {}",
-            range.start_ms(),
-            range.end_ms()
-        ));
-        let sums = METRICS
-            .iter()
-            .enumerate()
-            .map(|(index, name)| {
-                let kind = if index < 4 { "BIGINT" } else { "UBIGINT" };
-                format!("COALESCE(sum({name}::HUGEINT),0)::{kind}")
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let query = format!(
-            "SELECT {sums}, COALESCE(bool_or(first_at_ms < {} OR last_at_ms >= {}),false) \
-             FROM read_parquet({}) WHERE {}",
-            range.start_ms(),
-            range.end_ms(),
+        predicates.push(format!("last_at_ms >= {start} AND first_at_ms < {end}"));
+        let source = format!(
+            "read_parquet({}) WHERE {}",
             quoted(&path.to_string_lossy()),
             predicates.join(" AND ")
         );
-        connection
-            .query_row(&query, [], |row| {
-                if row.get::<_, bool>(10)? {
-                    return Ok(None);
+        // Keep sums wide until the final conversion. Signed corrections in
+        // different hours can offset one another in the exact period total.
+        let sums = METRICS
+            .iter()
+            .map(|name| format!("COALESCE(sum({name}::HUGEINT),0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let select = format!(
+            "SELECT {sums}, COALESCE(bool_or(first_at_ms < {start} OR last_at_ms >= {end}),false)"
+        );
+        // The empty grouping set always produces a total, even for an empty
+        // scope. Clamp overlapping inputs so the other set has at most 2688
+        // keys. The boundary check still rejects any clipped aggregate.
+        let query = if hourly {
+            format!(
+                "{select}, hour_index, max(last_at_ms) FROM \
+                 (SELECT *, (greatest(first_at_ms,{start}) - {start}) // {HOUR_MS} AS hour_index FROM {source}) \
+                 GROUP BY GROUPING SETS ((hour_index), ())"
+            )
+        } else {
+            format!("{select}, NULL::BIGINT FROM {source}")
+        };
+        let mut statement = connection.prepare(&query).map_err(query_error)?;
+        let mut rows = statement.query([]).map_err(query_error)?;
+        let mut totals = None;
+        while let Some(row) = rows.next().map_err(query_error)? {
+            if row.get::<_, bool>(10).map_err(query_error)? {
+                return Ok(None);
+            }
+            if let Some(index) = row.get::<_, Option<i64>>(11).map_err(query_error)? {
+                let start_ms = start + index * HOUR_MS;
+                let last_ms = row.get::<_, i64>(12).map_err(query_error)?;
+                let observation_count = row.get::<_, u64>(4).map_err(query_error)?;
+                if last_ms.div_euclid(HOUR_MS) != start_ms.div_euclid(HOUR_MS) {
+                    provider_token_hours = None;
+                } else if observation_count > 0
+                    && let Some(hours) = &mut provider_token_hours
+                {
+                    hours.push(UsageHeadlineHour {
+                        start_ms,
+                        measured_tokens: row.get(5).map_err(query_error)?,
+                        observation_count,
+                        unknown_observations: row.get(6).map_err(query_error)?,
+                    });
                 }
-                let mut totals = UsageHeadlineTotals {
-                    input_tokens: row.get(0)?,
-                    cached_input_tokens: row.get(1)?,
-                    output_tokens: row.get(2)?,
-                    reasoning_output_tokens: row.get(3)?,
-                    token_observations: row.get(4)?,
-                    known_provider_total_tokens: row.get(5)?,
-                    provider_total_unknowns: row.get(6)?,
-                    known_cache_write_input_tokens: row.get(7)?,
-                    cache_write_unknowns: row.get(8)?,
-                    missing_observations: row.get(9)?,
-                    ..UsageHeadlineTotals::default()
-                };
-                totals.provider_total_tokens = (totals.provider_total_unknowns == 0)
-                    .then_some(totals.known_provider_total_tokens);
-                totals.cache_write_input_tokens = (totals.cache_write_unknowns == 0)
-                    .then_some(totals.known_cache_write_input_tokens);
-                Ok(Some(totals))
-            })
-            .map_err(query_error)
+            } else {
+                totals = Some(UsageHeadlineTotals::from_row(row).map_err(query_error)?);
+            }
+        }
+        if let Some(hours) = &mut provider_token_hours {
+            hours.sort_unstable_by_key(|hour| hour.start_ms);
+        }
+        let totals =
+            totals.ok_or_else(|| StorageError::InvalidData("missing headline total".into()))?;
+        // Never attach a partial series to an otherwise exact period total.
+        let provider_token_hours = provider_token_hours.filter(|hours| {
+            let sums = hours.iter().try_fold(
+                (0_u64, 0_u64, 0_u64),
+                |(measured, observed, unknown), hour| {
+                    Some((
+                        measured.checked_add(hour.measured_tokens)?,
+                        observed.checked_add(hour.observation_count)?,
+                        unknown.checked_add(hour.unknown_observations)?,
+                    ))
+                },
+            );
+            sums == Some((
+                totals.known_provider_total_tokens,
+                totals.token_observations,
+                totals.provider_total_unknowns,
+            ))
+        });
+        Ok(Some(UsageHeadlineReport {
+            totals,
+            provider_token_hours,
+        }))
+    }
+}
+
+impl UsageHeadlineTotals {
+    fn from_row(row: &duckdb::Row<'_>) -> duckdb::Result<Self> {
+        let mut totals = Self {
+            input_tokens: row.get(0)?,
+            cached_input_tokens: row.get(1)?,
+            output_tokens: row.get(2)?,
+            reasoning_output_tokens: row.get(3)?,
+            token_observations: row.get(4)?,
+            known_provider_total_tokens: row.get(5)?,
+            provider_total_unknowns: row.get(6)?,
+            known_cache_write_input_tokens: row.get(7)?,
+            cache_write_unknowns: row.get(8)?,
+            missing_observations: row.get(9)?,
+            ..Self::default()
+        };
+        totals.provider_total_tokens =
+            (totals.provider_total_unknowns == 0).then_some(totals.known_provider_total_tokens);
+        totals.cache_write_input_tokens =
+            (totals.cache_write_unknowns == 0).then_some(totals.known_cache_write_input_tokens);
+        Ok(totals)
     }
 }
 

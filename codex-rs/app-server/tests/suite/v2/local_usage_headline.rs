@@ -45,6 +45,9 @@ async fn token_headline_preserves_exact_windows_unknowns_and_skips_rich_files() 
         ("zero", 2_002, 0, 0, Some(0)),
         ("unknown", 2_003, 9, 1, None),
         ("after", 2_004, 800, 0, Some(800)),
+        ("later-zero", 7_200_000, 0, 0, Some(0)),
+        ("later-unknown", 14_400_000, 4, 1, None),
+        ("exclusive-end", 14_400_001, 600, 0, Some(600)),
     ] {
         let mut fact = UsageRecord::new_millis(id, at_ms, input, output)
             .with_account("account-a")
@@ -147,6 +150,7 @@ async fn token_headline_preserves_exact_windows_unknowns_and_skips_rich_files() 
     assert_eq!(selected.report["coverage"]["state"], "complete");
     assert_eq!(selected.report["coverage"]["counts"], "deferred");
     assert_eq!(selected.report["counts"], Value::Null);
+    assert!(selected.report.get("providerTokenHours").is_none());
     assert_eq!(selected.summary["counts"], Value::Null);
     assert_eq!(selected.summary["providerTotalTokens"], 999);
     assert_eq!(selected.review, None);
@@ -166,6 +170,35 @@ async fn token_headline_preserves_exact_windows_unknowns_and_skips_rich_files() 
             .source_watermark
             .starts_with("usage-v2:headline:")
     );
+    // Reuse the pinned headline despite the corrupt rich partition. Missing
+    // hours stay absent, and a known zero differs from an unknown total.
+    let hours: LocalUsageSummaryResponse = server
+        .request(|request_id| ClientRequest::LocalUsageSummary {
+            request_id,
+            params: LocalUsageSummaryParams {
+                from_at_ms: Some(0),
+                to_at_ms: Some(14_400_001),
+                expected_snapshot: Some(selected.snapshot.source_watermark.clone()),
+                work_context_bindings: None,
+                ..params.clone()
+            },
+        })
+        .await?;
+    assert_eq!(hours.snapshot, selected.snapshot);
+    assert_eq!(
+        hours.report["providerTokenHours"],
+        json!([
+            {"startMs":0,"measuredTokens":2499,"observationCount":5,"unknownObservations":1},
+            {"startMs":7_200_000,"measuredTokens":0,"observationCount":1,"unknownObservations":0},
+            {"startMs":14_400_000,"measuredTokens":0,"observationCount":1,"unknownObservations":1},
+        ])
+    );
+    assert_eq!(hours.report["providerTokens"][0]["measuredTokens"], 2499);
+    assert_eq!(hours.report["providerTokens"][0]["unknownObservations"], 2);
+    assert_eq!(hours.summary["tokenObservations"], 7);
+    assert_eq!(hours.summary["providerTotalTokens"], Value::Null);
+    assert_eq!(hours.report["coverage"]["counts"], "deferred");
+    assert_eq!(hours.report["coverage"]["cost"], "deferred");
     if let Some(path) = std::env::var_os("CODEX_USAGE_API_FIXTURE_OUTPUT") {
         std::fs::write(
             std::path::PathBuf::from(path).with_file_name("usage-v2-api-headline-response.json"),

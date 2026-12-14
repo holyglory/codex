@@ -168,29 +168,14 @@ impl UsageReader {
                 "measuredTokens": measured, "exactTokens": (exact_token_window && unknown == 0 && observations > 0).then_some(measured),
                 "observations": observations, "unknownObservations": unknown}));
         }
-        let by_activity = profile.stage("token_activity", || query_rows::<Value>(
-            &query.connection,
-            &format!(
-                "WITH ops AS (SELECT operation_id,response_id,phase,activity,classification FROM ({ops})), \
-             response_links AS (SELECT response_id, min(operation_id) operation_id, \
-                 min(phase) phase, min(activity) activity, min(classification) classification \
-             FROM ops WHERE response_id IS NOT NULL GROUP BY response_id HAVING count(*) = 1) \
-             SELECT COALESCE(c.phase,IF(d.operation_id IS NULL,l.phase,d.phase),f.phase,'unknown') phase, \
-                    COALESCE(c.activity,IF(d.operation_id IS NULL,l.activity,d.activity),f.activity,'unknown') activity, \
-                    COALESCE(c.classification,IF(d.operation_id IS NULL,l.classification,d.classification),f.classification,'unknown') provenance, \
-                    COALESCE(sum(f.provider_total_tokens),0)::UBIGINT \"measuredTokens\", \
-                    COALESCE(sum(CASE WHEN f.provider_total_unknowns IS NOT NULL THEN f.provider_total_unknowns \
-                                      WHEN f.provider_total_tokens IS NULL THEN COALESCE(f.observation_count,1) ELSE 0 END),0)::UBIGINT \"unknownObservations\" \
-             FROM ({facts}) f LEFT JOIN ops d ON f.operation_id = d.operation_id \
-             LEFT JOIN response_links l ON f.response_id = l.response_id \
-             LEFT JOIN selected_classifications c ON COALESCE(d.operation_id,l.operation_id,f.operation_id) = c.operation_id \
-             WHERE f.event = 'token_observation' OR f.provider_total_tokens IS NOT NULL \
-             GROUP BY ALL ORDER BY phase,activity,provenance",
-                ops = query.activity_operations,
-                facts = query.contributions
-            ),
-            128,
-        ))?;
+        let (by_activity, provider_token_hours) = profile.stage("token_activity", || {
+            crate::report_facets::token_activity(
+                query,
+                range,
+                &token_counts,
+                self.manifest.retired_review_contributions != 0,
+            )
+        })?;
         let gaps = profile.stage("coverage", || query_rows::<Value>(
             &query.connection,
             &format!(
@@ -344,6 +329,9 @@ impl UsageReader {
         report["outcomes"]["lifecycle"] = report["lifecycle"].clone();
         report["outcomes"]["contextSize"] = report["contextSize"].clone();
         report["outcomes"]["cost"] = report["cost"].clone();
+        if let Some(hours) = provider_token_hours {
+            report["providerTokenHours"] = Value::Array(hours);
+        }
         Ok(report)
     }
 }

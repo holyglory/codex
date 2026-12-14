@@ -490,7 +490,7 @@ pub(super) fn read(
     let cost_provenance = report.get("cost").cloned();
     let lifecycle = report.get("lifecycle").cloned();
     let timing = report.get("timing").cloned();
-    let response = LocalUsageSummaryResponse {
+    let mut response = LocalUsageSummaryResponse {
         contract_version: 1,
         source: "usage-v2".into(),
         generated_at,
@@ -509,7 +509,15 @@ pub(super) fn read(
         lifecycle,
         timing,
     };
-    let encoded_bytes = serde_json::to_vec(&response).map_err(unavailable)?.len();
+    let mut encoded_bytes = serde_json::to_vec(&response).map_err(unavailable)?.len();
+    // Keep an otherwise valid page available when optional hourly detail
+    // would exceed the existing response budget.
+    if encoded_bytes > MAX_RESPONSE_BYTES
+        && let Some(report) = response.report.as_object_mut()
+        && report.remove("providerTokenHours").is_some()
+    {
+        encoded_bytes = serde_json::to_vec(&response).map_err(unavailable)?.len();
+    }
     if encoded_bytes > MAX_RESPONSE_BYTES {
         return Err(internal_error(
             "local usage response exceeds byte limit; request a narrower scope",
@@ -618,7 +626,7 @@ fn report(
         "phase":row["phase"],"activity":row["activity"],"attributionProvenance":row["provenance"],
         "measuredTokens":row["measuredTokens"],"exactTokens":Value::Null,"unknownObservations":row["unknownObservations"]
     })).collect::<Vec<_>>();
-    json!({"schemaVersion":1,"kind":"usageSummary","databaseSchemaVersion":codex_usage::MANIFEST_FORMAT_VERSION,
+    let mut report = json!({"schemaVersion":1,"kind":"usageSummary","databaseSchemaVersion":codex_usage::MANIFEST_FORMAT_VERSION,
         "taxonomyVersion":codex_usage::USAGE_TAXONOMY_VERSION,"scope":{"type":scope,"id":id},
         "timeRange":if params.from_at_ms.is_some() || params.to_at_ms.is_some() {json!({"startMs":params.from_at_ms.unwrap_or(0),"endMs":params.to_at_ms.unwrap_or(i64::MAX)})} else {Value::Null},
         "coverage":{"state":state,"hasGaps":state != "complete","workBindings":"unattributed","details":facts["coverage"]},
@@ -626,7 +634,11 @@ fn report(
         "timing":facts["timing"],"lifecycle":facts["lifecycle"],"contextSize":facts["contextSize"],"cost":facts["cost"],
         "measuredExecutionIntervalSumMs":facts["counts"]["interval_sum_ms"],
         "workBindings":{"coverage":"unattributed","basis":"unobserved","boundOperations":0,"unknownOperations":summary["counts"]["operations"]},
-        "filters":{"accountId":params.account_id,"repositoryId":params.repository_id,"threadId":params.thread_id}})
+        "filters":{"accountId":params.account_id,"repositoryId":params.repository_id,"threadId":params.thread_id}});
+    if let Some(hours) = facts.get("providerTokenHours") {
+        report["providerTokenHours"] = hours.clone();
+    }
+    report
 }
 
 /// A consumer-neutral review projection. Unknown measurements remain nullable;

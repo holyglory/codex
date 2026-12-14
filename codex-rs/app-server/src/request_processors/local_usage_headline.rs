@@ -53,9 +53,9 @@ pub(super) fn read(
         thread_id: params.thread_id.clone(),
         ..Default::default()
     };
-    let totals = view
+    let headline = view
         .reader
-        .totals(range, &filter)
+        .report(range, &filter)
         .map_err(|_| unavailable("token_headline_unavailable"))?
         .ok_or_else(|| {
             let mut error = internal_error(
@@ -84,7 +84,11 @@ pub(super) fn read(
         pending_corrections: source.pending_corrections,
         refresh_id: None,
     };
-    let report = report(&params, &totals, source);
+    let totals = headline.totals;
+    let mut report = report(&params, &totals, source);
+    if let Some(hours) = headline.provider_token_hours {
+        report["providerTokenHours"] = json!(hours);
+    }
     let observed = totals.token_observations > 0;
     let response = LocalUsageSummaryResponse {
         contract_version: 1,

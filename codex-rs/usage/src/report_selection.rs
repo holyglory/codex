@@ -187,7 +187,7 @@ pub(super) fn measurement_columns(has_response: bool) -> String {
         "NULL::VARCHAR AS response_id"
     };
     format!(
-        "record_id,operation_id,{response},thread_id,event,coverage,phase,activity,classification, \
+        "record_id,observed_at_ms,operation_id,{response},thread_id,event,coverage,phase,activity,classification, \
          input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,provider_total_tokens, \
          cache_write_input_tokens,missing_observations,observation_count,provider_total_unknowns, \
          cache_write_unknowns,missing_observations_sum,work_native_project_id,workstream_id, \

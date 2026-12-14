@@ -134,6 +134,7 @@ fn assert_private_projection(root: &Path, manifest: &UsageManifest) {
 
 #[test]
 fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() {
+    const HOUR: i64 = 3_600_000;
     let home = tempdir().expect("home");
     let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
     let journal = UsageJournal::new(root.join("events.jsonl"));
@@ -261,6 +262,20 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
         token.coverage = Some("recorded".into());
         facts.push(token);
     }
+    let scoped = |id: &str, at: i64, input: u64| {
+        UsageRecord::new_millis(id, at, input, /*output_tokens*/ 0)
+            .with_account("account-a")
+            .with_thread("thread-a")
+            .with_repository("repository-a")
+    };
+    let mut zero =
+        scoped("measured-zero", 2 * HOUR, /*input*/ 0).with_activity("unit_testing", "testing");
+    zero.event = Some("token_observation".into());
+    zero.provider_total_tokens = Some(0);
+    facts.push(zero);
+    // Component-only observations belong to the total, but do not change
+    // the historical activity facet's event predicate.
+    facts.push(scoped("component-only", 4 * HOUR, /*input*/ 3));
     journal
         .append_batch(facts.into_iter().map(JournalPayload::Record).collect())
         .expect("capture identities");
@@ -281,6 +296,14 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
             .performance_review(range, &filter)
             .expect("public scoped review");
         assert_eq!(
+            report["providerTokenHours"],
+            serde_json::json!([
+                {"startMs":0,"measuredTokens":44,"observationCount":7,"unknownObservations":1,
+                 "phases":{"implementation":33}}
+            ]),
+            "{phase}"
+        );
+        assert_eq!(
             report["coverage"]["modelRequestsWithoutProviderTotal"],
             serde_json::json!(5),
             "{phase}"
@@ -288,12 +311,33 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
         let all = reader
             .performance_review(TimeRange::all(), &UsageFilter::default())
             .expect("global review");
+        assert!(all.get("providerTokenHours").is_none());
         assert_eq!(
             all["coverage"]["modelRequestsWithoutProviderTotal"],
             serde_json::json!(2),
             "{phase}"
         );
     }
+    let reader = crate::UsageReader::open_at(&root).expect("reader");
+    let report = |from, to| {
+        reader
+            .performance_review(TimeRange::from_millis(from, to).expect("window"), &filter)
+            .expect("bounded review")
+    };
+    let limit = 112 * 24 * HOUR;
+    let sparse = serde_json::json!([
+        {"startMs":0,"measuredTokens":58,"observationCount":8,"unknownObservations":1,"phases":{"implementation":47}},
+        {"startMs":2*HOUR,"measuredTokens":0,"observationCount":1,"unknownObservations":0,"phases":{"testing":0}},
+        {"startMs":4*HOUR,"measuredTokens":0,"observationCount":1,"unknownObservations":1}
+    ]);
+    assert_eq!(report(0, 4 * HOUR + 1)["providerTokenHours"], sparse);
+    assert_eq!(report(0, limit)["providerTokenHours"], sparse);
+    assert_eq!(
+        report(HOUR, 2 * HOUR)["providerTokenHours"],
+        serde_json::json!([])
+    );
+    assert!(report(0, limit + 1).get("providerTokenHours").is_none());
+    assert!(report(1, limit).get("providerTokenHours").is_none());
 }
 
 #[test]
@@ -911,7 +955,7 @@ fn check_retained_window(workload: RetainedWindow) -> Result<()> {
     if matches!(workload, RetainedWindow::CurrentContributions) {
         drop(query);
         drop(reader);
-        check_retained_costs(root, &journal, &mut publisher, &filter, 9 * DAY + 60_000)?;
+        check_retained_costs(root, &journal, &mut publisher, &filter, 9 * DAY + 3_600_000)?;
     }
     Ok(())
 }
@@ -1031,6 +1075,13 @@ fn check_retained_costs(
     let summary = reader.summary_from_query(range, filter, &query)?;
     assert_eq!(summary["records"], observations + 4);
     let report = reader.review_from_query(range, filter, &query)?;
+    assert_eq!(
+        report["providerTokenHours"],
+        serde_json::json!([
+            {"startMs":start,"measuredTokens":observations*5,"observationCount":observations,
+             "unknownObservations":0,"phases":{"implementation":(observations-1)*5}}
+        ])
+    );
     let exact = |value: u64| serde_json::json!({"measured":value,"exact":value,"unknown":0});
     assert_eq!(report["timing"]["elapsedMs"]["measured"], 2);
     assert_eq!(report["timing"]["activeMs"]["measured"], 4);
@@ -1168,6 +1219,16 @@ fn check_reused_ids(retire_review: bool) -> Result<()> {
         assert_eq!(summary["counts"]["unfinished"], 1);
         let review = window.performance_review()?;
         assert_eq!(review["tokens"][0]["measuredTokens"], provider);
+        let mut hours = Vec::new();
+        if from == 0 {
+            hours.push(serde_json::json!({"startMs":DAY,"measuredTokens":14,"observationCount":2,"unknownObservations":0}));
+        }
+        let reused = from != 0 || retire_review;
+        hours.push(
+            serde_json::json!({"startMs":9*DAY,"measuredTokens":if reused {26} else {5},
+            "observationCount":if reused {2} else {1},"unknownObservations":0}),
+        );
+        assert_eq!(review["providerTokenHours"], serde_json::json!(hours));
         assert_eq!(
             review["coverage"]["coverageEvents"][0]["missingObservations"],
             3
@@ -1177,6 +1238,8 @@ fn check_reused_ids(retire_review: bool) -> Result<()> {
             serde_json::json!({"tool:retired_interval":1,"tool:missing_end":1})
         );
     }
+    let clipped = reader.performance_review(TimeRange::from_millis(DAY, DAY + 100)?, &filter)?;
+    assert_eq!(clipped.get("providerTokenHours").is_none(), retire_review);
     Ok(())
 }
 
