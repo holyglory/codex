@@ -26,14 +26,16 @@ impl Inputs<'_> {
         columns: &[(&str, &str)],
     ) -> Result<String> {
         let directory = self.root.join("segments");
-        if self.cancellation.is_some() && files.len() > 1 {
-            let batches = parquet_batches(self.root, files)?;
-            if batches.len() > 1 {
-                self.materialize(table, &batches, |batch, _| {
-                    parquet_source(&directory, batch, columns)
-                })?;
-                return Ok(format!("SELECT * FROM {table}"));
-            }
+        // Even a single correction file could consume the whole metadata
+        // budget. Close its reader before joining any contribution batch.
+        if let Some(cancellation) = self.cancellation
+            && !files.is_empty()
+        {
+            let batches = parquet_batches(self.root, files, || cancellation.check())?;
+            self.materialize(table, &batches, |batch, _| {
+                parquet_source(&directory, batch, columns)
+            })?;
+            return Ok(format!("SELECT * FROM {table}"));
         }
         parquet_source(&directory, files, columns)
     }

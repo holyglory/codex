@@ -710,7 +710,7 @@ pub(crate) fn find_addresses(
         .collect::<Vec<_>>()
         .join(", ");
     let mut rows = Vec::new();
-    for batch in parquet_batches(root, &files)? {
+    for batch in parquet_batches(root, &files, &check)? {
         check()?;
         let source = parquet_source(root, batch)?;
         rows.extend(query_rows::<OperationAddress>(
@@ -787,7 +787,7 @@ pub(crate) fn load_review_operations_checked(
         .collect::<Vec<_>>()
         .join(", ");
     let mut rows = Vec::new();
-    for batch in parquet_batches(root, &files)? {
+    for batch in parquet_batches(root, &files, &check)? {
         check()?;
         let source = parquet_source(root, batch)?;
         rows.extend(query_rows_with_provenance::<ReviewOperation>(

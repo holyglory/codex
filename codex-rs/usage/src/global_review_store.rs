@@ -28,13 +28,11 @@ use crate::global_review::PUBLICATION;
 use crate::global_review::Publication;
 use crate::global_review_cancel::GlobalReviewCancellation;
 use crate::reader_query::query_error;
+use crate::review_storage::FOOTER_BUDGET;
 use crate::review_storage::segment_path;
 use crate::storage_file;
 
 const COALESCE: Duration = Duration::from_secs(60);
-// Admission is per file. Each DuckDB scan opens at most one large file or a
-// bounded group of smaller files (see review_storage::parquet_batches).
-pub(crate) const FOOTER_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// Bounded preparation can advance without attempting a full report build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,6 +271,8 @@ impl Write for LimitedWriter<'_> {
     }
 }
 
+/// Check each file independently. Each scan opens at most one large file
+/// or a bounded group of smaller files (see review_storage::parquet_batches).
 fn planning_ready(reader: &UsageReader, cancellation: &GlobalReviewCancellation) -> Result<bool> {
     cancellation.check()?;
     let mut files = BTreeSet::new();

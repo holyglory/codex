@@ -447,7 +447,7 @@ impl ReportQuery {
         let batches = if background
             || large_selection && (complete_contributions || weighted_contributions)
         {
-            parquet_batches(&reader.root, &contribution_files)?
+            parquet_batches(&reader.root, &contribution_files, check)?
         } else {
             vec![contribution_files.as_slice()]
         };
@@ -560,8 +560,22 @@ impl ReportQuery {
         // reads for the small aggregate and detail queries that form one report.
         let operation_details = if background && batched_operations {
             profile.stage("selected_operations", || {
-                let groups = parquet_batches(&reader.root, &operation_files)?;
-                inputs.materialize("selected_operations", &groups, operation_batch)
+                // Compressed partitions can be small on disk but contain
+                // many operations. Bound both rows and metadata per scan.
+                let mut groups = Vec::<&[String]>::new();
+                for chunk in operation_files.chunks(selection::MAX_OPERATION_FILES) {
+                    groups.extend(parquet_batches(&reader.root, chunk, check)?);
+                }
+                if groups.is_empty() {
+                    groups.push(&[]);
+                }
+                inputs.materialize("selected_operations", &groups, |files, first| {
+                    let rows = operation_batch(files, first)?;
+                    Ok(format!(
+                        "SELECT {} FROM ({rows})",
+                        selection::OPERATION_FACTS
+                    ))
+                })
             })?;
             "SELECT * FROM selected_operations".into()
         } else if batched_operations {

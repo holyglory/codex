@@ -109,7 +109,7 @@ pub(super) fn populate(
         return Ok(());
     }
     let files = files.into_iter().collect::<Vec<_>>();
-    for batch in parquet_batches(root, &files)? {
+    for batch in parquet_batches(root, &files, check)? {
         check()?;
         let source = parquet_source(
             &root.join("segments"),

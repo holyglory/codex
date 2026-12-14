@@ -787,6 +787,7 @@ fn global_analytics_publishes_all_valid_batches_above_the_combined_footer_budget
         /*output_tokens_delta*/ -1,
         "correct the final observation",
     ))?;
+    canonical(&root);
     capture(&root, "tail", /*at*/ 1_011, /*total*/ 61);
     let reference = UsageReader::open_at(&root)?;
     let expected = reference.performance_review(TimeRange::all(), &UsageFilter::default())?;

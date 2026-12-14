@@ -51,8 +51,12 @@ fn checkpoint(connection: &Connection) -> Result<()> {
 }
 
 const PARTITION_ROWS: usize = REVIEW_PARTITION_SIZE as usize;
-const MAX_OPERATION_FILES: usize = 8;
+pub(super) const MAX_OPERATION_FILES: usize = 8;
 const MAX_OPERATION_ROWS: usize = MAX_OPERATION_FILES * PARTITION_ROWS;
+pub(super) const OPERATION_FACTS: &str = "kind,thread_id,repository_id,tool,phase,activity,classification,outcome,agent_id, \
+     work_native_project_id,workstream_id,work_outcome_id,operation_id,response_id, \
+     started_at_ms,ended_at_ms,terminal_observed,attempt_number,retry_of_operation_id, \
+     rework_of_operation_id";
 
 /// Bound both open Parquet readers and the uncompressed rows since the
 /// last checkpoint. A missing count costs a full first-sequence partition.
@@ -109,12 +113,7 @@ pub(super) fn materialize_operations(
         } else {
             "INSERT INTO report_slice.operation_facts BY NAME"
         };
-        let insert = format!(
-            "{write} SELECT kind,thread_id,repository_id,tool,phase,activity, \
-             classification,outcome,agent_id,work_native_project_id,workstream_id, \
-             work_outcome_id,operation_id,response_id,started_at_ms,ended_at_ms, \
-             terminal_observed,attempt_number,retry_of_operation_id,rework_of_operation_id FROM ({source})"
-        );
+        let insert = format!("{write} SELECT {OPERATION_FACTS} FROM ({source})");
         connection.execute_batch(&insert).map_err(query_error)?;
         // DuckDB can report zero changed rows for CREATE TABLE AS. Measure
         // the committed table itself, including the first batch and tail.
