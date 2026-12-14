@@ -49,7 +49,7 @@ impl RetentionPolicy {
 pub(crate) struct Maintenance {
     detail: crate::detail_retention::Maintenance,
     corrections: crate::correction_retention::Maintenance,
-    operations: crate::operation_id_maintenance::Maintenance,
+    pub(crate) operations: crate::operation_id_maintenance::Recovery,
 }
 
 impl Maintenance {
@@ -57,7 +57,7 @@ impl Maintenance {
     /// A retained merge can continue on the next recovery request without
     /// making publication wait for unrelated periodic retention work.
     pub(crate) fn resume_publication(&mut self, root: &Path) -> Result<bool> {
-        self.operations.step(root, /*max_entries*/ 16_384)
+        self.operations.step(root)
     }
 }
 

@@ -18,7 +18,7 @@ fn unrelated_publication_failure_requests_full_maintenance() {
         .expect("unsupported manifest fixture");
     let (wake, receiver) = mpsc::channel();
     let (warm, _ready) = mpsc::channel();
-    let (maintenance, requests) = mpsc::sync_channel(/*bound*/ 1);
+    let (maintenance, requests) = maintenance_channel(Default::default());
     let (headline, _headlines) = mpsc::sync_channel(/*bound*/ 1);
     let (global, _globals) = mpsc::sync_channel(/*bound*/ 1);
     std::thread::scope(|scope| {
@@ -261,7 +261,7 @@ fn full_projection_slots_retry_without_another_capture_after_readers_leave() -> 
     ))?;
     let (wake, receiver) = mpsc::channel();
     let (warm, ready) = mpsc::channel();
-    let (maintenance, requests) = mpsc::sync_channel(/*bound*/ 1);
+    let (maintenance, requests) = maintenance_channel(Default::default());
     let (headline, _headlines) = mpsc::sync_channel(/*bound*/ 1);
     let (global, _globals) = mpsc::sync_channel(/*bound*/ 1);
     let path = root.to_path_buf();

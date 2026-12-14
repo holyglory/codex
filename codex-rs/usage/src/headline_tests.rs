@@ -539,6 +539,132 @@ fn bootstrap_commits_bounded_batches_and_resumes_without_redecoding() {
             .provider_total_tokens,
         Some(65)
     );
+    check_small_inventory_appends(&root, manifest, &reader);
+}
+
+fn inventory_connection(root: &Path) -> duckdb::Connection {
+    let config = duckdb::Config::default()
+        .enable_autoload_extension(/*enabled*/ false)
+        .expect("no downloads")
+        .threads(/*thread_num*/ 1)
+        .expect("one writer")
+        .max_memory("128MB")
+        .expect("memory limit")
+        .with("max_temp_directory_size", "256MB")
+        .expect("spill limit");
+    duckdb::Connection::open_with_flags(root.join("headline-writer.duckdb"), config)
+        .expect("open existing private index")
+}
+
+fn inventory_layout(root: &Path, expected: u64) -> (u64, u64) {
+    let connection = inventory_connection(root);
+    let (groups, slots, live, primary_key): (u64, u64, u64, bool) = connection
+        .query_row(
+            "SELECT count(DISTINCT row_group_id), sum(\"count\")::UBIGINT, \
+                (SELECT count(*) FROM files), \
+                (SELECT pk FROM pragma_table_info('files') WHERE name='file') \
+             FROM pragma_storage_info('files') WHERE column_name='file' AND segment_type='VARCHAR'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("inventory layout");
+    assert!(primary_key);
+    assert_eq!(live, expected);
+    (groups, slots)
+}
+
+fn check_small_inventory_appends(
+    root: &Path,
+    mut manifest: UsageManifest,
+    pinned: &UsageHeadlineReader,
+) {
+    // Reproduce many small publications without decoding the segments again.
+    // Each writer reopens the checkpointed table. All keys are still live.
+    for (batch, names) in manifest.segment_files.chunks(2).enumerate() {
+        let connection = inventory_connection(root);
+        if batch == 0 {
+            connection
+                .execute_batch(
+                    "CREATE OR REPLACE TABLE files(file VARCHAR PRIMARY KEY, kind VARCHAR)",
+                )
+                .expect("empty legacy inventory");
+        }
+        let mut files = connection.appender("files").expect("inventory appender");
+        for name in names {
+            files
+                .append_row([name.as_str(), "observations"])
+                .expect("index live file");
+        }
+        files.flush().expect("commit small batch");
+        drop(files);
+        connection.execute_batch("CHECKPOINT").expect("checkpoint");
+    }
+    let (fragmented, slots) = inventory_layout(root, 65);
+    assert_eq!(slots, 65);
+    assert!(fragmented >= 32, "many tiny groups without deleted rows");
+
+    let append = |manifest: &mut UsageManifest, id: &str, value| {
+        let file = format!("segment-{id}.parquet");
+        let segment = UsageSegment::new(
+            /*segment_hour*/ 0,
+            vec![observation(id, /*at_ms*/ 1_000, Some(value))],
+        )
+        .expect("segment");
+        std::fs::write(
+            root.join("segments").join(&file),
+            ParquetSegmentCodec.encode(&segment).expect("encode"),
+        )
+        .expect("immutable fixture");
+        manifest.segment_files.push(file);
+        manifest.mark_snapshot(/*watermark*/ 0, Freshness::Fresh);
+        crate::ManifestStore::new(root.join("manifest.json"))
+            .save(manifest)
+            .expect("publish source");
+    };
+    // Retire one real observation. Interrupt after importing its replacement
+    // but before installing a new immutable headline.
+    manifest.segment_files.remove(0);
+    append(&mut manifest, "replacement", 29);
+    {
+        let mut builder = UsageHeadlinePublisher::open_at(root)
+            .expect("reconcile fragmented inventory")
+            .expect("one replacement");
+        assert!(!builder.step().expect("commit replacement"));
+        assert_eq!(builder.imported_files(), 1);
+    }
+    assert_eq!(
+        UsageHeadlineReader::open_at(root)
+            .expect("reader")
+            .expect("old publication until restart")
+            .snapshot()
+            .snapshot_id,
+        pinned.snapshot().snapshot_id
+    );
+    assert_eq!(index(root), 0);
+    let resumed = UsageHeadlineReader::open_at(root)
+        .expect("reader")
+        .expect("resumed publication");
+    let (compacted, _) = inventory_layout(root, 65);
+    append(&mut manifest, "follow-up", 7);
+    assert_eq!(index(root), 1);
+    let latest = UsageHeadlineReader::open_at(root)
+        .expect("reader")
+        .expect("ordinary append");
+    let filter = UsageFilter::default().for_repository("repo");
+    for (reader, count, total) in [(pinned, 65, 65), (&resumed, 65, 93), (&latest, 66, 100)] {
+        let totals = reader
+            .totals(TimeRange::all(), &filter)
+            .expect("tokens")
+            .expect("exact");
+        assert_eq!(totals.token_observations, count);
+        assert_eq!(totals.provider_total_tokens, Some(total));
+    }
+    let (appended, _) = inventory_layout(root, 66);
+    assert!(
+        compacted <= 2,
+        "fragmented inventory still has {compacted} groups after publication"
+    );
+    assert_eq!(appended, compacted + 1, "healthy inventory was rebuilt");
 }
 
 #[test]
@@ -581,18 +707,7 @@ fn large_headline_index_reuses_files_and_replaces_only_changed_observations() {
     // Seed committed facts without creating hundreds of thousands of files.
     // The writer must reuse them and import only the new Parquet files.
     {
-        let config = duckdb::Config::default()
-            .enable_autoload_extension(/*enabled*/ false)
-            .expect("no downloads")
-            .threads(/*thread_num*/ 1)
-            .expect("one writer")
-            .max_memory("128MB")
-            .expect("memory limit")
-            .with("max_temp_directory_size", "256MB")
-            .expect("spill limit");
-        let writer =
-            duckdb::Connection::open_with_flags(root.join("headline-writer.duckdb"), config)
-                .expect("open existing private index");
+        let writer = inventory_connection(&root);
         let mut files = writer.appender("files").expect("indexed files");
         for generation in 0..FILE_COUNT {
             let stamp = 1_790_000_000_000_000_000 + generation * 1_000_000;

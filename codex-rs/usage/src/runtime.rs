@@ -41,6 +41,33 @@ struct MaintenanceRequest {
     completion: mpsc::SyncSender<()>,
 }
 
+struct MaintenanceHandle {
+    requests: mpsc::SyncSender<MaintenanceRequest>,
+    operations: crate::operation_id_maintenance::Recovery,
+}
+
+fn maintenance_channel(
+    operations: crate::operation_id_maintenance::Recovery,
+) -> (MaintenanceHandle, mpsc::Receiver<MaintenanceRequest>) {
+    let (requests, receiver) = mpsc::sync_channel(/*bound*/ 1);
+    let handle = MaintenanceHandle {
+        requests,
+        operations,
+    };
+    (handle, receiver)
+}
+
+struct PendingMaintenance {
+    kind: MaintenanceKind,
+    done: mpsc::Receiver<()>,
+}
+
+impl PendingMaintenance {
+    fn in_flight(&self) -> bool {
+        self.done.try_recv() == Err(mpsc::TryRecvError::Empty)
+    }
+}
+
 type Publishers = BTreeMap<PathBuf, PublisherRegistration>;
 static PUBLISHERS: OnceLock<Mutex<Publishers>> = OnceLock::new();
 
@@ -145,7 +172,8 @@ impl UsagePublisherRuntime {
                 }
             })?;
         let worker_root = root.clone();
-        let (maintenance, maintain) = mpsc::sync_channel::<MaintenanceRequest>(/*bound*/ 1);
+        let mut retention_maintenance = crate::retention::Maintenance::default();
+        let (maintenance, maintain) = maintenance_channel(retention_maintenance.operations.clone());
         let (headline, headlines) = mpsc::sync_channel(/*bound*/ 1);
         let (global, globals) = mpsc::sync_channel(/*bound*/ 1);
         let global_root = root.clone();
@@ -161,7 +189,6 @@ impl UsagePublisherRuntime {
         let maintenance_worker = std::thread::Builder::new()
             .name("codex-usage-retention".into())
             .spawn(move || {
-                let mut retention_maintenance = crate::retention::Maintenance::default();
                 let mut pending = None;
                 while let Some(request) = pending.take().or_else(|| maintain.recv().ok()) {
                     let now_ms = std::time::SystemTime::now()
@@ -266,7 +293,7 @@ fn publish_loop(
     root: PathBuf,
     receiver: mpsc::Receiver<()>,
     warm: mpsc::Sender<()>,
-    maintenance: mpsc::SyncSender<MaintenanceRequest>,
+    maintenance: MaintenanceHandle,
     headline: mpsc::SyncSender<()>,
     global: mpsc::SyncSender<()>,
 ) {
@@ -285,15 +312,15 @@ fn publish_until_shutdown(
     root: PathBuf,
     receiver: mpsc::Receiver<()>,
     warm: mpsc::Sender<()>,
-    maintenance: mpsc::SyncSender<MaintenanceRequest>,
+    maintenance: MaintenanceHandle,
     headline: mpsc::SyncSender<()>,
     global: mpsc::SyncSender<()>,
     mut next_maintenance: Instant,
 ) {
     let journal = crate::UsageJournal::new(root.join("events.jsonl"));
     let mut warm = Some(warm);
-    let mut retention = None::<mpsc::Receiver<()>>;
-    let mut recovery = None::<mpsc::Receiver<()>>;
+    let mut retention = None::<PendingMaintenance>;
+    let mut recovery = None::<PendingMaintenance>;
     let mut failure = None;
     let mut settled = None::<JournalCheckpoint>;
     let mut pause_until = Instant::now();
@@ -405,6 +432,23 @@ fn publish_until_shutdown(
             continue;
         };
 
+        retention = retention.filter(PendingMaintenance::in_flight);
+        recovery = recovery.filter(PendingMaintenance::in_flight);
+        // A queued wake cannot interrupt an ongoing scan or reclamation.
+        // The failed batch has released its writer lock. Advance just the
+        // shared operation merge, then check for shutdown and retry as usual.
+        if kind == MaintenanceKind::PublicationRecovery
+            && (retention.is_some()
+                || recovery
+                    .as_ref()
+                    .is_some_and(|pending| pending.kind == MaintenanceKind::Reclaim))
+        {
+            if maintenance.operations.step(&root).is_err() {
+                tracing::debug!("usage maintenance deferred after failure");
+            }
+            continue;
+        }
+
         // One in-flight routine pass and one urgent request are enough.
         // Never block publication on queue space or a periodic retention pass.
         let slot = match kind {
@@ -414,19 +458,21 @@ fn publish_until_shutdown(
             }
             MaintenanceKind::PublicationRecovery | MaintenanceKind::Reclaim => &mut recovery,
         };
-        if slot
-            .as_ref()
-            .is_none_or(|done| done.try_recv() != Err(mpsc::TryRecvError::Empty))
-        {
+        if slot.is_none() {
             let (completion, completed) = mpsc::sync_channel(/*bound*/ 1);
             let request = MaintenanceRequest { kind, completion };
-            *slot = maintenance.try_send(request).ok().map(|()| completed);
+            if maintenance.requests.try_send(request).is_ok() {
+                *slot = Some(PendingMaintenance {
+                    kind,
+                    done: completed,
+                });
+            }
         }
         // Only a failed publication yields to its recovery step. Bound that
         // wait too, since an earlier retention pass might still be running.
         if failure.is_some()
-            && let Some(done) = slot.as_ref()
-            && done.recv_timeout(Duration::from_secs(/*secs*/ 1))
+            && let Some(pending) = slot.as_ref()
+            && pending.done.recv_timeout(Duration::from_secs(/*secs*/ 1))
                 != Err(mpsc::RecvTimeoutError::Timeout)
         {
             *slot = None;

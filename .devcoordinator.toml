@@ -695,7 +695,7 @@ timeout_seconds = 9600
 [test.usage-freshness-replay.env]
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
-CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi7-freshness"
 [[test.usage-freshness-replay.check]]
 name = "replay-private-journal-and-measure-index-writes"
 tier = "release"

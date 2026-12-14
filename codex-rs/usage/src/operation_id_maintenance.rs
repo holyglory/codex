@@ -1,7 +1,8 @@
-//! Bounded operation-address merging and retirement on the existing worker.
+//! Bounded operation-address merging and retirement.
 use std::fs::TryLockError;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use crate::ManifestStore;
 use crate::Result;
@@ -23,6 +24,23 @@ use crate::review_projection::{self};
 use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::invalid;
 use crate::storage_file;
+
+/// Retention and the publisher can take turns advancing the same pinned
+/// merge. Neither waits for the other or holds this lock across unrelated work.
+#[derive(Clone, Default)]
+pub(crate) struct Recovery(Arc<Mutex<Maintenance>>);
+
+impl Recovery {
+    pub(crate) fn step(&self, root: &Path) -> Result<bool> {
+        match self.0.try_lock() {
+            Ok(mut maintenance) => maintenance.step(root, /*max_entries*/ 16_384),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(invalid("operation-id maintenance lock poisoned"))
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Maintenance {
@@ -274,4 +292,4 @@ impl Job {
 
 #[cfg(test)]
 #[path = "operation_id_maintenance_tests.rs"]
-mod tests;
+pub(crate) mod tests;

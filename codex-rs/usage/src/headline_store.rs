@@ -66,6 +66,53 @@ impl Drop for SpillDirectory {
     }
 }
 
+// Reopening the writer for small appends can leave thousands of tiny row
+// groups in the indexed inventory. Reading even a few names per group then
+// costs a block per group. Allow ordinary appends to accumulate between merges.
+fn compact_file_inventory(connection: &mut Connection, expected: u64) -> Result<()> {
+    const MIN_GROUPS: u64 = 32;
+    const MIN_FILES_PER_GROUP: u64 = 1_024;
+
+    if expected == 0 {
+        return Ok(());
+    }
+    // Count the first data segment of each group once, regardless of string
+    // compression, additional segments or separate validity vectors.
+    let groups: u64 = connection
+        .query_row(
+            "SELECT count(*)::UBIGINT FROM pragma_storage_info('files') \
+             WHERE column_name='file' AND segment_type='VARCHAR' AND segment_id=0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(query_error("inventory"))?;
+    if groups < MIN_GROUPS || expected / groups >= MIN_FILES_PER_GROUP {
+        return Ok(());
+    }
+
+    // Scan the fragmented table once. Preserve the primary key and swap the
+    // inventory atomically without rewriting the much larger fact tables.
+    let tx = connection.transaction().map_err(query_error("begin"))?;
+    tx.execute_batch(
+        "CREATE TABLE repacked_files(file VARCHAR PRIMARY KEY, kind VARCHAR); \
+         INSERT INTO repacked_files SELECT file, kind FROM files",
+    )
+    .map_err(query_error("inventory"))?;
+    let copied: u64 = tx
+        .query_row("SELECT count(*)::UBIGINT FROM repacked_files", [], |row| {
+            row.get(0)
+        })
+        .map_err(query_error("inventory"))?;
+    if copied != expected {
+        return Err(invalid(
+            "incomplete compacted token headline file inventory",
+        ));
+    }
+    tx.execute_batch("DROP TABLE files; ALTER TABLE repacked_files RENAME TO files")
+        .map_err(query_error("inventory"))?;
+    tx.commit().map_err(query_error("commit"))
+}
+
 // Borrow relative names from the manifest. Streaming the file inventory
 // avoids indexing full paths and joining every historical fact to every
 // candidate, even when the new prefix just appends a single file.
@@ -97,6 +144,7 @@ fn reconcile_files(
         let expected: u64 = connection
             .query_row("SELECT count(*)::UBIGINT FROM files", [], |row| row.get(0))
             .map_err(query_error("inventory"))?;
+        compact_file_inventory(connection, expected)?;
         let schema = Arc::new(Schema::new(vec![
             Field::new("file", DataType::Utf8, /*nullable*/ false),
             Field::new("kind", DataType::Utf8, /*nullable*/ true),

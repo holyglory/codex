@@ -67,16 +67,31 @@ fn streaming_merge_preserves_appended_runs_and_pinned_reader_files() {
     .expect("two-run job");
     assert!(!job.step(/*max_entries*/ 1).expect("bounded first input"));
     let appended = publish(root, "third");
-    let mut maintenance = Maintenance { job: Some(job) };
-    for _ in 0..8 {
-        maintenance
-            .step(root, /*max_entries*/ 1)
-            .expect("bounded merge and install");
-        if maintenance.job.is_none() {
-            break;
-        }
+    let retention = crate::retention::Maintenance::default();
+    let recovery = retention.operations.clone();
+    {
+        let mut maintenance = retention.operations.0.lock().expect("retention owns merge");
+        maintenance.job = Some(job);
+        assert!(
+            maintenance
+                .step(root, /*max_entries*/ 1)
+                .expect("consume the second input")
+        );
+        assert!(maintenance.job.is_some());
+        assert!(!recovery.step(root).expect("busy merge yields immediately"));
     }
-    assert!(maintenance.job.is_none());
+    // Three runs are below the trigger. Only resuming the pinned, partially
+    // streamed job can complete the merge and retain the appended run.
+    assert!(recovery.step(root).expect("publisher resumes the merge"));
+    assert!(
+        retention
+            .operations
+            .0
+            .lock()
+            .expect("retention sees the install")
+            .job
+            .is_none()
+    );
     let current = ManifestStore::new(root.join("manifest.json"))
         .load()
         .expect("installed manifest");
@@ -267,12 +282,7 @@ fn merge_filters_retired_sequence_before_selecting_same_id_and_rejects_live_dupl
     assert!(duplicate.step(/*max_entries*/ 4).is_err());
 }
 
-#[test]
-fn run_cap_preserves_capture_and_snapshot_until_bounded_maintenance_unblocks_publication() {
-    let directory = tempdir().expect("directory");
-    let root_path = directory.path().join(crate::USAGE_DIRECTORY_NAME);
-    std::fs::create_dir_all(&root_path).expect("usage root");
-    let root = root_path.as_path();
+pub(crate) fn install_full_operation_index(root: &Path) -> (crate::UsageManifest, i64) {
     let now_ms = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
@@ -366,7 +376,18 @@ fn run_cap_preserves_capture_and_snapshot_until_bounded_maintenance_unblocks_pub
         (updated.watermark, updated_index.runs),
         (manifest.watermark + 1, index.runs)
     );
-    manifest = updated;
+    (updated, now_ms)
+}
+
+#[test]
+fn run_cap_preserves_capture_and_snapshot_until_bounded_maintenance_unblocks_publication() {
+    let directory = tempdir().expect("directory");
+    let root_path = directory.path().join(crate::USAGE_DIRECTORY_NAME);
+    std::fs::create_dir_all(&root_path).expect("usage root");
+    let root = root_path.as_path();
+    let (manifest, now_ms) = install_full_operation_index(root);
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(root).expect("publisher");
     let pinned = UsageReader::open_at(root).expect("snapshot at cap");
     let mut late = UsageRecord::new_millis(
         "after-cap",
