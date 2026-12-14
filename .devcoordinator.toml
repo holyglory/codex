@@ -326,7 +326,7 @@ command = [
     (package(codex-core) &
         (test(scenarios) | test(account_profile) | test(account_capacity)
         | test(rejected_profiles_survive_same_turn_reentry) | test(usage_work)
-        | test(token_usage_rollout) | test(unified_exec) | test(compact_resume_fork)
+        | test(token_usage_rollout) | test(usage_stats) | test(unified_exec) | test(compact_resume_fork)
         | test(local_compaction_retries_preserve_instructions_and_tool_metadata)
         | test(prompt_caching) | test(apps_catalog_persistence)
         | test(settings_commits) | test(idle_mail_survives_eviction_and_preserves_followup_order)
@@ -394,6 +394,7 @@ command = [
     """
     (package(codex-core) &
         (test(scenarios) | test(snapshot) | test(account) | test(usage_work) | test(prompt_caching)
+        | test(usage_stats) | test(token_usage_rollout)
         | test(additional_context) | test(suite::compact::) | test(executor_discovery_v2)
         | test(mcp_tool_exposure) | test(model_visible_layout) | test(pending_input)
         | test(request_plugin_install) | test(skills_extension) | test(token_budget)))

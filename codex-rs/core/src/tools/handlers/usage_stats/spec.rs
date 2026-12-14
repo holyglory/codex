@@ -64,7 +64,7 @@ pub(super) fn usage_stats_spec() -> ToolSpec {
         ),
         (
             "outcome_cursor".to_string(),
-            JsonSchema::string(Some("For performance_review, continue its fixed outcome snapshot; expired cursors require a new first page.".to_string())),
+            JsonSchema::string(Some("For performance_review, pass outcomes.nextCursor with the same scope until null, even on pages with no rows. Append outcomes.rows in order. For each reportSections entry, set value at its JSON Pointer path or append items (offset in elements) or text (offset in UTF-8 bytes). Expired cursors require a new first page.".to_string())),
         ),
         (
             "outcome_limit".to_string(),
