@@ -23,6 +23,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 mod global_review;
 mod outcomes;
@@ -34,7 +35,10 @@ mod spec;
 const TOOL_NAME: &str = "usage_stats";
 const MAX_OUTPUT_BYTES: usize = 16 * 1_024;
 
-pub struct UsageStatsHandler;
+#[derive(Default)]
+pub struct UsageStatsHandler {
+    query_lock: Arc<tokio::sync::Mutex<()>>,
+}
 
 #[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,6 +135,10 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
         spec::usage_stats_spec()
     }
 
+    fn supports_parallel_tool_calls(&self) -> bool {
+        true
+    }
+
     fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a> {
         Box::pin(async move {
             let ToolPayload::Function { arguments } = &invocation.payload else {
@@ -139,10 +147,20 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
             let args: UsageStatsArgs = serde_json::from_str(arguments)
                 .map_err(|_| tool_error("usage_stats arguments are invalid"))?;
             let context = UsageStatsContext::from_invocation(&invocation)?;
-            let value =
-                tokio::task::spawn_blocking(move || snapshots::execute_request(&context, args))
-                    .await
-                    .map_err(|_| storage_error())??;
+            // Review continuations only read a frozen result. Serialize storage
+            // queries with each other, independently of unrelated tool calls.
+            let guard = if args.outcome_cursor.is_some() {
+                None
+            } else {
+                Some(Arc::clone(&self.query_lock).lock_owned().await)
+            };
+            let value = tokio::task::spawn_blocking(move || {
+                // Cancellation of the caller does not stop a running query.
+                let _guard = guard;
+                snapshots::execute_request(&context, args)
+            })
+            .await
+            .map_err(|_| storage_error())??;
             Ok(boxed_tool_output(bounded_output(value)?))
         })
     }

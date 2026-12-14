@@ -1672,7 +1672,7 @@ fn add_core_utility_tools(
     }
     // Local usage is a downstream built-in, independent of the provider's tool catalog.
     if features.enabled(Feature::LocalAccountAndUsageTools) {
-        registry.add(UsageStatsHandler);
+        registry.add(UsageStatsHandler::default());
         registry.add(UsageActivityHandler);
         registry.add(UsageWorkHandler);
         registry.add(UsageWorkBoundaryHandler);
