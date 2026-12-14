@@ -30,6 +30,75 @@ fn metadata_files(root: &Path) -> Result<std::collections::BTreeMap<std::path::P
 }
 
 #[test]
+#[ignore = "requires isolated copies of the complete global review inputs"]
+fn private_replay_rebuilds_global_review() -> Result<()> {
+    use crate::GlobalReviewPublication;
+    use crate::GlobalReviewPublisher;
+    use crate::GlobalReviewReader;
+    use crate::UsageJournal;
+    use crate::UsageReader;
+    use crate::UsageRecord;
+
+    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
+    assert!(root.join(".private-replay").is_file());
+    let source = UsageReader::open_at(&root)?;
+    let manifest = source.manifest();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    assert_eq!(journal.checkpoint()?.sequence, manifest.watermark);
+    assert!(GlobalReviewReader::open_at(&root)?.is_none());
+    let start = std::time::Instant::now();
+    let mut publisher = GlobalReviewPublisher::open_at(&root)?.expect("new private store");
+    assert_eq!(publisher.publish()?, GlobalReviewPublication::Published);
+    drop(publisher);
+    let first = GlobalReviewReader::open_at(&root)?.expect("completed report");
+    assert_eq!(
+        first.snapshot().included_journal_watermark,
+        manifest.watermark
+    );
+    let report = first.report();
+    let totals = &manifest.snapshot_totals;
+    let measured = report["tokens"].as_array().expect("token categories");
+    for (category, expected) in [
+        ("input_tokens", totals.input_tokens),
+        ("cached_input_tokens", totals.cached_input_tokens),
+        ("output_tokens", totals.output_tokens),
+        ("reasoning_output_tokens", totals.reasoning_output_tokens),
+    ] {
+        let row = measured
+            .iter()
+            .find(|r| r["category"] == category)
+            .expect("category");
+        assert_eq!(row["measuredTokens"], expected, "{category}");
+    }
+    let outcomes = &report["outcomes"];
+    assert_eq!(
+        outcomes["totals"]["operations"],
+        report["counts"]["operations"]
+    );
+    assert_eq!(outcomes["timing"], report["timing"]);
+    assert_eq!(outcomes["cost"], report["cost"]);
+    assert_eq!(outcomes["contextSize"], report["contextSize"]);
+    assert_ne!(report["workBindings"]["coverage"], "unavailable");
+    journal.append_record(UsageRecord::new_millis(
+        "after-global-publication",
+        manifest.watermark_at_ms.saturating_add(1),
+        /*input_tokens*/ 1,
+        /*output_tokens*/ 1,
+    ))?;
+    let reopened = GlobalReviewReader::open_at(&root)?.expect("report survives new capture");
+    assert_eq!(reopened.snapshot().pending_entries, 1);
+    assert_eq!(reopened.report(), report);
+    eprintln!(
+        "Global review verified through {} in {:?}, {} bytes, {} outcome rows",
+        manifest.watermark,
+        start.elapsed(),
+        serde_json::to_vec(report)?.len(),
+        outcomes["totalRows"]
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires isolated copies of the journal and publisher inputs"]
 fn private_replay_keeps_reports_advancing() -> Result<()> {
     use crate::JournalReadLimits;

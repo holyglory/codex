@@ -4,6 +4,12 @@
 set -euo pipefail
 umask 077
 source_root="$HOME/.codex/usage-v2"
+mode=${2:-projection}
+case "$mode" in
+  projection) check=private_replay_keeps_reports_advancing ;;
+  global) check=private_replay_rebuilds_global_review ;;
+  *) exit 2 ;;
+esac
 test -f "$source_root/.segment-readers.lock"
 scratch=$(mktemp -d -- "$1/projection-replay.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
@@ -14,9 +20,15 @@ flock -s 9
 (
   exec 8<"$source_root/.readers.lock"
   flock -s 8
-  python3 - "$source_root" "$root" <<'PY'
+  python3 - "$source_root" "$root" "$mode" <<'PY'
 import fcntl, json, pathlib, re, shutil, sys
-source, dest = map(pathlib.Path, sys.argv[1:])
+source, dest = map(pathlib.Path, sys.argv[1:3])
+global_review = sys.argv[3] == "global"
+# Read before the manifest so the chosen compaction runs cannot refer to
+# newer sources than the pinned generation. The segment reader protects them.
+if global_review:
+    index = source / "review-compaction.json"
+    compacted = json.loads(index.read_bytes())
 guard = source / ".manifest-pages.lock"
 pages = None
 if guard.exists():
@@ -40,7 +52,8 @@ def copy(name):
     if src.is_symlink():
         raise SystemExit("Unexpected link")
     target = dest / "segments" / name
-    shutil.copyfile(src, target)
+    # Compacted runs validate the modification time as well as file size.
+    shutil.copy2(src, target)
     return target
 
 review = json.loads(copy(slot).read_bytes())
@@ -75,9 +88,50 @@ for page in review.get("metadataPages", [[], []])[1]:
 for item in partitions:
     for key in ("file", "operationIndexFile", "membershipFile"):
         copy(item[key])
+if global_review:
+    # The replay needs only the complete logical set of contribution inputs.
+    # Copy each validated compacted pair once and keep any recent fragments.
+    covered = set()
+    for run in compacted["runs"]:
+        for key in ("data", "membership"):
+            path = copy(run[key + "_file"])
+            st = path.stat()
+            if (st.st_size, st.st_mtime_ns) != (run[key + "_bytes"], run[key + "_modified_ns"]):
+                raise SystemExit("Compaction input identity changed")
+        covered.update(run["sources"])
+    (dest / index.name).write_text(json.dumps(compacted))
+    for name in (manifest["tokenRollupFiles"] + review["operationRollupFiles"]
+                 + review["contributionRollupFiles"]):
+        copy(name)
+    fragments = review["contributionFragments"]
+    for page in review.get("metadataPages", [[]])[0]:
+        fragments.extend(json.loads((dest / "review-pages" / page).read_bytes()))
+    for item in fragments:
+        if item["file"] not in covered:
+            copy(item["file"])
+            copy(item["membershipFile"])
+    # Pin a complete, published prefix so the manifest is an independent
+    # oracle for the totals. Later journal entries are tested separately.
+    with (source / "events.jsonl").open("rb") as events:
+        header = events.read(96)
+        end = manifest["journalByteOffset"]
+        if header.startswith(b'{"journalBase":['):
+            end += len(header) - json.loads(header)["journalBase"][1]
+        if not 0 < end <= events.seek(0, 2):
+            raise SystemExit("Journal prefix unavailable")
+        events.seek(0)
+        with (dest / "events.jsonl").open("wb") as target:
+            while end:
+                block = events.read(min(end, 1 << 20))
+                if not block:
+                    raise SystemExit("Journal truncated during copy")
+                target.write(block)
+                end -= len(block)
+    print("Copied global review inputs", manifest["watermark"], len(partitions),
+          len(compacted["runs"]), len(fragments), flush=True)
 PY
   # Retain binding history until the copy covers the captured journal.
-  cp "$source_root/events.jsonl" "$root"
+  if [[ "$mode" == projection ]]; then cp "$source_root/events.jsonl" "$root"; fi
   for data in work-bindings.jsonl work-binding-store; do
     if [[ -e "$source_root/$data" ]]; then cp -R "$source_root/$data" "$root/"; fi
   done
@@ -85,5 +139,6 @@ PY
 flock -u 9
 touch "$root/.private-replay"
 export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1
+if [[ "$mode" == global ]]; then export CODEX_USAGE_PROFILE_REPORT=1; fi
 CODEX_USAGE_REPLAY_ROOT="$root" just test --locked -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
-  --success-output immediate -E 'test(private_replay_keeps_reports_advancing)'
+  --success-output immediate -E "test(=projection_storage::tests::$check)"
