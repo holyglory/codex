@@ -1,3 +1,6 @@
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::metadata::KeyValue;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use tempfile::tempdir;
@@ -735,6 +738,21 @@ fn global_analytics_preparation_defers_large_footer_plans_without_starting_repor
             before
         );
     }
+    std::fs::write(&operation, b"PAR1invalid footer").expect("malformed metadata");
+    {
+        let mut builder = GlobalReviewPublisher::open_at(&root)
+            .expect("builder")
+            .expect("unpublished prefix");
+        assert!(matches!(
+            builder.publish(),
+            Err(StorageError::InvalidData(_))
+        ));
+        assert!(!builder.work.0.join("report.duckdb").exists());
+        assert_eq!(
+            std::fs::read(root.join(PUBLICATION)).expect("previous publication"),
+            before
+        );
+    }
     std::fs::write(operation, original).expect("restore queried operation source");
     publish(&root);
     assert_eq!(
@@ -745,6 +763,76 @@ fn global_analytics_preparation_defers_large_footer_plans_without_starting_repor
             .included_journal_watermark,
         2
     );
+}
+
+#[test]
+fn global_analytics_publishes_all_valid_batches_above_the_combined_footer_budget() -> Result<()> {
+    let home = tempdir()?;
+    let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
+    for index in 0..11 {
+        capture(
+            &root,
+            &format!("record-{index}"),
+            1_000 + index,
+            /*total*/ 57,
+        );
+        canonical(&root);
+    }
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    journal.append_correction(crate::UsageCorrection::new(
+        "adjustment",
+        "record-10",
+        /*observed_at*/ 2,
+        /*input_tokens_delta*/ -13,
+        /*output_tokens_delta*/ -1,
+        "correct the final observation",
+    ))?;
+    capture(&root, "tail", /*at*/ 1_011, /*total*/ 61);
+    let reference = UsageReader::open_at(&root)?;
+    let expected = reference.performance_review(TimeRange::all(), &UsageFilter::default())?;
+    let descriptor =
+        crate::review_projection::load_review_projection_shared(&root, reference.manifest())?
+            .expect("published observations");
+    drop(reference);
+
+    // Keep the accepted rows unchanged. Real key/value metadata makes the
+    // combined footers exceed 64 MiB with only a handful of observations.
+    let mut total_bytes = 0;
+    for fragment in &descriptor.contribution_fragments {
+        let path = segment_path(&root, &fragment.file)?;
+        let batch = ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?)
+            .expect("valid observation fragment")
+            .build()
+            .expect("readable fragment")
+            .next()
+            .expect("one batch")
+            .expect("one observation");
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path)?, batch.schema(), /*props*/ None)
+                .expect("fixture writer");
+        let annotation = "x".repeat(6 * 1024 * 1024);
+        total_bytes += annotation.len() as u64;
+        writer.append_key_value_metadata(KeyValue::new("annotation".to_string(), annotation));
+        writer.write(&batch).expect("same observation");
+        writer.close().expect("valid enlarged footer");
+    }
+    assert!(total_bytes > FOOTER_BUDGET);
+    publish(&root);
+    let published = GlobalReviewReader::open_at(&root)?.expect("published after batching");
+    assert_eq!(published.report(), &expected);
+    assert_eq!(
+        published.snapshot().included_journal_watermark,
+        journal.checkpoint()?.sequence
+    );
+    capture(&root, "later", /*at*/ 1_012, /*total*/ 63);
+    let pending = GlobalReviewReader::open_at(&root)?.expect("last good snapshot");
+    assert_eq!(pending.report(), &expected);
+    assert_eq!(pending.snapshot().pending_entries, 1);
+    publish(&root);
+    let next = GlobalReviewReader::open_at(&root)?.expect("next complete prefix");
+    assert_eq!(next.snapshot().pending_entries, 0);
+    assert_eq!(next.report()["coverage"]["rawTokenObservations"], 13);
+    Ok(())
 }
 
 #[test]

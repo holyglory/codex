@@ -1473,6 +1473,16 @@ fn check_reused_ids(retire_review: bool) -> Result<()> {
     }
     let clipped = reader.performance_review(TimeRange::from_millis(DAY, DAY + 100)?, &filter)?;
     assert_eq!(clipped.get("providerTokenHours").is_none(), retire_review);
+    // The global builder must choose the same first surviving observation
+    // across a raw-ID reuse and retain all weights once detail has retired.
+    let expected = reader.performance_review(TimeRange::all(), &UsageFilter::default())?;
+    let mut builder = crate::GlobalReviewPublisher::open_at(root)?.expect("new global snapshot");
+    assert_eq!(
+        builder.publish()?,
+        crate::GlobalReviewPublication::Published
+    );
+    let published = crate::GlobalReviewReader::open_at(root)?.expect("complete global review");
+    assert_eq!(published.report(), &expected);
     Ok(())
 }
 
