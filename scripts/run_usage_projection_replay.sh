@@ -7,7 +7,14 @@ source_root="$HOME/.codex/usage-v2"
 mode=${2:-projection}
 case "$mode" in
   projection) check=private_replay_keeps_reports_advancing ;;
-  global) check=private_replay_rebuilds_global_review ;;
+  global)
+    check=private_replay_rebuilds_global_review
+    # Control and candidate checkouts can have identically named cargo
+    # artifacts and older source mtimes. Never run one tree's binary on the other.
+    usage_tree=$(git rev-parse --verify HEAD:codex-rs/usage)
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?}/$usage_tree"
+    printf 'Global review source tree %s\n' "$usage_tree"
+    ;;
   *) exit 2 ;;
 esac
 test -f "$source_root/.segment-readers.lock"

@@ -291,7 +291,7 @@ PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/us
 RUSTUP_TOOLCHAIN = "1.99.1"
 RUST_BACKTRACE = "1"
 RUST_LIB_BACKTRACE = "0"
-CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-rust"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi6-focused"
 V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi6-v8-gnu"
 RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi6-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
 RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi6-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
@@ -359,7 +359,7 @@ PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/us
 RUSTUP_TOOLCHAIN = "1.99.1"
 RUST_BACKTRACE = "1"
 RUST_LIB_BACKTRACE = "0"
-CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-rust"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi6-snapshots"
 V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi6-v8-gnu"
 RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi6-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
 RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi6-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
@@ -664,7 +664,7 @@ timeout_seconds = 11000
 [test.usage-projection.env]
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
-CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi6-usage"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi6-projection"
 INSTA_UPDATE = "no"
 [[test.usage-projection.check]]
 name = "journal-publication-retention-recovery"
@@ -707,7 +707,7 @@ timeout_seconds = 9600
 [test.usage-global-replay.env]
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
-CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi6-usage"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi6-replay"
 INSTA_UPDATE = "no"
 [[test.usage-global-replay.check]]
 name = "rebuild-and-read-complete-private-review"
