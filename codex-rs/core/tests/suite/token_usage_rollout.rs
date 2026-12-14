@@ -329,7 +329,7 @@ async fn global_usage_review_pages_large_cost_breakdowns_through_model_turns() -
             model.experimental_supported_tools.clear();
         })
         .with_config(|config| {
-            let root = config.codex_home.join(USAGE_DIRECTORY_NAME);
+            let root = config.codex_home.as_path().join(USAGE_DIRECTORY_NAME);
             // Many distinct rate cards make even a report with no outcome
             // rows exceed the model tool's complete response budget.
             let at = chrono::Utc::now().timestamp_millis();
