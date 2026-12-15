@@ -324,9 +324,7 @@ class NativeReleaseTest(unittest.TestCase):
 
     def test_local_package_distinguishes_coordinator_and_product_changes(self):
         # This historical GNU wrapper deliberately accepts one product version.
-        from build_multi1_local_package import source_version
-
-        rust_version = source_version()
+        rust_version = "0.177.3+multi.1"
         filename = "build_multi1_local_package.py"
         builder = self.root / "scripts" / filename
         builder.parent.mkdir()
