@@ -822,6 +822,20 @@ fn recent_correction_scans_persist_cursor_without_advancing_snapshot_or_spinning
     )
     .expect("one bounded correction scan despite independent ID work");
     let after = store.load().expect("after maintenance");
+    let bytes = std::fs::read(store.path()).expect("read committed manifest");
+    let (disk, _) = crate::metadata_pages::decode_manifest(store.path(), &bytes)
+        .expect("decode committed manifest");
+    let reloaded = store.load_shared().expect("reopen through cache");
+    let identity = crate::metadata_cache::Identity::from_metadata(
+        &std::fs::metadata(store.path()).expect("file identity"),
+    );
+    eprintln!(
+        "cursor read={} committed={} reread={} cache={:?} file={identity:?}",
+        after.correction_retention_scan_offset,
+        disk.correction_retention_scan_offset,
+        reloaded.value.correction_retention_scan_offset,
+        reloaded.identity,
+    );
     assert_eq!(after.correction_retention_scan_offset, 64);
     assert_eq!(after.snapshot_totals.input_tokens, 66);
 }

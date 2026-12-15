@@ -444,6 +444,23 @@ fn correction_cutoff_advances_without_raw_data_and_never_regresses() {
                 .review_retention_cutoff_at_ms
                 .map_or(cutoff, |prior| prior.max(cutoff)),
         );
-        assert_eq!(store.load().expect("admission metadata"), expected);
+        let observed = store.load().expect("admission metadata");
+        if now > NOW || observed != expected {
+            let bytes = std::fs::read(store.path()).expect("read committed manifest");
+            let (disk, _) = crate::metadata_pages::decode_manifest(store.path(), &bytes)
+                .expect("decode committed manifest");
+            let reloaded = store.load_shared().expect("reopen through cache");
+            let identity = crate::metadata_cache::Identity::from_metadata(
+                &std::fs::metadata(store.path()).expect("file identity"),
+            );
+            eprintln!(
+                "cutoff read={:?} committed={:?} reread={:?} cache={:?} file={identity:?}",
+                observed.correction_retention_cutoff_at_ms,
+                disk.correction_retention_cutoff_at_ms,
+                reloaded.value.correction_retention_cutoff_at_ms,
+                reloaded.identity,
+            );
+        }
+        assert_eq!(observed, expected);
     }
 }
