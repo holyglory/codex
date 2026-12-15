@@ -2,7 +2,8 @@
 //! File identity is checked on every read, including replacements that reset a
 //! store's generation. No file descriptors or query connections stay cached.
 use std::collections::VecDeque;
-use std::fs::Metadata;
+use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,10 +47,36 @@ pub(crate) struct Identity {
     created: Option<SystemTime>,
     #[cfg(unix)]
     inode: (u64, u64),
+    #[cfg(windows)]
+    file: WindowsFileIdentity,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum WindowsFileIdentity {
+    Id(u64, [u8; 16]),
+    Contents(blake3::Hash),
 }
 
 impl Identity {
-    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
+    fn open(path: &Path) -> io::Result<(File, Self)> {
+        let file = File::open(path)?;
+        let identity = Self::for_file(&file)?;
+        Ok((file, identity))
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn for_path(path: &Path) -> io::Result<Self> {
+        Ok(Self::from_metadata(&std::fs::metadata(path)?))
+    }
+
+    #[cfg(not(windows))]
+    fn for_file(file: &File) -> io::Result<Self> {
+        Ok(Self::from_metadata(&file.metadata()?))
+    }
+
+    #[cfg(not(windows))]
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -61,6 +88,50 @@ impl Identity {
             // change immutable contents. Inode + mtime identify replacements.
             inode: (metadata.dev(), metadata.ino()),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn for_path(path: &Path) -> io::Result<Self> {
+        Self::for_file(&File::open(path)?)
+    }
+
+    #[cfg(windows)]
+    fn for_file(mut file: &File) -> io::Result<Self> {
+        use std::io::Seek;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
+        use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
+        use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
+        let metadata = file.metadata()?;
+        // Atomic replacements can share length, creation time and modification
+        // time. Include the volume and the full 128-bit file ID used by ReFS.
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: file owns the live handle and FileIdInfo writes exactly FILE_ID_INFO.
+        let identified = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        let file = if identified != 0 && info.FileId.Identifier != [0; 16] {
+            WindowsFileIdentity::Id(info.VolumeSerialNumber, info.FileId.Identifier)
+        } else {
+            // Some filesystems lack usable file IDs. Hash this same handle,
+            // including when rechecking after decode, and leave it ready to read.
+            file.rewind()?;
+            let hash = blake3::Hasher::new().update_reader(&mut file)?.finalize();
+            file.rewind()?;
+            WindowsFileIdentity::Contents(hash)
+        };
+        Ok(Self {
+            bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            file,
+        })
     }
 }
 
@@ -109,7 +180,12 @@ impl<T: DeserializeOwned> JsonCache<T> {
         decode: impl FnOnce(&[u8]) -> Result<(T, usize)>,
     ) -> Result<Parsed<T>> {
         storage_file::protect_existing(path)?;
-        let identity = Identity::from_metadata(&std::fs::metadata(path)?);
+        // Windows needs a handle even on a hit. Keep it through a miss so
+        // the identity and decoded bytes always come from the same file.
+        #[cfg(windows)]
+        let (file, identity) = Identity::open(path)?;
+        #[cfg(not(windows))]
+        let identity = Identity::for_path(path)?;
         if let Ok(mut entries) = self.entries.lock()
             && let Some(index) = entries
                 .iter()
@@ -122,8 +198,8 @@ impl<T: DeserializeOwned> JsonCache<T> {
         }
         // Decode outside the mutex so one cold file never serializes unrelated
         // report readers. Capture and publication never acquire this mutex.
-        let file = std::fs::File::open(path)?;
-        let identity = Identity::from_metadata(&file.metadata()?);
+        #[cfg(not(windows))]
+        let (file, identity) = Identity::open(path)?;
         let mut contents = Vec::new();
         std::io::Read::read_to_end(&mut &file, &mut contents)?;
         let (value, encoded_bytes) = decode(&contents)?;
@@ -132,7 +208,7 @@ impl<T: DeserializeOwned> JsonCache<T> {
             revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
             identity: Some(identity.clone()),
         };
-        if identity != Identity::from_metadata(&file.metadata()?) {
+        if identity != Identity::for_file(&file)? {
             return Err(crate::StorageError::InvalidData(
                 "usage metadata changed while decoding".into(),
             ));

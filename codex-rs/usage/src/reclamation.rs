@@ -33,7 +33,7 @@ impl SnapshotPin {
         if let Some(name) = parsed.value.review_projection_file.as_deref()
             && let Some(slot) = projection_storage::pin(root, name)?
         {
-            let current = Identity::from_metadata(&std::fs::metadata(store.path())?);
+            let current = Identity::for_path(store.path())?;
             if parsed.identity.as_ref() == Some(&current) {
                 pin.projection = Some(slot);
             } else {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use pretty_assertions::assert_eq;
 use tempfile::tempdir;
 
+use super::Identity;
 use super::JsonCache;
 
 #[test]
@@ -55,6 +56,9 @@ fn snapshot_metadata_caches_large_files_and_evicts_prior_snapshot_without_enlarg
 
 #[test]
 fn parsed_metadata_keeps_opened_file_identity_when_path_is_replaced_during_decode() {
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+
     use serde::Deserialize;
 
     #[derive(Debug)]
@@ -74,27 +78,39 @@ fn parsed_metadata_keeps_opened_file_identity_when_path_is_replaced_during_decod
     let directory = tempdir().expect("directory");
     let path = directory.path().join("metadata.json");
     let replacement = directory.path().join("replacement.json");
-    std::fs::write(
-        &replacement,
-        serde_json::to_vec(&("new", Option::<(String, String)>::None)).expect("new metadata"),
-    )
-    .expect("replacement file");
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&("old", Some((&replacement, &path)))).expect("old metadata"),
-    )
-    .expect("original file");
-    let opened = Some(super::Identity::from_metadata(
-        &std::fs::metadata(&path).expect("old identity"),
-    ));
+    let original = serde_json::to_vec(&("old", Some((&replacement, &path)))).expect("old metadata");
+    let mut next =
+        serde_json::to_vec(&("new", Option::<(String, String)>::None)).expect("new metadata");
+    next.resize(original.len(), b' ');
+    std::fs::write(&path, original).expect("original file");
+    std::fs::write(&replacement, next).expect("replacement file");
+    let before = std::fs::metadata(&path).expect("old metadata");
+    let times = std::fs::FileTimes::new().set_modified(before.modified().expect("old mtime"));
+    #[cfg(windows)]
+    let times = times.set_created(before.created().expect("old creation time"));
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .expect("open replacement")
+        .set_times(times)
+        .expect("match original timestamps");
+    let opened = Some(Identity::for_path(&path).expect("old identity"));
     let cache = JsonCache::<Replacing>::new();
     let old = cache
         .load(&path)
         .expect("atomic replacement does not invalidate opened source");
     assert_eq!((&old.value.0, &old.identity), (&"old".to_owned(), &opened));
-    let current = Some(super::Identity::from_metadata(
-        &std::fs::metadata(&path).expect("replacement identity"),
-    ));
+    let after = std::fs::metadata(&path).expect("replacement metadata");
+    assert_eq!(
+        (after.len(), after.modified().expect("new mtime")),
+        (before.len(), before.modified().expect("old mtime"))
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        after.created().expect("new creation time"),
+        before.created().expect("old creation time")
+    );
+    let current = Some(Identity::for_path(&path).expect("replacement identity"));
     assert_ne!(current, opened);
     let new = cache.load(&path).expect("replacement value");
     assert_eq!((&new.value.0, &new.identity), (&"new".to_owned(), &current));

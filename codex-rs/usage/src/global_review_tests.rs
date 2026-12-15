@@ -195,6 +195,9 @@ fn global_analytics_background_snapshot_matches_native_and_preserves_source_duri
 
 #[test]
 fn global_analytics_same_prefix_store_replacement_and_metadata_coverage_rebuild() {
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+
     let home = tempdir().expect("home");
     let root = home
         .path()
@@ -246,19 +249,26 @@ fn global_analytics_same_prefix_store_replacement_and_metadata_coverage_rebuild(
     replacement.resize(original.len(), b' ');
     let temporary = root.join("manifest.replacement");
     std::fs::write(&temporary, replacement).expect("new source inode");
+    let times =
+        std::fs::FileTimes::new().set_modified(metadata.modified().expect("original mtime"));
+    #[cfg(windows)]
+    let times = times.set_created(metadata.created().expect("original creation time"));
     std::fs::File::options()
         .write(true)
         .open(&temporary)
         .expect("replacement source")
-        .set_times(
-            std::fs::FileTimes::new().set_modified(metadata.modified().expect("original mtime")),
-        )
-        .expect("same mtime");
+        .set_times(times)
+        .expect("match original timestamps");
     std::fs::rename(&temporary, &manifest_path).expect("atomic same-prefix source replacement");
     let replaced = std::fs::metadata(&manifest_path).expect("new manifest identity");
     assert_eq!(
         (replaced.len(), replaced.modified().expect("new mtime")),
         (metadata.len(), metadata.modified().expect("old mtime"))
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        replaced.created().expect("new creation time"),
+        metadata.created().expect("old creation time")
     );
     assert_eq!(
         GlobalReviewReader::open_at(&root)
