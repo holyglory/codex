@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build exact-source Windows packages inside the private owner-only controller."""
+"""Build exact-source Windows packages on an authorized native Windows runner."""
 
 import argparse
 import base64
@@ -37,7 +37,7 @@ NATIVE_V8 = (
 BAZEL_FLAGS = (
     "--config=ci", "--config=ci-windows-msvc", "--compilation_mode=opt",
     "--host_platform=//:local_windows_msvc", "--platforms=//:local_windows_msvc",
-    "--disk_cache=R:/bazel-disk-cache",
+    "--disk_cache=" if os.environ.get("HOSTED_PHASE") else "--disk_cache=R:/bazel-disk-cache",
     # common:ci selects minimal downloads. The explicit policy must follow it.
     "--remote_download_outputs=all",
 )
@@ -490,7 +490,9 @@ class Producer:
         self.run("sdk-x64-build", ["cl", "/nologo", "/W4", "/WX", str(probe), f"/Fo{self.evidence / 'sdk-probe.obj'}", f"/Fe{binary}"])
         verify_pe(binary, "x86_64-pc-windows-msvc")
         self.run("sdk-x64-run", [str(binary)])
-        cross = subprocess.check_output([
+        cross = subprocess.check_output(
+            '"%s" /d /c call "%%CODEX_HOSTED_VSDEVCMD%%" -no_logo -arch=arm64 -host_arch=x64 >nul && set' % os.environ["ComSpec"]
+            if os.environ.get("CODEX_HOSTED_VSDEVCMD") else [
             os.environ["ComSpec"], "/d", "/c",
             'C:\\BuildTools\\Common7\\Tools\\VsDevCmd.bat -no_logo -arch=arm64 -host_arch=x64 >nul && set',
         ], cwd=ROOT, text=True)
@@ -586,6 +588,24 @@ class Producer:
                 "compiler_files": {name: digest(path) for name, path in tools.items()},
                 "libclang_directory": libclang,
             })
+            if os.environ.get("HOSTED_PHASE") == "v8":
+                # Preserve the three pinned LLVM tools alongside the original source pair.
+                destination = self.evidence / "llvm" / "bin"
+                destination.mkdir(parents=True)
+                for tool in tools.values():
+                    shutil.copy2(tool, destination / tool.name)
+                resources = compiler.parent / "lib" / "clang"
+                if resources.is_dir():
+                    shutil.copytree(resources, destination.parent / "lib" / "clang")
+                pair.update({
+                    "producer_run_id": os.environ["GITHUB_RUN_ID"],
+                    "producer_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                    "packaging_commit": os.environ["GITHUB_SHA"],
+                    "compiler_bundle": {
+                        path.relative_to(destination.parent).as_posix(): digest(path)
+                        for path in destination.parent.rglob("*") if path.is_file()
+                    },
+                })
             write_json(self.handoff / f"v8-{target}.json", pair)
         finally:
             # Let the runner's normal cleanup remove its workspace without a live
@@ -629,6 +649,58 @@ class Producer:
             shutil.copy2(source, directory / source.name)
         return directory
 
+    def compiler_directory(self, record: dict) -> str:
+        if not os.environ.get("HOSTED_PHASE"):
+            return record["compiler_directory"]
+        return str(self.evidence / "llvm" / "bin")
+
+    def verify_hosted(self) -> None:
+        """Bind each hosted job to its own run and to the public product checkout."""
+        target = "x86_64-pc-windows-msvc"
+        pair = json.loads((self.handoff / f"v8-{target}.json").read_text())
+        if (
+            json.loads((self.handoff / "source.json").read_text()) != self.identity
+            or pair["source_commit"] != self.identity["source_commit"]
+            or pair["producer_run_id"] != os.environ["GITHUB_RUN_ID"]
+            or pair["packaging_commit"] != os.environ["GITHUB_SHA"]
+        ):
+            raise ValueError("Windows inputs belong to another source or run.")
+        directory = Path(self.compiler_directory(pair))
+        observed = {
+            path.relative_to(directory.parent).as_posix(): digest(path)
+            for path in directory.parent.rglob("*") if path.is_file()
+        }
+        if observed != pair["compiler_bundle"] or any(
+            observed.get(f"bin/{name}") != pair["compiler_files"][name]
+            for name in ("clang-cl.exe", "llvm-lib.exe", "lld-link.exe")
+        ):
+            raise ValueError("Transferred Windows compiler files differ.")
+        self.native_environment()
+
+    def seal_hosted(self) -> None:
+        """Combine same-run job outputs only when their shared inputs are identical."""
+        inputs = self.evidence / "inputs"
+        for stage in ("acceptance", *TARGETS):
+            folder = inputs / f"windows-checked-{stage}"
+            if not (folder / "windows-handoff/source.json").is_file():
+                raise ValueError(f"Missing checked Windows stage: {stage}")
+            for part in ("checks", "windows-handoff"):
+                for path in (folder / part).rglob("*"):
+                    if not path.is_file():
+                        continue
+                    dest = self.evidence / path.relative_to(folder)
+                    if dest.exists():
+                        if digest(path) != digest(dest):
+                            raise ValueError(f"Conflicting Windows receipts: {dest.name}")
+                    else:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(path, dest)
+        write_json(self.evidence / "runner.json", {
+            "runner": "windows-2022", "v8_runner": "windows-2025", "controller_commit": os.environ["GITHUB_SHA"],
+            "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+        })
+        self.finalize()
+
     def native_environment(self) -> dict:
         target = "x86_64-pc-windows-msvc"
         pair = self.evidence / "v8" / target
@@ -637,7 +709,7 @@ class Producer:
             raise ValueError("The staged native V8 pair changed after its source build.")
         environment = {**os.environ, "RUSTY_V8_ARCHIVE": str(pair / record["archive"]["name"]),
                        "RUSTY_V8_SRC_BINDING_PATH": str(pair / record["binding"]["name"]),
-                       "PATH": record["compiler_directory"] + os.pathsep + os.environ["PATH"]}
+                       "PATH": self.compiler_directory(record) + os.pathsep + os.environ["PATH"]}
         # Cargo consumes the verified pair, so rusty_v8 does not invoke bindgen.
         # Modern LLVM's minimal compiler has no DLL; Bazel bindgen is self-contained.
         environment.pop("V8_FROM_SOURCE", None)
@@ -666,8 +738,28 @@ class Producer:
         self.record_check("v8-arm64-published-pair", json.dumps(receipt, sort_keys=True))
         write_json(self.handoff / f"v8-{target}.json", receipt)
 
+    def snapshot_source(self) -> dict:
+        """Require the reviewed expectation to be the only test checkout difference."""
+        path = "codex-rs/core/tests/suite/snapshots/all__suite__skills_extension__cloud_skills_across_executor_readiness_windows.snap"
+        args = ("-C", "snapshot-source")
+        updated = git(*args, "rev-parse", "HEAD")
+        parent = git(*args, "rev-parse", "HEAD^")
+        if (
+            updated != os.environ["WINDOWS_TEST_COMMIT"]
+            or parent != self.identity["source_commit"]
+            or git(*args, "diff", "--name-only", "--no-renames", parent, updated) != path
+            or git(*args, "status", "--porcelain", "--untracked-files=no")
+        ):
+            raise ValueError("The reviewed Windows test snapshot must be the only change.")
+        return {
+            "test_commit": updated, "product_commit": parent, "snapshot": path,
+            "original_sha256": digest(ROOT / path),
+            "expected_sha256": digest(ROOT / "snapshot-source" / path),
+        }
+
     def acceptance(self) -> None:
         environment = self.native_environment()
+        snapshot = self.snapshot_source() if os.environ.get("HOSTED_PHASE") else None
         checks = {
             "v8-x64-poc-cppgc": ["--target", "x86_64-pc-windows-msvc", "-p", "codex-v8-poc", "--run-ignored", "all"],
             "windows-product-regressions": ["--target", "x86_64-pc-windows-msvc", "-p", "codex-code-mode-runtime", "-p", "codex-account-registry", "-p", "codex-account-selection", "-p", "codex-private-storage", "-p", "codex-usage", "-p", "codex-login"],
@@ -686,7 +778,13 @@ class Producer:
             command = ["just", "test", "--locked", "--test-threads", "4", *arguments]
             if name != "v8-x64-poc-cppgc":
                 command[2:2] = ["--config-file", os.environ["CODEX_WINDOWS_NEXTEST_CONFIG_FILE"]]
+            if snapshot and name.startswith("windows-core-"):
+                command[1:1] = ["--justfile", str(ROOT / "snapshot-source" / "justfile")]
             self.run(name, command, environment=environment)
+        if snapshot:
+            if snapshot != self.snapshot_source():
+                raise ValueError("The reviewed Windows snapshot changed during testing.")
+            self.record_check("windows-snapshot-source", json.dumps(snapshot, sort_keys=True))
 
     def package(self, target: str) -> None:
         environment = self.native_environment() if target.startswith("x86_64") else dict(os.environ)
@@ -698,7 +796,7 @@ class Producer:
             environment["RUSTY_V8_ARCHIVE"] = str(directory / pair["archive"]["name"])
             environment["RUSTY_V8_SRC_BINDING_PATH"] = str(directory / pair["binding"]["name"])
             x64_pair = json.loads((self.handoff / "v8-x86_64-pc-windows-msvc.json").read_text())
-            compiler = Path(x64_pair["compiler_directory"])
+            compiler = Path(self.compiler_directory(x64_pair))
             for name, tool in (("CC", "clang-cl.exe"), ("CXX", "clang-cl.exe"), ("AR", "llvm-lib.exe")):
                 environment[f"{name}_aarch64_pc_windows_msvc"] = str(compiler / tool)
             environment.pop("V8_FROM_SOURCE", None)
@@ -708,7 +806,7 @@ class Producer:
                 environment["LIBCLANG_PATH"] = libclang
             environment["PATH"] = str(compiler) + os.pathsep + environment["PATH"]
             self.run("v8-arm64-compile-link", ["cargo", "nextest", "list", "--manifest-path", "codex-rs/Cargo.toml", "--config", "codex-rs/.cargo/config.toml", "--locked", "--target", target, "--list-type", "binaries-only", "--message-format", "json", "-p", "codex-v8-poc"], environment=environment)
-            pair["runtime_not_executed"] = "The owner-controlled runner is x64; ARM64 receives compile/link and PE architecture proof only."
+            pair["runtime_not_executed"] = "The runner is x64; ARM64 receives compile/link and PE architecture proof only."
             write_json(self.handoff / f"v8-{target}.json", pair)
             # clang-cl needs explicit C++ exceptions for bundled DuckDB.
             cxx_flags = "CXXFLAGS_aarch64_pc_windows_msvc"
@@ -764,6 +862,8 @@ class Producer:
         checks = [json.loads(path.read_text()) for path in sorted((self.evidence / "checks").glob("*.json"))]
         required = {"git-longpaths", "cargo-source-metadata", "v8-x64-poc-cppgc", "windows-product-regressions", "v8-arm64-published-pair", "v8-arm64-compile-link", "sdk-arm64-build", "package-x64-version", "package-x64-accounts"}
         required.update(f"{target}-{phase}" for target in TARGETS for phase in ("build", "assemble", "pe-architecture"))
+        if os.environ.get("HOSTED_PHASE"):
+            required.update({"windows-core-skills-environment-snapshot", "windows-core-subagent-environment-snapshot", "windows-snapshot-source"})
         if not required.issubset({check["name"] for check in checks}) or any(check["exit_code"] != 0 or digest(self.handoff / check["log_path"]) != check["log_sha256"] for check in checks):
             raise ValueError("Successful, unchanged Windows acceptance evidence is required.")
         pairs = [json.loads((self.handoff / f"v8-{target}.json").read_text()) for target in TARGETS]
@@ -794,7 +894,8 @@ class Producer:
                 "v8_pair": pair,
                 "archives": {item["name"]: {"sha256": item["sha256"], "size_bytes": item["size_bytes"]} for item in package["artifacts"]},
             })
-        write_json(self.handoff / "windows-manifest.json", {"schema": 1, **self.identity, "producer": "windows-private-controller", "status": "success",
+        producer = "github-hosted-windows" if os.environ.get("HOSTED_PHASE") else "windows-private-controller"
+        write_json(self.handoff / "windows-manifest.json", {"schema": 1, **self.identity, "producer": producer, "status": "success",
                    "checks": checks, "packages": packages, "v8_pairs": pairs, "controller": json.loads((self.evidence / "runner.json").read_text(encoding="utf-8-sig"))})
         (self.handoff / "source-commit.txt").write_text(self.identity["source_commit"] + "\n", encoding="ascii")
         (self.handoff / "source-version.txt").write_text(self.identity["version"] + "\n", encoding="ascii")
@@ -859,6 +960,8 @@ def main() -> None:
             "resolve-toolchain",
             "prerequisites",
             "source-v8",
+            "verify-hosted",
+            "seal-hosted",
             "acceptance",
             "published-v8",
             "package",
@@ -872,9 +975,14 @@ def main() -> None:
         print(resolve_rust_channel())
         return
     if os.name != "nt":
-        parser.error("Native execution belongs to the existing private Windows controller.")
+        parser.error("Native execution requires a Windows runner.")
     producer = Producer()
-    if args.phase == "package":
+    if args.phase == "verify-hosted":
+        producer.verify_hosted()
+    elif args.phase == "seal-hosted":
+        producer.verify_hosted()
+        producer.seal_hosted()
+    elif args.phase == "package":
         if args.target is None:
             parser.error("package requires --target")
         producer.package(args.target)
