@@ -83,7 +83,7 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
             ..Default::default()
         })
         .await?;
-    let base = chrono::Utc::now().timestamp_millis();
+    let base = chrono::Utc::now().timestamp_millis().max(1_796_947_200_000);
     let initial: LocalUsageBindingStatusResponse = server
         .request(|request_id| ClientRequest::LocalUsageBindingStatus {
             request_id,
@@ -270,23 +270,47 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
         .await?;
     assert!(second.effective_capture_sequence > first.effective_capture_sequence);
     codex_usage::capture_record(home.path(), compaction_finish)?;
-    codex_usage::capture_records(
-        home.path(),
-        vec![
-            fixture_fact("b", thread, "turn-b", "repo", base, /*tokens*/ 20),
-            fixture_fact(
-                "exception",
-                thread,
-                "turn-b",
-                "repo",
-                base,
-                /*tokens*/ 30,
-            ),
-        ]
-        .into_iter()
-        .flat_map(captured_pair)
-        .collect(),
-    )?;
+    let [start, mut finish] = captured_pair(
+        fixture_fact(
+            "exception",
+            thread,
+            "turn-b",
+            "repo",
+            base,
+            /*tokens*/ 30,
+        )
+        .with_activity("integration_testing", "testing"),
+    );
+    finish.input_tokens = 25;
+    finish.cached_input_tokens = 5;
+    finish.cache_write_input_tokens = Some(3);
+    finish.output_tokens = 5;
+    finish.reasoning_output_tokens = 2;
+    finish.cost_provenance = Some(codex_usage::price_observation(
+        codex_usage::PricingRequest {
+            model: "gpt-6.3-astra",
+            provider_name: "OpenAI",
+            provider: codex_usage::PricingProvider::OpenAiDirect,
+            service_tier: Some("standard"),
+            region: None,
+            input_tokens: 25,
+            cached_tokens: 5,
+            write_tokens: 3,
+            output_tokens: 5,
+            reasoning_tokens: 2,
+            observed_at_ms: base + 2_000,
+        },
+        Some(
+            &json!({"input_tokens_details":{"cache_write_tokens_details":{
+            "ttl_30m_tokens":2,"ttl_12h_tokens":1}}}),
+        ),
+    ));
+    let mut records = captured_pair(fixture_fact(
+        "b", thread, "turn-b", "repo", base, /*tokens*/ 20,
+    ))
+    .to_vec();
+    records.extend([start, finish]);
+    codex_usage::capture_records(home.path(), records)?;
     // A delayed retry belongs to its original operation even after a real switch.
     let mut late_retry = fixture_fact(
         "late-retry",
@@ -374,6 +398,42 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
     assert_eq!(
         outcomes["unattributed"]["providerTotalTokens"]["measured"],
         69
+    );
+    let report = response.review.as_ref().unwrap();
+    let testing = report["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["activity"] == "integration_testing")
+        .unwrap();
+    let exception = outcomes["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["outcomeId"] == "exception-job")
+        .unwrap();
+    let cost = &exception["effort"]["cost"];
+    assert_eq!(testing["cost"], *cost);
+    assert_eq!(
+        exception["effort"]["activities"],
+        json!({"integration_testing":{"measured":30,"exact":30,"unknown":0}})
+    );
+    assert_eq!(
+        json!({
+            "tokens":[cost["input_tokens"],cost["uncached_input_tokens"],cost["cached_input_tokens"],cost["cache_write_tokens"],cost["output_tokens"],cost["reasoning_tokens"]],
+            "charges":[cost["input_usd_micros"],cost["cached_input_usd_micros"],cost["cache_write_usd_micros"],cost["output_usd_micros"],cost["reasoning_usd_micros"]],
+            "total":cost["estimated_usd_micros"],"cards":cost["rate_card_refs"],
+            "coverage":[cost["status"],cost["priced_observations"],cost["unknown_observations"],cost["unknown_tokens"]]
+        }),
+        json!({"tokens":[25,17,5,3,5,2],"charges":[136,2,40,200,80],"total":378,
+        "cards":["openai-api-2026-12-11-v1:gpt-6.3-astra:standard:short@openai-api-2026-12-11-v1"],
+        "coverage":["complete",1,0,0]})
+    );
+    assert_eq!(outcomes["totals"]["cost"]["estimated_usd_micros"], 378);
+    assert_eq!(outcomes["unattributed"]["cost"]["unknown_tokens"], 69);
+    assert_eq!(
+        report["time"]["request_to_delivery"],
+        json!({"measured_ms":0,"unknown_intervals":1})
     );
     let actual = outcomes["rows"]
         .as_array()

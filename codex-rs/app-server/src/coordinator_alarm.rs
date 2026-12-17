@@ -92,7 +92,7 @@ pub(super) async fn deliver(
             }
             .into(),
             summary: format!(
-                "Coordinator review window [{},{}). Read review.policy.status first; acknowledge inactive, transferred or already-covered reminders without repeating the review. Inspect usage_stats performance_review with from_at_ms={} and to_at_ms={}; use DevCoordinator2 review.prepare then review.record. Last completed receipt: {}. Acknowledge this local delivery with alarm_ack(alarm_id). A reminder is not a review receipt. Act before unrelated work; an explicit user override permits continued work while the review remains outstanding.",
+                "Coordinator review window [{},{}). Check review.policy.status before unrelated work. Skip inactive, transferred or covered reminders. Read review.prepare for this scope and check pending_follow_up first. Follow all evidence and usage pages. Read usage_stats performance_review for from_at_ms={} and to_at_ms={} including descendants where applicable. Reassemble reportSections and every outcome through the last cursor. Preserve all categories and gaps. Compare request-to-verified-outcome wall time first, then official API cost. Measure the previous change or explain deferral. Follow Coordinator instructions for review.record and retain its receipt. Last receipt {}. Use alarm_ack(alarm_id) to acknowledge this reminder only. An outstanding escalation requires a completed review or explicit user override.",
                 labels["window_start_ms"],
                 labels["window_end_ms"],
                 labels["window_start_ms"],

@@ -387,39 +387,53 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
             "pricedObservations":1,"unknownObservations":4})
     );
     let outcomes = &review["outcomes"];
-    for cost in std::iter::once(&outcomes["totals"]["cost"])
-        .chain([
-            &outcomes["attributed"]["cost"],
-            &outcomes["unattributed"]["cost"],
-        ])
-        .chain(
-            outcomes["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| &row["effort"]["cost"]),
-        )
-    {
+    let row = &outcomes["rows"][0]["effort"];
+    assert_eq!(row["activities"]["coding"]["measured"], 120);
+    assert_eq!(outcomes["totals"]["activities"]["coding"]["measured"], 147);
+    assert_eq!(
+        outcomes["unattributed"]["activities"]["coding"]["measured"],
+        27
+    );
+    assert_eq!(review["activities"][0]["operations"], 5);
+    assert_eq!(review["activities"][0]["total_tokens"], 187);
+    assert_eq!(review["activities"][0]["cost"]["estimated_usd_micros"], 480);
+    assert_eq!(review["activities"][0]["cost"]["unknown_tokens"], 67);
+    assert_eq!(
+        review["time"]["phases"],
+        json!([{"phase":"implementation","measured_ms":1500,"unknown_intervals":0}])
+    );
+    assert_eq!(
+        scoped.report["timingByActivity"][0]["timing"]["elapsedMs"]["measured"],
+        1500
+    );
+    for (effort, estimate, priced, unknown, unpriced_tokens) in [
+        (&outcomes["totals"], Some(480), 1, 3, 27),
+        (&outcomes["attributed"], Some(480), 1, 0, 0),
+        (&outcomes["unattributed"], None, 0, 3, 27),
+        (row, Some(480), 1, 0, 0),
+    ] {
+        let cost = &effort["cost"];
         assert_eq!(
-            [
-                "model_requests",
-                "priced_requests",
-                "unknown_requests",
-                "priced_observations",
-                "unknown_observations"
-            ]
-            .map(|field| cost.get(field)),
-            [Some(&Value::Null); 5]
+            json!([
+                cost["estimated_usd_micros"],
+                cost["priced_observations"],
+                cost["unknown_observations"],
+                cost["unknown_tokens"],
+                cost["model_requests"],
+                cost["unknown_requests"],
+                cost["priced_requests"]
+            ]),
+            json!([estimate, priced, unknown, unpriced_tokens, null, null, null])
         );
+        if priced > 0 {
+            assert_eq!(
+                cost["rate_card_refs"],
+                native_review["cost"]["rateCardRefs"]
+            );
+            assert_eq!(cost["input_usd_micros"], 480);
+            assert_eq!(cost["output_usd_micros"], 0);
+        }
     }
-    assert_eq!(
-        review["outcomes"]["totals"]["cost"]["estimated_usd_micros"],
-        Value::Null
-    );
-    assert_eq!(
-        review["outcomes"]["totals"]["cost"]["unavailable_reasons"],
-        json!({"workstream_cost_unobserved":1})
-    );
     assert_eq!(review["totals"]["total_tokens"], 187);
     assert_eq!(
         review["outcomes"]["totals"]["providerTotalTokens"]["measured"],

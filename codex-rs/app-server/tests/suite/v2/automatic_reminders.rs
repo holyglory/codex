@@ -277,6 +277,17 @@ esac
                             ids.insert(id.to_owned()),
                             "a replay inserted the same reminder twice in the conversation"
                         );
+                        if alarm["subject"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("Performance review"))
+                        {
+                            let summary = alarm["summary"]
+                                .as_str()
+                                .context("missing review instructions")?;
+                            assert!(summary.contains("pending_follow_up"));
+                            assert!(summary.contains("reportSections"));
+                            assert!(summary.contains("verified-outcome wall time first"));
+                        }
                         observed.insert(
                             alarm["subject"]
                                 .as_str()

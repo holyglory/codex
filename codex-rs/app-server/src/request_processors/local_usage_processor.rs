@@ -436,6 +436,14 @@ pub(super) fn read(
         }
     }
     if let Some(review) = &mut review {
+        // Even a completely unbound scope has measured activities and prices.
+        if review["outcomes"]["rows"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+            && let Some(timings) = &outcome_timings
+        {
+            timings.apply(&mut review["outcomes"]);
+        }
         review_metrics::apply_costs(review, &report["cost"], params.workstream_id.as_deref());
     }
     let (observations, next_records_cursor) = if params.record_limit == 0 {
@@ -631,7 +639,7 @@ fn report(
         "timeRange":if params.from_at_ms.is_some() || params.to_at_ms.is_some() {json!({"startMs":params.from_at_ms.unwrap_or(0),"endMs":params.to_at_ms.unwrap_or(i64::MAX)})} else {Value::Null},
         "coverage":{"state":state,"hasGaps":state != "complete","workBindings":"unattributed","details":facts["coverage"]},
         "counts":summary["counts"],"providerTokens":provider_tokens,"providerTokensByActivity":activities,
-        "timing":facts["timing"],"lifecycle":facts["lifecycle"],"contextSize":facts["contextSize"],"cost":facts["cost"],
+        "timing":facts["timing"],"timingByPhase":facts["timingByPhase"],"timingByActivity":facts["timingByActivity"],"operationsByActivity":facts["operationsByActivity"],"lifecycle":facts["lifecycle"],"contextSize":facts["contextSize"],"cost":facts["cost"],
         "measuredExecutionIntervalSumMs":facts["counts"]["interval_sum_ms"],
         "workBindings":{"coverage":"unattributed","basis":"unobserved","boundOperations":0,"unknownOperations":summary["counts"]["operations"]},
         "filters":{"accountId":params.account_id,"repositoryId":params.repository_id,"threadId":params.thread_id}});
@@ -669,27 +677,11 @@ fn review(facts: &Value, report: &Value, summary: &Value, snapshot: &LocalUsageS
     let attributed = json!({"operations":0,"retryOperations":0,"reworkOperations":0,
         "providerTotalTokens":zero_measurement,"activeAgentMs":zero_measurement,
         "elapsedExecutionMs":zero_measurement,"recordedWaitMs":zero_measurement});
-    let mut activity_totals = BTreeMap::<(String, String), (u64, BTreeMap<String, u64>)>::new();
-    for row in rows(&facts["tokensByActivity"]) {
-        let key = (
-            row["phase"].as_str().unwrap_or("unknown").to_owned(),
-            row["activity"].as_str().unwrap_or("unknown").to_owned(),
-        );
-        let (total, provenance) = activity_totals.entry(key).or_default();
-        let measured = count(&row["measuredTokens"]);
-        *total = total.saturating_add(measured);
-        let value = provenance
-            .entry(row["provenance"].as_str().unwrap_or("unknown").to_owned())
-            .or_default();
-        *value = value.saturating_add(measured);
-    }
-    let activities = activity_totals
-        .into_iter()
-        .map(|((phase, activity), (total, provenance))| {
-            json!({"phase":phase,"activity":activity,"total_tokens":total,
-            "share":Value::Null,"operations":Value::Null,"provenance":provenance})
-        })
-        .collect::<Vec<_>>();
+    let activities = review_metrics::activities(facts);
+    let phases = rows(&facts["timingByPhase"]).iter().map(|row|{
+        let elapsed = &row["timing"]["elapsedMs"];
+        json!({"phase":row["phase"], "measured_ms":elapsed["measured"], "unknown_intervals":elapsed["unknown"]})
+    }).collect::<Vec<_>>();
     let mut families = BTreeMap::<String, u64>::new();
     for row in rows(&facts["tools"]) {
         if let Some(tool) = row["tool"].as_str() {
@@ -713,10 +705,10 @@ fn review(facts: &Value, report: &Value, summary: &Value, snapshot: &LocalUsageS
         "activities":activities,
         "time":{"request_to_delivery":{"measured_ms":0,"unknown_intervals":1},
             "execution_wall":{"measured_ms":facts["timing"]["elapsedMs"]["measured"],"unknown_intervals":facts["timing"]["elapsedMs"]["unknown"]},
-            "summed_agent_active":{"measured_ms":facts["timing"]["activeMs"]["measured"],"unknown_intervals":facts["timing"]["activeMs"]["unknown"]},"phases":[]},
+            "summed_agent_active":{"measured_ms":facts["timing"]["activeMs"]["measured"],"unknown_intervals":facts["timing"]["activeMs"]["unknown"]},"phases":phases},
         "tools":{"outcomes":summary["tools"]["outcomes"],"families":families},
-        "semantics":{"tokens":"Provider totals are reported, not inferred. Cached input and reasoning output are subsets; do not add them again.",
-            "time":"Active and elapsed intervals are unions of observed lifecycle intervals. Request-to-delivery time is unknown because delivery facts are not captured. Unknown endpoints and identities remain explicit; measured operation interval sums are diagnostic and may overlap.",
+        "semantics":{"tokens":"Provider totals are measured independently. Input includes cache reads and writes. Uncached input excludes both. Output includes reasoning.",
+            "time":"Phase and execution wall time use independent interval unions. Agent time sums per-agent unions. The Coordinator holds verified outcome endpoints. Missing endpoints stay unknown. Overlapping operation durations are diagnostic.",
             "coverage":"Missing work bindings remain unattributed. No task, workstream, or delivery outcome is inferred. Retry/wait counts include observed links only; unobserved families are listed in report.coverage.details."},
         "outcomes":{"schemaVersion":1,"coverage":"unattributed","totals":effort,"attributed":attributed,"unattributed":effort,"timing":facts["timing"],"lifecycle":facts["lifecycle"],"contextSize":facts["contextSize"],
             "unattributedReasons":{"work_binding_unobserved":operations},"rows":[],"totalRows":0,"nextCursor":Value::Null,
