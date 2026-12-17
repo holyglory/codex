@@ -6,8 +6,10 @@ use serde_json::Value;
 
 use crate::UsageCostProvenance;
 
-pub const RATE_CARD_VERSION: &str = "openai-api-2026-11-18-v2";
+pub const RATE_CARD_VERSION: &str = "openai-api-2026-12-11-v1";
 pub const COST_CALCULATION: &str = "token-components-v2";
+
+const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
 
 /// A verified provider boundary, not a user-editable display name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +70,69 @@ fn catalog() -> &'static Catalog {
         serde_json::from_str(include_str!("pricing/openai-2026-11-18.json"))
             .expect("checked embedded pricing catalog")
     })
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "the immutable embedded catalog is covered by rate-card tests"
+)]
+fn astra_catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("pricing/openai-2026-12-11.json"))
+            .expect("checked embedded GPT-6.3 Astra pricing catalog")
+    })
+}
+
+fn catalog_for(model: &str) -> &'static Catalog {
+    if model == GPT_6_3_ASTRA {
+        astra_catalog()
+    } else {
+        catalog()
+    }
+}
+
+/// Return the verified GPT-6.3 Astra token rates for report-side repricing.
+///
+/// Each item contains the card identity and token rates in USD micros per
+/// million tokens, with all fields tied to one immutable catalog row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HistoricalRate<'a> {
+    pub tier: &'a str,
+    pub context: &'a str,
+    pub valid_from_ms: i64,
+    pub valid_until_ms: Option<i64>,
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub threshold: i64,
+    pub version: &'a str,
+    pub source_url: &'a str,
+    pub source_sha256: &'a str,
+}
+
+pub(crate) fn astra_rates() -> impl Iterator<Item = HistoricalRate<'static>> {
+    let card = astra_catalog();
+    card.rows
+        .iter()
+        .filter(|row| {
+            row.model == GPT_6_3_ASTRA && matches!(row.tier.as_str(), "standard" | "fast" | "batch")
+        })
+        .filter_map(move |row| {
+            Some(HistoricalRate {
+                tier: &row.tier,
+                context: &row.context,
+                valid_from_ms: row.valid_from_ms,
+                valid_until_ms: row.valid_until_ms,
+                input: row.input,
+                cached: row.cached?,
+                output: row.output,
+                threshold: card.context_threshold_tokens,
+                version: &card.version,
+                source_url: &card.source_url,
+                source_sha256: &card.source_sha256,
+            })
+        })
 }
 
 /// Calculate once at response capture, with immutable rate and mapping provenance.
@@ -148,7 +213,7 @@ fn calculate(
     if reasoning > outputs {
         return Err("invalid_token_components");
     }
-    let card = catalog();
+    let card = catalog_for(canonical);
     let context = if request.input_tokens > card.context_threshold_tokens {
         "long"
     } else {
@@ -156,54 +221,6 @@ fn calculate(
     };
     result.context_class = Some(context.into());
     result.rate_context_class = Some(context.into());
-    // Upstream explicit estimates are only usable with their source identity;
-    // missing component prices do not become zero or a fabricated breakdown.
-    if let Some(value) = metadata.filter(|v| v.is_object())
-        && let Some(total) = value
-            .get("estimatedApiEquivalentCostMicros")
-            .or_else(|| value.get("estimated_api_equivalent_cost_micros"))
-            .filter(|value| !value.is_null())
-    {
-        let total = total
-            .as_u64()
-            .or_else(|| total.as_str()?.parse().ok())
-            .ok_or("provider_cost_invalid_amount")?;
-        let id =
-            string(value, "rateCard", "rate_card").ok_or("provider_cost_provenance_incomplete")?;
-        let version = string(value, "rateCardVersion", "rate_card_version")
-            .ok_or("provider_cost_provenance_incomplete")?;
-        let basis = string(value, "pricingBasis", "pricing_basis")
-            .ok_or("provider_cost_provenance_incomplete")?;
-        if basis != "api_equivalent" {
-            return Err("provider_cost_basis_unsupported");
-        }
-        result.rate_card = Some(id.into());
-        result.rate_card_version = Some(version.into());
-        result.pricing_basis = Some("provider_api_equivalent".into());
-        result.estimated_api_equivalent_cost_micros = Some(total);
-        let components = [
-            number(value, "inputCostMicros", "input_cost_micros"),
-            number(value, "cachedInputCostMicros", "cached_input_cost_micros"),
-            number(value, "cacheWriteCostMicros", "cache_write_cost_micros"),
-            number(value, "outputCostMicros", "output_cost_micros"),
-        ];
-        if let [Some(a), Some(b), Some(c), Some(d)] = components {
-            if a.checked_add(b)
-                .and_then(|v| v.checked_add(c))
-                .and_then(|v| v.checked_add(d))
-                != Some(total)
-            {
-                return Err("provider_cost_components_inconsistent");
-            }
-            result.input_cost_micros = Some(a);
-            result.cached_input_cost_micros = Some(b);
-            result.cache_write_cost_micros = Some(c);
-            result.output_cost_micros = Some(d);
-            result.reasoning_cost_micros =
-                number(value, "reasoningCostMicros", "reasoning_cost_micros").filter(|r| *r <= d);
-        }
-        return Ok(());
-    }
     let rate = card
         .rows
         .iter()
@@ -285,20 +302,6 @@ fn round(value: u128) -> Result<u64, &'static str> {
 fn charge(tokens: u64, rate: Option<u64>) -> Result<u64, &'static str> {
     round(numerator(tokens, rate)?)
 }
-fn number(value: &Value, camel: &str, snake: &str) -> Option<u64> {
-    value
-        .get(camel)
-        .or_else(|| value.get(snake))
-        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-}
-fn string<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a str> {
-    value
-        .get(camel)
-        .or_else(|| value.get(snake))
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-}
-
 #[cfg(test)]
 #[path = "rate_card_tests.rs"]
 mod tests;
