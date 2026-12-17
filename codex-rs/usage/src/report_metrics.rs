@@ -217,7 +217,11 @@ impl CostTotals {
         // A provider total does not supply the component prices required by
         // consumers for complete cost coverage. Preserve the known estimate,
         // including zero, without inventing an input/output price breakdown.
-        let status = if has_estimate && self.estimated_unknown == 0 && self.component_unknown == 0 {
+        let status = if has_estimate
+            && self.estimated_unknown == 0
+            && self.component_unknown == 0
+            && self.unknown_writes == 0
+        {
             "complete"
         } else if has_estimate {
             "partial"
@@ -227,6 +231,9 @@ impl CostTotals {
         let mut unavailable_reasons = self.cost_reasons.clone();
         if self.observations == 0 {
             unavailable_reasons.insert("no_token_observations".to_string(), 1);
+        }
+        if self.unknown_writes > 0 {
+            unavailable_reasons.insert("cache_write_tokens_unknown".into(), self.unknown_writes);
         }
         if self.component_unknown > 0 {
             unavailable_reasons.insert(

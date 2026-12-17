@@ -499,6 +499,15 @@ fn signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resu
     observed.cached_input_tokens = 3;
     observed.reasoning_output_tokens = 1;
     observed.provider_total_tokens = Some(7);
+    observed.cost_provenance = Some(crate::UsageCostProvenance {
+        estimated_api_equivalent_cost_micros: Some(23),
+        input_cost_micros: Some(5),
+        cached_input_cost_micros: Some(2),
+        cache_write_cost_micros: Some(0),
+        output_cost_micros: Some(16),
+        reasoning_cost_micros: Some(8),
+        ..Default::default()
+    });
     let mut billed = token("billing-known", DAY + 700, "billing-only", /*input*/ 0);
     billed.actual_billing_micros = Some(11);
     let missing_bill = token(
@@ -618,6 +627,17 @@ fn signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resu
         );
     }
     for report in [&expected, &actual] {
+        let cost = &report["cost"];
+        assert_eq!(
+            serde_json::json!({
+                "estimate":cost["estimatedUsdMicros"],"price":cost["inputUsdMicros"],
+                "output":cost["outputUsdMicros"],"reasoning":cost["reasoningUsdMicros"],
+                "reason":cost["unavailableReasons"]["token_components_corrected"],
+                "observations":cost["unknownObservations"],"tokens":cost["unknownTokens"]
+            }),
+            serde_json::json!({"estimate":null,"price":null,"output":null,"reasoning":null,
+                "reason":1,"observations":1,"tokens":7})
+        );
         assert_eq!(
             serde_json::json!({"input":report["cost"]["inputTokens"],
                 "cached":report["cost"]["cachedInputTokens"],"output":report["cost"]["outputTokens"],

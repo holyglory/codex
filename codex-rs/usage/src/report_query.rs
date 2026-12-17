@@ -512,12 +512,14 @@ impl ReportQuery {
                      QUALIFY row_number() OVER (PARTITION BY id ORDER BY observed_at) = 1), \
                      deltas AS (SELECT record_id, SUM(input_tokens_delta) i, SUM(cached_input_tokens_delta) c, \
                                SUM(output_tokens_delta) o, SUM(reasoning_output_tokens_delta) r FROM corrections GROUP BY record_id) \
-                     SELECT r.* EXCLUDE (input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens), \
+                     SELECT r.* EXCLUDE (input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens) \
+                            REPLACE ({corrected_price} AS cost_provenance), \
                             r.input_tokens::HUGEINT + COALESCE(d.i,0) input_tokens, \
                             r.cached_input_tokens::HUGEINT + COALESCE(d.c,0) cached_input_tokens, \
                             r.output_tokens::HUGEINT + COALESCE(d.o,0) output_tokens, \
                             r.reasoning_output_tokens::HUGEINT + COALESCE(d.r,0) reasoning_output_tokens \
-                     FROM facts r LEFT JOIN deltas d USING(record_id) WHERE {predicate}"
+                     FROM facts r LEFT JOIN deltas d USING(record_id) WHERE {predicate}",
+                    corrected_price = crate::cost_rollup::corrected_provenance("r"),
                 )
             };
             // Lifecycle-only events count towards the summary. All other report

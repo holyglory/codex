@@ -327,7 +327,8 @@ pub(crate) fn retained_contribution_source(
          attributed AS (SELECT f.*,COALESCE(o.operation_id,l.operation_id,f.operation_id) linked_operation \
              FROM facts f LEFT JOIN ops o ON f.operation_id=o.operation_id \
              LEFT JOIN links l ON f.response_id=l.response_id) \
-         SELECT f.* EXCLUDE (linked_operation,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,phase,activity,classification), \
+         SELECT f.* EXCLUDE (linked_operation,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,phase,activity,classification) \
+             REPLACE ({corrected_price} AS cost_provenance), \
          f.input_tokens::HUGEINT+COALESCE(d.i,0) input_tokens, \
          f.cached_input_tokens::HUGEINT+COALESCE(d.c,0) cached_input_tokens, \
          f.output_tokens::HUGEINT+COALESCE(d.o,0) output_tokens, \
@@ -336,6 +337,7 @@ pub(crate) fn retained_contribution_source(
          COALESCE(c.classification,o.classification,f.classification) classification \
          FROM attributed f LEFT JOIN deltas d USING(record_id) \
          LEFT JOIN ops o ON f.linked_operation=o.operation_id \
-         LEFT JOIN ({classifications}) c ON f.linked_operation=c.operation_id"
+         LEFT JOIN ({classifications}) c ON f.linked_operation=c.operation_id",
+        corrected_price = crate::cost_rollup::corrected_provenance("f"),
     ))
 }

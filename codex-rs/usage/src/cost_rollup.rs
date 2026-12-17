@@ -25,6 +25,25 @@ pub(crate) fn unknown(field: &str, counter: &str) -> String {
     )
 }
 
+/// Corrections change the inputs to a per-request valuation. Remove that
+/// valuation before live aggregation or retirement. A net-zero correction
+/// keeps the original estimate. The independent provider bill is untouched.
+pub(crate) fn corrected_provenance(fact: &str) -> String {
+    let mut patch = serde_json::json!({
+        "unavailableReason":"token_components_corrected",
+        "rateCard":null, "rateCardVersion":null, "rateContextClass":null,
+        "rateSourceUrl":null, "rateSourceSha256":null, "costCoverage":null
+    });
+    for (field, _) in COMPONENTS {
+        patch[*field] = serde_json::Value::Null;
+    }
+    format!(
+        "CASE WHEN d.i<>0 OR d.c<>0 OR d.o<>0 OR d.r<>0
+              THEN json_merge_patch(COALESCE(TRY_CAST({fact}.cost_provenance AS JSON),'{{}}'),
+                   '{patch}')::VARCHAR ELSE {fact}.cost_provenance END"
+    )
+}
+
 /// Resolve an unpriced response only where the direct-provider resolver
 /// recorded every pricing input. Never apply per-request thresholds or rounding
 /// to an aggregate, assume a write lifetime, or modify the capture journal.

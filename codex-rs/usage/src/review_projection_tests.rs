@@ -1312,6 +1312,19 @@ fn check_retained_costs(
     assert_eq!(corrected["cost"]["cachedInputTokens"], -2);
     assert_eq!(corrected["cost"]["outputTokens"], observations * 2 - 5);
     assert_eq!(corrected["cost"]["reasoningTokens"], -1);
+    let cost = &corrected["cost"];
+    assert_eq!(
+        (
+            cost["estimatedUsdMicros"].as_u64(),
+            cost["unavailableReasons"]["token_components_corrected"].as_u64(),
+            cost["actualBillingMicros"].clone()
+        ),
+        (
+            Some((observations - 1) * 7),
+            Some(1),
+            exact(observations * 6)
+        )
+    );
     Ok(())
 }
 

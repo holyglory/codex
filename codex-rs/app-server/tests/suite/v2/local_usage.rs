@@ -388,6 +388,19 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
     );
     let outcomes = &review["outcomes"];
     let row = &outcomes["rows"][0]["effort"];
+    // An older observation can have a known price but no recorded write count.
+    // Keep the measured price and mark the disjoint token split as incomplete.
+    assert_eq!(
+        json!({
+            "status":row["cost"]["status"],
+            "writes":row["cost"]["cache_write_tokens"],
+            "uncached":row["cost"]["uncached_input_tokens"],
+            "missing":row["cost"]["unavailable_reasons"],
+            "activityGaps":review["activities"][0]["cost"]["unavailable_reasons"]["cache_write_tokens_unknown"]
+        }),
+        json!({"status":"partial","writes":null,"uncached":null,
+            "missing":{"cache_write_tokens_unknown":1},"activityGaps":5})
+    );
     assert_eq!(row["activities"]["coding"]["measured"], 120);
     assert_eq!(outcomes["totals"]["activities"]["coding"]["measured"], 147);
     assert_eq!(
