@@ -746,10 +746,11 @@ impl ReportQuery {
 
     /// Corrected live and retained token effort, linked only to captured work.
     pub(crate) fn work_contributions(&self) -> String {
-        crate::review_aggregate::work_contribution_source(
-            &self.contributions,
-            &self.work_operations,
-        )
+        self.with_work_links(&self.contributions)
+    }
+
+    pub(crate) fn with_work_links(&self, source: &str) -> String {
+        crate::review_aggregate::work_contribution_source(source, &self.work_operations)
     }
 }
 

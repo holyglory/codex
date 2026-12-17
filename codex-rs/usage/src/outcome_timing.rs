@@ -13,6 +13,10 @@ use crate::report_metrics::IntervalMetrics;
 use crate::report_metrics::grouped_interval_metrics;
 use crate::report_query::ReportQuery;
 
+#[path = "outcome_breakdown.rs"]
+mod outcome_breakdown;
+use outcome_breakdown::OutcomeBreakdown;
+
 /// An exceptional operation declaration replaces its captured sparse tuple.
 #[derive(Clone, Debug, Serialize)]
 pub struct OutcomeTimingContext {
@@ -25,11 +29,30 @@ pub struct OutcomeTimingContext {
 #[derive(Clone)]
 pub struct OutcomeTimings {
     groups: BTreeMap<String, IntervalMetrics>,
+    breakdown: OutcomeBreakdown,
+}
+
+/// Immutable assignment scope shared by execution timing and token effort.
+/// Keeping the declarations and scope predicates together prevents a report
+/// from attributing lifecycle and token facts through different bindings.
+struct PreparedOutcomeScope {
+    operations: String,
+    declarations: String,
+    scope: String,
+    attributed: String,
 }
 
 impl OutcomeTimings {
     pub(crate) fn total(&self) -> IntervalMetrics {
         self.groups.get("totals").cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn total_cost(&self) -> Option<&Value> {
+        self.breakdown.total_cost()
+    }
+
+    pub(crate) fn activity_costs(&self) -> Vec<Value> {
+        self.breakdown.activity_costs()
     }
 
     /// Fill existing outcome effort fields without changing counts, tokens, or delivery evidence.
@@ -61,19 +84,21 @@ impl OutcomeTimings {
         ] {
             effort[output] = timing[source].clone();
         }
+        let breakdown = self.breakdown.group(group);
+        effort["activities"] = breakdown
+            .map(|group| json!(group.activities))
+            .unwrap_or_else(|| json!({}));
+        effort["cost"] = breakdown
+            .and_then(|group| group.cost.clone())
+            .unwrap_or_else(crate::report_metrics::empty_cost);
     }
 }
 
-pub(crate) fn from_query(
+fn prepare_scope(
     query: &ReportQuery,
-    range: TimeRange,
     overrides: &BTreeMap<String, OutcomeTimingContext>,
     workstream: Option<&str>,
-) -> Result<OutcomeTimings> {
-    let default_scope = overrides.is_empty() && workstream.is_none();
-    if default_scope && let Some(timings) = query.default_outcome_timings.get() {
-        return Ok(timings.clone());
-    }
+) -> Result<PreparedOutcomeScope> {
     if overrides.len() > 256 {
         return Err(crate::review_state::invalid(
             "too many explicit operation timing bindings",
@@ -129,16 +154,35 @@ pub(crate) fn from_query(
     };
     let operations = format!(
         "WITH declarations AS ({declarations}), operation_sets AS (
-            SELECT o.kind,o.started_at_ms,o.ended_at_ms,o.agent_id,o.thread_id,
+            SELECT o.kind,o.started_at_ms,o.ended_at_ms,o.agent_id,o.thread_id,o.activity,
                 1::UBIGINT observation_weight,false retired_interval,{assignments}
             FROM ({operations}) o {join}
             UNION ALL
-            SELECT kind,NULL::BIGINT,NULL::BIGINT,NULL::VARCHAR,thread_id,
+            SELECT kind,NULL::BIGINT,NULL::BIGINT,NULL::VARCHAR,thread_id,activity,
                 operation_count::UBIGINT,true,work_native_project_id,workstream_id,work_outcome_id
             FROM ({retired}) WHERE operation_count>0
         ) SELECT * FROM operation_sets WHERE {scope}",
         operations = query.operations,
     );
+    Ok(PreparedOutcomeScope {
+        operations,
+        declarations,
+        scope,
+        attributed: attributed.into(),
+    })
+}
+
+pub(crate) fn from_query(
+    query: &ReportQuery,
+    range: TimeRange,
+    overrides: &BTreeMap<String, OutcomeTimingContext>,
+    workstream: Option<&str>,
+) -> Result<OutcomeTimings> {
+    let default_scope = overrides.is_empty() && workstream.is_none();
+    if default_scope && let Some(timings) = query.default_outcome_timings.get() {
+        return Ok(timings.clone());
+    }
+    let prepared = prepare_scope(query, overrides, workstream)?;
     let background = matches!(
         query.materialization,
         crate::report_query::Materialization::Background
@@ -147,13 +191,17 @@ pub(crate) fn from_query(
         format!(
             "SELECT CASE WHEN {attributed} THEN \
              'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR \
-             ELSE 'unattributed' END timing_group,* FROM ({operations})"
+             ELSE 'unattributed' END timing_group,* FROM ({operations})",
+            attributed = &prepared.attributed,
+            operations = &prepared.operations,
         )
     } else if background {
         format!(
             "SELECT unnest(CASE WHEN {attributed} THEN \
             ['totals','attributed','group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR] \
-            ELSE ['totals','unattributed'] END) timing_group,* FROM ({operations})"
+            ELSE ['totals','unattributed'] END) timing_group,* FROM ({operations})",
+            attributed = &prepared.attributed,
+            operations = &prepared.operations,
         )
     } else {
         format!(
@@ -162,9 +210,12 @@ pub(crate) fn from_query(
         UNION ALL SELECT 'attributed',* FROM scoped WHERE {attributed}
         UNION ALL SELECT 'unattributed',* FROM scoped WHERE NOT ({attributed})
         UNION ALL SELECT 'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR,*
-            FROM scoped WHERE {attributed}"
+            FROM scoped WHERE {attributed}",
+        attributed = &prepared.attributed,
+        operations = &prepared.operations,
     )
     };
+    let breakdown = OutcomeBreakdown::from_query(query, &prepared)?;
     let timings = OutcomeTimings {
         groups: if query.large_selection {
             crate::report_metrics::finite_interval_metrics(
@@ -184,6 +235,7 @@ pub(crate) fn from_query(
         } else {
             grouped_interval_metrics(&query.connection, &source, range.start_ms(), range.end_ms())?
         },
+        breakdown,
     };
     // Keep one small successful result. Scoped or exceptional requests never
     // read or replace it, and a new prepared query always starts empty.

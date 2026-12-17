@@ -629,6 +629,8 @@ fn global_analytics_json_limits_are_enforced_without_touching_completed_publicat
     for field in [
         "counts",
         "tokens",
+        "timingByActivity",
+        "costsByActivity",
         "timing",
         "cost",
         "contextSize",

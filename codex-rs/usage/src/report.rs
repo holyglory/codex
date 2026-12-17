@@ -8,7 +8,7 @@ use crate::UsageFilter;
 use crate::UsageReader;
 use crate::reader_query::query_error;
 use crate::report_facets::operation_facet;
-use crate::report_metrics::context_and_cost_metrics;
+use crate::report_metrics::context_metrics;
 use crate::report_query::ReportQuery;
 use crate::review_storage::query_rows;
 
@@ -71,13 +71,11 @@ impl UsageReader {
             )
         })?;
         let intervals = outcome_timings.total();
-        let (context_size, cost) = profile.stage("context_cost", || {
-            context_and_cost_metrics(
-                &query.connection,
-                &query.contributions,
-                query.compressed_metrics,
-            )
-        })?;
+        let context_size = profile.stage("context_size", || context_metrics(query))?;
+        let cost = outcome_timings
+            .total_cost()
+            .cloned()
+            .unwrap_or_else(crate::report_metrics::empty_cost);
         let exact_token_window = self.manifest.unapplied_retention_corrections == 0
             && self.manifest.unapplied_retention_records == 0
             && (range == TimeRange::all() || self.manifest.retired_review_contributions == 0);
@@ -108,12 +106,12 @@ impl UsageReader {
             &format!(
                 "SELECT COALESCE(phase,'unknown') phase, COALESCE(activity,'unknown') activity, \
                  COALESCE(classification,'unknown') provenance, sum(operation_count)::UBIGINT count, \
+                 sum(retry_operations)::UBIGINT \"retryOperations\", sum(rework_operations)::UBIGINT \"reworkOperations\", \
                  sum(interval_sum_ms)::UBIGINT \"measuredIntervalSumMs\", \
                  sum(unknown_intervals)::UBIGINT \"unknownIntervals\" \
                  FROM ({}) WHERE kind <> 'wait' GROUP BY ALL ORDER BY phase,activity,provenance",
                 query.operation_statistics
             ),
-            &["phase", "activity", "provenance"],
         ))?;
         let tools = profile.stage("tool_facets", || operation_facet(
             &query.connection,
@@ -124,7 +122,6 @@ impl UsageReader {
                  WHERE kind='tool' GROUP BY ALL ORDER BY tool,outcome",
                 query.operation_statistics
             ),
-            &["tool", "outcome"],
         ))?;
         let token_predicate = crate::review_aggregate::TOKEN_PREDICATE;
         let token_counts = profile.stage("token_counts", || query_rows::<Value>(
@@ -270,10 +267,13 @@ impl UsageReader {
         let effort = json!({"operations": total_operations, "retryOperations": retry_operations, "reworkOperations": rework_operations,
             "providerTotalTokens": measurement, "activeAgentMs": timing["activeMs"],
             "elapsedExecutionMs": timing["elapsedMs"], "recordedWaitMs": timing["waitMs"]});
+        let (phase_times, activity_times) = profile.stage("activity_intervals", || {
+            crate::report_facets::timing_facets(query, range)
+        })?;
         let mut report = json!({
             "schemaVersion":1,"kind":"performanceReview", "window":{"fromAtMs":(start != i64::MIN).then_some(start),"toAtMs":(end != i64::MAX).then_some(end)},
             "tokens":tokens,"tokensByActivity":by_activity,"operations":operations,
-            "operationsByActivity":by_operation_activity,"tools":tools,"counts":operation_counts,"waits":retries.waits,
+            "operationsByActivity":by_operation_activity,"timingByPhase":phase_times,"timingByActivity":activity_times,"costsByActivity":outcome_timings.activity_costs(),"tools":tools,"counts":operation_counts,"waits":retries.waits,
             "links":{"retryOperations":retry_operations,"observedAttempts":retries.attempts,"unknownAttemptOperations":unknown_attempt_operations,"reworkOperations":rework_operations,"sample":links.iter().take(16).collect::<Vec<_>>(),"omittedOperations":omitted_link_operations,"retryCoverage":retry_coverage,"observedBoundaries":["responses_http_request","responses_websocket_request","http_retry_wait","stream_retry_wait","compaction_retry_wait"],"unobservedBoundaries":["websocket_connection","auth_refresh","non_responses_endpoints"]},
             "candidates":[],"diagnostics":{"longLivedDeclarations":{"thresholdMs":3600000,"count":Value::Null,"coverage":"unobserved"}},
             "coverage":{"rawOperations":detail_operations,"deduplicatedOperations":total_operations,"unknownOperationIntervals":unknown_intervals,
@@ -298,7 +298,7 @@ impl UsageReader {
                 "basis":"No outcome binding was captured; operation completion is not proof of a delivered outcome."},
             "evidence":{"action":"details","details":["operations","tokens","coverage","classifications"],"repository":filter.repository_id,
                 "thread_id":filter.thread_id,"from_at_ms":(start != i64::MIN).then_some(start),"to_at_ms":(end != i64::MAX).then_some(end),"limit":20},
-            "interpretation":"Retained statistics preserve all-time counts and interval sums; finite windows can be partial after timing detail is retired. Retained hourly operations use their completion hour; inactive chats retain lifetime totals. Available execution intervals are clipped to the requested UTC window and summed; overlapping work is not elapsed or active time. Retry waits are measured separately and excluded from execution counts and sums. Token observations use their observation time. Cached input and reasoning output are subsets. Unknown coverage is never a zero measurement."
+            "interpretation":"Retained statistics preserve all-time counts and interval sums; finite windows can be partial after timing detail is retired. Retained hourly operations use their completion hour; inactive chats retain lifetime totals. Available execution intervals are clipped to the requested UTC window and summed; overlapping work is not elapsed or active time. Retry waits are measured separately and excluded from execution counts and sums. Token observations use their observation time. Input includes cache reads and writes. Uncached input excludes both. Reasoning is included in output. Only a verified completion record can establish time from request to outcome. Unknown coverage is never a zero measurement."
         });
         let sparse = profile.stage("work_attribution", || {
             crate::work_binding_report::bound_work_effort_from_query(

@@ -1,7 +1,5 @@
 //! Aggregate complete metric sources before returning bounded report detail.
 
-const MAX_DETAIL_ROWS: usize = 32;
-
 pub(super) fn interval_rows_query(operations: &str, start_ms: i64, end_ms: i64) -> String {
     format!(
         "SELECT timing_group, observation_weight, COALESCE(kind, 'unknown') kind, started_at_ms, ended_at_ms,
@@ -77,28 +75,25 @@ pub(super) fn grouped_interval_query(operations: &str, start_ms: i64, end_ms: i6
 
 pub(crate) fn context_rows_query(contributions: &str) -> String {
     let predicate = crate::review_aggregate::TOKEN_PREDICATE;
-    let provenance_type = crate::cost_rollup::provenance_type();
-    let trusted = crate::cost_rollup::trusted("raw_provenance");
+    let source = crate::cost_rollup::rollup(&format!(
+        "(SELECT * FROM ({contributions}) WHERE {predicate})"
+    ));
     format!(
-        "WITH parsed_rows AS MATERIALIZED (
-            SELECT COALESCE(observation_count, 1)::UBIGINT observations,
-                input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens,
-                reasoning_output_tokens, provider_total_tokens, actual_billing_micros,
-                CASE WHEN COALESCE(observation_count, 1) = 1 THEN
+        "SELECT observed_at_ms,operation_id,response_id,phase,activity,classification,
+                work_native_project_id,workstream_id,work_outcome_id,event,
+                provider_total_unknowns,cache_write_unknowns,observation_count,
+                observations,input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
+                reasoning_output_tokens,provider_total_tokens,actual_billing_micros,provenance,
+                CASE WHEN observations = 1 THEN
                     TRY_CAST(TRY_CAST(context_size AS JSON) AS STRUCT(
                         promptTokens UBIGINT, contextTokens UBIGINT, cacheTokens UBIGINT,
                         compactionCount UBIGINT, contextWindowTokens UBIGINT, windowClass VARCHAR
-                    )) END context,
-                TRY_CAST(TRY_CAST(cost_provenance AS JSON) AS {provenance_type}) raw_provenance
-            FROM ({contributions}) WHERE {predicate}
-        )
-            SELECT * EXCLUDE(raw_provenance),
-            CASE WHEN observations=1 OR raw_provenance.costCoverage IS NOT NULL THEN {trusted} END provenance
-            FROM parsed_rows"
+                    )) END context
+            FROM ({source})"
     )
 }
 
-pub(super) fn context_and_cost_query(contributions: &str, compressed_metrics: bool) -> String {
+pub(super) fn context_query(rows: &str) -> String {
     let mut aggregates = vec![sum("observations", "observations")];
     for (field, measured, unknown) in [
         ("promptTokens", "prompt_tokens", "prompt_unknown"),
@@ -117,6 +112,43 @@ pub(super) fn context_and_cost_query(contributions: &str, compressed_metrics: bo
             unknown,
         ));
     }
+    aggregates.push(sum(
+        "CASE WHEN context.windowClass IS NULL THEN observations ELSE 0 END",
+        "window_unknown",
+    ));
+    let aggregates = aggregates.join(", ");
+    format!(
+        "WITH token_rows AS ({rows}), windows AS (
+            SELECT context.windowClass AS window_class, sum(observations)::UBIGINT observations
+            FROM token_rows WHERE context.windowClass IS NOT NULL GROUP BY ALL
+        ) SELECT {aggregates},
+            COALESCE((SELECT to_json(list(struct_pack(\"class\" := window_class, observations := observations)
+                ORDER BY window_class)) FROM windows), '[]'::JSON) window_classes,
+            0 window_classes_omitted, 0 window_class_observations_omitted FROM token_rows"
+    )
+}
+
+/// Aggregate the wide source exactly once, by scope and immutable pricing
+/// identity. Grouped references, reasons and provenance then scale with the
+/// number of rate cards in use, not the number of distinct request prices.
+pub(super) fn cost_query(rows: &str) -> String {
+    let identity = crate::cost_rollup::IDENTITY
+        .iter()
+        .map(|field| format!("provenance.{field}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let charges = crate::cost_rollup::aggregated_provenance();
+    let estimate_unknown =
+        crate::cost_rollup::unknown("estimatedApiEquivalentCostMicros", "estimated");
+    let mut aggregates = vec![
+        sum("observations","observations"),
+        sum("actual","actual"),
+        sum("actual_unknown","actual_unknown"),
+        sum("unknown_tokens","unknown_tokens"),
+        sum("unknown_token_observations","unknown_token_observations"),
+        sum("unknown_writes","unknown_writes"),
+        "COALESCE(sum(input_tokens-cached_input_tokens-COALESCE(cache_write_input_tokens,0)),0)::BIGINT uncached_input_tokens".into(),
+    ];
     for (source, alias) in [
         ("input_tokens", "input_tokens"),
         ("cached_input_tokens", "cached_input_tokens"),
@@ -131,7 +163,6 @@ pub(super) fn context_and_cost_query(contributions: &str, compressed_metrics: bo
         ("cache_write_input_tokens", "cache_write_tokens"),
         ("provider_total_tokens", "provider_total_tokens"),
         ("provenance.estimatedApiEquivalentCostMicros", "estimated"),
-        ("actual_billing_micros", "actual"),
         ("provenance.inputCostMicros", "input_cost"),
         ("provenance.cachedInputCostMicros", "cached_input_cost"),
         ("provenance.cacheWriteCostMicros", "cache_write_cost"),
@@ -140,12 +171,6 @@ pub(super) fn context_and_cost_query(contributions: &str, compressed_metrics: bo
     ] {
         aggregates.push(sum(source, alias));
     }
-    aggregates.push(sum(
-        "CASE WHEN context.windowClass IS NULL THEN observations ELSE 0 END",
-        "window_unknown",
-    ));
-    let estimate_unknown =
-        crate::cost_rollup::unknown("estimatedApiEquivalentCostMicros", "estimated");
     aggregates.push(sum(&estimate_unknown, "estimated_unknown"));
     for (field, counter, alias) in [
         ("inputCostMicros", "inputCost", "input_cost_unknown"),
@@ -169,88 +194,43 @@ pub(super) fn context_and_cost_query(contributions: &str, compressed_metrics: bo
         aggregates.push(sum(&crate::cost_rollup::unknown(field, counter), alias));
     }
     aggregates.push(sum(
-        "CASE WHEN observations <> 1 OR actual_billing_micros IS NULL THEN observations ELSE 0 END",
-        "actual_unknown",
-    ));
-    aggregates.push(sum(
         &format!("observations - ({estimate_unknown})"),
         "priced_observations",
     ));
     aggregates.push(sum("COALESCE(provenance.costCoverage.componentUnknown, CASE WHEN provenance.inputCostMicros IS NULL OR provenance.cachedInputCostMicros IS NULL OR provenance.cacheWriteCostMicros IS NULL OR provenance.outputCostMicros IS NULL THEN observations ELSE 0 END)", "component_unknown"));
     aggregates.push("CASE WHEN count(*)=0 OR count(provenance.serviceTier)=0 THEN 'unknown' WHEN count(*)!=count(provenance.serviceTier) OR count(DISTINCT provenance.serviceTier)>1 THEN 'mixed' ELSE any_value(provenance.serviceTier) END processing_tier".into());
     let aggregates = aggregates.join(", ");
-    let rows = if compressed_metrics {
-        "NOT MATERIALIZED (SELECT * FROM report_slice.token_metrics)".to_owned()
-    } else {
-        format!("MATERIALIZED ({})", context_rows_query(contributions))
-    };
     format!(
-        "WITH token_rows AS {rows}, totals AS (
-            SELECT {aggregates} FROM token_rows
-        ), windows AS MATERIALIZED (
-            SELECT context.windowClass AS window_class,
-                least(sum(observations), 18446744073709551615)::UBIGINT observations
-                FROM token_rows WHERE context.windowClass IS NOT NULL GROUP BY ALL
-        ), provenances AS MATERIALIZED (
-            SELECT provenance, observations,to_json(provenance)::VARCHAR sort_key
-                FROM (SELECT provenance,least(sum(observations),18446744073709551615)::UBIGINT observations
-                      FROM token_rows WHERE provenance IS NOT NULL GROUP BY provenance)
-        ), cards AS MATERIALIZED (
-            SELECT CASE WHEN provenance.rateCardVersion IS NULL THEN provenance.rateCard
-                ELSE provenance.rateCard || '@' || provenance.rateCardVersion END reference,
-                least(sum(observations), 18446744073709551615)::UBIGINT observations
-                FROM token_rows WHERE provenance.rateCard IS NOT NULL GROUP BY ALL
+        "WITH priced AS MATERIALIZED (
+            SELECT cost_group, sum(observations)::UBIGINT observations,
+                sum(input_tokens::HUGEINT) input_tokens, sum(cached_input_tokens::HUGEINT) cached_input_tokens,
+                sum(cache_write_input_tokens::HUGEINT) cache_write_input_tokens,
+                sum(output_tokens::HUGEINT) output_tokens, sum(reasoning_output_tokens::HUGEINT) reasoning_output_tokens,
+                sum(provider_total_tokens::HUGEINT) provider_total_tokens,
+                sum(COALESCE(provider_total_unknowns,IF(provider_total_tokens IS NULL,observations,0))) unknown_token_observations,
+                sum(COALESCE(cache_write_unknowns,IF(cache_write_input_tokens IS NULL,observations,0))) unknown_writes,
+                sum(IF(({estimate_unknown})>0,provider_total_tokens,0)::HUGEINT) unknown_tokens,
+                sum(actual_billing_micros::HUGEINT) actual,
+                sum(IF(observations <> 1 OR actual_billing_micros IS NULL,observations,0)) actual_unknown,
+                CASE WHEN count(provenance)>0 THEN {charges} END provenance
+            FROM ({rows}) GROUP BY cost_group,{identity}
+        ), totals AS (
+            SELECT cost_group,{aggregates},
+                COALESCE(to_json(list(struct_update(provenance,observations := observations)
+                    ORDER BY to_json(provenance)) FILTER (WHERE provenance IS NOT NULL)), '[]'::JSON) AS details,
+                COALESCE(to_json(list(DISTINCT reference ORDER BY reference)
+                    FILTER (WHERE reference IS NOT NULL)), '[]'::JSON) rate_card_refs
+            FROM (SELECT *, CASE WHEN provenance.rateCardVersion IS NULL THEN provenance.rateCard
+                    ELSE provenance.rateCard || '@' || provenance.rateCardVersion END reference FROM priced)
+            GROUP BY cost_group
+        ), reasons AS (
+            SELECT cost_group,json_group_object(reason,n) cost_reasons FROM (
+                SELECT cost_group,COALESCE(provenance.unavailableReason, 'rate_card_missing') reason,
+                    sum({estimate_unknown})::UBIGINT n FROM priced WHERE ({estimate_unknown})>0 GROUP BY ALL
+            ) GROUP BY cost_group
         )
-        SELECT totals.*,
-            COALESCE((SELECT json_group_object(reason, count) FROM (
-                SELECT COALESCE(provenance.unavailableReason, 'rate_card_missing') reason,
-                    sum({estimate_unknown})::UBIGINT count
-                FROM token_rows WHERE ({estimate_unknown}) > 0 GROUP BY ALL
-            )), '{{}}'::JSON) cost_reasons,
-            COALESCE((SELECT to_json(list(struct_pack(\"class\" := window_class, observations := observations)
-                ORDER BY window_class)) FROM (SELECT * FROM windows ORDER BY window_class LIMIT {MAX_DETAIL_ROWS})),
-                '[]'::JSON) window_classes,
-            (SELECT greatest(count(*) - {MAX_DETAIL_ROWS}, 0)::UBIGINT FROM windows)
-                window_classes_omitted,
-            (SELECT least(COALESCE(sum(observations), 0), 18446744073709551615)::UBIGINT FROM (
-                SELECT * FROM windows ORDER BY window_class OFFSET {MAX_DETAIL_ROWS}))
-                window_class_observations_omitted,
-            COALESCE((SELECT to_json(list(struct_pack(
-                model := provenance.model, provider := provenance.provider,
-                serviceTier := provenance.serviceTier, contextClass := provenance.contextClass,
-                rateContextClass := provenance.rateContextClass,
-                pricingCalculation := provenance.pricingCalculation,
-                pricedModel := provenance.pricedModel,
-                rateSourceUrl := provenance.rateSourceUrl,
-                rateSourceSha256 := provenance.rateSourceSha256,
-                unavailableReason := provenance.unavailableReason,
-                region := provenance.region, rateCard := provenance.rateCard,
-                rateCardVersion := provenance.rateCardVersion, pricingBasis := provenance.pricingBasis,
-                estimatedApiEquivalentCostMicros := provenance.estimatedApiEquivalentCostMicros,
-                inputCostMicros := provenance.inputCostMicros,
-                cachedInputCostMicros := provenance.cachedInputCostMicros,
-                cacheWriteCostMicros := provenance.cacheWriteCostMicros,
-                outputCostMicros := provenance.outputCostMicros,
-                reasoningCostMicros := provenance.reasoningCostMicros,
-                observations := observations) ORDER BY sort_key)) FROM (
-                    SELECT * FROM provenances ORDER BY sort_key LIMIT {MAX_DETAIL_ROWS})),
-                '[]'::JSON) provenance,
-            (SELECT greatest(count(*) - {MAX_DETAIL_ROWS}, 0)::UBIGINT FROM provenances)
-                provenance_omitted,
-            (SELECT least(COALESCE(sum(observations),0) -
-                (SELECT COALESCE(sum(observations),0) FROM (
-                    SELECT observations FROM provenances ORDER BY sort_key LIMIT {MAX_DETAIL_ROWS})),
-                18446744073709551615)::UBIGINT FROM provenances)
-                provenance_observations_omitted,
-            COALESCE((SELECT to_json(list(reference ORDER BY reference)) FROM (
-                SELECT * FROM cards ORDER BY reference LIMIT {MAX_DETAIL_ROWS})), '[]'::JSON)
-                rate_card_refs,
-            (SELECT greatest(count(*) - {MAX_DETAIL_ROWS}, 0)::UBIGINT FROM cards)
-                rate_card_refs_omitted,
-            (SELECT least(COALESCE(sum(observations), 0), 18446744073709551615)::UBIGINT FROM (
-                SELECT * FROM cards ORDER BY reference OFFSET {MAX_DETAIL_ROWS}))
-                rate_card_observations_omitted
-        FROM totals"
+        SELECT totals.* EXCLUDE(details), details AS provenance, COALESCE(cost_reasons,'{{}}'::JSON) cost_reasons
+        FROM totals LEFT JOIN reasons USING(cost_group)"
     )
 }
 

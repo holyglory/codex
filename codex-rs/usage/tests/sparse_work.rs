@@ -970,8 +970,8 @@ fn report_preserves_context_cost_provenance_and_union_intervals() -> codex_usage
         report["cost"]["unavailableReasons"],
         json!({"component_cost_breakdown_unavailable": 2})
     );
-    // Exceed the old raw-row limit with real operations and observations. The
-    // detail groups also exceed their separate cap without truncating totals.
+    // Exceed the old raw-row limit with real operations and observations. Keep
+    // every named class and price identity, including those past the old prefix.
     let additional = 16_385_u64;
     mark("scale_fixture_build_started");
     // Owners repeat every two facts, detail every 33, and intervals every three.
@@ -1101,9 +1101,9 @@ fn report_preserves_context_cost_provenance_and_union_intervals() -> codex_usage
             "cacheTokens":{"measured":2*(additional+2),"exact":null,"unknown":3},
             "compactionCount":{"measured":additional+2,"exact":null,"unknown":3},
             "windowClasses":std::iter::once(json!({"class":"short","observations":2}))
-                .chain((0..31).map(|index| json!({"class":format!("window-{index:02}"),
+                .chain((0..33).map(|index| json!({"class":format!("window-{index:02}"),
                     "observations":if index < 17 { 497 } else { 496 }}))).collect::<Vec<_>>(),
-            "windowClassesOmitted":2,"windowClassObservationsOmitted":992,"unknownWindowClass":3},
+            "windowClassesOmitted":0,"windowClassObservationsOmitted":0,"unknownWindowClass":3},
             "cost":{"estimate":{"measured":7*(additional+2),"exact":null,"unknown":3},
                 "actual":{"measured":11*additional+41,"exact":null,"unknown":2},
                 "priced":additional+2,"input":3*additional,"cached":2*additional,
@@ -1117,8 +1117,8 @@ fn report_preserves_context_cost_provenance_and_union_intervals() -> codex_usage
             "rateCardRows":published["cost"]["rateCardRefs"].as_array().unwrap().len(),
             "rateCardsOmitted":published["cost"]["rateCardRefsOmitted"],
             "rateCardObservationsOmitted":published["cost"]["rateCardObservationsOmitted"]}),
-        json!({"provenanceRows":32,"provenanceOmitted":2,"provenanceObservationsOmitted":498,
-            "rateCardRows":32,"rateCardsOmitted":2,"rateCardObservationsOmitted":498})
+        json!({"provenanceRows":34,"provenanceOmitted":0,"provenanceObservationsOmitted":0,
+            "rateCardRows":34,"rateCardsOmitted":0,"rateCardObservationsOmitted":0})
     );
     mark("clipped_review_started");
     let clipped = published_reader.performance_review(

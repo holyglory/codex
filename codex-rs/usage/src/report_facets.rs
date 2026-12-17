@@ -5,13 +5,18 @@ use serde_json::json;
 
 use crate::Result;
 use crate::TimeRange;
+use crate::report_metrics::background_grouped_interval_metrics;
+use crate::report_metrics::finite_interval_metrics;
+use crate::report_metrics::grouped_interval_metrics;
+use crate::report_query::Materialization;
 use crate::report_query::ReportQuery;
 use crate::review_aggregate::TOKEN_PREDICATE;
 use crate::review_state::invalid;
 use crate::review_storage::query_rows;
 
-const LEADING_GROUPS: usize = 16;
-const MAX_ACTIVITIES: usize = 128;
+// Guard malformed unbounded dimensions without replacing named groups by a
+// remainder. Ordinary taxonomies fit in full, even with multiple provenances.
+const MAX_ACTIVITIES: usize = 16_384;
 const HOUR_MS: i64 = crate::HOUR_SECONDS * 1_000;
 const MAX_HOURS: usize = 112 * 24;
 // Closed phase vocabulary from the capture taxonomy. Unknown classifications
@@ -24,9 +29,8 @@ const PHASES: [&str; 5] = [
     "reporting",
 ];
 
-/// Compute sparse hours as a second grouping of the existing attribution
-/// pass. Component-only observations belong to the hourly count, while the
-/// existing activity facet only includes provider totals and token events.
+/// Compute sparse hours and activity from the same observation set. Missing
+/// provider totals stay unknown even when individual components are present.
 pub(crate) fn token_activity(
     query: &ReportQuery,
     range: TimeRange,
@@ -40,8 +44,7 @@ pub(crate) fn token_activity(
         && end != i64::MAX
         && start % HOUR_MS == 0
         && end.saturating_sub(start) <= HOUR_MS * MAX_HOURS as i64;
-    let activity = "event = 'token_observation' OR provider_total_tokens IS NOT NULL";
-    let predicate = if hourly { TOKEN_PREDICATE } else { activity };
+    let predicate = TOKEN_PREDICATE;
     let mut fields = String::new();
     let mut measures = String::new();
     let mut grouping = "GROUP BY phase,activity,provenance ORDER BY phase,activity,provenance";
@@ -59,7 +62,7 @@ pub(crate) fn token_activity(
         };
         fields = format!(
             ", {hour} hour_start, ({uncertain}) uncertain,
-            (f.event='token_observation' OR f.provider_total_tokens IS NOT NULL) by_activity,
+            true by_activity,
             COALESCE(f.observation_count,1) observations"
         );
         measures = ", hour_start AS \"startMs\",bool_or(uncertain) uncertain,
@@ -142,33 +145,63 @@ pub(crate) fn token_activity(
     Ok((activities, hours))
 }
 
-/// Return a deterministic prefix and a marked remainder. Aggregate every
-/// omitted group's measurements before applying the output row bound.
-pub(crate) fn operation_facet(
-    connection: &Connection,
-    groups: &str,
-    dimensions: &[&str],
-) -> Result<Vec<Value>> {
-    let names = dimensions.join(", ");
-    let remainder = dimensions
-        .iter()
-        .map(|name| format!("NULL::VARCHAR {name}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// Every named group is independently measurable. The legacy row markers
+/// describe an individual group, including those beyond the first page.
+pub(crate) fn operation_facet(connection: &Connection, groups: &str) -> Result<Vec<Value>> {
     query_rows(
         connection,
-        &format!(
-            "WITH grouped AS ({groups}), ranked AS \
-             (SELECT *, row_number() OVER (ORDER BY {names}) group_rank FROM grouped), \
-             facets AS (SELECT {names}, count, \"measuredIntervalSumMs\", \"unknownIntervals\", \
-                 1::UBIGINT \"mergedGroups\", false remainder FROM ranked WHERE group_rank <= {LEADING_GROUPS} \
-             UNION ALL SELECT {remainder}, sum(count)::UBIGINT count, \
-                 sum(\"measuredIntervalSumMs\")::UBIGINT \"measuredIntervalSumMs\", \
-                 sum(\"unknownIntervals\")::UBIGINT \"unknownIntervals\", \
-                 count(*)::UBIGINT \"mergedGroups\", true remainder \
-                 FROM ranked WHERE group_rank > {LEADING_GROUPS} HAVING count(*) > 0) \
-             SELECT * FROM facets ORDER BY remainder, {names}"
-        ),
-        LEADING_GROUPS + 1,
+        &format!("SELECT *, 1::UBIGINT \"mergedGroups\", false remainder FROM ({groups})"),
+        MAX_ACTIVITIES,
     )
+}
+
+/// Classify one operation into both its phase and activity. A phase's elapsed
+/// time is a union of its own spans, never a sum of overlapping activities.
+pub(crate) fn timing_facets(
+    query: &ReportQuery,
+    range: TimeRange,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let source = format!(
+        "WITH spans AS (
+            SELECT kind,started_at_ms,ended_at_ms,agent_id,thread_id,phase,activity,
+                1::UBIGINT observation_weight,false retired_interval FROM ({operations})
+            UNION ALL
+            SELECT kind,NULL::BIGINT,NULL::BIGINT,NULL::VARCHAR,thread_id,phase,activity,
+                operation_count::UBIGINT,true FROM ({retired}) WHERE operation_count>0
+        ) SELECT unnest([to_json([COALESCE(phase,'unknown')])::VARCHAR,
+                    to_json([COALESCE(phase,'unknown'),COALESCE(activity,'unknown')])::VARCHAR]) timing_group,
+                 * EXCLUDE(phase,activity) FROM spans",
+        operations=query.operations,
+        retired=query.lifetime_retained_operation_statistics);
+    let start = range.start_ms();
+    let end = range.end_ms();
+    let groups = if query.large_selection {
+        finite_interval_metrics(&query.connection, &source, start, end)?
+    } else if matches!(query.materialization, Materialization::Background) {
+        background_grouped_interval_metrics(
+            &query.connection,
+            &source,
+            start,
+            end,
+            query.background_cancellation.as_deref(),
+        )?
+    } else {
+        grouped_interval_metrics(&query.connection, &source, start, end)?
+    };
+    let mut phases = Vec::new();
+    let mut activities = Vec::new();
+    for (key, metrics) in groups {
+        if matches!(key.as_str(), "totals" | "attributed") {
+            continue;
+        }
+        let dimensions: Vec<String> = serde_json::from_str(&key)?;
+        match dimensions.as_slice() {
+            [phase] => phases.push(json!({"phase":phase,"timing":metrics.value()})),
+            [phase, activity] => {
+                activities.push(json!({"phase":phase,"activity":activity,"timing":metrics.value()}))
+            }
+            _ => return Err(invalid("invalid activity timing key")),
+        }
+    }
+    Ok((phases, activities))
 }

@@ -69,7 +69,16 @@ pub(crate) fn load(root: &Path) -> Result<Option<Publication>> {
     let report = &publication.report;
     let rows = report["outcomes"]["rows"].as_array();
     let complete_shape = report["counts"]["operations"].as_u64().is_some()
-        && report["tokens"].is_array()
+        && [
+            "tokens",
+            "tokensByActivity",
+            "operationsByActivity",
+            "timingByActivity",
+            "timingByPhase",
+            "costsByActivity",
+        ]
+        .iter()
+        .all(|field| report[*field].is_array())
         && [
             "timing",
             "cost",

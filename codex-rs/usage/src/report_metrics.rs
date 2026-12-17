@@ -7,6 +7,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::Result;
+use crate::report_query::ReportQuery;
 use crate::review_storage::query_rows;
 
 #[path = "report_metrics_sql.rs"]
@@ -89,20 +90,53 @@ fn measurement(measured: u64, unknown: u64, observations: u64) -> Value {
     })
 }
 
-pub(crate) fn context_and_cost_metrics(
-    connection: &Connection,
-    contributions: &str,
-    compressed_metrics: bool,
-) -> Result<(Value, Value)> {
-    let totals = query_rows::<Value>(
-        connection,
-        &sql::context_and_cost_query(contributions, compressed_metrics),
+/// Keep the same parsed, signed token inputs for small windows and the
+/// batched, disk-backed report. Bindings are applied after capture.
+pub(crate) fn metric_rows(query: &ReportQuery) -> String {
+    if query.compressed_metrics {
+        "SELECT * FROM report_slice.token_metrics".to_owned()
+    } else {
+        context_rows_query(&query.contributions)
+    }
+}
+
+pub(crate) fn context_metrics(query: &ReportQuery) -> Result<Value> {
+    let totals = query_rows::<ContextTotals>(
+        &query.connection,
+        &sql::context_query(&metric_rows(query)),
         /*max_rows*/ 1,
     )?
     .remove(0);
-    let context: ContextTotals = serde_json::from_value(totals.clone())?;
-    let cost: CostTotals = serde_json::from_value(totals)?;
-    Ok((context.value(), cost.value()))
+    Ok(totals.value())
+}
+
+pub(crate) fn grouped_costs(
+    connection: &Connection,
+    rows: &str,
+) -> Result<BTreeMap<String, Value>> {
+    #[derive(Deserialize)]
+    struct Group {
+        cost_group: String,
+        #[serde(flatten)]
+        cost: CostTotals,
+    }
+    let groups = query_rows::<Group>(
+        connection,
+        &sql::cost_query(rows),
+        /*max_rows*/ 262_144,
+    )?;
+    Ok(groups
+        .into_iter()
+        .map(|group| (group.cost_group, group.cost.value()))
+        .collect())
+}
+
+pub(crate) fn empty_cost() -> Value {
+    CostTotals {
+        processing_tier: "unknown".into(),
+        ..Default::default()
+    }
+    .value()
 }
 
 #[derive(Deserialize)]
@@ -142,8 +176,12 @@ impl ContextTotals {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct CostTotals {
+    uncached_input_tokens: i64,
+    unknown_token_observations: u64,
+    unknown_tokens: u64,
+    unknown_writes: u64,
     observations: u64,
     estimated: u64,
     actual: u64,
@@ -158,8 +196,6 @@ struct CostTotals {
     cost_reasons: BTreeMap<String, u64>,
     actual_unknown: u64,
     provenance: Vec<Value>,
-    provenance_omitted: u64,
-    provenance_observations_omitted: u64,
     input_tokens: i64,
     cached_input_tokens: i64,
     cache_write_tokens: u64,
@@ -173,8 +209,6 @@ struct CostTotals {
     provider_total_tokens: u64,
     priced_observations: u64,
     rate_card_refs: Vec<String>,
-    rate_card_refs_omitted: u64,
-    rate_card_observations_omitted: u64,
 }
 
 impl CostTotals {
@@ -229,24 +263,27 @@ impl CostTotals {
             "inputTokens": self.input_tokens,
             "cachedInputTokens": self.cached_input_tokens,
             "cacheWriteTokens": self.cache_write_tokens,
-            "uncachedInputTokens": self.input_tokens.saturating_sub(self.cached_input_tokens),
+            "uncachedInputTokens": self.uncached_input_tokens,
+            "cacheWriteUnknownObservations": self.unknown_writes,
+            "unknownTokenObservations": self.unknown_token_observations,
+            "observations": self.observations,
             "outputTokens": self.output_tokens,
             "reasoningTokens": self.reasoning_tokens,
             "providerTotalTokens": self.provider_total_tokens,
             "pricedObservations": self.priced_observations,
             "unknownObservations": self.estimated_unknown,
             "unknownRequests": Value::Null,
-            "unknownTokens": 0,
+            "unknownTokens": self.unknown_tokens,
             "rateCardRefs": self.rate_card_refs,
-            "rateCardRefsOmitted": self.rate_card_refs_omitted,
-            "rateCardObservationsOmitted": self.rate_card_observations_omitted,
+            "rateCardRefsOmitted": 0,
+            "rateCardObservationsOmitted": 0,
             "unavailableReasons": unavailable_reasons,
             "pricingBasis": "api_equivalent",
             "estimatedApiEquivalentCostMicros": measurement(self.estimated, self.estimated_unknown, self.observations),
             "actualBillingMicros": measurement(self.actual, self.actual_unknown, self.observations),
             "provenance": self.provenance,
-            "provenanceOmitted": self.provenance_omitted,
-            "provenanceObservationsOmitted": self.provenance_observations_omitted,
+            "provenanceOmitted": 0,
+            "provenanceObservationsOmitted": 0,
         })
     }
 }
