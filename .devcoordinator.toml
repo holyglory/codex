@@ -85,7 +85,7 @@ command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storag
 name = "capture-inheritance-and-public-rpc"
 tier = "release"
 timeout_seconds = 27600
-command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-E", "test(local_usage) | test(usage_stats) | test(automatic_reminders) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(recovery_preserves_durable_turn_attribution)"]
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-p", "codex-code-mode-host", "-E", "test(local_usage) | test(usage_stats) | test(automatic_reminders) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(recovery_preserves_durable_turn_attribution)"]
 [test.stable177-3-workspace]
 timeout_seconds = 28800
 [test.stable177-3-workspace.env]

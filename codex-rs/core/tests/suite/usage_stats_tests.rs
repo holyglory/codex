@@ -201,6 +201,7 @@ async fn usage_review_cursor_advances_while_another_tool_waits() -> Result<()> {
     let server = start_mock_server().await;
     let test = test_codex()
         .with_model("test-gpt-5.1-codex")
+        .with_code_mode_host_program(codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?)
         .with_config(|config| {
             config.features.enable(Feature::CodeMode).unwrap();
             publish_large_review(config);
