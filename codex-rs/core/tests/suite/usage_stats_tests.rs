@@ -129,7 +129,9 @@ async fn global_usage_review_pages_large_cost_breakdowns_through_model_turns() -
     let mut activities = Vec::new();
     let mut largest_page = 0;
     let mut first_watermark = None;
-    for index in 0..16 {
+    let mut cursors = std::collections::BTreeSet::new();
+    loop {
+        let index = cursors.len();
         let call = format!("usage-page-{index}");
         let mock = mount_sse_sequence(
             &server,
@@ -188,9 +190,9 @@ async fn global_usage_review_pages_large_cost_breakdowns_through_model_turns() -
             test.codex.shutdown_and_wait().await?;
             return Ok(());
         }
+        assert!(cursors.insert(cursor.as_str().context("next page")?.to_owned()));
         args["outcome_cursor"] = cursor.clone();
     }
-    anyhow::bail!("global review did not finish in 16 pages")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -211,12 +213,14 @@ async fn usage_review_cursor_advances_while_another_tool_waits() -> Result<()> {
     let code = r#"
 const args = {action: "performance_review", scope: "all", outcome_limit: 1};
 const first = await tools.usage_stats(args);
+if (!first.outcomes) throw new Error(JSON.stringify(first).slice(0, 256));
 const cursor = first.outcomes.nextCursor;
 if (!cursor) throw new Error("expected a continuation");
 const sync = {barrier: {id: "usage-review-read", participants: 2, timeout_ms: 5000}};
 const waiting = tools.test_sync_tool(sync);
 await tools.test_sync_tool({});
 const second = await tools.usage_stats({...args, outcome_cursor: cursor});
+if (!second.outcomes) throw new Error(JSON.stringify(second).slice(0, 256));
 const released = await tools.test_sync_tool(sync);
 text(JSON.stringify([await waiting, released, second.sourceSnapshotId === first.sourceSnapshotId,
                      second.reportSections.length > 0]));
@@ -242,7 +246,8 @@ text(JSON.stringify([await waiting, released, second.sourceSnapshotId === first.
     let result = custom_tool_output_last_non_empty_text(&mock.requests()[1], "read-pages")
         .context("nested usage review")?;
     assert_eq!(
-        serde_json::from_str::<Value>(&result)?,
+        serde_json::from_str::<Value>(&result)
+            .with_context(|| format!("unexpected nested tool response {result:.512}"))?,
         json!(["ok", "ok", true, true])
     );
     test.codex.shutdown_and_wait().await?;

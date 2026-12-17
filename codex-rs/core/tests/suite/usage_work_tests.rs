@@ -137,6 +137,8 @@ async fn sparse_switches_follow_model_tools_without_per_operation_metadata() -> 
     );
     child.thread.shutdown_and_wait().await?;
 
+    let mut review =
+        json!({"action":"performance_review", "scope":"current_chat", "outcome_limit":1});
     let second = responses::mount_sse_sequence(
         &server,
         vec![
@@ -156,11 +158,7 @@ async fn sparse_switches_follow_model_tools_without_per_operation_metadata() -> 
             ]),
             responses::sse(vec![
                 responses::ev_response_created("review-response"),
-                responses::ev_function_call(
-                    "review",
-                    "usage_stats",
-                    &json!({"action":"performance_review", "scope":"current_chat"}).to_string(),
-                ),
+                responses::ev_function_call("review", "usage_stats", &review.to_string()),
                 responses::ev_completed("review-response"),
             ]),
             responses::sse(vec![
@@ -181,7 +179,6 @@ async fn sparse_switches_follow_model_tools_without_per_operation_metadata() -> 
         current
     );
     restarted.submit_turn("clear the completed job").await?;
-    restarted.codex.shutdown_and_wait().await?;
     let cleared = output(&second.requests()[1], "clear")?;
     assert_eq!(cleared["revision"], json!(3));
     assert_eq!(
@@ -197,10 +194,52 @@ async fn sparse_switches_follow_model_tools_without_per_operation_metadata() -> 
                 && entry.update.source == "agent_declared"
                 && entry.update.authority == "agent_declared")
     );
-    let report = output(&second.requests()[3], "review")?;
-    let rows = report["outcomes"]["rows"]
-        .as_array()
-        .context("outcome rows")?;
+    let mut page = output(&second.requests()[3], "review")?;
+    let watermark = page["journalWatermark"].clone();
+    let mut rows = Vec::new();
+    let mut unattributed = page["outcomes"]["unattributed"].clone();
+    let mut cursors = std::collections::BTreeSet::new();
+    let mut requests = second.requests();
+    loop {
+        assert_eq!(page["journalWatermark"], watermark);
+        rows.extend_from_slice(
+            page["outcomes"]["rows"]
+                .as_array()
+                .context("outcome rows")?,
+        );
+        for section in page["reportSections"].as_array().into_iter().flatten() {
+            if section["path"] == "/outcomes/unattributed" {
+                unattributed = section["value"].clone();
+            }
+        }
+        let Some(cursor) = page["outcomes"]["nextCursor"].as_str() else {
+            break;
+        };
+        assert!(cursors.insert(cursor.to_owned()));
+        review["outcome_cursor"] = json!(cursor);
+        let id = format!("next-review-{}", cursors.len());
+        let next = responses::mount_sse_sequence(
+            &server,
+            vec![
+                responses::sse(vec![
+                    responses::ev_response_created(&id),
+                    responses::ev_function_call(&id, "usage_stats", &review.to_string()),
+                    responses::ev_completed(&id),
+                ]),
+                responses::sse(vec![
+                    responses::ev_response_created("received"),
+                    responses::ev_assistant_message("result", "done"),
+                    responses::ev_completed("received"),
+                ]),
+            ],
+        )
+        .await;
+        restarted.submit_turn("continue the same review").await?;
+        page = output(&next.requests()[1], &id)?;
+        requests.extend(next.requests());
+    }
+    restarted.codex.shutdown_and_wait().await?;
+    assert!(!cursors.is_empty());
     assert_eq!(
         rows.iter()
             .map(|row| (&row["outcomeId"], &row["effort"]["operations"]))
@@ -211,7 +250,7 @@ async fn sparse_switches_follow_model_tools_without_per_operation_metadata() -> 
         ]
     );
     assert!(
-        report["outcomes"]["unattributed"]["operations"]
+        unattributed["operations"]
             .as_u64()
             .context("unattributed")?
             > 0
@@ -240,7 +279,7 @@ async fn sparse_switches_follow_model_tools_without_per_operation_metadata() -> 
             "bindings are sparse, never copied onto each fact"
         );
     }
-    for request in first.requests().iter().chain(second.requests().iter()) {
+    for request in first.requests().iter().chain(requests.iter()) {
         for field in ["instructions", "metadata"] {
             let encoded = request.body_json()[field].to_string();
             for id in [
