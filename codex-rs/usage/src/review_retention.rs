@@ -570,26 +570,11 @@ fn contribution_rollup_query(source: &str, stamp: &str, suffix: &str, bucket: &s
     let normalized = crate::cost_rollup::rollup(source);
     let source = format!("({normalized})");
     let cost = crate::cost_rollup::aggregated_json();
-    let cost_dimensions = [
-        "model",
-        "provider",
-        "serviceTier",
-        "contextClass",
-        "rateContextClass",
-        "region",
-        "rateCard",
-        "rateCardVersion",
-        "pricingBasis",
-        "pricingCalculation",
-        "rateSourceUrl",
-        "rateSourceSha256",
-        "pricedModel",
-        "unavailableReason",
-    ]
-    .iter()
-    .map(|field| format!("provenance.{field}"))
-    .collect::<Vec<_>>()
-    .join(", ");
+    let cost_dimensions = crate::cost_rollup::IDENTITY
+        .iter()
+        .map(|field| format!("provenance.{field}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let dimensions = [
         "account_id",
         "thread_id",

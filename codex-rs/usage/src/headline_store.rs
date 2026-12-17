@@ -496,7 +496,7 @@ impl UsageHeadlinePublisher {
             .map(|name| format!("o.{name}+COALESCE(c.{name}_delta,0) AS {name}"))
             .collect::<Vec<_>>()
             .join(",");
-        let token = "event='token_observation' OR provider_total_tokens IS NOT NULL OR input_tokens<>0 OR cached_input_tokens<>0 OR output_tokens<>0 OR reasoning_output_tokens<>0";
+        let token = crate::review_aggregate::TOKEN_PREDICATE;
         // DuckDB writes HUGEINT as Parquet DOUBLE. Keep checked integer output
         // types so large provider-reported values never lose low-order bits.
         let metrics = METRICS

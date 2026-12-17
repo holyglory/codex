@@ -212,7 +212,7 @@ impl SnapshotQuery {
             RecordKind::All => "true".to_string(),
             RecordKind::Tool => "tool IS NOT NULL".to_string(),
             RecordKind::Activity => "activity IS NOT NULL".to_string(),
-            RecordKind::Tokens => "event = 'token_observation' OR provider_total_tokens IS NOT NULL OR input_tokens <> 0 OR output_tokens <> 0".to_string(),
+            RecordKind::Tokens => crate::review_aggregate::TOKEN_PREDICATE.to_owned(),
             RecordKind::Threads => "event IN ('thread_started','thread_stopped')".to_string(),
             RecordKind::Turns => "event IN ('turn_started','turn_finished')".to_string(),
             RecordKind::Classifications => "event = 'classification_correction' OR (starts_with(event,'activity_') AND NOT starts_with(event,'activity_span_'))".to_string(),

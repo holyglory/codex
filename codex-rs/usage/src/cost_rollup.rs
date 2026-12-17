@@ -18,13 +18,6 @@ pub(crate) fn provenance_type() -> &'static str {
     cacheWriteCostUnknown UBIGINT,outputCostUnknown UBIGINT,reasoningCostUnknown UBIGINT,componentUnknown UBIGINT))"
 }
 
-pub(crate) fn trusted(expression: &str) -> String {
-    // .12's capacity-based resolver was wrong; its persisted estimates must
-    // never silently become trusted after upgrading. Preserve other provenance.
-    format!("CASE WHEN {expression}.pricingBasis = 'api_equivalent_rate_card' AND
-        {expression}.pricingCalculation IS DISTINCT FROM 'token-components-v2' THEN NULL ELSE {expression} END")
-}
-
 pub(crate) fn unknown(field: &str, counter: &str) -> String {
     format!(
         "COALESCE(provenance.costCoverage.{counter}Unknown,
@@ -32,36 +25,111 @@ pub(crate) fn unknown(field: &str, counter: &str) -> String {
     )
 }
 
+/// Resolve an unpriced response only where the direct-provider resolver
+/// recorded every pricing input. Never apply per-request thresholds or rounding
+/// to an aggregate, assume a write lifetime, or modify the capture journal.
 pub(crate) fn rollup(source: &str) -> String {
-    let expression = format!(
-        "TRY_CAST(TRY_CAST(cost_provenance AS JSON) AS {})",
-        provenance_type()
+    use crate::reader_query::quoted;
+    let provenance_type = provenance_type();
+    let rates = crate::rate_card::astra_rates()
+        .map(|rate| {
+            let until = rate
+                .valid_until_ms
+                .map_or("NULL".into(), |end| end.to_string());
+            let id = format!(
+                "{}:gpt-6.3-astra:{}:{}",
+                rate.version, rate.tier, rate.context
+            );
+            format!(
+                "({},{},{},{}::BIGINT,{},{},{},{},{},{},{},{})",
+                quoted(rate.tier),
+                quoted(rate.context),
+                rate.valid_from_ms,
+                until,
+                rate.input,
+                rate.cached,
+                rate.output,
+                rate.threshold,
+                quoted(&id),
+                quoted(rate.version),
+                quoted(rate.source_url),
+                quoted(rate.source_sha256)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    // Match price_observation's integer, per-component rounding. Leave
+    // impossible or corrected token components unavailable.
+    let charge = |tokens: &str, rate: &str| {
+        format!("((({tokens})::HUGEINT * {rate} + 500000) // 1000000)::UBIGINT")
+    };
+    let input = charge(
+        "input_tokens::HUGEINT-cached_input_tokens::HUGEINT",
+        "r.ordinary",
     );
+    let cached = charge("cached_input_tokens", "r.cached");
+    let output = charge("output_tokens", "r.generated");
+    let reasoning = charge("reasoning_output_tokens", "r.generated");
     format!(
-        "SELECT * EXCLUDE (cost_provenance), {} AS provenance,
-        COALESCE(observation_count,1)::UBIGINT observations FROM {source}",
-        trusted(&expression)
+        "WITH rates(tier,ctx,starts_at,ends_at,ordinary,cached,generated,threshold,card,ver,url,digest)
+          AS (VALUES {rates}), parsed AS (
+             SELECT * EXCLUDE(cost_provenance), COALESCE(observation_count,1)::UBIGINT observations,
+                TRY_CAST(TRY_CAST(cost_provenance AS JSON) AS {provenance_type}) p FROM {source}
+          )
+          SELECT f.* EXCLUDE(p),
+            CASE WHEN p.pricingBasis='provider_api_equivalent'
+                 OR (p.pricingBasis='api_equivalent_rate_card' AND p.pricingCalculation IS DISTINCT FROM 'token-components-v2')
+                 OR (observations<>1 AND p.costCoverage IS NULL) THEN NULL
+                 WHEN r.card IS NULL THEN p
+                 ELSE struct_update(p, rateCard := r.card, rateCardVersion := r.ver,
+                    rateSourceUrl := r.url, rateSourceSha256 := r.digest, unavailableReason := NULL::VARCHAR,
+                    pricingBasis := 'api_equivalent_rate_card_reconstructed',
+                    inputCostMicros := {input}, cachedInputCostMicros := {cached},
+                    cacheWriteCostMicros := 0::UBIGINT,outputCostMicros := {output},
+                    reasoningCostMicros := {reasoning},
+                    estimatedApiEquivalentCostMicros := {input}+{cached}+{output}) END provenance
+          FROM parsed f LEFT JOIN rates r ON p.serviceTier=r.tier AND p.contextClass=r.ctx
+             AND p.rateContextClass=r.ctx AND p.pricedModel='gpt-6.3-astra'
+             AND p.model IN ('gpt-6.3-astra','openai.gpt-6.3-astra')
+             AND p.provider='OpenAI' AND COALESCE(p.region,'') IN ('','global')
+             AND p.pricingBasis='api_equivalent_rate_card' AND p.pricingCalculation='token-components-v2'
+             AND p.unavailableReason='rate_card_missing' AND p.rateCard IS NULL
+             AND p.estimatedApiEquivalentCostMicros IS NULL AND p.costCoverage IS NULL
+             AND f.observations=1 AND f.event='token_observation'
+             AND f.observed_at_ms>=r.starts_at AND (r.ends_at IS NULL OR f.observed_at_ms<r.ends_at)
+             AND f.cache_write_input_tokens=0 AND COALESCE(f.cache_write_unknowns,0)=0
+             AND f.input_tokens>=f.cached_input_tokens AND f.cached_input_tokens>=0
+             AND f.output_tokens>=f.reasoning_output_tokens AND f.reasoning_output_tokens>=0
+             AND f.input_tokens::HUGEINT+f.output_tokens::HUGEINT=f.provider_total_tokens
+             AND r.ctx=IF(f.input_tokens>r.threshold,'long','short')"
     )
 }
 
+pub(crate) const IDENTITY: &[&str] = &[
+    "model",
+    "provider",
+    "serviceTier",
+    "contextClass",
+    "rateContextClass",
+    "region",
+    "rateCard",
+    "rateCardVersion",
+    "pricingBasis",
+    "pricingCalculation",
+    "rateSourceUrl",
+    "rateSourceSha256",
+    "pricedModel",
+    "unavailableReason",
+];
+
 pub(crate) fn aggregated_json() -> String {
-    let metadata = [
-        "model",
-        "provider",
-        "serviceTier",
-        "contextClass",
-        "rateContextClass",
-        "region",
-        "rateCard",
-        "rateCardVersion",
-        "pricingBasis",
-        "pricingCalculation",
-        "rateSourceUrl",
-        "rateSourceSha256",
-        "pricedModel",
-        "unavailableReason",
-    ];
-    let mut fields = metadata
+    format!("to_json({})::VARCHAR", aggregated_provenance())
+}
+
+/// Preserve one price identity per group, summing charges instead of making
+/// every different token count a separate entry in the price catalog.
+pub(crate) fn aggregated_provenance() -> String {
+    let mut fields = IDENTITY
         .iter()
         .map(|name| format!("{name} := provenance.{name}"))
         .collect::<Vec<_>>();
@@ -80,5 +148,5 @@ pub(crate) fn aggregated_json() -> String {
         "costCoverage := struct_pack({})",
         counters.join(",")
     ));
-    format!("to_json(struct_pack({}))::VARCHAR", fields.join(","))
+    format!("struct_pack({})", fields.join(","))
 }

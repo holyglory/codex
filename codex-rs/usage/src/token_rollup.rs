@@ -176,7 +176,7 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
         .collect::<Vec<_>>()
         .join(", ");
     let token_predicate = format!(
-        "r.event = 'token_observation' OR r.provider_total_tokens IS NOT NULL OR {}",
+        "r.event = 'token_observation' OR r.provider_total_tokens IS NOT NULL OR r.cache_write_input_tokens<>0 OR {}",
         TOKENS
             .iter()
             .map(|column| format!("r.{column}::HUGEINT + COALESCE(c.{column}_delta,0) <> 0"))

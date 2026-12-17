@@ -59,7 +59,7 @@ pub(crate) const COLUMNS: &[(&str, &str)] = &[
     ("linked_operations", "UBIGINT"),
 ];
 
-pub(crate) const TOKEN_PREDICATE: &str = "event = 'token_observation' OR provider_total_tokens IS NOT NULL OR input_tokens <> 0 OR output_tokens <> 0 OR cached_input_tokens <> 0 OR reasoning_output_tokens <> 0";
+pub(crate) const TOKEN_PREDICATE: &str = "event = 'token_observation' OR provider_total_tokens IS NOT NULL OR input_tokens <> 0 OR output_tokens <> 0 OR cached_input_tokens <> 0 OR reasoning_output_tokens <> 0 OR cache_write_input_tokens <> 0";
 
 fn classifications(root: &Path, descriptor: &ReviewProjectionDescriptor) -> Result<String> {
     let source = typed_source(
