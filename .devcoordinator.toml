@@ -67,25 +67,25 @@ timeout_seconds = 7100
 command = ["just", "test", "--locked", "-p", "codex-cli", "-p", "codex-app-server", "--test", "app_server_daemon", "--test", "all", "-E", "test(unmanaged_app_server_does_not_launch_updater) | test(busy_assignment_and_usage_rejection_continue_the_same_chat) | test(setup_gcp_stops_the_credential_command_when_network_permission_is_revoked)", "--no-tests=fail", "--retries", "0"]
 
 [test.pricing-focused]
-timeout_seconds = 14400
+timeout_seconds = 28800
 [test.pricing-focused.env]
+GNU_VOICE_INPUTS_DIR = "codex-rs/target/stable177-3-voice-gnu"
 RUSTUP_TOOLCHAIN = "1.99.1"
 V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi8-v8-gnu"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
-CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
 PYTHONDONTWRITEBYTECODE = "1"
 INSTA_UPDATE = "no"
 [[test.pricing-focused.check]]
 name = "pricing-and-response-contracts"
 tier = "release"
-timeout_seconds = 14000
+timeout_seconds = 27600
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-usage", "-p", "codex-api", "-E", "package(codex-usage) | package(codex-api)"]
 [[test.pricing-focused.check]]
 name = "capture-inheritance-and-public-rpc"
 tier = "release"
-requires = ["pricing-and-response-contracts"]
-timeout_seconds = 14000
-command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-E", "test(local_usage) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(recovery_preserves_durable_turn_attribution)"]
+timeout_seconds = 27600
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-E", "test(local_usage) | test(usage_stats) | test(automatic_reminders) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(recovery_preserves_durable_turn_attribution)"]
 [test.stable177-3-workspace]
 timeout_seconds = 28800
 [test.stable177-3-workspace.env]
@@ -93,7 +93,7 @@ RUSTUP_TOOLCHAIN = "1.99.1"
 V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi8-v8-gnu"
 GNU_VOICE_INPUTS_DIR = "codex-rs/target/stable177-3-voice-gnu"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
-CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi8-workspace"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
 PYTHONDONTWRITEBYTECODE = "1"
 INSTA_UPDATE = "no"
 [[test.stable177-3-workspace.check]]
@@ -707,7 +707,7 @@ timeout_seconds = 9600
 [test.usage-global-replay.env]
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
-CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi8-replay"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
 INSTA_UPDATE = "no"
 [[test.usage-global-replay.check]]
 name = "rebuild-and-read-complete-private-review"

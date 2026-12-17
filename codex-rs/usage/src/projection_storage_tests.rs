@@ -79,6 +79,83 @@ fn private_replay_rebuilds_global_review() -> Result<()> {
     assert_eq!(outcomes["cost"], report["cost"]);
     assert_eq!(outcomes["contextSize"], report["contextSize"]);
     assert_ne!(report["workBindings"]["coverage"], "unavailable");
+    let rows = outcomes["rows"].as_array().expect("outcome rows");
+    let activities = report["costsByActivity"]
+        .as_array()
+        .expect("activity costs");
+    let groups = report["operationsByActivity"]
+        .as_array()
+        .expect("activity counts");
+    assert_eq!(
+        groups
+            .iter()
+            .map(|row| row["count"].as_u64().unwrap())
+            .sum::<u64>(),
+        report["counts"]["operations"]
+    );
+    for row in groups {
+        assert_eq!(row["mergedGroups"], 1);
+        assert!(
+            report["timingByActivity"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|time| time["phase"] == row["phase"] && time["activity"] == row["activity"])
+        );
+    }
+    let efforts = rows
+        .iter()
+        .map(|r| &r["effort"])
+        .chain(std::iter::once(&outcomes["unattributed"]));
+    for field in [
+        "providerTotalTokens",
+        "pricedObservations",
+        "unknownObservations",
+        "estimatedUsdMicros",
+        "inputUsdMicros",
+        "cachedInputUsdMicros",
+        "cacheWriteUsdMicros",
+        "outputUsdMicros",
+        "reasoningUsdMicros",
+    ] {
+        let expected = report["cost"][field].as_u64().unwrap_or_default();
+        let amount = |row: &serde_json::Value| row["cost"][field].as_u64().unwrap_or_default();
+        assert_eq!(
+            activities.iter().map(amount).sum::<u64>(),
+            expected,
+            "activity {field}"
+        );
+        assert_eq!(
+            efforts.clone().map(amount).sum::<u64>(),
+            expected,
+            "outcome {field}"
+        );
+    }
+    for effort in efforts {
+        let by_name = effort["activities"].as_object().expect("activity evidence");
+        assert_eq!(
+            by_name
+                .values()
+                .map(|v| v["measured"].as_u64().unwrap())
+                .sum::<u64>(),
+            effort["providerTotalTokens"]["measured"]
+        );
+        if effort["cost"]["pricedObservations"].as_u64().unwrap() > 0 {
+            assert!(
+                !effort["cost"]["rateCardRefs"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    eprintln!(
+        "Global review reconciliation: {} operation groups, {} timed activities, {} priced / {} unpriced observations",
+        groups.len(),
+        report["timingByActivity"].as_array().unwrap().len(),
+        report["cost"]["pricedObservations"],
+        report["cost"]["unknownObservations"]
+    );
     journal.append_record(UsageRecord::new_millis(
         "after-global-publication",
         manifest.watermark_at_ms.saturating_add(1),

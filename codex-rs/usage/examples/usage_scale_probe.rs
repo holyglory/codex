@@ -34,14 +34,16 @@ fn main() -> Result<()> {
         ("snapshot", [destination]) => snapshot(Path::new(root), Path::new(destination), &reader),
         ("profile", [scope, from, to]) => {
             let scope: Value = serde_json::from_slice(&fs::read(scope)?)?;
-            let filter = UsageFilter {
-                repository_id: Some(
-                    scope["repositoryId"]
-                        .as_str()
-                        .ok_or("scope has no repository ID")?
-                        .into(),
-                ),
-                ..Default::default()
+            let filter = match (scope["repositoryId"].as_str(), scope["threadId"].as_str()) {
+                (Some(repo), None) => UsageFilter::default().for_repository(repo),
+                (None, Some(thread)) if scope["includeDescendants"] == true => {
+                    UsageFilter::default().for_threads(
+                        reader
+                            .thread_scope(thread, codex_usage::ThreadLineageScope::Descendants)?,
+                    )
+                }
+                (None, Some(thread)) => UsageFilter::default().for_thread(thread),
+                _ => return Err("select exactly one repository or thread".into()),
             };
             let range = TimeRange::from_millis(from.parse()?, to.parse()?)?;
             let prepared = Instant::now();
