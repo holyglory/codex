@@ -38,6 +38,7 @@ fn abandoned_cursor_expiry_releases_real_pin_without_another_request() {
         .expect("publish original view");
     let cache = SnapshotCache::new(Duration::from_secs(/*secs*/ 1));
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: directory.path().to_path_buf(),
         thread_id: "thread-1".into(),
         cwd: directory.path().to_path_buf(),
@@ -132,6 +133,7 @@ fn outcome_continuation_freezes_report_filters_and_original_lease() {
         .materialize_snapshot(codex_usage::Freshness::Fresh)
         .expect("publish");
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: directory.path().to_path_buf(),
         thread_id: "thread-1".into(),
         cwd: directory.path().to_path_buf(),
@@ -162,7 +164,7 @@ fn outcome_continuation_freezes_report_filters_and_original_lease() {
     );
     report["outcomes"]["totalRows"] = json!(12);
     let snapshot = uuid::Uuid::new_v4().simple().to_string();
-    let report = Arc::new(outcomes::Review::new(report).expect("frozen report"));
+    let report = Arc::new(outcomes::Review::new(report, MAX_OUTPUT_BYTES).expect("frozen report"));
     let first = report
         .page(&snapshot, /*offset*/ 0, /*limit*/ 1)
         .expect("first page");
@@ -282,6 +284,7 @@ fn outcome_continuation_freezes_report_filters_and_original_lease() {
         );
     }
     let other_context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: context.codex_home.clone(),
         thread_id: "another-owner".into(),
         cwd: context.cwd.clone(),
@@ -411,6 +414,7 @@ fn continuation_keeps_resolved_account_and_repository_after_alias_changes() {
         .materialize_snapshot(codex_usage::Freshness::Fresh)
         .expect("first generation");
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: home,
         thread_id: "thread-1".into(),
         cwd: cwd.clone(),

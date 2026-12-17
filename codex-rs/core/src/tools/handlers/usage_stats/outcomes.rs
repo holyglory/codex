@@ -3,7 +3,10 @@ use super::*;
 use std::collections::VecDeque;
 
 const PREFIX: &str = "usage-outcomes-v1:";
-const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+// Admit a full usage-v2 global publication plus the tool's snapshot metadata.
+const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024 + 64 * 1024;
+// Also bound the space used by JSON pointers, offsets and part indices.
+pub(super) const MAX_RETAINED_BYTES: usize = 2 * MAX_SNAPSHOT_BYTES;
 const MAX_CURSOR_BYTES: usize = 96;
 const HEADLINE_BYTES: usize = 6 * 1024;
 
@@ -32,11 +35,12 @@ pub(super) struct Review {
     headline: Value,
     capacity: usize,
     row_count: usize,
-    parts: Vec<(usize, Value)>,
+    parts: Vec<Box<[u8]>>,
+    pub(super) retained_bytes: usize,
 }
 
 impl Review {
-    pub(super) fn new(mut headline: Value) -> Result<Self, FunctionCallError> {
+    pub(super) fn new(mut headline: Value, page_bytes: usize) -> Result<Self, FunctionCallError> {
         let total = bytes(&headline)?;
         let rows = std::mem::take(
             headline
@@ -45,12 +49,12 @@ impl Review {
                 .ok_or_else(storage_error)?,
         );
         let row_count = rows.len();
-        let mut parts = rows
+        let rows = rows
             .into_iter()
             .map(|row| Ok((bytes(&row)?, row)))
             .collect::<Result<Vec<_>, FunctionCallError>>()?;
         // A single, complete response needs no space for a continuation.
-        let cursor = if total > MAX_OUTPUT_BYTES || row_count > 1 {
+        let cursor = if total > page_bytes || row_count > 1 {
             MAX_CURSOR_BYTES
         } else {
             0
@@ -59,25 +63,50 @@ impl Review {
         let mut pending = VecDeque::new();
         // Keep the normal wire shape when row pagination alone works. Also
         // compact very large results whose repeated header crowds out the rows.
-        if base > MAX_OUTPUT_BYTES
-            || parts.iter().any(|(size, _)| base + size > MAX_OUTPUT_BYTES)
-            || (total > 2 * MAX_OUTPUT_BYTES && base > MAX_OUTPUT_BYTES / 2)
+        if base > page_bytes
+            || rows.iter().any(|(size, _)| base + size > page_bytes)
+            || (total > 2 * page_bytes && base > page_bytes / 2)
         {
             headline["reportSections"] = json!([]);
-            fit(&mut headline, "", HEADLINE_BYTES, &mut pending)?;
+            fit(
+                &mut headline,
+                "",
+                HEADLINE_BYTES.min(page_bytes / 2),
+                &mut pending,
+            )?;
         }
 
-        let capacity = MAX_OUTPUT_BYTES - bytes(&headline)? - cursor;
-        for (index, (size, row)) in parts.iter_mut().enumerate() {
-            if *size > capacity {
+        let mut retained_bytes = bytes(&headline)?;
+        let capacity = page_bytes
+            .checked_sub(retained_bytes + cursor)
+            .ok_or_else(page_budget_error)?;
+        // Keep only encoded fragments for the lifetime of the lease. A large
+        // review can contain many small maps whose parsed form is much larger.
+        let mut parts = Vec::new();
+        let mut add = |part: Value| -> Result<(), FunctionCallError> {
+            let part = serde_json::to_vec(&part)
+                .map_err(|_| storage_error())?
+                .into_boxed_slice();
+            if part.len() > capacity {
+                return Err(page_budget_error());
+            }
+            retained_bytes += part.len() + std::mem::size_of_val(&part);
+            if retained_bytes > MAX_RETAINED_BYTES {
+                return Err(snapshot_error());
+            }
+            parts.push(part);
+            Ok(())
+        };
+        for (index, (size, mut row)) in rows.into_iter().enumerate() {
+            if size > capacity {
                 fit(
-                    row,
+                    &mut row,
                     &format!("/outcomes/rows/{index}"),
                     capacity,
                     &mut pending,
                 )?;
-                *size = bytes(row)?;
             }
+            add(row)?;
         }
         while let Some((path, value)) = pending.pop_front() {
             // Size the wrapper at the largest possible source offset. Children
@@ -88,11 +117,7 @@ impl Review {
             let budget = capacity
                 .checked_sub(overhead + 2)
                 .filter(|n| *n >= 24)
-                .ok_or_else(storage_error)?;
-            let mut add = |part: Value| -> Result<(), FunctionCallError> {
-                parts.push((bytes(&part)?, part));
-                Ok(())
-            };
+                .ok_or_else(page_budget_error)?;
             match value {
                 Value::Array(values) => {
                     let total = values.len();
@@ -147,6 +172,7 @@ impl Review {
             capacity,
             row_count,
             parts,
+            retained_bytes,
         })
     }
 
@@ -162,9 +188,9 @@ impl Review {
         let mut page = self.headline.clone();
         let mut remaining = self.capacity;
         let mut end = offset;
-        for (size, part) in &self.parts[offset..] {
+        for part in &self.parts[offset..] {
             // Commas separate adjacent parts only within the same array.
-            let size = size + usize::from(end > offset && end != self.row_count);
+            let size = part.len() + usize::from(end > offset && end != self.row_count);
             if size > remaining || (end < self.row_count && end - offset >= limit) {
                 break;
             }
@@ -176,7 +202,7 @@ impl Review {
             target
                 .as_array_mut()
                 .ok_or_else(storage_error)?
-                .push(part.clone());
+                .push(serde_json::from_slice(part).map_err(|_| storage_error())?);
             remaining -= size;
             end += 1;
         }
@@ -225,10 +251,11 @@ fn fit(
         for (key, field) in fields {
             let priority = if path.is_empty() {
                 match (parent, key.as_str()) {
-                    ("", "outcomes" | "cost" | "window" | "retention" | "reportSections")
-                    | ("/outcomes", "rows" | "nextCursor" | "totalRows" | "totals" | "coverage") => {
+                    ("", "outcomes" | "cost" | "reportSections")
+                    | ("/outcomes", "rows" | "nextCursor" | "totalRows") => {
                         continue;
                     }
+                    ("", "window" | "retention") | ("/outcomes", "totals" | "coverage") => 3,
                     ("", "counts" | "tokens") => 2,
                     ("", _) if !field.is_object() && !field.is_array() && bytes(field)? < 512 => {
                         continue;
@@ -259,14 +286,24 @@ fn fit(
             return Ok(());
         }
     }
-    Err(storage_error())
+    Err(page_budget_error())
+}
+
+fn page_budget_error() -> FunctionCallError {
+    tool_error(
+        "A complete performance review page cannot fit the tool output budget. Increase the budget or narrow the scope.",
+    )
+}
+
+fn snapshot_error() -> FunctionCallError {
+    tool_error(
+        "The performance review snapshot exceeds the cache budget. Narrow the scope or time range.",
+    )
 }
 
 fn bytes(value: &impl serde::Serialize) -> Result<usize, FunctionCallError> {
     let mut bound = SnapshotBound { bytes: 0 };
-    serde_json::to_writer(&mut bound, value).map_err(|_| tool_error(
-        "performance review outcome snapshot exceeds the safe bound; narrow the scope or time range",
-    ))?;
+    serde_json::to_writer(&mut bound, value).map_err(|_| snapshot_error())?;
     Ok(bound.bytes)
 }
 

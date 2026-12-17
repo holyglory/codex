@@ -8,6 +8,7 @@ pub(super) fn record_page(
     filter: &UsageFilter,
     args: &UsageStatsArgs,
     limit: usize,
+    page_bytes: usize,
 ) -> Result<Value, FunctionCallError> {
     let detail = args.detail.as_deref().unwrap_or("tokens");
     let operation = match args.action {
@@ -120,7 +121,7 @@ pub(super) fn record_page(
         && serde_json::to_vec(&data)
             .map_err(|_| storage_error())?
             .len()
-            > MAX_OUTPUT_BYTES - 2048
+            > page_bytes.saturating_sub(2048)
     {
         data.pop();
         next = cursors.get(data.len() - 1).cloned();

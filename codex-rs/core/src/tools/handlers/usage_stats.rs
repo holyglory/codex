@@ -18,6 +18,7 @@ use codex_usage::TimeRange;
 use codex_usage::UsageFilter;
 use codex_usage::UsageReader;
 use codex_utils_output_truncation::TruncationPolicy;
+use codex_utils_string::approx_bytes_for_tokens;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -33,7 +34,9 @@ mod snapshots;
 mod spec;
 
 const TOOL_NAME: &str = "usage_stats";
-const MAX_OUTPUT_BYTES: usize = 16 * 1_024;
+// Use the same estimate as history truncation, leaving headroom for dense JSON.
+// This bounds each model-visible page independently of the size of the review.
+const MAX_OUTPUT_BYTES: usize = approx_bytes_for_tokens(/*tokens*/ 6_000);
 
 #[derive(Default)]
 pub struct UsageStatsHandler {
@@ -87,6 +90,7 @@ struct UsageStatsContext {
     codex_home: PathBuf,
     thread_id: String,
     cwd: PathBuf,
+    page_bytes: usize,
 }
 
 impl UsageStatsContext {
@@ -95,11 +99,17 @@ impl UsageStatsContext {
             codex_home: invocation.turn.config.codex_home.to_path_buf(),
             thread_id: invocation.session.thread_id().to_string(),
             cwd: invocation.turn.config.cwd.to_path_buf(),
+            page_bytes: TruncationPolicy::from(invocation.turn.model_info().truncation_policy)
+                .byte_budget()
+                .min(MAX_OUTPUT_BYTES),
         })
     }
 }
 
-struct UsageStatsOutput(Value);
+struct UsageStatsOutput {
+    value: Value,
+    serialized_bytes: usize,
+}
 
 impl ToolOutput for UsageStatsOutput {
     fn log_output(&self) -> String {
@@ -113,16 +123,16 @@ impl ToolOutput for UsageStatsOutput {
     fn fallback_token_limit_override(&self) -> Option<usize> {
         // The handler already bounds complete JSON; generic middle truncation would
         // corrupt both the report and its pagination cursor.
-        Some(TruncationPolicy::Bytes(MAX_OUTPUT_BYTES).token_budget())
+        Some(TruncationPolicy::Bytes(self.serialized_bytes).token_budget())
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        FunctionToolOutput::from_text(self.0.to_string(), Some(true))
+        FunctionToolOutput::from_text(self.value.to_string(), Some(true))
             .to_response_item(call_id, payload)
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
-        CodeModeToolResult::from(self.0.clone())
+        CodeModeToolResult::from(self.value.clone())
     }
 }
 
@@ -147,6 +157,7 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
             let args: UsageStatsArgs = serde_json::from_str(arguments)
                 .map_err(|_| tool_error("usage_stats arguments are invalid"))?;
             let context = UsageStatsContext::from_invocation(&invocation)?;
+            let page_bytes = context.page_bytes;
             // Review continuations only read a frozen result. Serialize storage
             // queries with each other, independently of unrelated tool calls.
             let guard = if args.outcome_cursor.is_some() {
@@ -161,22 +172,24 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
             })
             .await
             .map_err(|_| storage_error())??;
-            Ok(boxed_tool_output(bounded_output(value)?))
+            Ok(boxed_tool_output(bounded_output(value, page_bytes)?))
         })
     }
 }
 
-fn bounded_output(value: Value) -> Result<UsageStatsOutput, FunctionCallError> {
-    if serde_json::to_vec(&value)
+fn bounded_output(value: Value, page_bytes: usize) -> Result<UsageStatsOutput, FunctionCallError> {
+    let serialized_bytes = serde_json::to_vec(&value)
         .map_err(|_| storage_error())?
-        .len()
-        > MAX_OUTPUT_BYTES
-    {
+        .len();
+    if serialized_bytes > page_bytes {
         return Err(tool_error(
-            "usage_stats result exceeds the safe response bound; narrow the scope or time range",
+            "usage_stats result exceeds the tool output budget. Restart pagination with the current budget or narrow the scope or time range.",
         ));
     }
-    Ok(UsageStatsOutput(value))
+    Ok(UsageStatsOutput {
+        value,
+        serialized_bytes,
+    })
 }
 
 fn execute(
@@ -300,7 +313,7 @@ fn execute(
         | UsageStatsAction::Details
         | UsageStatsAction::Tools
         | UsageStatsAction::Activities => {
-            presentation::record_page(store, range, &filter, &args, limit)?
+            presentation::record_page(store, range, &filter, &args, limit, context.page_bytes)?
         }
     };
     Ok(with_metadata(value, &metadata))

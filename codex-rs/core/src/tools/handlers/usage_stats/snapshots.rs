@@ -11,6 +11,7 @@ use std::time::Instant;
 
 const PREFIX: &str = "usage-v1:";
 const MAX_SNAPSHOTS: usize = 8;
+const MAX_REVIEW_CACHE_BYTES: usize = 2 * outcomes::MAX_RETAINED_BYTES;
 const LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 struct Pinned {
@@ -163,7 +164,7 @@ impl SnapshotCache {
         let (id, created) =
             snapshot.unwrap_or_else(|| (uuid::Uuid::new_v4().simple().to_string(), Instant::now()));
         let review = if is_review {
-            let report = Arc::new(outcomes::Review::new(value)?);
+            let report = Arc::new(outcomes::Review::new(value, context.page_bytes)?);
             value = report.page(&id, outcome_offset, outcome_limit)?;
             Some(report)
         } else {
@@ -208,8 +209,22 @@ impl SnapshotCache {
                 if !retained.snapshots.iter().any(|entry| entry.id == id)
                     && created.elapsed() < self.state.lifetime
                 {
-                    while retained.snapshots.len() >= MAX_SNAPSHOTS {
-                        retained.snapshots.pop_front();
+                    let size = |review: &Option<Arc<outcomes::Review>>| {
+                        review
+                            .as_ref()
+                            .map_or(/*default*/ 0, |report| report.retained_bytes)
+                    };
+                    let mut bytes = size(&review)
+                        + retained
+                            .snapshots
+                            .iter()
+                            .map(|entry| size(&entry.review))
+                            .sum::<usize>();
+                    while retained.snapshots.len() >= MAX_SNAPSHOTS
+                        || bytes > MAX_REVIEW_CACHE_BYTES
+                    {
+                        let oldest = retained.snapshots.pop_front().ok_or_else(storage_error)?;
+                        bytes -= size(&oldest.review);
                     }
                     retained.snapshots.push_back(Pinned {
                         id: id.clone(),

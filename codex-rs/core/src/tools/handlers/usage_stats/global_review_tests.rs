@@ -66,7 +66,7 @@ fn publish(home: &std::path::Path) {
         .expect("canonical publisher")
         .publish_batch(JournalReadLimits {
             max_bytes: 1024 * 1024,
-            max_entries: 100,
+            max_entries: 200,
         })
         .expect("canonical prefix");
 }
@@ -94,6 +94,7 @@ fn completed_global_review_keeps_its_prefix_across_capture_restart_and_paginatio
     let source = completed.snapshot().clone();
     assert!(source.included_journal_watermark > source.source_watermark);
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: home.path().to_owned(),
         thread_id: "current".into(),
         cwd: home.path().to_owned(),
@@ -212,7 +213,7 @@ fn large_global_and_chat_reviews_page_all_sections_across_new_publication() {
         capture_outcome(home.path(), ordinal);
     }
     let facts = (0..72)
-        .map(|index| {
+        .flat_map(|index| {
             let at = 2_000 + index * 100;
             let mut record = UsageRecord::new_millis(
                 format!("request-{index}"),
@@ -223,24 +224,45 @@ fn large_global_and_chat_reviews_page_all_sections_across_new_publication() {
             .with_operation(format!("request-{index}"))
             .with_thread(format!("thread-{}", index % 2))
             .with_activity(
-                format!("activity-{index}-{}", "x".repeat(/*n*/ 256)),
-                "implementation",
+                format!("activity/{index}~{}", "測".repeat(/*n*/ 220)),
+                if index % 4 < 2 {
+                    "implementation"
+                } else {
+                    "testing"
+                },
             );
             record.parent_thread_id = (index % 2 == 1).then(|| "thread-0".into());
-            record.event = Some("model_request_finished".into());
             record.started_at_ms = Some(at - 10);
+            record.classification = Some("agent_declared".into());
+            let mut start = record.clone();
+            start.id = format!("request-{index}-start");
+            start.event = Some("model_request_started".into());
+            start.observed_at_ms = start.started_at_ms;
+            start.input_tokens = 0;
+            start.output_tokens = 0;
+            record.event = Some("model_request_finished".into());
             record.ended_at_ms = Some(at);
             record.duration_ms = Some(10);
             record.outcome = Some(UsageOutcome::Completed);
             record.provider_total_tokens = Some(12);
+            record.cached_input_tokens = 3;
+            record.cache_write_input_tokens = Some(2);
+            record.reasoning_output_tokens = 1;
             record.cost_provenance = Some(codex_usage::UsageCostProvenance {
+                model: Some(format!("observed-model-{index}")),
+                provider: Some("example".into()),
+                service_tier: Some("standard".into()),
+                context_class: Some("short".into()),
                 rate_card: Some(format!("observed-{index}")),
                 rate_card_version: Some("1".into()),
                 pricing_basis: Some("api_equivalent".into()),
                 estimated_api_equivalent_cost_micros: (index % 3 != 0).then_some(10),
                 ..Default::default()
             });
-            JournalPayload::Record(record)
+            [
+                JournalPayload::Record(start),
+                JournalPayload::Record(record),
+            ]
         })
         .collect();
     UsageJournal::new(root.join("events.jsonl"))
@@ -260,6 +282,7 @@ fn large_global_and_chat_reviews_page_all_sections_across_new_publication() {
     publish_review();
 
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: home.path().to_owned(),
         thread_id: "thread-0".into(),
         cwd: home.path().to_owned(),
@@ -305,18 +328,37 @@ fn large_global_and_chat_reviews_page_all_sections_across_new_publication() {
             execute(&reader, &context, args, filter).expect("native review")
         };
         assert_eq!(expected["outcomes"]["totalRows"], count);
+        let activity_count = if count == 1 { 36 } else { 72 };
         assert!(
-            serde_json::to_vec(&expected["tokensByActivity"])
+            expected["tokensByActivity"]
+                .as_array()
                 .expect("activities")
                 .len()
-                > 8_192
+                >= activity_count
         );
+        assert!(
+            expected["operationsByActivity"]
+                .as_array()
+                .expect("timing rows")
+                .len()
+                >= activity_count
+        );
+        let effort = &expected["outcomes"]["rows"][0]["effort"];
+        assert!(
+            effort["activities"]
+                .as_object()
+                .expect("outcome activities")
+                .len()
+                >= 36
+        );
+        assert!(effort["cost"].is_object());
+        assert!(serde_json::to_vec(effort).expect("outcome details").len() > MAX_OUTPUT_BYTES);
         let first = request(&params);
         assert_eq!(
-            first["outcomes"]["rows"][0],
-            expected["outcomes"]["rows"][0]
+            first["outcomes"]["rows"][0]["outcomeId"],
+            expected["outcomes"]["rows"][0]["outcomeId"]
         );
-        assert_eq!(first["outcomes"]["totals"], expected["outcomes"]["totals"]);
+        assert!(first["reportSections"].is_array());
         assert!(first["outcomes"]["nextCursor"].is_string());
         cases.push((params, first, expected));
     }
@@ -340,6 +382,7 @@ fn global_review_requires_publication_and_never_absorbs_filtered_or_other_action
     capture_outcome(home.path(), /*ordinal*/ 0);
     publish(home.path());
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: home.path().to_owned(),
         thread_id: "thread-0".into(),
         cwd: home.path().to_owned(),

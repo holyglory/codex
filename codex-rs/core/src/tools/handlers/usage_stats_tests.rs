@@ -54,6 +54,7 @@ fn summary_respects_current_chat_and_account_filters() {
         .expect("append other");
 
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: directory.path().to_path_buf(),
         thread_id: "thread-1".to_string(),
         cwd: directory.path().to_path_buf(),
@@ -78,6 +79,7 @@ fn event_queries_return_metadata_and_a_cursor() {
     store.append_record(record("one", 10)).expect("append one");
     store.append_record(record("two", 11)).expect("append two");
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: directory.path().to_path_buf(),
         thread_id: "thread-1".to_string(),
         cwd: directory.path().to_path_buf(),
@@ -111,6 +113,7 @@ fn event_cursor_continuation_does_not_skip_the_next_record() {
     store.append_record(first_record).expect("append one");
     store.append_record(second_record).expect("append two");
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: directory.path().to_path_buf(),
         thread_id: "thread-1".to_string(),
         cwd: directory.path().to_path_buf(),
@@ -321,6 +324,7 @@ fn dimension_actions_expose_recorded_rows() {
     correction.classification = Some("agent_corrected".to_string());
     journal.append_record(correction).expect("late correction");
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: directory.path().to_path_buf(),
         thread_id: "thread-1".to_string(),
         cwd: directory.path().to_path_buf(),
@@ -336,9 +340,9 @@ fn dimension_actions_expose_recorded_rows() {
     let reader = UsageReader::open(directory.path()).expect("latest reader");
     let after = review(&reader);
     assert_eq!(
-        bounded_output(after.clone())
+        bounded_output(after.clone(), MAX_OUTPUT_BYTES)
             .expect("small complete report fits")
-            .0,
+            .value,
         after
     );
     assert_eq!(
@@ -394,7 +398,9 @@ pub(super) fn collect_review(mut page: Value, mut next: impl FnMut(&str) -> Valu
     let mut seen = std::collections::BTreeSet::new();
     let mut totals = BTreeMap::new();
     loop {
-        page = bounded_output(page).expect("bounded response").0;
+        page = bounded_output(page, MAX_OUTPUT_BYTES)
+            .expect("bounded response")
+            .value;
         let cursor = page["outcomes"]["nextCursor"].take();
         let rows = std::mem::take(page["outcomes"]["rows"].as_array_mut().expect("rows"));
         let sections = page
@@ -474,17 +480,24 @@ fn performance_review_facets_keep_all_measurements_within_the_response_bound() {
     let mut facts = Vec::new();
     let mut interval_sum = 0;
     let mut unknown_intervals = 0;
+    let mut names = std::collections::BTreeSet::new();
     for index in 0..count {
         let at = 1_000 + index as i64 * 10;
         let duration = index % 7 + 1;
         let tool = format!(
             "tool-{index:03}-{}",
-            "t".repeat(1_000 + (index % 5) as usize * 137)
+            "t".repeat(5_500 + (index % 5) as usize * 137)
         );
         let activity = format!(
             "activity-{index:03}-{}",
             "a".repeat(200 + (index % 3) as usize * 71)
         );
+        let phase = if index % 2 == 0 {
+            "implementation"
+        } else {
+            "testing"
+        };
+        names.insert((phase, activity.clone()));
         let mut started = UsageRecord::new_millis(
             format!("tool-{index}:start"),
             at,
@@ -495,7 +508,7 @@ fn performance_review_facets_keep_all_measurements_within_the_response_bound() {
         .with_thread("thread-1")
         .with_repository("repo-1")
         .with_tool(tool)
-        .with_activity(activity, "implementation");
+        .with_activity(activity, phase);
         started.event = Some("tool_started".into());
         started.started_at_ms = Some(at);
         started.classification = Some("agent_declared".into());
@@ -527,6 +540,7 @@ fn performance_review_facets_keep_all_measurements_within_the_response_bound() {
         })
         .expect("publish actual lifecycle facts");
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: directory.path().to_path_buf(),
         thread_id: "thread-1".into(),
         cwd: directory.path().to_path_buf(),
@@ -560,17 +574,26 @@ fn performance_review_facets_keep_all_measurements_within_the_response_bound() {
     };
     for facet in ["tools", "operationsByActivity"] {
         assert_eq!(measurements(&report[facet]), expected);
+        assert_eq!(
+            report[facet].as_array().expect("facet").len(),
+            count as usize
+        );
         assert!(
             report[facet]
                 .as_array()
                 .expect("facet")
                 .iter()
-                .any(|row| row["remainder"] == true
-                    && row["mergedGroups"].as_u64().expect("merged groups") > 1)
+                .all(|row| row["remainder"] == false && row["mergedGroups"] == 1)
         );
     }
-    assert!(serde_json::to_vec(&report).expect("original JSON").len() > MAX_OUTPUT_BYTES);
-    assert!(bounded_output(report.clone()).is_err());
+    // Even the complete named tool rows alone exceed the former snapshot limit.
+    assert!(
+        serde_json::to_vec(&report["tools"])
+            .expect("tool rows")
+            .len()
+            > 1024 * 1024
+    );
+    assert!(bounded_output(report.clone(), MAX_OUTPUT_BYTES).is_err());
     let first = snapshots::execute_request(&context, request()).expect("zero-outcome first page");
     assert_eq!(first["outcomes"]["rows"], json!([]));
     assert!(first["outcomes"]["nextCursor"].is_string());
@@ -580,6 +603,18 @@ fn performance_review_facets_keep_all_measurements_within_the_response_bound() {
         snapshots::execute_request(&context, next).expect("next facet page")
     });
     assert_eq!(collected["counts"]["operations"], json!(count));
+    let observed_names = collected["operationsByActivity"]
+        .as_array()
+        .expect("activity rows")
+        .iter()
+        .map(|row| {
+            (
+                row["phase"].as_str().expect("phase"),
+                row["activity"].as_str().expect("activity").to_owned(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(observed_names, names);
     assert_eq!(collected["counts"]["interval_sum_ms"], json!(interval_sum));
     assert_eq!(
         collected["counts"]["unknown_intervals"],
@@ -620,6 +655,7 @@ fn task_tree_summary_combines_published_and_recent_descendants() {
     journal.append_record(recent).expect("recent lineage");
     let reader = UsageReader::open(directory.path()).expect("reader");
     let context = UsageStatsContext {
+        page_bytes: MAX_OUTPUT_BYTES,
         codex_home: directory.path().to_path_buf(),
         thread_id: "00000000-0000-0000-0000-000000000001".to_string(),
         cwd: directory.path().to_path_buf(),

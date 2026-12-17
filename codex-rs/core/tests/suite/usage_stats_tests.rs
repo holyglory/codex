@@ -6,6 +6,7 @@ use anyhow::Result;
 use codex_core::config::Config;
 use codex_features::Feature;
 use codex_protocol::openai_models::ToolMode;
+use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_usage::GlobalReviewPublication;
 use codex_usage::GlobalReviewPublisher;
 use codex_usage::GlobalReviewReader;
@@ -32,21 +33,28 @@ use serde_json::json;
 
 fn publish_large_review(config: &mut Config) {
     let root = config.codex_home.as_path().join(USAGE_DIRECTORY_NAME);
-    // Many distinct rate cards make even a report with no outcome
-    // rows exceed the model tool's complete response budget.
+    // Synthetic card identities and example charges isolate transport from
+    // pricing. Even this review without outcome rows needs multiple pages.
     let at = chrono::Utc::now().timestamp_millis();
-    let records = (0..32)
+    let records = (0..64)
         .map(|index| {
             let mut row = UsageRecord::new_millis(
                 format!("priced-{index}"),
                 at,
                 /*input_tokens*/ 11,
                 /*output_tokens*/ 3,
-            );
+            )
+            .with_activity(format!("activity-{index}-工"), "implementation");
             row.event = Some("token_observation".into());
             row.provider_total_tokens = Some(14);
+            row.cached_input_tokens = 4;
+            row.cache_write_input_tokens = Some(2);
+            row.reasoning_output_tokens = 1;
             row.cost_provenance = Some(UsageCostProvenance {
-                model: Some(format!("metered-service-model-{index}")),
+                model: Some(format!(
+                    "metered-service-model-{index}-{}",
+                    "x".repeat(/*n*/ 80)
+                )),
                 provider: Some("example".into()),
                 service_tier: Some("standard".into()),
                 context_class: Some("short".into()),
@@ -54,6 +62,11 @@ fn publish_large_review(config: &mut Config) {
                 rate_card_version: Some("2026-03-01".into()),
                 pricing_basis: Some("api_equivalent".into()),
                 estimated_api_equivalent_cost_micros: Some(7),
+                input_cost_micros: Some(2),
+                cached_input_cost_micros: Some(1),
+                cache_write_cost_micros: Some(1),
+                output_cost_micros: Some(3),
+                reasoning_cost_micros: Some(1),
                 ..Default::default()
             });
             JournalPayload::Record(row)
@@ -87,6 +100,7 @@ async fn global_usage_review_pages_large_cost_breakdowns_through_model_turns() -
             model.use_responses_lite = false;
             model.tool_mode = Some(ToolMode::Direct);
             model.experimental_supported_tools.clear();
+            model.truncation_policy = TruncationPolicyConfig::tokens(/*limit*/ 5_000);
         })
         .with_config(publish_large_review)
         .build_with_auto_env(&server)
@@ -94,9 +108,26 @@ async fn global_usage_review_pages_large_cost_breakdowns_through_model_turns() -
     let root = test.home.path().join(USAGE_DIRECTORY_NAME);
     let published = GlobalReviewReader::open_at(&root)?.expect("seeded report");
     let expected = &published.report()["cost"]["provenance"];
-    assert_eq!(expected.as_array().expect("provenance rows").len(), 32);
+    assert_eq!(expected.as_array().expect("provenance rows").len(), 64);
+    for (field, micros) in [
+        ("inputCostMicros", 2),
+        ("cachedInputCostMicros", 1),
+        ("cacheWriteCostMicros", 1),
+        ("outputCostMicros", 3),
+        ("reasoningCostMicros", 1),
+        ("estimatedApiEquivalentCostMicros", 7),
+    ] {
+        assert_eq!(expected[0][field], micros);
+    }
+    let expected_activities = &published.report()["tokensByActivity"];
+    assert_eq!(
+        expected_activities.as_array().expect("activities").len(),
+        64
+    );
     let mut args = json!({"action":"performance_review","scope":"all","outcome_limit":1});
     let mut received = Vec::new();
+    let mut activities = Vec::new();
+    let mut largest_page = 0;
     let mut first_watermark = None;
     for index in 0..16 {
         let call = format!("usage-page-{index}");
@@ -121,17 +152,26 @@ async fn global_usage_review_pages_large_cost_breakdowns_through_model_turns() -
         let output = mock.requests()[1]
             .function_call_output_text(&call)
             .expect("tool response");
-        assert!(output.len() <= 16 * 1024);
+        largest_page = largest_page.max(output.len());
+        assert!(
+            output.len() <= 20_000,
+            "caller selected a smaller token budget"
+        );
         let page: Value = serde_json::from_str(&output).context("complete model-facing JSON")?;
         let watermark = page["journalWatermark"].as_u64().expect("included prefix");
         assert_eq!(*first_watermark.get_or_insert(watermark), watermark);
         let sections = page["reportSections"].as_array().expect("report details");
-        for section in sections.iter().filter(|s| s["path"] == "/cost/provenance") {
-            assert_eq!(section["offset"], received.len());
-            received.extend(
+        for section in sections {
+            let rows = match section["path"].as_str() {
+                Some("/cost/provenance") => &mut received,
+                Some("/tokensByActivity") => &mut activities,
+                _ => continue,
+            };
+            assert_eq!(section["offset"], rows.len());
+            rows.extend(
                 section["items"]
                     .as_array()
-                    .expect("provenance items")
+                    .expect("section items")
                     .iter()
                     .cloned(),
             );
@@ -139,7 +179,12 @@ async fn global_usage_review_pages_large_cost_breakdowns_through_model_turns() -
         let cursor = &page["outcomes"]["nextCursor"];
         if cursor.is_null() {
             assert!(index > 0);
+            assert!(
+                largest_page > 16 * 1024,
+                "a complete page can exceed the old ceiling"
+            );
             assert_eq!(Value::Array(received), *expected);
+            assert_eq!(Value::Array(activities), *expected_activities);
             test.codex.shutdown_and_wait().await?;
             return Ok(());
         }
