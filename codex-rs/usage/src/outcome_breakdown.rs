@@ -5,8 +5,10 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::Result;
+use crate::report::ReportProfile;
 use crate::report_query::ReportQuery;
 use crate::review_state::invalid;
+use crate::review_storage::query_error;
 use crate::review_storage::query_rows;
 
 use super::PreparedOutcomeScope;
@@ -32,23 +34,26 @@ pub(super) struct ActivityTokens {
 
 impl OutcomeBreakdown {
     pub(super) fn from_query(query: &ReportQuery, prepared: &PreparedOutcomeScope) -> Result<Self> {
-        let facts = resolved_facts(query, prepared);
         let attributed = &prepared.attributed;
-        let assignment = "CASE WHEN assigned THEN 'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR ELSE 'unattributed' END";
+        let assignment = format!(
+            "CASE WHEN {attributed} THEN 'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR ELSE 'unattributed' END"
+        );
         // Apply each declaration and price once, then partition the result. A
         // missing stream stays in the scoped totals as unattributed work.
-        let rows = format!(
-            "WITH scopes AS (
-                SELECT *,{attributed} assigned FROM ({facts})
-             ), buckets AS (
-                SELECT *,{assignment} bucket FROM scopes
-             ) SELECT unnest(list_filter([
-                    'totals', IF(assigned,'attributed','unattributed'), IF(assigned,bucket,NULL),
-                    'activity:' || to_json([phase,activity])::VARCHAR,
-                    'membership:' || to_json([bucket,activity])::VARCHAR
-                ], lambda k: k IS NOT NULL)) cost_group,* FROM buckets"
-        );
-        let costs = crate::report_metrics::grouped_costs(&query.connection, &rows)?;
+        let rows = resolved_facts(query, prepared, &assignment)?;
+        let costs = ReportProfile::preparation().stage("outcome_costs", || {
+            if let Some(cancellation) = &query.background_cancellation {
+                cancellation.check_stage()?;
+            }
+            crate::report_metrics::grouped_costs(&query.connection, &rows)
+        })?;
+        if let Some(cancellation) = &query.background_cancellation {
+            cancellation.check_stage()?;
+            query
+                .connection
+                .execute_batch("DROP TABLE report_slice.cost_dimensions")
+                .map_err(query_error)?;
+        }
         let mut breakdown = Self::default();
         for (group, cost) in costs {
             if let Some(key) = group.strip_prefix("membership:") {
@@ -96,7 +101,7 @@ impl OutcomeBreakdown {
         let operations = &prepared.operations;
         let sql = format!(
             "SELECT DISTINCT {assignment} bucket, COALESCE(activity,'unknown') activity
-               FROM (SELECT *,{attributed} assigned FROM ({operations}))"
+               FROM ({operations})"
         );
         for row in query_rows::<Membership>(&query.connection, &sql, /*max_rows*/ 262_144)? {
             for key in memberships(&row.bucket) {
@@ -133,9 +138,35 @@ fn memberships(bucket: &str) -> impl Iterator<Item = &str> {
         .chain((bucket != "unattributed").then_some("attributed"))
 }
 
-fn resolved_facts(query: &ReportQuery, prepared: &PreparedOutcomeScope) -> String {
-    let work = query.with_work_links(&crate::report_metrics::metric_rows(query));
-    format!(
+fn resolved_facts(
+    query: &ReportQuery,
+    prepared: &PreparedOutcomeScope,
+    assignment: &str,
+) -> Result<String> {
+    let profile = ReportProfile::preparation();
+    // The publisher owns an immutable, disk-backed token_metrics table. Resolve
+    // work and activity links in separate queries so neither holds the other's
+    // hash tables or the per-request pricing structs. The row ID is used only
+    // on this connection, with no writes to the metric table between scans.
+    let work = if let Some(cancellation) = &query.background_cancellation {
+        let keys = "SELECT rowid metric_id,operation_id,response_id,phase,activity,classification,
+                        work_native_project_id,workstream_id,work_outcome_id
+                    FROM report_slice.token_metrics";
+        let links = query.with_work_links(keys);
+        profile.stage("outcome_work_links", || {
+            cancellation.check_stage()?;
+            query
+                .connection
+                .execute_batch(&format!(
+                    "CREATE OR REPLACE TABLE report_slice.cost_work AS {links}"
+                ))
+                .map_err(query_error)
+        })?;
+        "SELECT * FROM report_slice.cost_work".to_owned()
+    } else {
+        query.with_work_links(&crate::report_metrics::metric_rows(query))
+    };
+    let resolved = format!(
         "WITH work AS ({work}),
          declarations AS ({declarations}),
          ops AS (SELECT operation_id,response_id,phase,activity,classification
@@ -167,10 +198,47 @@ fn resolved_facts(query: &ReportQuery, prepared: &PreparedOutcomeScope) -> Strin
              LEFT JOIN response_links links ON f.response_id = links.response_id
              LEFT JOIN selected_classifications c ON COALESCE(op.operation_id,links.operation_id,f.operation_id) = c.operation_id
          )
-         SELECT * FROM resolved
-         WHERE {scope}",
+         SELECT *,{assignment} bucket FROM resolved",
         declarations = &prepared.declarations,
         activity_operations = &query.activity_operations,
-        scope = &prepared.scope,
-    )
+    );
+    let scope = &prepared.scope;
+    let Some(cancellation) = &query.background_cancellation else {
+        return Ok(format!("SELECT * FROM ({resolved}) WHERE {scope}"));
+    };
+    profile.stage("outcome_activity_links", || {
+        cancellation.check_stage()?;
+        query
+            .connection
+            .execute_batch(&format!(
+                "CREATE OR REPLACE TABLE report_slice.cost_dimensions AS
+                SELECT metric_id,bucket,workstream_id,phase,activity FROM ({resolved})"
+            ))
+            .map_err(query_error)?;
+        // All resolutions are left joins. Check their one-to-one cardinality
+        // against the original before applying any requested workstream filter.
+        cancellation.check_stage()?;
+        let complete: bool = query
+            .connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM report_slice.token_metrics) =
+                    (SELECT count(*) FROM report_slice.cost_dimensions)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(query_error)?;
+        if !complete {
+            return Err(invalid("incomplete outcome cost dimensions"));
+        }
+        cancellation.check_stage()?;
+        query
+            .connection
+            .execute_batch("DROP TABLE report_slice.cost_work")
+            .map_err(query_error)
+    })?;
+    Ok(format!(
+        "SELECT m.* EXCLUDE (phase,activity,workstream_id),d.phase,d.activity,d.bucket
+         FROM report_slice.token_metrics m
+         JOIN (SELECT * FROM report_slice.cost_dimensions WHERE {scope}) d ON m.rowid=d.metric_id"
+    ))
 }

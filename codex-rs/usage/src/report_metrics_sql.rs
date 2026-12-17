@@ -128,9 +128,9 @@ pub(super) fn context_query(rows: &str) -> String {
     )
 }
 
-/// Aggregate the wide source exactly once, by scope and immutable pricing
-/// identity. Grouped references, reasons and provenance then scale with the
-/// number of rate cards in use, not the number of distinct request prices.
+/// Price and count individual observations before expanding the report groups.
+/// Only additive subtotals cross that expansion. In particular, a missing
+/// estimate or actual charge must not mark an entire subtotal as unknown.
 pub(super) fn cost_query(rows: &str) -> String {
     let identity = crate::cost_rollup::IDENTITY
         .iter()
@@ -201,8 +201,8 @@ pub(super) fn cost_query(rows: &str) -> String {
     aggregates.push("CASE WHEN count(*)=0 OR count(provenance.serviceTier)=0 THEN 'unknown' WHEN count(*)!=count(provenance.serviceTier) OR count(DISTINCT provenance.serviceTier)>1 THEN 'mixed' ELSE any_value(provenance.serviceTier) END processing_tier".into());
     let aggregates = aggregates.join(", ");
     format!(
-        "WITH priced AS MATERIALIZED (
-            SELECT cost_group, sum(observations)::UBIGINT observations,
+        "WITH subtotals AS MATERIALIZED (
+            SELECT bucket,phase,activity,sum(observations)::UBIGINT observations,
                 sum(input_tokens::HUGEINT) input_tokens, sum(cached_input_tokens::HUGEINT) cached_input_tokens,
                 sum(cache_write_input_tokens::HUGEINT) cache_write_input_tokens,
                 sum(output_tokens::HUGEINT) output_tokens, sum(reasoning_output_tokens::HUGEINT) reasoning_output_tokens,
@@ -213,7 +213,25 @@ pub(super) fn cost_query(rows: &str) -> String {
                 sum(actual_billing_micros::HUGEINT) actual,
                 sum(IF(observations <> 1 OR actual_billing_micros IS NULL,observations,0)) actual_unknown,
                 CASE WHEN count(provenance)>0 THEN {charges} END provenance
-            FROM ({rows}) GROUP BY cost_group,{identity}
+            FROM ({rows}) GROUP BY bucket,phase,activity,{identity}
+        ), expanded AS (
+            SELECT unnest(list_filter([
+                    'totals', IF(bucket='unattributed','unattributed','attributed'),
+                    NULLIF(bucket,'unattributed'),
+                    'activity:' || to_json([phase,activity])::VARCHAR,
+                    'membership:' || to_json([bucket,activity])::VARCHAR
+                ], lambda k: k IS NOT NULL)) cost_group,* FROM subtotals
+        ), priced AS MATERIALIZED (
+            SELECT cost_group,sum(observations)::UBIGINT observations,
+                sum(input_tokens) input_tokens, sum(cached_input_tokens) cached_input_tokens,
+                sum(cache_write_input_tokens) cache_write_input_tokens,
+                sum(output_tokens) output_tokens, sum(reasoning_output_tokens) reasoning_output_tokens,
+                sum(provider_total_tokens) provider_total_tokens,
+                sum(unknown_token_observations) unknown_token_observations,
+                sum(unknown_writes) unknown_writes, sum(unknown_tokens) unknown_tokens,
+                sum(actual) actual, sum(actual_unknown) actual_unknown,
+                CASE WHEN count(provenance)>0 THEN {charges} END provenance
+            FROM expanded GROUP BY cost_group,{identity}
         ), totals AS (
             SELECT cost_group,{aggregates},
                 COALESCE(to_json(list(struct_update(provenance,observations := observations)

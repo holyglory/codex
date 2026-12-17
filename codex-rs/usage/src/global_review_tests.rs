@@ -434,6 +434,9 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
             observation(&format!("overlap-{index}"), 2_000, /*total*/ 1).with_thread(thread);
         fact.started_at_ms = Some(1_000 + index % 200);
         fact.agent_id = Some(thread.into());
+        if index == 0 {
+            fact.response_id = Some("unique-response".into());
+        }
         let mut started = fact.clone();
         started.id = format!("overlap-{index}:started");
         started.event = Some("model_request_started".into());
@@ -447,6 +450,30 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
         started.observed_at_ms = started.started_at_ms;
         records.extend([started, fact]);
     }
+    // A provider-only token resolves to A. A conflicting direct operation
+    // and response stay unbound. Retain the corrected activity and both
+    // priced and unknown observations in the disk-backed calculation.
+    let mut late = observation("provider-token", 2_500, /*total*/ 14);
+    late.event = Some("token_observation".into());
+    late.response_id = Some("unique-response".into());
+    late.operation_id = None;
+    late.started_at_ms = None;
+    late.ended_at_ms = None;
+    late.outcome = None;
+    let mut conflict = late.clone().with_operation("overlap-1");
+    conflict.id = "conflicting-token".into();
+    conflict.cost_provenance = None;
+    let mut corrected = UsageRecord::new_millis(
+        "adjust-activity",
+        /*observed_at_ms*/ 3_000,
+        /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_operation("overlap-0")
+    .with_activity("integration_testing", "testing");
+    corrected.event = Some("classification_correction".into());
+    corrected.classification = Some("agent_corrected".into());
+    records.extend([late, conflict, corrected]);
     let mut missing_end = observation("missing-end", 2_000, /*total*/ 1);
     missing_end.ended_at_ms = None;
     let mut missing_owner = observation("missing-owner", 2_000, /*total*/ 1);
@@ -501,6 +528,21 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
         .reader
         .performance_review(TimeRange::all(), &UsageFilter::default())
         .expect("native reference");
+    let rows = expected["outcomes"]["rows"]
+        .as_array()
+        .expect("assigned rows");
+    let a = rows
+        .iter()
+        .find(|row| row["outcomeId"] == "a")
+        .expect("outcome A");
+    assert_eq!(
+        a["effort"]["activities"]["integration_testing"]["measured"],
+        15
+    );
+    assert_eq!(
+        expected["outcomes"]["unattributed"]["cost"]["unknownObservations"],
+        1
+    );
     assert_eq!(
         builder
             .reader

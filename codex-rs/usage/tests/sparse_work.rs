@@ -812,10 +812,14 @@ fn cross_partition_retry_keeps_the_original_assignment() -> codex_usage::Result<
     assert_eq!(descriptor["partitions"].as_array().unwrap().len(), 2);
     let report = UsageReader::open(home.path())?
         .performance_review(TimeRange::all(), &UsageFilter::default())?;
+    assert_eq!(report["cost"]["unknownObservations"], 2);
+    assert_eq!(report["cost"]["pricedObservations"], 0);
     assert_eq!(
         json!({"bound":report["workBindings"]["boundOperations"],"rows":report["outcomes"]["rows"]}),
         json!({"bound":2,"rows":[{"nativeProjectId":"project","outcomeId":"a","workstreamId":"stream","title":null,
             "effort":{"operations":2,"retryOperations":1,"reworkOperations":0,
+                "activities":{"unknown":{"measured":30,"exact":30,"unknown":0}},
+                "cost":report["cost"],
                 "providerTotalTokens":{"measured":30,"exact":null,"unknown":0},
                 "activeAgentMs":{"measured":2,"exact":2,"unknown":0},
                 "elapsedExecutionMs":{"measured":2,"exact":2,"unknown":0},
