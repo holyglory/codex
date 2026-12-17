@@ -972,7 +972,7 @@ fn report_preserves_context_cost_provenance_and_union_intervals() -> codex_usage
     assert_eq!(report["cost"]["actualBillingMicros"]["measured"], 24);
     assert_eq!(
         report["cost"]["unavailableReasons"],
-        json!({"component_cost_breakdown_unavailable": 2})
+        json!({"component_cost_breakdown_unavailable": 2, "cache_write_tokens_unknown": 2})
     );
     // Exceed the old raw-row limit with real operations and observations. Keep
     // every named class and price identity, including those past the old prefix.

@@ -730,6 +730,7 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
         })
         .await?;
     assert_eq!(pinned.summary["inputTokens"], 198);
+    assert_eq!(pinned.report["cost"]["estimatedUsdMicros"], 480);
     let mut finite_params = params.clone();
     finite_params.expected_snapshot = None;
     let finite: LocalUsageSummaryResponse = server
@@ -739,6 +740,24 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
         })
         .await?;
     assert_eq!(finite.summary["inputTokens"], 199);
+    // A provider correction changed gross input without a replacement price.
+    // The pinned response stays valid only for its original token counts.
+    let corrected = finite.review.as_ref().context("corrected review")?;
+    contract::assert_review(corrected)?;
+    let corrected_cost = &corrected["outcomes"]["rows"][0]["effort"]["cost"];
+    assert_eq!(
+        json!({
+            "estimate":corrected_cost["estimated_usd_micros"],
+            "coverage":corrected_cost["status"],
+            "cards":corrected_cost["rate_card_refs"],
+            "reason":corrected_cost["unavailable_reasons"]["token_components_corrected"],
+            "input":corrected_cost["input_tokens"],
+            "priced":corrected_cost["priced_observations"],
+            "unknown":corrected_cost["unknown_observations"]
+        }),
+        json!({"estimate":null,"coverage":"unavailable","cards":[],"reason":1,
+            "input":121,"priced":0,"unknown":1})
+    );
     // Start with newly retained responses and reuse the rich request's exact
     // cache key, rather than spending another view's lease on a different report.
     finite_params.expected_snapshot = Some(finite.snapshot.source_watermark.clone());
@@ -784,7 +803,11 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
             ..Default::default()
         },
     )?;
-    assert_eq!(reopened_review["cost"]["estimatedUsdMicros"], 480);
+    assert_eq!(reopened_review["cost"]["estimatedUsdMicros"], Value::Null);
+    assert_eq!(
+        reopened_review["cost"]["unavailableReasons"]["token_components_corrected"],
+        1
+    );
     assert_eq!(
         reopened_review["contextSize"]["promptTokens"]["measured"],
         120
