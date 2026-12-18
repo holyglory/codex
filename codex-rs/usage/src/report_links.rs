@@ -41,8 +41,6 @@ pub(super) fn projection(
                        review_rollup,provider_total_tokens,observation_count,provider_total_unknowns,
                        phase,activity,classification,work_native_project_id,workstream_id,work_outcome_id
                 FROM report_slice.token_metrics";
-    let operations =
-        format!("SELECT {work_columns},phase,activity,classification FROM ({candidates})");
     if let Some(connection) = in_window_overlay {
         let (shared, responses): (bool, bool) = connection
             .query_row(
@@ -54,45 +52,42 @@ pub(super) fn projection(
             )
             .map_err(query_error)?;
         if shared {
-            return Ok(shared_projection(keys, &operations, responses));
+            return Ok(shared_projection(keys, responses));
         }
     }
     let work = work_contribution_source(keys, work_operations);
     let linked = with_activity(&work, "SELECT * FROM token_operations");
     Ok(format!(
         "CREATE TABLE report_slice.token_links AS
-         WITH token_operations AS MATERIALIZED ({operations}) SELECT * FROM ({linked})"
+         WITH token_operations AS MATERIALIZED (
+             SELECT {work_columns},phase,activity,classification FROM ({candidates})
+         ) SELECT * FROM ({linked})"
     ))
 }
 
-/// When the two scopes coincide, join the direct operation and the unique
-/// response only once. Conflicting links suppress work, but the direct
-/// operation still owns the activity. Retained work survives either case.
-fn shared_projection(keys: &str, operations: &str, responses: bool) -> String {
-    let (sources, joins, work_id, override_id) = if responses {
+/// When the scopes coincide, the two equality joins already restrict both
+/// keys to the measurements. Count every operation sharing each response,
+/// including those without a direct token reference. Conflicting links
+/// suppress work, but the direct operation still owns the activity.
+fn shared_projection(keys: &str, responses: bool) -> String {
+    let (sources, response_join, work_id, override_id) = if responses {
         (
-            format!(
-                "WITH token_operations AS MATERIALIZED ({operations}),
-                 response_links AS (
+            "WITH response_links AS (
                     SELECT response_id,min(operation_id) operation_id,
                         min(work_native_project_id) work_native_project_id,
                         min(workstream_id) workstream_id,min(work_outcome_id) work_outcome_id,
                         min(phase) phase,min(activity) activity,min(classification) classification
-                    FROM token_operations WHERE response_id IS NOT NULL
-                    GROUP BY response_id HAVING count(*)=1)"
-            ),
-            "LEFT JOIN token_operations d ON f.operation_id=d.operation_id
-             LEFT JOIN response_links l ON f.response_id=l.response_id",
+                    FROM selected_operations WHERE response_id IS NOT NULL
+                    GROUP BY response_id HAVING count(*)=1)",
+            "LEFT JOIN response_links l ON f.response_id=l.response_id",
             "CASE WHEN d.operation_id <> l.operation_id THEN NULL
                   ELSE COALESCE(d.operation_id,l.operation_id) END",
             "COALESCE(d.operation_id,l.operation_id,f.operation_id)",
         )
     } else {
-        // The direct equality join already restricts operation IDs. Avoid
-        // building a second set of those same keys for the candidate scan.
         (
-            String::new(),
-            "LEFT JOIN selected_operations d ON f.operation_id=d.operation_id",
+            "",
+            "",
             "d.operation_id",
             "COALESCE(d.operation_id,f.operation_id)",
         )
@@ -124,7 +119,9 @@ fn shared_projection(keys: &str, operations: &str, responses: bool) -> String {
         "CREATE TABLE report_slice.token_links AS {sources}
          SELECT f.* EXCLUDE (phase,activity,classification,work_native_project_id,workstream_id,work_outcome_id),
                 {work},{work_id} work_operation_id,{activity}
-         FROM ({keys}) f {joins}
+         FROM ({keys}) f
+         LEFT JOIN selected_operations d ON f.operation_id=d.operation_id
+         {response_join}
          LEFT JOIN selected_classifications c ON {override_id}=c.operation_id"
     )
 }

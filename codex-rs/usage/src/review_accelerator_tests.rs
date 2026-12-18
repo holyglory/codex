@@ -459,6 +459,63 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         UsageReader::open_at(&root)?.performance_review(all, &thread)?,
         expected
     );
+
+    // The second request has no token of its own, but makes the response
+    // ambiguous. Keep the provider-only observation's declared activity
+    // and honor the explicit request and correction on the other one.
+    for (id, response) in [
+        ("direct", "shared"),
+        ("collision", "shared"),
+        ("unrelated", "unused"),
+    ] {
+        let mut row = crate::UsageRecord::new_millis(
+            id, /*observed_at_ms*/ 2_000, /*input_tokens*/ 0, /*output_tokens*/ 0,
+        )
+        .with_thread("thread-1")
+        .with_operation(id)
+        .with_activity("coding", "implementation");
+        row.event = Some("model_request_started".into());
+        row.started_at_ms = Some(2_000);
+        row.response_id = Some(response.into());
+        journal.append_record(row)?;
+    }
+    let mut observation = crate::UsageRecord::new_millis(
+        "provider-only",
+        /*observed_at_ms*/ 2_010,
+        /*input_tokens*/ 7,
+        /*output_tokens*/ 0,
+    )
+    .with_thread("thread-1")
+    .with_activity("research", "planning");
+    observation.event = Some("token_observation".into());
+    observation.response_id = Some("shared".into());
+    observation.provider_total_tokens = Some(7);
+    observation.classification = Some("agent_declared".into());
+    journal.append_record(observation.clone())?;
+    observation.id = "explicit".into();
+    observation.input_tokens = 11;
+    observation.provider_total_tokens = Some(11);
+    journal.append_record(observation.with_operation("direct"))?;
+    let mut correction = crate::UsageRecord::new_millis(
+        "override", /*observed_at_ms*/ 2_200, /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_operation("direct")
+    .with_activity("integration_testing", "testing");
+    correction.event = Some("classification_correction".into());
+    correction.classification = Some("agent_corrected".into());
+    journal.append_record(correction)?;
+    let slice = TimeRange::from_millis(/*start_ms*/ 2_000, /*end_ms*/ 2_100)?;
+    let report = UsageReader::open_at(&root)?.performance_review(slice, &thread)?;
+    assert_eq!(
+        report["tokensByActivity"],
+        serde_json::json!([
+            {"phase":"planning","activity":"research","provenance":"agent_declared",
+                "measuredTokens":7,"unknownObservations":0},
+            {"phase":"testing","activity":"integration_testing","provenance":"agent_corrected",
+                "measuredTokens":11,"unknownObservations":0}
+        ])
+    );
     Ok(())
 }
 
