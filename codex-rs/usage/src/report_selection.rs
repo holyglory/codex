@@ -67,7 +67,7 @@ pub(super) enum MetricStorage {
 const PARTITION_ROWS: usize = REVIEW_PARTITION_SIZE as usize;
 pub(super) const MAX_OPERATION_FILES: usize = 8;
 const MAX_OPERATION_ROWS: usize = MAX_OPERATION_FILES * PARTITION_ROWS;
-pub(super) const OPERATION_FACTS: &str = "kind,thread_id,repository_id,tool,phase,activity,classification,outcome,agent_id, \
+pub(crate) const OPERATION_FACTS: &str = "kind,thread_id,repository_id,tool,phase,activity,classification,outcome,agent_id, \
      work_native_project_id,workstream_id,work_outcome_id,operation_id,response_id, \
      started_at_ms,ended_at_ms,terminal_observed,attempt_number,retry_of_operation_id, \
      rework_of_operation_id";

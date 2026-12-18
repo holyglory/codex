@@ -31,7 +31,7 @@ pub(super) fn overlay_in_window(states: &[ReviewOperation], range: TimeRange) ->
 /// work only. Resolve response uniqueness separately in these two scopes.
 /// Keep the original operation and response IDs for explicit overrides and
 /// provider coverage, and the immutable metric row ID for the cost join.
-pub(super) fn projection(
+pub(crate) fn projection(
     candidates: &str,
     work_columns: &str,
     in_window_overlay: Option<&Connection>,
