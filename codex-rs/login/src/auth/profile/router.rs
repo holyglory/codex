@@ -31,6 +31,7 @@ use tokio::sync::Semaphore;
 
 #[path = "capacity_penalty.rs"]
 mod capacity_penalty;
+mod removal;
 mod selection_probe;
 mod turn_admission;
 
@@ -681,9 +682,9 @@ impl AuthManagerLease {
 
     /// Whether this request used automatic routing, including a retained chat assignment.
     pub fn automatically_selected(&self) -> bool {
-        self._account_lease.as_ref().is_some_and(|lease| {
-            matches!(lease.selection, ProfileSelection::Automatic { .. })
-        })
+        self._account_lease
+            .as_ref()
+            .is_some_and(|lease| matches!(lease.selection, ProfileSelection::Automatic { .. }))
     }
 
     /// Releases the running-turn slot once execution ends, even if a tool retains credentials.
@@ -742,22 +743,22 @@ impl AccountLease {
     }
 
     pub fn automatic_switched(&self) -> bool {
-        matches!(self.selection, ProfileSelection::Automatic { switched: true })
+        matches!(
+            self.selection,
+            ProfileSelection::Automatic { switched: true }
+        )
     }
 }
 
 struct LeaseRegistration {
-    router: Weak<RouterInner>,
+    router: Arc<RouterInner>,
     account_id: AccountId,
-    _use_guard: ProfileUseGuard,
+    use_guard: Option<ProfileUseGuard>,
 }
 
 impl Drop for LeaseRegistration {
     fn drop(&mut self) {
-        let Some(router) = self.router.upgrade() else {
-            return;
-        };
-        if let Ok(mut leases) = router.active_leases.lock()
+        if let Ok(mut leases) = self.router.active_leases.lock()
             && let Some(count) = leases.get_mut(&self.account_id)
         {
             *count = count.saturating_sub(1);
@@ -765,6 +766,8 @@ impl Drop for LeaseRegistration {
                 leases.remove(&self.account_id);
             }
         }
+        drop(self.use_guard.take());
+        removal::finish_if_pending(&self.router.auth_config, &self.account_id);
     }
 }
 
@@ -822,6 +825,7 @@ impl ProfileAuthRouter {
         )
         .map_err(|error| ProfileAuthRouterError::Authentication(std::io::Error::other(error)))?;
         let registry_store = RegistryStore::new(&root_home);
+        Self::recover_pending_removals(&auth_config)?;
         let registry = registry_store.read()?;
         Ok(Self {
             inner: Arc::new(RouterInner {
@@ -856,6 +860,7 @@ impl ProfileAuthRouter {
         )
         .map_err(|error| ProfileAuthRouterError::Authentication(std::io::Error::other(error)))?;
         let registry_store = RegistryStore::new(&root_home);
+        Self::recover_pending_removals(&auth_config)?;
         let registry = registry_store.read()?;
         let managers = load_managers(&root_home, &auth_config, &registry).await?;
         if let Some(pin) = &process_pin {
@@ -1215,78 +1220,6 @@ impl ProfileAuthRouter {
         Ok(())
     }
 
-    /// Removes one persistent profile while holding the registry, profile-use, and credential
-    /// locks in that order. Active turn leases hold a shared profile-use lock, including across
-    /// processes, so removal cannot race an in-flight turn.
-    pub fn remove_persistent_account(
-        auth_config: &AuthConfig,
-        account_id: &AccountId,
-        expected_generation: u64,
-    ) -> Result<ProfileRemovalOutcome, ProfileAuthRouterError> {
-        let registry_store = RegistryStore::new(&auth_config.codex_home);
-        let registry_guard = registry_store.acquire_lock()?;
-        let current = registry_store.read()?;
-        if current.generation != expected_generation {
-            return Err(ProfileAuthRouterError::Registry(
-                RegistryStoreError::GenerationConflict {
-                    expected: expected_generation,
-                    actual: current.generation,
-                },
-            ));
-        }
-        if !current
-            .accounts
-            .iter()
-            .any(|account| &account.id == account_id)
-        {
-            return Err(ProfileAuthRouterError::UnknownAccount);
-        }
-
-        let mut planned = current;
-        planned.accounts.retain(|account| &account.id != account_id);
-        if planned.default_account_id.as_ref() == Some(account_id) {
-            planned.default_account_id = authenticated_fallback(auth_config, &planned)?;
-        }
-        planned.validate().map_err(RegistryStoreError::Validation)?;
-
-        let profile = ProfileAuthStorage::new(
-            &auth_config.codex_home,
-            account_id.clone(),
-            auth_config.auth_credentials_store_mode,
-            auth_config.keyring_backend_kind,
-        )
-        .map_err(ProfileAuthRouterError::Authentication)?;
-        let Some(_removal_guard) = try_acquire_profile_removal(profile.profile_home())
-            .map_err(ProfileAuthRouterError::Authentication)?
-        else {
-            return Err(ProfileAuthRouterError::AccountInUse);
-        };
-        let credential_guard = profile
-            .acquire_lock()
-            .map_err(ProfileAuthRouterError::Authentication)?;
-        let credentials_removed = profile
-            .delete_with_guard(&credential_guard)
-            .map_err(ProfileAuthRouterError::Authentication)?;
-        let update = registry_store.compare_and_swap_with_guard(
-            &registry_guard,
-            expected_generation,
-            |registry| *registry = planned.clone(),
-        );
-        let updated = match update {
-            Ok(updated) => updated,
-            Err(RegistryStoreError::CommittedDurabilityUncertain { .. }) => {
-                registry_store.repair_committed_durability_with_guard(&registry_guard)?;
-                registry_store.read()?
-            }
-            Err(error) => return Err(ProfileAuthRouterError::Registry(error)),
-        };
-        Ok(ProfileRemovalOutcome {
-            generation: updated.generation,
-            default_account_id: updated.default_account_id,
-            credentials_removed,
-        })
-    }
-
     fn lease(
         &self,
         registry: &AccountRegistry,
@@ -1314,6 +1247,11 @@ impl ProfileAuthRouter {
         .map_err(ProfileAuthRouterError::Authentication)?;
         let use_guard = acquire_profile_use(profile.profile_home())
             .map_err(ProfileAuthRouterError::Authentication)?;
+        // A stale selection may have raced both the start and the end of removal.
+        // Check under the shared lock before exposing the cached manager.
+        Self::check_profile_enable_allowed(&self.inner.root_home, account_id)?;
+        let current = self.inner.registry_store.read()?;
+        validate_target(&current, &managers, account_id)?;
         let mut leases = self
             .inner
             .active_leases
@@ -1326,9 +1264,9 @@ impl ProfileAuthRouter {
             registry_generation: registry.generation,
             auth_manager: Arc::clone(manager),
             _registration: Arc::new(LeaseRegistration {
-                router: Arc::downgrade(&self.inner),
+                router: Arc::clone(&self.inner),
                 account_id: account_id.clone(),
-                _use_guard: use_guard,
+                use_guard: Some(use_guard),
             }),
             turn_registration: None,
             selection: ProfileSelection::Fixed,

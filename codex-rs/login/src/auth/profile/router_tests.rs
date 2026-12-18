@@ -30,6 +30,9 @@ mod reset;
 #[path = "router_capacity_tests.rs"]
 mod capacity_selection;
 
+#[path = "router_removal_tests.rs"]
+mod removal;
+
 fn auth(marker: &str) -> AuthDotJson {
     AuthDotJson {
         auth_mode: Some(AuthMode::ApiKey),

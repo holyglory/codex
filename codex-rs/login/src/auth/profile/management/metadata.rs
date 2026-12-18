@@ -8,6 +8,7 @@ use super::resolve_account_id;
 use super::snapshot;
 use super::summary;
 use crate::AuthConfig;
+use crate::ProfileAuthRouter;
 
 /// Nonsecret profile changes, with the current turn's credential lease preserved.
 pub enum ManagedAccountUpdate {
@@ -95,12 +96,19 @@ pub fn update_managed_account(
                 }
                 ManagedAccountUpdate::Enable { .. } | ManagedAccountUpdate::Disable { .. } => {
                     let enabled = matches!(&update, ManagedAccountUpdate::Enable { .. });
-                    planned
+                    let account = planned
                         .accounts
                         .iter_mut()
                         .find(|account| Some(&account.id) == id.as_ref())
-                        .ok_or(AccountManagementError::UnknownAccount)?
-                        .enabled = enabled;
+                        .ok_or(AccountManagementError::UnknownAccount)?;
+                    if enabled {
+                        ProfileAuthRouter::check_profile_enable_allowed(
+                            &config.codex_home,
+                            &account.id,
+                        )
+                        .map_err(|_| AccountManagementError::AccountUnavailable)?;
+                    }
+                    account.enabled = enabled;
                     if !enabled && planned.default_account_id == id {
                         planned.default_account_id = None;
                         let mut fallback = None;

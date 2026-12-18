@@ -63,7 +63,8 @@ impl SharedProfileAuthRouter {
         model: &str,
         observed_at: i64,
     ) -> Result<i64, ProfileAuthRouterError> {
-        self.inner.capacity_penalties
+        self.inner
+            .capacity_penalties
             .record_model_access_rejection(account_id, model, observed_at)
             .map_err(ProfileAuthRouterError::Authentication)
     }
@@ -416,11 +417,7 @@ impl SharedProfileAuthRouter {
             return Ok(SelectionAttempt::Lease(None));
         }
         let replacing_turn = if let Some(lease) = routing.replacing_lease {
-            if !lease
-                ._registration
-                .router
-                .ptr_eq(&Arc::downgrade(&router.inner))
-            {
+            if !Arc::ptr_eq(&lease._registration.router, &router.inner) {
                 return Ok(SelectionAttempt::Lease(None));
             }
             lease.turn_registration.as_deref()

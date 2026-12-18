@@ -58,6 +58,7 @@ pub use router::RouterExternalAuthState;
 pub use router::SharedProfileAuthRouter;
 
 const ACCOUNTS_DIRECTORY: &str = "accounts";
+const PENDING_REMOVAL_FILE: &str = ".pending-profile-removal-v1.json";
 
 /// Profile-scoped access to an existing Codex credential backend.
 #[derive(Clone)]
@@ -119,8 +120,16 @@ impl ProfileAuthStorage {
         self.backend.load()
     }
 
+    pub fn removal_pending(&self) -> io::Result<bool> {
+        self.profile_home.join(PENDING_REMOVAL_FILE).try_exists()
+    }
+
     pub fn save(&self, auth: &AuthDotJson) -> io::Result<()> {
-        self.backend.save(auth)
+        let guard = self.acquire_lock()?;
+        if self.removal_pending()? {
+            return Err(io::Error::other("account profile is pending removal"));
+        }
+        self.save_with_guard(&guard, auth)
     }
 
     pub fn delete(&self) -> io::Result<bool> {
@@ -167,6 +176,12 @@ impl ProfileAuthStorage {
             .acquire_lock()
             .map_err(ProfileAuthCommitError::Registry)?;
         let current = store.read().map_err(ProfileAuthCommitError::Registry)?;
+        if self
+            .removal_pending()
+            .map_err(ProfileAuthCommitError::Storage)?
+        {
+            return Err(ProfileAuthCommitError::AccountInUse);
+        }
         let mut planned = current.clone();
         let account = planned
             .accounts

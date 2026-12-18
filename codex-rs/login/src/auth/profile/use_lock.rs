@@ -38,6 +38,12 @@ pub(super) fn acquire_profile_use(profile_home: &Path) -> io::Result<ProfileUseG
     Ok(ProfileUseGuard { _file: file })
 }
 
+/// Wait outside all other locks. Release the exclusive lock before reacquiring the registry.
+pub(super) fn wait_for_profile_idle(profile_home: &Path) -> io::Result<()> {
+    let file = open_lock(profile_home)?;
+    file.lock()
+}
+
 pub(super) fn try_acquire_profile_removal(
     profile_home: &Path,
 ) -> io::Result<Option<ProfileRemovalGuard>> {
