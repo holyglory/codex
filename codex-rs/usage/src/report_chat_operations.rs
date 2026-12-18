@@ -4,18 +4,10 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::BuildHasher;
-use std::sync::Arc;
 
 use duckdb::Connection;
-use duckdb::arrow::array::Array;
-use duckdb::arrow::array::BooleanArray;
-use duckdb::arrow::array::Int64Array;
-use duckdb::arrow::array::StringArray;
-use duckdb::arrow::datatypes::DataType;
-use duckdb::arrow::datatypes::Field;
-use duckdb::arrow::datatypes::Schema;
-use duckdb::arrow::record_batch::RecordBatch;
 
+use super::packed_metrics::BorrowedMetric;
 use super::timeline_scan::BorrowedOperation;
 use crate::Result;
 use crate::TimeRange;
@@ -23,6 +15,9 @@ use crate::read_cancel::check;
 use crate::reader_query::query_error;
 use crate::review_state::invalid;
 
+#[path = "report_chat_ids.rs"]
+mod ids;
+use ids::Ids;
 #[path = "report_chat_tables.rs"]
 mod tables;
 
@@ -43,8 +38,30 @@ struct Operation {
 struct Response {
     // A collision removes attribution, but a total still covers *every*
     // model request with this response, even across conflicting references.
-    unique: Option<(Box<str>, u32)>,
+    unique: Option<u32>,
     total: bool,
+}
+
+struct Reference<'a> {
+    operation_id: Option<&'a str>,
+    response_id: Option<&'a str>,
+    total: bool,
+    uncaptured: bool,
+}
+
+struct Resolved {
+    operation: u32,
+    provider_only: bool,
+    conflict: bool,
+}
+
+pub(crate) struct TokenDimensions<'a> {
+    pub(crate) phase: &'a str,
+    pub(crate) activity: &'a str,
+    pub(crate) classification: &'a str,
+    pub(crate) work_native_project_id: Option<&'a str>,
+    pub(crate) workstream_id: Option<&'a str>,
+    pub(crate) work_outcome_id: Option<&'a str>,
 }
 
 struct Match {
@@ -106,28 +123,39 @@ pub(super) struct Operations {
     range: TimeRange,
     corrections: HashMap<String, [Option<String>; 3]>,
     statistics: Statistics,
-    direct: HashMap<Box<str>, Operation>,
-    response_ids: HashMap<Box<str>, u32>,
+    operation_ids: Ids,
+    direct: Vec<Operation>,
+    response_ids: Ids,
     responses: Vec<Response>,
+    missing: HashSet<String>,
+    metrics: usize,
     bytes: usize,
     fallback: bool,
 }
 
 impl Operations {
-    pub(super) fn new(connection: &Connection, range: TimeRange) -> Result<Self> {
+    pub(super) fn new(
+        connection: &Connection,
+        range: TimeRange,
+        expected_operations: u64,
+    ) -> Result<Self> {
         check()?;
         let expected: usize = connection
             .query_row("SELECT count(*) FROM selected_classifications", [], |row| {
                 row.get(0)
             })
             .map_err(query_error)?;
+        let capacity = expected_operations.min(MAX_OPERATIONS as u64) as usize;
         let mut operations = Self {
             range,
             corrections: HashMap::new(),
             statistics: Statistics::default(),
-            direct: HashMap::new(),
-            response_ids: HashMap::new(),
-            responses: Vec::new(),
+            operation_ids: Ids::new(capacity),
+            direct: Vec::with_capacity(capacity),
+            response_ids: Ids::new(capacity / 8),
+            responses: Vec::with_capacity(capacity / 8),
+            missing: HashSet::new(),
+            metrics: 0,
             bytes: 0,
             fallback: expected > MAX_GROUPS,
         };
@@ -186,7 +214,7 @@ impl Operations {
         } else {
             row
         };
-        self.bytes += id.len() + row.response_id.map_or(0, |key| key.len() + id.len());
+        self.bytes += id.len() + row.response_id.map_or(0, str::len);
         if self.direct.len() >= MAX_OPERATIONS || self.bytes > MAX_BYTES {
             self.fallback = true;
             return Ok(());
@@ -208,31 +236,30 @@ impl Operations {
             self.fallback = true;
             return Ok(());
         };
+        let operation = self.operation_ids.intern(id);
+        if operation as usize != self.direct.len() {
+            self.fallback = true;
+            return Ok(());
+        }
         let response = row.response_id.map(|key| {
-            if let Some(&index) = self.response_ids.get(key) {
+            let index = self.response_ids.intern(key);
+            if (index as usize) < self.responses.len() {
                 self.responses[index as usize].unique = None;
-                index
             } else {
-                let index = self.responses.len() as u32;
-                self.response_ids.insert(Box::from(key), index);
                 self.responses.push(Response {
-                    unique: Some((Box::from(id), group)),
+                    unique: Some(operation),
                     total: false,
                 });
-                index
             }
+            index
         });
         let model = row.kind == "model_request";
-        let operation = Operation {
+        self.direct.push(Operation {
             group,
             response,
             model,
             total: false,
-        };
-        if self.direct.insert(Box::from(id), operation).is_some() {
-            self.fallback = true;
-            return Ok(());
-        }
+        });
         // Match detail_statistics, including waits and incomplete intervals.
         let counts = &mut self.statistics.groups[group as usize].counts;
         counts[0] += 1;
@@ -257,71 +284,109 @@ impl Operations {
         visit(&row)
     }
 
-    fn link_batch(
-        &mut self,
-        batch: &RecordBatch,
-        links: &mut Vec<Match>,
-        missing: &mut HashSet<String>,
-    ) -> Result<()> {
-        let metrics = column::<Int64Array>(batch, /*index*/ 0)?;
-        let operations = column::<StringArray>(batch, /*index*/ 1)?;
-        let responses = column::<StringArray>(batch, /*index*/ 2)?;
-        let totals = column::<BooleanArray>(batch, /*index*/ 3)?;
-        let uncaptured = column::<BooleanArray>(batch, /*index*/ 4)?;
-        if metrics.null_count() + totals.null_count() + uncaptured.null_count() != 0 {
-            return Err(invalid("missing chat metric identity or coverage"));
+    /// Attribution needs an unambiguous response, while provider coverage
+    /// counts either explicit identity even if the responses collide.
+    fn resolve(&mut self, token: Reference<'_>) -> Option<Resolved> {
+        if self.fallback || self.metrics == MAX_METRICS {
+            self.fallback = true;
+            return None;
         }
-        for i in 0..batch.num_rows() {
-            let id = operations.is_valid(i).then(|| operations.value(i));
-            let direct = id.and_then(|value| self.direct.get_mut(value));
-            if direct.is_none()
-                && uncaptured.value(i)
-                && let Some(id) = id
-                && !missing.contains(id)
-            {
-                self.bytes += id.len();
-                if self.bytes > MAX_BYTES {
-                    self.fallback = true;
-                    return Ok(());
-                }
-                missing.insert(id.to_owned());
+        self.metrics += 1;
+        let direct = token.operation_id.and_then(|id| self.operation_ids.get(id));
+        if let Some(id) = direct {
+            self.direct[id as usize].total |= token.total;
+        } else if token.uncaptured
+            && let Some(id) = token.operation_id
+            && !self.missing.contains(id)
+        {
+            self.bytes += id.len();
+            if self.bytes > MAX_BYTES {
+                self.fallback = true;
+                return None;
             }
-            let response = responses
-                .is_valid(i)
-                .then(|| responses.value(i))
-                .and_then(|value| self.response_ids.get(value))
-                .and_then(|&index| {
-                    let entry = &mut self.responses[index as usize];
-                    entry.total |= totals.value(i);
-                    entry
-                        .unique
-                        .as_ref()
-                        .map(|(key, group)| (index, *group, Some(key.as_ref()) != id))
-                });
-            let metric_id = metrics.value(i);
-            if let Some(operation) = direct {
-                operation.total |= totals.value(i);
-                links.push(Match {
-                    metric_id,
-                    group: operation.group,
-                    provider_only: None,
-                    conflict: response.is_some_and(|(_, _, conflict)| conflict),
-                });
-            } else if let Some((index, group, _)) = response {
-                links.push(Match {
-                    metric_id,
-                    group,
-                    provider_only: Some(index),
-                    conflict: false,
-                });
-            }
+            self.missing.insert(id.to_owned());
         }
-        Ok(())
+        let response = token
+            .response_id
+            .and_then(|id| self.response_ids.get(id))
+            .and_then(|index| {
+                let entry = &mut self.responses[index as usize];
+                entry.total |= token.total;
+                entry.unique
+            });
+        Some(Resolved {
+            operation: direct.or(response)?,
+            provider_only: direct.is_none(),
+            conflict: direct.zip(response).is_some_and(|(a, b)| a != b),
+        })
     }
 
-    /// Run on the primary connection after pricing is complete. Resolve late
-    /// references before producing either shared table. A late operation can
-    /// change response uniqueness for unrelated metrics in the work scope.
+    /// The caller applies TOKEN_PREDICATE before visiting a measurement and
+    /// commits its aggregate only if finish_tokens accepts the whole scope.
+    pub(super) fn observe_token(
+        &mut self,
+        token: &BorrowedMetric<'_>,
+        visit: impl FnOnce(TokenDimensions<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let resolved = self.resolve(Reference {
+            operation_id: token.operation_id,
+            response_id: token.response_id,
+            total: token.provider_total_tokens.is_some(),
+            uncaptured: token.work_native_project_id.is_none(),
+        });
+        if self.fallback {
+            return Ok(());
+        }
+        let mut work = if token.work_native_project_id.is_some() {
+            [
+                token.work_native_project_id,
+                token.workstream_id,
+                token.work_outcome_id,
+            ]
+        } else {
+            [None; 3]
+        };
+        let [phase, activity, classification] = if let Some(link) = resolved {
+            let group = self.direct[link.operation as usize].group;
+            let fields = &self.statistics.groups[group as usize].dimensions;
+            // Conflicts suppress inferred work only. The direct operation
+            // still owns activity, and captured work always takes precedence.
+            if !link.conflict && token.work_native_project_id.is_none() {
+                work = [
+                    fields[8].as_deref(),
+                    fields[9].as_deref(),
+                    fields[10].as_deref(),
+                ];
+            }
+            [
+                fields[5].as_deref(),
+                fields[6].as_deref(),
+                fields[7].as_deref(),
+            ]
+        } else if let Some(fields) = token.operation_id.and_then(|id| self.corrections.get(id)) {
+            fields.each_ref().map(Option::as_deref)
+        } else {
+            [None; 3]
+        };
+        visit(TokenDimensions {
+            phase: phase.or(token.phase).unwrap_or("unknown"),
+            activity: activity.or(token.activity).unwrap_or("unknown"),
+            classification: classification.or(token.classification).unwrap_or("unknown"),
+            work_native_project_id: work[0],
+            workstream_id: work[1],
+            work_outcome_id: work[2],
+        })
+    }
+
+    pub(super) fn finish_tokens(
+        self,
+        connection: &Connection,
+        needs_lookup: impl FnOnce(&mut Vec<String>) -> Result<bool>,
+    ) -> Result<Option<u64>> {
+        self.publish(connection, needs_lookup, /*links*/ None)
+    }
+
+    /// Run on the primary connection after pricing is complete.
     pub(super) fn finish(
         mut self,
         connection: &Connection,
@@ -331,56 +396,29 @@ impl Operations {
         if self.fallback {
             return Ok(None);
         }
-        // DuckDB's Arrow iterator can terminate before EOF on a fetch error.
-        // Count the same immutable view, including every unmatched metric.
-        let expected: usize = connection
-            .query_row(
-                "SELECT count(*) FROM report_slice.token_metrics",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(query_error)?;
-        if expected > MAX_METRICS {
+        let Some(links) = tables::read(connection, &mut self)? else {
             return Ok(None);
-        }
-        let mut links = Vec::with_capacity(expected);
-        let mut missing = HashSet::new();
-        let mut consumed = 0;
-        if expected != 0 {
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("metric_id", DataType::Int64, /*nullable*/ false),
-                Field::new("operation_id", DataType::Utf8, /*nullable*/ true),
-                Field::new("response_id", DataType::Utf8, /*nullable*/ true),
-                Field::new("has_total", DataType::Boolean, /*nullable*/ false),
-                Field::new("uncaptured", DataType::Boolean, /*nullable*/ false),
-            ]));
-            let mut statement = connection
-                .prepare(
-                    "SELECT rowid::BIGINT metric_id,operation_id,response_id,
-                            provider_total_tokens IS NOT NULL has_total,
-                            work_native_project_id IS NULL uncaptured
-                     FROM report_slice.token_metrics",
-                )
-                .map_err(query_error)?;
-            for batch in statement.stream_arrow([], schema).map_err(query_error)? {
-                check()?;
-                consumed += batch.num_rows();
-                if consumed > expected {
-                    return Err(invalid("unexpected chat metric rows"));
-                }
-                self.link_batch(&batch, &mut links, &mut missing)?;
-                if self.fallback {
-                    return Ok(None);
-                }
-            }
-        }
+        };
+        self.publish(connection, needs_lookup, Some(&links))
+    }
+
+    /// A late operation can change response uniqueness for unrelated
+    /// measurements. Check all missing IDs before publishing any results.
+    fn publish(
+        self,
+        connection: &Connection,
+        needs_lookup: impl FnOnce(&mut Vec<String>) -> Result<bool>,
+        links: Option<&[Match]>,
+    ) -> Result<Option<u64>> {
         check()?;
-        if consumed != expected {
-            return Err(invalid("incomplete chat metric stream"));
+        if self.fallback
+            || (!self.missing.is_empty() && needs_lookup(&mut self.missing.into_iter().collect())?)
+        {
+            return Ok(None);
         }
         let uncovered = self
             .direct
-            .values()
+            .iter()
             .filter(|op| {
                 op.model
                     && !op.total
@@ -389,29 +427,23 @@ impl Operations {
                         .is_none_or(|id| !self.responses[id as usize].total)
             })
             .count() as u64;
-        drop(self.direct);
-        drop(self.response_ids);
-        if !missing.is_empty() && needs_lookup(&mut missing.into_iter().collect())? {
-            return Ok(None);
-        }
         check()?;
-        tables::write(connection, &self.statistics.groups, &self.responses, &links)?;
-        let written: usize = connection
-            .query_row("SELECT count(*) FROM report_slice.token_links", [], |row| {
-                row.get(0)
-            })
-            .map_err(query_error)?;
-        if written != expected {
-            return Err(invalid("incomplete chat token links"));
+        tables::write(
+            connection,
+            &self.statistics.groups,
+            &self.operation_ids,
+            links,
+        )?;
+        if links.is_some() {
+            let written: usize = connection
+                .query_row("SELECT count(*) FROM report_slice.token_links", [], |row| {
+                    row.get(0)
+                })
+                .map_err(query_error)?;
+            if written != self.metrics {
+                return Err(invalid("incomplete chat token links"));
+            }
         }
         Ok(Some(uncovered))
     }
-}
-
-fn column<T: 'static>(batch: &RecordBatch, index: usize) -> Result<&T> {
-    batch
-        .column(index)
-        .as_any()
-        .downcast_ref::<T>()
-        .ok_or_else(|| invalid("invalid chat metric column"))
 }
