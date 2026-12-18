@@ -1,9 +1,11 @@
+use pretty_assertions::assert_eq;
+use std::ops::ControlFlow;
+
 use super::*;
 use crate::AccountManagementError;
 use crate::ManagedAccountUpdate;
 use crate::ProfileAuthCommitError;
 use crate::update_managed_account;
-use std::ops::ControlFlow;
 
 #[tokio::test]
 #[serial(codex_auth_env)]
