@@ -17,6 +17,8 @@ use crate::review_storage::MAX_PARQUET_FILES;
 
 #[path = "review_accelerator_maintenance.rs"]
 mod maintenance;
+#[path = "review_accelerator_operations.rs"]
+mod operations;
 #[path = "review_accelerator_proof.rs"]
 mod proof;
 #[path = "review_accelerator_storage.rs"]
@@ -34,6 +36,8 @@ struct Index {
     prefix: Option<Prefix>,
     #[serde(skip_serializing_if = "Option::is_none")]
     proof: Option<proof::Proof>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    operation_proofs: Vec<proof::Proof>,
 }
 
 /// The exact canonical page commitments at the last completed pass. The
@@ -76,6 +80,7 @@ pub(crate) struct Selection {
     pub(crate) contributions: Vec<String>,
     pins: Vec<File>,
     proof: Option<proof::Selected>,
+    operation_proofs: Vec<proof::Proof>,
 }
 
 /// A replacement or retirement invalidates only runs using that input. The
@@ -207,6 +212,9 @@ impl Selection {
         if self.pins.is_empty() {
             return None;
         }
+        // Explicit token links can name an operation in another thread or
+        // time range. Their exclusion filters must never be window-pruned.
+        self.operation_proofs = index.operation_proofs;
         // Exact dimension and interval predicates are still applied by
         // ReportQuery, including journal replacements and late corrections.
         self.operations = index

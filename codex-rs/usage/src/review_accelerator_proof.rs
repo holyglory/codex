@@ -1,6 +1,5 @@
-//! A proof belongs to the immutable contribution runs in the checksummed
-//! index. Removing whole runs preserves uniqueness. Adding rows must either
-//! extend the proof or discard it before publishing the new index.
+//! Paged filters for immutable ID sets. A contribution filter proves
+//! uniqueness. Operation filters can only exclude absent addresses.
 use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
@@ -56,6 +55,49 @@ pub(super) struct Selected {
     _pin: File,
 }
 
+/// Read only the identity column, checking the row count from the immutable
+/// source descriptor before accepting any negative membership result.
+pub(super) fn read_keys(
+    root: &Path,
+    file: &str,
+    rows: u64,
+    column: &str,
+    started: Instant,
+    hashes: &mut Vec<u64>,
+) -> Option<()> {
+    let input = File::open(root.join("segments").join(file)).ok()?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(input).ok()?;
+    if u64::try_from(builder.metadata().file_metadata().num_rows()).ok()? != rows {
+        return None;
+    }
+    let mask = ProjectionMask::columns(builder.parquet_schema(), [column]);
+    let batches = builder
+        .with_projection(mask)
+        .with_batch_size(PAGE_ROWS)
+        .build()
+        .ok()?;
+    let mut remaining = rows;
+    for batch in batches {
+        if started.elapsed() >= SCAN_DEADLINE {
+            return None;
+        }
+        let batch = batch.ok()?;
+        remaining = remaining.checked_sub(batch.num_rows() as u64)?;
+        let ids = batch
+            .column_by_name(column)?
+            .as_any()
+            .downcast_ref::<StringArray>()?;
+        for id in ids.iter() {
+            let id = id?;
+            if id.len() > MAX_ID_BYTES {
+                return None;
+            }
+            hashes.push(id_hash(id));
+        }
+    }
+    (remaining == 0).then_some(())
+}
+
 impl Proof {
     pub(super) fn covers(&self, cutoff: i64) -> bool {
         self.hash_version == ID_HASH_VERSION
@@ -76,9 +118,27 @@ impl Proof {
         runs: &[Run],
         started: Instant,
     ) -> Option<Self> {
-        let count = runs
-            .iter()
-            .try_fold(0u64, |sum, run| sum.checked_add(run.rows))?;
+        Self::build_keys(
+            writer,
+            runs.iter().map(|run| (run.file.as_str(), run.rows)),
+            "record_id",
+            runs.iter().map(|run| run.first).min()?,
+            runs.iter().map(|run| run.last).max()?,
+            started,
+        )
+    }
+
+    pub(super) fn build_keys<'a>(
+        writer: &mut storage::Writer<'_>,
+        files: impl Iterator<Item = (&'a str, u64)> + Clone,
+        column: &str,
+        first: i64,
+        last: i64,
+        started: Instant,
+    ) -> Option<Self> {
+        let count = files
+            .clone()
+            .try_fold(0u64, |sum, (_, rows)| sum.checked_add(rows))?;
         // At most twice one output file (256 MiB) for the in-place sort.
         if count == 0 || count > storage::MAX_OUTPUT / KEY_BYTES as u64 || writer.full() {
             return None;
@@ -87,40 +147,10 @@ impl Proof {
         hashes
             .try_reserve_exact(usize::try_from(count).ok()?)
             .ok()?;
-        for run in runs {
-            let input = File::open(writer.root.join("segments").join(&run.file)).ok()?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(input).ok()?;
-            if u64::try_from(builder.metadata().file_metadata().num_rows()).ok()? != run.rows {
-                return None;
-            }
-            let mask = ProjectionMask::columns(builder.parquet_schema(), ["record_id"]);
-            let batches = builder
-                .with_projection(mask)
-                .with_batch_size(PAGE_ROWS)
-                .build()
-                .ok()?;
-            let mut remaining = run.rows;
-            for batch in batches {
-                if started.elapsed() >= SCAN_DEADLINE {
-                    return None;
-                }
-                let batch = batch.ok()?;
-                remaining = remaining.checked_sub(batch.num_rows() as u64)?;
-                let ids = batch
-                    .column_by_name("record_id")?
-                    .as_any()
-                    .downcast_ref::<StringArray>()?;
-                for id in ids.iter() {
-                    let id = id?;
-                    if id.len() > MAX_ID_BYTES {
-                        return None;
-                    }
-                    hashes.push(id_hash(id));
-                }
-            }
-            if remaining != 0 {
-                return None;
-            }
+        let mut sources = Vec::new();
+        for (file, rows) in files {
+            read_keys(writer.root, file, rows, column, started, &mut hashes)?;
+            sources.push(file.to_owned());
         }
         hashes.sort_unstable();
         if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -132,14 +162,13 @@ impl Proof {
         // Each page has an independent digest in the authenticated index so
         // a small journal need not read the entire filter on a cold request.
         let mut pages = Vec::with_capacity(hashes.len().div_ceil(PAGE_ROWS));
-        let mut sources = runs.iter().map(|run| run.file.clone()).collect::<Vec<_>>();
         let filter = writer
             .write_run(
                 storage::Contents::IdFilter,
                 &mut sources,
                 count,
-                runs.iter().map(|run| run.first).min()?,
-                runs.iter().map(|run| run.last).max()?,
+                first,
+                last,
                 |path| {
                     let mut output = storage_file::create_new(path)?;
                     let mut keys = Vec::with_capacity(PAGE_ROWS);
@@ -224,9 +253,20 @@ impl Proof {
         if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }
+        self.probe(root, &hashes, |_| None)
+    }
+
+    /// Visit every possible match in a sorted batch. Never accept partial
+    /// results when a page is unavailable or its checksum disagrees.
+    pub(super) fn probe(
+        &self,
+        root: &Path,
+        hashes: &[u64],
+        mut candidate: impl FnMut(u64) -> Option<()>,
+    ) -> Option<()> {
         let mut input = File::open(root.join("segments").join(&self.filter.file)).ok()?;
         let mut buffer = vec![0u8; PAGE_BYTES];
-        let mut pending = hashes.as_slice();
+        let mut pending = hashes;
         while let Some(&next) = pending.first() {
             let index = self.pages.partition_point(|page| page.last < next);
             let Some(page) = self.pages.get(index) else {
@@ -247,12 +287,13 @@ impl Proof {
             }
             let (keys, extra) = bytes.as_chunks::<KEY_BYTES>();
             let end = pending.partition_point(|hash| *hash <= page.last);
-            if !extra.is_empty()
-                || pending[..end]
-                    .iter()
-                    .any(|hash| keys.binary_search(&(*hash as u32).to_be_bytes()).is_ok())
-            {
+            if !extra.is_empty() {
                 return None;
+            }
+            for &hash in &pending[..end] {
+                if keys.binary_search(&(hash as u32).to_be_bytes()).is_ok() {
+                    candidate(hash)?;
+                }
             }
             pending = &pending[end..];
         }

@@ -278,6 +278,9 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let descriptor = load_review_projection(&root, pinned.manifest())?.unwrap();
     let canonical = fs::read(root.join("manifest.json"))?;
     let before = pinned.performance_review(window, &thread)?;
+    let window_counts = pinned.prepare_window(window, &thread)?.summary()?;
+    let lifetime_before = pinned.performance_review(all, &thread)?;
+    let lifetime_counts = pinned.prepare_window(all, &thread)?.summary()?;
     let total = pinned.performance_review(all, &UsageFilter::default())?;
     assert!(!maintain(&root)?);
     let first = selection(&root, &descriptor, all, &thread).unwrap();
@@ -292,6 +295,14 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         pinned.performance_review(all, &UsageFilter::default())?,
         total
     );
+    for (range, summary, review) in [
+        (window, window_counts, &before),
+        (all, lifetime_counts, &lifetime_before),
+    ] {
+        let view = pinned.prepare_window(range, &thread)?;
+        assert_eq!(view.summary()?, summary);
+        assert_eq!(&view.performance_review()?, review);
+    }
 
     for index in 8..16 {
         publish(&journal, &mut publisher, index)?;
@@ -403,6 +414,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     for (number, row) in expected.iter_mut().enumerate() {
         let mut partition = template.clone();
         partition.file = format!("fixture-{number}.parquet");
+        partition.operation_index_file = format!("fixture-index-{number}.parquet");
         partition.partition = number as u64;
         partition.operation_count = 1;
         row.first_sequence = partition.partition * crate::review_state::REVIEW_PARTITION_SIZE + 1;
@@ -411,6 +423,12 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             &root,
             &partition.file,
             std::slice::from_ref(row),
+        )?;
+        crate::review_storage::write_rows(
+            &root,
+            &partition.operation_index_file,
+            std::slice::from_ref(row),
+            crate::review_storage::OPERATION_INDEX_COLUMNS,
         )?;
         projection.partitions.push(partition);
     }
@@ -448,6 +466,58 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let selected = select(&pages).unwrap();
     assert_eq!(selected.operations.len(), 1);
     assert_eq!(operations(&selected.operations)?, expected);
+    // Both thread identities survive even when the caller's operation
+    // window excludes them. Only the unknown alias can skip an exact probe.
+    let narrow = select_paged(
+        &root,
+        &header,
+        &pages,
+        TimeRange::from_millis(/*start_ms*/ 2_000, /*end_ms*/ 2_100)?,
+        &UsageFilter::default().for_thread("thread-1"),
+    )
+    .unwrap();
+    assert!(narrow.operations.is_empty());
+    let filter = narrow.operation_filter(&root, &header).unwrap();
+    let requested = vec![
+        String::from("operation-0"),
+        "operation-7".into(),
+        "alias".into(),
+    ];
+    let mut ids = requested.clone();
+    filter.retain_candidates(&mut ids);
+    assert_eq!(ids, ["operation-0", "operation-7"]);
+
+    // An index replacement after the clustered build introduces a real
+    // operation under the alias. Check the newly uncovered file as well.
+    let mut appended = header.clone();
+    appended.partitions[0].operation_index_file = "replacement.parquet".into();
+    crate::review_storage::write_rows(
+        &root,
+        &appended.partitions[0].operation_index_file,
+        &[serde_json::json!({"operation_id":"alias","first_sequence":1})],
+        crate::review_storage::OPERATION_INDEX_COLUMNS,
+    )?;
+    let mut ids = vec![String::from("operation-7"), "alias".into(), "other".into()];
+    narrow
+        .operation_filter(&root, &appended)
+        .unwrap()
+        .retain_candidates(&mut ids);
+    assert_eq!(ids, ["operation-7", "alias"]);
+    appended.complete_from_sequence = 2;
+    assert!(narrow.operation_filter(&root, &appended).is_none());
+
+    // Damage after pinning must preserve every ID for the exact route.
+    let data = root
+        .join("segments")
+        .join(&narrow.operation_proofs[0].filter.file);
+    let mut bytes = fs::read(&data)?;
+    bytes[0] ^= 1;
+    fs::write(&data, bytes)?;
+    let mut ids = requested.clone();
+    filter.retain_candidates(&mut ids);
+    assert_eq!(ids, requested);
+    drop(filter);
+    drop(narrow);
     assert_eq!(selected.contributions.len(), 1);
     let derived = selected.contributions[0].clone();
     drop(selected);

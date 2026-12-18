@@ -669,11 +669,21 @@ impl ReportQuery {
             |range| crate::review_aggregate::retained_statistics_source(&rollups, range, filter);
         let retained_operation_statistics = retained(range);
         let lifetime_retained_operation_statistics = retained(TimeRange::all());
+        // Every report facet uses the same additive operation counters.
+        // Fold the pruned thread slice only. A global group-by on arbitrary
+        // work dimensions could exceed the background memory allowance.
+        let fold_statistics =
+            clustered.is_some() && filter.thread_id.is_some() && batched_operations;
         let operation_statistics = crate::review_aggregate::statistics_source(
             "SELECT * FROM selected_operations",
             &retained_operation_statistics,
             range,
             batched_operations,
+            if fold_statistics {
+                crate::review_aggregate::Statistics::Grouped
+            } else {
+                crate::review_aggregate::Statistics::Detail
+            },
         );
         // On this path all winners are resolved before insertion. Pages
         // provide their own order, so inserts need not buffer batches to
@@ -754,8 +764,8 @@ impl ReportQuery {
         };
         // Detail-only statistics read the already selected operation table.
         // Keep immutable rollups materialized for reuse across report facets.
-        let statistics = if (clustered.is_some()
-            || matches!(materialization, Materialization::Foreground))
+        let statistics = if !fold_statistics
+            && (clustered.is_some() || matches!(materialization, Materialization::Foreground))
             && descriptor
                 .as_ref()
                 .is_none_or(|value| value.operation_rollup_files.is_empty())
@@ -826,6 +836,7 @@ impl ReportQuery {
                 work_lookup::populate(
                     &reader.root,
                     descriptor,
+                    clustered.as_ref(),
                     &connection,
                     materialization,
                     batched_operations.then(|| {

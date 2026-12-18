@@ -1,5 +1,6 @@
 //! Route explicit late-token operation IDs in bounded batches, then read each
 //! required state partition once without round-tripping its JSON through Rust.
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -13,6 +14,7 @@ use crate::reader_query::parquet_source;
 use crate::reader_query::query_error;
 use crate::report_query::Materialization;
 use crate::report_query::sql_columns;
+use crate::review_accelerator::Selection;
 use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_projection::find_addresses;
 use crate::review_state::REVIEW_PARTITION_SIZE;
@@ -32,6 +34,7 @@ const MAX_SQL_KEYS: u64 = 256;
 pub(super) fn populate(
     root: &Path,
     descriptor: &ReviewProjectionDescriptor,
+    clustered: Option<&Selection>,
     connection: &Connection,
     materialization: Materialization,
     new_canonical_states: Option<usize>,
@@ -104,13 +107,9 @@ pub(super) fn populate(
     if count == 0 {
         return Ok(false);
     }
-    let partitions = descriptor
-        .partitions
-        .iter()
-        .cloned()
-        .map(|partition| (partition.partition, partition))
-        .collect::<BTreeMap<_, _>>();
+    let partitions = OnceCell::new();
     let index = operation_id_index::load(root, descriptor)?;
+    let filter = clustered.and_then(|selected| selected.operation_filter(root, descriptor));
     let limit = if index.is_some() {
         MAX_INDEX_KEYS
     } else {
@@ -119,6 +118,7 @@ pub(super) fn populate(
     let batch_size = (MAX_KEY_BYTES / longest.max(1)).clamp(1, limit);
     let mut files = BTreeSet::new();
     let mut after = 0_u64;
+    let mut probed = 0;
     let mut matched = 0;
     while after < count {
         check()?;
@@ -129,7 +129,7 @@ pub(super) fn populate(
              WHERE reference_position > {after} AND reference_position <= {end}"
             ))
             .map_err(query_error)?;
-        let ids = statement
+        let mut ids = statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(query_error)?
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -137,8 +137,24 @@ pub(super) fn populate(
         if ids.len() as u64 != end - after {
             return Err(invalid("incomplete operation reference batch"));
         }
+        after = end;
+        if let Some(filter) = &filter {
+            filter.retain_candidates(&mut ids);
+        }
+        if ids.is_empty() {
+            continue;
+        }
         check()?;
-        let addresses = find_addresses(root, &partitions, ids, index.as_ref(), connection, check)?;
+        probed += ids.len();
+        let partitions = partitions.get_or_init(|| {
+            descriptor
+                .partitions
+                .iter()
+                .cloned()
+                .map(|partition| (partition.partition, partition))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let addresses = find_addresses(root, partitions, ids, index.as_ref(), connection, check)?;
         matched += addresses.len();
         if !addresses.is_empty() {
             check()?;
@@ -157,13 +173,12 @@ pub(super) fn populate(
             }
             appender.flush().map_err(query_error)?;
         }
-        after = end;
     }
     if std::env::var_os("CODEX_USAGE_PROFILE_REPORT").is_some_and(|value| value == "1") {
         eprintln!(
             "usage-report-stage {}",
             serde_json::json!({"stage":"operation_reference_counts","references":count,
-                "matched":matched,"batches":count.div_ceil(batch_size),"partitions":files.len()})
+                "probed":probed,"matched":matched,"batches":count.div_ceil(batch_size),"partitions":files.len()})
         );
     }
     if files.is_empty() {

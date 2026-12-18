@@ -337,6 +337,7 @@ pub(crate) fn statistics_source(
     retained: &str,
     range: TimeRange,
     batched_operations: bool,
+    fold: Statistics,
 ) -> String {
     let metrics = METRICS.join(", ");
     let detail = detail_statistics(operations, range);
@@ -345,11 +346,36 @@ pub(crate) fn statistics_source(
     }
     // Both sides have already applied the exact scope. Keep only the
     // dimensions used by report counts, facets and work attribution.
-    let columns = format!(
-        "thread_id,repository_id,tool,kind,outcome,phase,activity,classification, \
-         work_native_project_id,workstream_id,work_outcome_id,{metrics}"
-    );
-    format!("SELECT {columns} FROM ({detail}) UNION ALL SELECT {columns} FROM ({retained})")
+    let dimensions = "thread_id,repository_id,tool,kind,outcome,phase,activity,classification, \
+         work_native_project_id,workstream_id,work_outcome_id";
+    let columns = format!("{dimensions},{metrics}");
+    let rows =
+        format!("SELECT {columns} FROM ({detail}) UNION ALL SELECT {columns} FROM ({retained})");
+    match fold {
+        Statistics::Detail => rows,
+        Statistics::Grouped => {
+            // Each consumer uses additive counts, never a row count. Coalesce
+            // older missing link counters per row, before combining them.
+            let sums = METRICS
+                .iter()
+                .map(|name| {
+                    let value = if *name == "linked_operations" {
+                        "COALESCE(linked_operations,rework_operations)"
+                    } else {
+                        name
+                    };
+                    format!("sum({value})::UBIGINT {name}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("SELECT {dimensions},{sums} FROM ({rows}) GROUP BY ALL")
+        }
+    }
+}
+
+pub(crate) enum Statistics {
+    Detail,
+    Grouped,
 }
 
 /// Retained-only metrics let exceptional live-operation overrides compose with

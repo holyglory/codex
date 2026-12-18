@@ -313,7 +313,10 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     let (mut pin, manifest, raw_pages) = metadata_pages::RawPages::open(root)?;
     drop(raw_pages);
     let Some(file) = manifest.value.review_projection_file.as_deref() else {
-        if !index.operations.is_empty() || !index.contributions.is_empty() {
+        if !index.operations.is_empty()
+            || !index.contributions.is_empty()
+            || !index.operation_proofs.is_empty()
+        {
             writer.publish(&Index::default())?;
             writer.sweep(&Index::default())?;
         }
@@ -404,6 +407,14 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         builder.index.proof =
             Proof::build(&mut builder.writer, &builder.index.contributions, started);
     }
+    drop(builder.connection.take());
+    let pending_filters = builder.index.refresh_operation_proofs(
+        &mut builder.writer,
+        &descriptor.partitions,
+        current,
+        started,
+        PASS,
+    );
     tail.retain(|fragment| !builder.covered.contains(&fragment.file));
     if !pages.is_empty()
         && tail.len() <= MAX_PARQUET_FILES
@@ -422,5 +433,5 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     let more = [&builder.index.operations, &builder.index.contributions]
         .iter()
         .any(|runs| runs.iter().filter(|run| run.small()).take(FAN_IN).count() == FAN_IN);
-    Ok(more && !builder.writer.full())
+    Ok((more || pending_filters) && !builder.writer.full())
 }

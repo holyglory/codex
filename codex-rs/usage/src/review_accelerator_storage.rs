@@ -178,6 +178,7 @@ pub(super) fn load(root: &Path) -> Option<Index> {
                 index
                     .proof
                     .iter()
+                    .chain(&index.operation_proofs)
                     .map(|proof| (Contents::IdFilter, &proof.filter)),
             )
             .all(|(contents, run)| {
@@ -237,7 +238,13 @@ impl<'a> Writer<'a> {
             .operations
             .iter()
             .chain(&index.contributions)
-            .chain(index.proof.iter().map(|proof| &proof.filter))
+            .chain(
+                index
+                    .proof
+                    .iter()
+                    .chain(&index.operation_proofs)
+                    .map(|proof| &proof.filter),
+            )
             .map(|run| run.file.as_str())
             .collect::<HashSet<_>>();
         let mut used = 0u64;
