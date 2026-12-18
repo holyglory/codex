@@ -167,6 +167,9 @@ impl UsageReader {
                 .map_err(query_error)
         })?;
         let model_without_total: u64 = profile.stage("model_total_coverage", || {
+            if let Some(timeline) = &query.timeline {
+                return Ok(timeline.model_without_total);
+            }
             query
                 .connection
                 .query_row(
@@ -178,6 +181,9 @@ impl UsageReader {
         })?;
         let total_operations = operation_counts["operations"].as_u64().unwrap_or_default();
         let detail_operations: u64 = profile.stage("detail_counts", || {
+            if let Some(timeline) = &query.timeline {
+                return Ok(timeline.detail_count);
+            }
             query
                 .connection
                 .query_row(

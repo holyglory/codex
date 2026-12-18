@@ -41,18 +41,22 @@ impl RetryEvidence {
             ),
             32,
         )?;
-        let predicate = "kind <> 'wait' AND (retry_of_operation_id IS NOT NULL OR rework_of_operation_id IS NOT NULL)";
-        let links = query_rows::<Value>(
-            &query.connection,
-            &format!(
-                "SELECT operation_id \"operationId\", started_at_ms \"startedAtMs\", \
+        let links = if let Some(timeline) = &query.timeline {
+            timeline.retry_links.clone()
+        } else {
+            let predicate = "kind <> 'wait' AND (retry_of_operation_id IS NOT NULL OR rework_of_operation_id IS NOT NULL)";
+            query_rows::<Value>(
+                &query.connection,
+                &format!(
+                    "SELECT operation_id \"operationId\", started_at_ms \"startedAtMs\", \
              attempt_number \"attemptNumber\", retry_of_operation_id \"retryOfOperationId\", \
              rework_of_operation_id \"reworkOfOperationId\" \
              FROM ({}) WHERE {predicate} ORDER BY started_at_ms,operation_id LIMIT 17",
-                query.operations,
-            ),
-            17,
-        )?;
+                    query.operations,
+                ),
+                17,
+            )?
+        };
         Ok(Self {
             retries,
             attempts,

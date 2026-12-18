@@ -1,120 +1,197 @@
-//! Read an optional compact timeline from a complete, pinned chat selection.
-//! Only individual request and link rows need a wide projection. Tools and
-//! waits keep an integer reference to shared dimensions until a report uses
-//! them. Raw operation pages always read the original operation descriptions.
+//! Reduce one chat's immutable timeline in a single pass alongside token
+//! selection. Raw details stay available for pages and explicit overrides.
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::path::Path;
 
 use duckdb::Connection;
+use serde_json::Value;
+use serde_json::json;
 
-use super::selection::OPERATION_FACTS;
+use super::chat_operations::Operations;
+use super::links;
+use super::timeline_scan;
+use super::timeline_scan::BorrowedOperation;
 use crate::Result;
 use crate::TimeRange;
-use crate::reader_query::query_error;
+use crate::UsageFilter;
+use crate::report_metrics::IntervalAccumulator;
+use crate::report_metrics::IntervalObservation;
+use crate::report_metrics::IntervalReport;
 use crate::review_accelerator::Selection;
 use crate::review_accelerator::is_clustered_file;
-use crate::review_storage::parquet_source;
+use crate::review_projection::ReviewProjectionDescriptor;
+use crate::review_state::ReviewOperation;
+use crate::review_state::ReviewOperationKind;
 
-pub(super) struct Timeline {
-    source: String,
-    detail: String,
-    interval: String,
+pub(super) struct Timeline<'a> {
+    thread: &'a str,
+    files: &'a [String],
+    timelines: Vec<String>,
+    excluded: HashSet<u64>,
+    range: TimeRange,
+    states: &'a [ReviewOperation],
 }
 
-impl Timeline {
+pub(super) struct Scan {
+    operations: Operations,
+    intervals: IntervalReport,
+    retry_links: Vec<Value>,
+    detail_count: u64,
+}
+
+pub(crate) struct Evidence {
+    pub(crate) intervals: IntervalReport,
+    pub(crate) retry_links: Vec<Value>,
+    pub(crate) detail_count: u64,
+    pub(crate) model_without_total: u64,
+}
+
+impl<'a> Timeline<'a> {
     pub(super) fn select(
-        root: &Path,
         selected: &Selection,
-        files: &[String],
-        dimension: &str,
+        descriptor: &ReviewProjectionDescriptor,
+        files: &'a [String],
+        filter: &'a UsageFilter,
         range: TimeRange,
         replacements: &BTreeMap<&str, Vec<u64>>,
-        fresh: impl FnOnce(&[String]) -> Result<String>,
-    ) -> Result<Option<Self>> {
-        let prefix = files.partition_point(|file| is_clustered_file(file));
-        let (clusters, rest) = files.split_at(prefix);
-        let Some(timelines) = selected.timeline_files(clusters) else {
-            return Ok(None);
+        states: &'a [ReviewOperation],
+    ) -> Option<Self> {
+        let UsageFilter {
+            thread_id: Some(thread),
+            account_id: None,
+            model: None,
+            repository_id: None,
+            thread_ids: None,
+        } = filter
+        else {
+            return None;
         };
-        let input = parquet_source(root, &timelines)?;
-        let source = format!("SELECT * FROM {input} AS r WHERE {dimension}");
-        let mut interval = format!(
-            "(started_at_ms IS NULL OR started_at_ms < {end})
-             AND (ended_at_ms IS NULL OR ended_at_ms > {start}
-                OR (ended_at_ms = started_at_ms AND ended_at_ms = {start}))",
-            start = range.start_ms(),
-            end = range.end_ms()
-        );
-        // Each operation has one globally unique first address, including
-        // after identifier reuse. The journal wins even outside the range.
-        if !replacements.is_empty() {
-            let replaced = replacements
-                .values()
-                .flatten()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            interval.push_str(&format!(" AND first_sequence NOT IN ({replaced})"));
+        // Retired statistics and clipped journal rows need the more
+        // general joins for work and activity, which have different scopes.
+        if !descriptor.operation_rollup_files.is_empty()
+            || descriptor.retired_operation_rows != 0
+            || !links::overlay_in_window(states, range)
+        {
+            return None;
         }
-        let fresh = fresh(rest)?;
-        let detail = format!(
-            "WITH facts AS (
-                 SELECT * FROM report_slice.timeline WHERE intervals IS NULL AND {interval}
-             ), corrected AS (
-                 SELECT r.* EXCLUDE (phase,activity,classification),
-                        COALESCE(c.phase,r.phase) phase,COALESCE(c.activity,r.activity) activity,
-                        COALESCE(c.classification,r.classification) classification
-                 FROM facts r LEFT JOIN selected_classifications c USING (operation_id)
-             ) SELECT first_sequence,{OPERATION_FACTS} FROM corrected
-             UNION ALL SELECT first_sequence,{OPERATION_FACTS} FROM ({fresh})"
-        );
-        Ok(Some(Self {
-            source,
-            detail,
-            interval,
+        let prefix = files.partition_point(|file| is_clustered_file(file));
+        let clusters = &files[..prefix];
+        Some(Self {
+            thread,
+            files,
+            timelines: selected.timeline_files(clusters)?,
+            excluded: replacements.values().flatten().copied().collect(),
+            range,
+            states,
+        })
+    }
+
+    pub(super) fn scan(&self, root: &Path, worker: &Connection) -> Result<Scan> {
+        let mut operations = Operations::new(worker, self.range)?;
+        let mut intervals = IntervalAccumulator::new(self.range, /*cancellation*/ None);
+        let mut retries = BTreeMap::new();
+        let mut detail_count = 0;
+        let mut visit = |row: BorrowedOperation<'_>| {
+            operations.observe(row, |op| {
+                if op.kind != "wait" {
+                    detail_count += 1;
+                    if op.retry_of_operation_id.is_some() || op.rework_of_operation_id.is_some() {
+                        // Same LIMIT and ascending NULLS LAST order as RetryEvidence.
+                        let key = (op.started_at_ms.is_none(), op.started_at_ms, op.operation_id.to_owned());
+                        retries.insert(key, json!({
+                            "operationId": op.operation_id, "startedAtMs": op.started_at_ms,
+                            "attemptNumber": op.attempt_number, "retryOfOperationId": op.retry_of_operation_id,
+                            "reworkOfOperationId": op.rework_of_operation_id,
+                        }));
+                        if retries.len() > 17 {
+                            retries.pop_last();
+                        }
+                    }
+                }
+                intervals.observe(IntervalObservation {
+                    work: [op.work_native_project_id, op.workstream_id, op.work_outcome_id],
+                    phase: op.phase,
+                    activity: op.activity,
+                    kind: Some(op.kind),
+                    owner: op.agent_id.or(op.thread_id),
+                    start: op.started_at_ms,
+                    end: op.ended_at_ms,
+                    weight: 1,
+                    retired: false,
+                })
+            })
+        };
+        timeline_scan::scan(
+            root,
+            self.files,
+            &self.timelines,
+            self.thread,
+            &self.excluded,
+            self.range,
+            &mut visit,
+        )?;
+        for state in self.states {
+            crate::read_cancel::check()?;
+            visit(BorrowedOperation {
+                operation_id: &state.operation_id,
+                kind: match state.kind {
+                    ReviewOperationKind::Tool => "tool",
+                    ReviewOperationKind::Wait => "wait",
+                    ReviewOperationKind::ModelRequest => "model_request",
+                    ReviewOperationKind::ModelWarmup => "model_warmup",
+                },
+                thread_id: state.thread_id.as_deref(),
+                repository_id: state.repository_id.as_deref(),
+                tool: state.tool.as_deref(),
+                phase: state.phase.as_deref(),
+                activity: state.activity.as_deref(),
+                classification: state.classification.as_deref(),
+                outcome: state.outcome.map(crate::UsageOutcome::as_str),
+                agent_id: state.agent_id.as_deref(),
+                work_native_project_id: state.work_native_project_id.as_deref(),
+                workstream_id: state.workstream_id.as_deref(),
+                work_outcome_id: state.work_outcome_id.as_deref(),
+                response_id: state.response_id.as_deref(),
+                started_at_ms: state.started_at_ms,
+                ended_at_ms: state.ended_at_ms,
+                terminal_observed: state.terminal_observed,
+                attempt_number: state.attempt_number,
+                retry_of_operation_id: state.retry_of_operation_id.as_deref(),
+                rework_of_operation_id: state.rework_of_operation_id.as_deref(),
+            })?;
+        }
+        Ok(Scan {
+            operations,
+            intervals: intervals.finish()?,
+            retry_links: retries.into_values().collect(),
+            detail_count,
+        })
+    }
+}
+
+impl Scan {
+    pub(super) fn resolve(
+        self,
+        connection: &Connection,
+        root: &Path,
+        selected: &Selection,
+        descriptor: &ReviewProjectionDescriptor,
+    ) -> Result<Option<Evidence>> {
+        let model_without_total = self.operations.finish(connection, |ids| {
+            crate::read_cancel::check()?;
+            if let Some(filter) = selected.operation_filter(root, descriptor) {
+                filter.retain_candidates(ids);
+            }
+            // A positive probe, even a hash collision, must use the exact
+            // work lookup. A negative probe proves no out-of-scope work.
+            Ok(!ids.is_empty())
+        })?;
+        Ok(model_without_total.map(|model_without_total| Evidence {
+            model_without_total,
+            intervals: self.intervals,
+            retry_links: self.retry_links,
+            detail_count: self.detail_count,
         }))
-    }
-
-    pub(super) fn materialize(&self, db: &Connection) -> Result<()> {
-        let source = &self.source;
-        let detail = &self.detail;
-        let interval = &self.interval;
-        db.execute_batch(&format!(
-            "CREATE TABLE report_slice.timeline AS {source};
-             CREATE TABLE report_slice.scoped_operations AS {detail};
-             CREATE TABLE report_slice.spans AS
-             WITH expanded AS (
-                 SELECT rowid AS dimension_id,unnest(operation_ids) AS operation_id,
-                        unnest(intervals) AS span FROM report_slice.timeline WHERE intervals IS NOT NULL
-             ), points AS (
-                 SELECT dimension_id,operation_id,span.* FROM expanded
-             ) SELECT p.*,c.phase,c.activity,c.classification
-               FROM points p LEFT JOIN selected_classifications c USING (operation_id)
-               WHERE {interval};
-             CREATE VIEW grouped_operations AS
-             SELECT p.first_sequence,d.kind,d.thread_id,d.repository_id,d.tool,
-                 COALESCE(p.phase,d.phase) phase,COALESCE(p.activity,d.activity) activity,
-                 COALESCE(p.classification,d.classification) classification,d.outcome,d.agent_id,
-                 d.work_native_project_id,d.workstream_id,d.work_outcome_id,p.operation_id,
-                 NULL::VARCHAR response_id,p.started_at_ms,p.ended_at_ms,p.terminal_observed,
-                 p.attempt_number,NULL::VARCHAR retry_of_operation_id,NULL::VARCHAR rework_of_operation_id
-             FROM report_slice.spans p JOIN report_slice.timeline d ON p.dimension_id=d.rowid;
-             CREATE VIEW all_selected_operations AS
-                 SELECT * FROM report_slice.scoped_operations UNION ALL SELECT * FROM grouped_operations"
-        )).map_err(query_error)
-    }
-
-    /// The omitted rows have no response, retry or rework links. They can
-    /// affect a token only through an exact direct ID. Keep ordinary facts
-    /// available for exceptional declarations, intervals and operation counts.
-    pub(super) fn select_links(db: &Connection) -> Result<()> {
-        db.execute_batch(
-            "CREATE TABLE selected_operations AS
-                 SELECT * FROM report_slice.scoped_operations
-                 UNION ALL
-                 SELECT * FROM grouped_operations SEMI JOIN
-                    (SELECT operation_id FROM report_slice.token_metrics WHERE operation_id IS NOT NULL)
-                    USING (operation_id)"
-        ).map_err(query_error)
     }
 }

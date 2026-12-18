@@ -211,7 +211,9 @@ pub(crate) fn from_query(
     // Per-thread metric tables are immutable and shared. Only interval
     // queries need the connection-local operation tables. Keep background
     // checkpoints and non-clustered reads strictly sequential.
-    let (intervals, costs) = if query.parallel_read {
+    let (intervals, costs) = if default_scope && let Some(timeline) = &query.timeline {
+        (timeline.intervals.clone(), costs(&query.connection)?)
+    } else if query.parallel_read {
         crate::read_cancel::parallel(&query.connection, timing, costs)?
     } else {
         let intervals = timing()?;

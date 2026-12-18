@@ -664,6 +664,14 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             row.kind = crate::review_state::ReviewOperationKind::Tool;
             row.tool = Some("fixture-tool".into());
         }
+        if number == 5 || number == 7 {
+            row.response_id = Some("shared-response".into());
+            row.attempt_number = Some(2);
+            row.retry_of_operation_id = Some("operation-3".into());
+            row.work_native_project_id = Some("project".into());
+            row.workstream_id = Some("stream".into());
+            row.work_outcome_id = Some("outcome".into());
+        }
         row.first_sequence = partition.partition * crate::review_state::REVIEW_PARTITION_SIZE + 1;
         row.source_sequence = row.first_sequence;
         crate::review_operation_storage::write_operation_rows(
@@ -781,13 +789,9 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         let mut ordinary = selection(&root, &scoped, range, &thread).unwrap();
         ordinary.timelines = timeline::Inputs::default();
         let canonical = prepare(Some(ordinary))?;
-        let count: u64 = accelerated
-            .connection
-            .query_row("SELECT count(*) FROM report_slice.spans", [], |row| {
-                row.get(0)
-            })
-            .map_err(crate::review_storage::query_error)?;
-        assert_eq!(count, if range == TimeRange::all() { 2 } else { 1 });
+        let count = accelerated.timeline.as_ref().unwrap().detail_count;
+        assert!(canonical.timeline.is_none());
+        assert_eq!(count, if range == TimeRange::all() { 4 } else { 3 });
         assert_eq!(
             original.review_from_query(range, &thread, &accelerated)?,
             original.review_from_query(range, &thread, &canonical)?,
@@ -797,6 +801,37 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             original.summary_from_query(range, &thread, &canonical)?,
         );
     }
+    // A replacement may move out of the selected window. A fresh point
+    // exactly at its start must still be counted, alongside untouched rows.
+    let mut point = expected[1].clone();
+    point.first_sequence = 8 * crate::review_state::REVIEW_PARTITION_SIZE + 1;
+    point.operation_id = "fresh-point".into();
+    point.source_sequence = point.first_sequence;
+    point.started_at_ms = Some(1_119);
+    point.ended_at_ms = point.started_at_ms;
+    point.duration_ms = Some(0);
+    let mut inputs = selected.operations.clone();
+    inputs.push("fresh-operation.parquet".into());
+    crate::review_operation_storage::write_operation_rows(
+        &root,
+        "fresh-operation.parquet",
+        &[point],
+    )?;
+    let mut observed = Vec::new();
+    crate::report_query::timeline_scan::scan(
+        &root,
+        &inputs,
+        &timelines,
+        "thread-1",
+        &[expected[3].first_sequence].into_iter().collect(),
+        TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_165)?,
+        |row| {
+            observed.push(row.operation_id.to_owned());
+            Ok(())
+        },
+    )?;
+    observed.sort();
+    assert_eq!(observed, ["fresh-point", "operation-5", "operation-7"]);
     fs::write(root.join("segments").join(&timelines[0]), b"damaged")?;
     let fallback = select(&pages).unwrap();
     assert_eq!(fallback.timeline_files(&fallback.operations), None);

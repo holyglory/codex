@@ -29,6 +29,8 @@ use crate::review_storage::CONTRIBUTION_COLUMNS;
 use crate::review_storage::OPERATION_COLUMNS;
 use crate::review_storage::parquet_batches;
 
+#[path = "report_chat_operations.rs"]
+mod chat_operations;
 #[path = "report_hourly.rs"]
 mod hourly;
 #[path = "report_links.rs"]
@@ -41,6 +43,8 @@ pub(crate) use selection::operation_batch_size;
 mod tail;
 #[path = "report_timeline.rs"]
 mod timeline;
+#[path = "report_timeline_scan.rs"]
+pub(crate) mod timeline_scan;
 #[path = "report_work_lookup.rs"]
 mod work_lookup;
 
@@ -86,6 +90,7 @@ pub(crate) struct ReportQuery {
     pub(crate) operations: String,
     pub(crate) activity_operations: String,
     pub(crate) operation_details: Vec<String>,
+    pub(crate) timeline: Option<timeline::Evidence>,
     pub(crate) operation_statistics: String,
     pub(crate) retained_operation_statistics: String,
     pub(crate) lifetime_retained_operation_statistics: String,
@@ -758,24 +763,24 @@ impl ReportQuery {
             |range| crate::review_aggregate::retained_statistics_source(&rollups, range, filter);
         let retained_operation_statistics = retained(range);
         let lifetime_retained_operation_statistics = retained(TimeRange::all());
-        let timeline = if parallel_preparation && let Some(selected) = &clustered {
+        let timeline = if parallel_preparation
+            && let Some(selected) = &clustered
+            && let Some(descriptor) = &descriptor
+        {
             timeline::Timeline::select(
-                &reader.root,
                 selected,
+                descriptor,
                 &operation_files,
-                &predicate,
+                filter,
                 range,
                 &replacements,
-                |files| operation_batch(files, /*first_batch*/ true),
-            )?
+                &states,
+            )
+            .map(|timeline| (timeline, selected, descriptor))
         } else {
             None
         };
-        let report_operations = if timeline.is_some() {
-            "SELECT * FROM all_selected_operations"
-        } else {
-            "SELECT * FROM selected_operations"
-        };
+        let report_operations = "SELECT * FROM selected_operations";
         // Every report facet uses the same additive operation counters.
         // Fold the pruned thread slice only. A global group-by on arbitrary
         // work dimensions could exceed the background memory allowance.
@@ -831,30 +836,45 @@ impl ReportQuery {
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
         let mut prepared_records = None;
+        let mut evidence = None;
         let operation_details = if parallel_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
-            let compact = timeline.as_ref();
-            let (records, ()) = crate::read_cancel::parallel(
-                &connection,
-                prepare_contributions,
-                |worker| {
+            let scoped = format!(
+                "SELECT first_sequence,{} FROM ({operations})",
+                selection::OPERATION_FACTS
+            );
+            let materialize = |worker: &Connection| {
+                worker
+                    .execute_batch(&format!(
+                        "CREATE TABLE report_slice.scoped_operations AS {scoped}"
+                    ))
+                    .map_err(query_error)
+            };
+            let root = &reader.root;
+            let (records, scanned) =
+                crate::read_cancel::parallel(&connection, prepare_contributions, |worker| {
                     crate::report::ReportProfile::preparation().stage("selected_operations", || {
-                        if let Some(compact) = compact {
-                            return compact.materialize(worker);
+                        if let Some((timeline, _, _)) = &timeline {
+                            return timeline.scan(root, worker).map(Some);
                         }
-                        worker
-                            .execute_batch(&format!(
-                                "CREATE TABLE report_slice.scoped_operations AS SELECT first_sequence,{} FROM ({operations})",
-                                selection::OPERATION_FACTS,
-                            ))
-                            .map_err(query_error)
+                        materialize(worker)?;
+                        Ok(None)
                     })
-                },
-            )?;
-            if timeline.is_some() {
-                profile.stage("timeline_links", || {
-                    timeline::Timeline::select_links(&connection)
                 })?;
+            if let Some(scan) = scanned
+                && let Some((_, selected, descriptor)) = &timeline
+            {
+                evidence = profile.stage("timeline_links", || {
+                    scan.resolve(&connection, root, selected, descriptor)
+                })?;
+                if evidence.is_none() {
+                    profile.stage("timeline_fallback", || materialize(&connection))?;
+                }
+            }
+            if evidence.is_some() {
+                // All normal facets use the captured evidence. Exceptional
+                // bindings still see the complete, corrected operation set.
+                execute(&format!("CREATE TEMP VIEW selected_operations AS {scoped}"))?;
             } else {
                 execute(
                     "CREATE VIEW selected_operations AS SELECT * FROM report_slice.scoped_operations",
@@ -975,7 +995,12 @@ impl ReportQuery {
             "CREATE {table} work_operation_lookup AS {}",
             empty_source(&operation_columns)
         ))?;
-        let links = if compressed_metrics {
+        let links = if evidence.is_some() {
+            selection::Links {
+                operations: report_operations.to_owned(),
+                needs_lookup: false,
+            }
+        } else if compressed_metrics {
             profile.stage("operation_link_selection", || {
                 selection::linked_operations(&connection)
             })?
@@ -1042,7 +1067,7 @@ impl ReportQuery {
             }
         };
         let work_operations = work_source(&links.operations);
-        if compressed_metrics {
+        if compressed_metrics && evidence.is_none() {
             let resolve = || {
                 profile.stage("resolved_token_links", || {
                     execute(&links::projection(
@@ -1100,6 +1125,7 @@ impl ReportQuery {
             operations: report_operations.into(),
             activity_operations: links.operations,
             operation_details,
+            timeline: evidence,
             operation_statistics: "SELECT * FROM selected_operation_statistics".into(),
             retained_operation_statistics,
             lifetime_retained_operation_statistics,
