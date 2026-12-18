@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use anyhow::Context;
 use anyhow::Result;
 use chrono::Utc;
 use codex_account_registry::AccountMetadata;
@@ -51,7 +52,7 @@ fn setup(home: &Path, aliases: &[&str]) -> Result<(RegistryStore, ProfileAuthSto
     registry.default_account_id = Some(registry.accounts[0].id.clone());
     let store = RegistryStore::new(home);
     store.create(&registry)?;
-    Ok((store, first.expect("at least one account")))
+    Ok((store, first.context("at least one account")?))
 }
 
 fn remove(home: &Path) -> Result<Command> {
@@ -120,7 +121,7 @@ async fn account_remove_waits_for_current_use_and_preserves_other_changes() -> R
     // A concurrent human retry joins the same request and reports progress on stderr.
     let mut retry = remove(home.path())?.spawn()?;
     let mut progress = String::new();
-    let mut stderr = BufReader::new(retry.stderr.take().expect("piped stderr"));
+    let mut stderr = BufReader::new(retry.stderr.take().context("piped stderr")?);
     timeout(DEADLINE, stderr.read_line(&mut progress)).await??;
     insta::assert_snapshot!(progress.trim_end(), @"Waiting for current work on account alpha to finish...");
     let guard = store.try_acquire_lock()?;

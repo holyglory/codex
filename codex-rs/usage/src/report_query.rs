@@ -736,8 +736,8 @@ impl ReportQuery {
                     &connection,
                     &batches,
                     selected_record_count,
-                    &batch_source,
-                    &measurements,
+                    batch_source,
+                    measurements,
                     inputs.cancellation,
                 )
             })
@@ -748,7 +748,7 @@ impl ReportQuery {
         let operation_details = if parallel_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
             let (records, ()) =
-                crate::read_cancel::parallel(&connection, &prepare_contributions, |worker| {
+                crate::read_cancel::parallel(&connection, prepare_contributions, |worker| {
                     crate::report::ReportProfile::preparation().stage("selected_operations", || {
                         worker
                             .execute_batch(&format!(
