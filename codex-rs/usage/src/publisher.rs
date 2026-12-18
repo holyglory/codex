@@ -28,6 +28,7 @@ use crate::model::UsageCorrection;
 use crate::model::UsageRecord;
 use crate::model::UsageTotals;
 use crate::review_projection::publish_review_projection;
+use crate::review_storage::parquet_batches;
 use crate::segment::ParquetCorrectionSegmentCodec;
 use crate::segment::ParquetSegmentCodec;
 use crate::segment::SegmentCodec;
@@ -110,7 +111,7 @@ impl UsagePublisher {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let connection = crate::duckdb_connection::open_in_memory().map_err(query_error)?;
+        let connection = crate::duckdb_connection::open_maintenance().map_err(query_error)?;
         let index_complete = manifest.membership_file.is_some()
             || !manifest.membership_files.is_empty()
             || manifest.segment_files.is_empty();
@@ -159,7 +160,7 @@ impl UsagePublisher {
             } else {
                 find_records(
                     &connection,
-                    &directory,
+                    &self.root,
                     &manifest.segment_files,
                     requested_ids.iter().cloned().collect(),
                 )?
@@ -167,7 +168,7 @@ impl UsagePublisher {
         } else {
             find_records(
                 &connection,
-                &directory,
+                &self.root,
                 &manifest.segment_files,
                 requested_ids.iter().cloned().collect(),
             )?
@@ -344,11 +345,11 @@ impl UsagePublisher {
 
         let seen = find_corrections(
             &connection,
-            &directory,
+            &self.root,
             &manifest.correction_files,
             corrections.keys().cloned().collect(),
         )?;
-        let seen: BTreeSet<_> = seen.into_iter().map(|correction| correction.id).collect();
+        let seen = seen.into_keys().collect::<BTreeSet<_>>();
         let mut correction_hours = BTreeMap::<i64, Vec<UsageCorrection>>::new();
         for correction in corrections.into_values() {
             if seen.contains(&correction.id)
@@ -388,25 +389,21 @@ impl UsagePublisher {
         }
         let count = limits.max_entries.min(manifest.pending_corrections.len());
         let pending: Vec<_> = manifest.pending_corrections.drain(..count).collect();
-        let corrections = find_corrections(
+        let mut corrections = find_corrections(
             &connection,
-            &directory,
+            &self.root,
             &manifest.correction_files,
             pending.clone(),
         )?;
         let identities = find_records(
             &connection,
-            &directory,
+            &self.root,
             &manifest.segment_files,
             corrections
-                .iter()
+                .values()
                 .map(|correction| correction.record_id.clone())
                 .collect(),
         )?;
-        let mut corrections: BTreeMap<_, _> = corrections
-            .into_iter()
-            .map(|correction| (correction.id.clone(), correction))
-            .collect();
         let missing_targets = corrections
             .values()
             .filter(|correction| !identities.contains_key(&correction.record_id))
@@ -574,54 +571,84 @@ fn add_totals(left: &mut UsageTotals, right: &UsageTotals) -> Result<()> {
     Ok(())
 }
 
-fn find_records(
+/// Read files in filename order so the first group containing an ID also
+/// contains its global winner. Keep only the requested publication keys.
+fn find_by_id<T>(
     connection: &Connection,
-    directory: &Path,
+    root: &Path,
     files: &[String],
-    ids: Vec<String>,
-) -> Result<BTreeMap<String, Identity>> {
+    mut ids: Vec<String>,
+    columns: &str,
+    decode: impl Fn(&duckdb::Row<'_>) -> duckdb::Result<T>,
+) -> Result<BTreeMap<String, T>> {
     if files.is_empty() || ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let query = format!(
-        "SELECT id, account_id, thread_id, repository_id FROM read_parquet([{}], filename=true) WHERE id IN ({}) QUALIFY row_number() OVER (PARTITION BY id ORDER BY filename) = 1",
-        paths(directory, files)?,
-        literals(&ids)
-    );
-    let mut statement = connection.prepare(&query).map_err(query_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                Identity {
-                    account: row.get(1)?,
-                    thread: row.get(2)?,
-                    repository: row.get(3)?,
-                },
-            ))
-        })
-        .map_err(query_error)?;
-    rows.collect::<std::result::Result<BTreeMap<_, _>, _>>()
-        .map_err(query_error)
+    ids.sort_unstable();
+    ids.dedup();
+    let candidates = literals(&ids);
+    let directory = root.join("segments");
+    let mut files = files.iter().map(String::as_str).collect::<Vec<_>>();
+    files.sort_unstable();
+    let mut winners = BTreeMap::new();
+    for batch in parquet_batches(root, &files, crate::read_cancel::check)? {
+        let paths = paths(&directory, batch)?;
+        let query = format!(
+            "SELECT id, {columns} FROM read_parquet([{paths}], filename=true) \
+             WHERE id IN ({candidates}) QUALIFY row_number() OVER \
+             (PARTITION BY id ORDER BY filename) = 1"
+        );
+        let mut statement = connection.prepare(&query).map_err(query_error)?;
+        let mut rows = statement.query([]).map_err(query_error)?;
+        while let Some(row) = rows.next().map_err(query_error)? {
+            let id = row.get::<_, String>(0).map_err(query_error)?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = winners.entry(id) {
+                entry.insert(decode(row).map_err(query_error)?);
+            }
+        }
+        if winners.len() == ids.len() {
+            break;
+        }
+    }
+    Ok(winners)
+}
+
+fn find_records(
+    connection: &Connection,
+    root: &Path,
+    files: &[String],
+    ids: Vec<String>,
+) -> Result<BTreeMap<String, Identity>> {
+    find_by_id(
+        connection,
+        root,
+        files,
+        ids,
+        "account_id, thread_id, repository_id",
+        |row| {
+            Ok(Identity {
+                account: row.get(1)?,
+                thread: row.get(2)?,
+                repository: row.get(3)?,
+            })
+        },
+    )
 }
 
 fn find_corrections(
     connection: &Connection,
-    directory: &Path,
+    root: &Path,
     files: &[String],
     ids: Vec<String>,
-) -> Result<Vec<UsageCorrection>> {
-    if files.is_empty() || ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let query = format!(
-        "SELECT id, record_id, observed_at, input_tokens_delta, cached_input_tokens_delta, output_tokens_delta, reasoning_output_tokens_delta, reason FROM read_parquet([{}], filename=true) WHERE id IN ({}) QUALIFY row_number() OVER (PARTITION BY id ORDER BY filename) = 1",
-        paths(directory, files)?,
-        literals(&ids)
-    );
-    let mut statement = connection.prepare(&query).map_err(query_error)?;
-    let rows = statement
-        .query_map([], |row| {
+) -> Result<BTreeMap<String, UsageCorrection>> {
+    find_by_id(
+        connection,
+        root,
+        files,
+        ids,
+        "record_id, observed_at, input_tokens_delta, cached_input_tokens_delta, \
+         output_tokens_delta, reasoning_output_tokens_delta, reason",
+        |row| {
             Ok(UsageCorrection {
                 id: row.get(0)?,
                 record_id: row.get(1)?,
@@ -632,10 +659,8 @@ fn find_corrections(
                 reasoning_output_tokens_delta: row.get(6)?,
                 reason: row.get(7)?,
             })
-        })
-        .map_err(query_error)?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(query_error)
+        },
+    )
 }
 
 fn write_membership(
@@ -682,10 +707,11 @@ fn write_membership(
     Ok(())
 }
 
-fn paths(directory: &Path, files: &[String]) -> Result<String> {
+fn paths(directory: &Path, files: &[impl AsRef<str>]) -> Result<String> {
     files
         .iter()
         .map(|file| {
+            let file = file.as_ref();
             if Path::new(file).file_name().and_then(|name| name.to_str()) != Some(file) {
                 return Err(StorageError::InvalidData(
                     "snapshot path must be a file name".into(),

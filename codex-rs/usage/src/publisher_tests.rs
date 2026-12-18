@@ -1319,6 +1319,121 @@ fn corrections_fold_once_and_unknown_targets_resolve_after_restart() {
 }
 
 #[test]
+fn restarted_publisher_resolves_duplicate_targets_and_classifications_across_batches() -> Result<()>
+{
+    let directory = tempdir()?;
+    let root = directory.path();
+    let segments = root.join("segments");
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(root)?;
+    let mut class = record("old-class", /*at*/ 3_600, /*input*/ 0).with_operation("late-op");
+    class.event = Some("classification_correction".into());
+    journal.append_batch(vec![
+        JournalPayload::Record(record("early", /*at*/ 3_601, /*input*/ 10)),
+        JournalPayload::Record(class.clone()),
+    ])?;
+    let first = publisher.publish_batch(limits())?;
+    let late = record("late", /*at*/ 3_602, /*input*/ 5);
+    class.id = "new-class".into();
+    journal.append_batch(vec![
+        JournalPayload::Record(late.clone()),
+        JournalPayload::Record(class.with_activity("coding", "implementation")),
+    ])?;
+    let mut manifest = publisher.publish_batch(limits())?;
+    let mut projection = crate::review_projection::load_review_projection(root, &manifest)?
+        .expect("published classification history");
+    let width = crate::review_storage::MAX_PARQUET_FILES;
+    let latest = projection
+        .classification_files
+        .pop()
+        .expect("second classification");
+    projection.classification_files =
+        vec![projection.classification_files[0].clone(); 2 * width + 1];
+    projection.classification_files[width] = latest;
+    crate::review_storage::write_json(root, "wide-classes.json", &projection)?;
+    manifest.review_projection_file = Some("wide-classes.json".into());
+
+    // Model an older store with conflicting copies and a pending retry. The
+    // smaller filename wins even when it comes last in the manifest. The
+    // second group is needed for the late key, the final schema is never needed.
+    let shadow = record("early", /*at*/ 3_601, /*input*/ 10).with_thread("wrong-thread");
+    let rows = UsageSegment::new(/*segment_hour*/ 3_600, vec![shadow, late])?;
+    write_immutable(
+        &segments,
+        "z-records.parquet",
+        &ParquetSegmentCodec.encode(&rows)?,
+    )?;
+    let early = UsageCorrection::new(
+        "a", "early", /*observed_at*/ 7_200, /*input_tokens_delta*/ -2,
+        /*output_tokens_delta*/ 0, "winner",
+    );
+    let mut duplicate = early.clone();
+    duplicate.input_tokens_delta = 99;
+    let late = UsageCorrection::new(
+        "b",
+        "late",
+        /*observed_at*/ 7_201,
+        /*input_tokens_delta*/ 5,
+        /*output_tokens_delta*/ 0,
+        "late target",
+    );
+    for (name, corrections) in [
+        ("a-changes.parquet", vec![early]),
+        ("z-changes.parquet", vec![duplicate, late]),
+    ] {
+        let rows = UsageCorrectionSegment::new(/*segment_hour*/ 7_200, corrections)?;
+        write_immutable(
+            &segments,
+            name,
+            &ParquetCorrectionSegmentCodec.encode_corrections(&rows)?,
+        )?;
+    }
+    write_immutable(&segments, "zz-unneeded.parquet", b"unreadable")?;
+    let reversed = |first: &str, second: &str| {
+        let mut files = vec![second.to_string(); width];
+        files.extend(std::iter::repeat_n(first.to_string(), width));
+        files.push("zz-unneeded.parquet".into());
+        files
+    };
+    manifest.segment_files = reversed(&first.segment_files[0], "z-records.parquet");
+    manifest.correction_files = reversed("a-changes.parquet", "z-changes.parquet");
+    manifest.add_pending_correction("a");
+    manifest.add_pending_correction("b");
+    ManifestStore::new(root.join("manifest.json")).save(&manifest)?;
+
+    let mut start = record("late-start", /*at*/ 7_202, /*input*/ 0).with_operation("late-op");
+    start.event = Some("tool_started".into());
+    start.started_at_ms = Some(7_202_000);
+    journal.append_record(start)?;
+    let resolved = UsagePublisher::open_at(root)?.publish_batch(limits())?;
+    assert_eq!(
+        resolved.applied_correction_ids,
+        BTreeSet::from(["a".to_string(), "b".to_string()])
+    );
+    assert_eq!(
+        (
+            resolved.thread_totals["thread-early"].input_tokens,
+            resolved.thread_totals["thread-late"].input_tokens,
+            resolved.snapshot_totals.input_tokens
+        ),
+        (8, 10, 18)
+    );
+    let current = crate::review_projection::load_review_projection(root, &resolved)?
+        .expect("updated operation summary");
+    assert_eq!(
+        crate::read_review_counts(root, &current, &crate::ReviewCountScope::Global)?,
+        crate::ReviewCounts {
+            operations: 1,
+            tools: 1,
+            unfinished: 1,
+            unknown_intervals: 1,
+            ..Default::default()
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn crash_orphans_are_not_read_or_overwritten_and_open_is_metadata_only() {
     let directory = tempdir().expect("directory");
     let root = directory.path();

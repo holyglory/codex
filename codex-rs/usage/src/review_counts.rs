@@ -17,6 +17,7 @@ use crate::review_state::ReviewClassification;
 use crate::review_state::ReviewOperation;
 use crate::review_state::ReviewOperationKind;
 use crate::review_state::invalid;
+use crate::review_storage::parquet_batches;
 use crate::review_storage::parquet_source;
 use crate::review_storage::query_error;
 use crate::review_storage::query_rows;
@@ -185,6 +186,20 @@ pub(crate) struct ReviewCountsUpdate<'a> {
     deltas: BTreeMap<(String, String), Vec<i64>>,
 }
 
+fn merge_classifications(
+    latest: &mut BTreeMap<String, ReviewClassification>,
+    classifications: &[ReviewClassification],
+) {
+    for classification in classifications {
+        if latest
+            .get(&classification.operation_id)
+            .is_none_or(|old| old.source_sequence < classification.source_sequence)
+        {
+            latest.insert(classification.operation_id.clone(), classification.clone());
+        }
+    }
+}
+
 impl<'a> ReviewCountsUpdate<'a> {
     pub(crate) fn new(
         root: &'a Path,
@@ -192,15 +207,8 @@ impl<'a> ReviewCountsUpdate<'a> {
         classifications: &[ReviewClassification],
         connection: &'a Connection,
     ) -> Self {
-        let mut latest = BTreeMap::<String, ReviewClassification>::new();
-        for classification in classifications {
-            if latest
-                .get(&classification.operation_id)
-                .is_none_or(|old| old.source_sequence < classification.source_sequence)
-            {
-                latest.insert(classification.operation_id.clone(), classification.clone());
-            }
-        }
+        let mut latest = BTreeMap::new();
+        merge_classifications(&mut latest, classifications);
         Self {
             root,
             previous,
@@ -331,23 +339,28 @@ impl<'a> ReviewCountsUpdate<'a> {
         if ids.is_empty() || self.previous.classification_files.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let source = parquet_source(self.root, &self.previous.classification_files)?;
         let candidates = ids
             .iter()
             .map(|id| quoted(id))
             .collect::<Vec<_>>()
             .join(", ");
-        let rows = query_rows::<ReviewClassification>(
-            self.connection,
-            &format!(
-                "SELECT * FROM {source} WHERE operation_id IN ({candidates}) QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
-            ),
-            ids.len(),
-        )?;
-        Ok(rows
-            .into_iter()
-            .map(|row| (row.operation_id.clone(), row))
-            .collect())
+        let mut latest = BTreeMap::new();
+        for batch in parquet_batches(
+            self.root,
+            &self.previous.classification_files,
+            crate::read_cancel::check,
+        )? {
+            let source = parquet_source(self.root, batch)?;
+            let rows = query_rows::<ReviewClassification>(
+                self.connection,
+                &format!(
+                    "SELECT * FROM {source} WHERE operation_id IN ({candidates}) QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
+                ),
+                ids.len(),
+            )?;
+            merge_classifications(&mut latest, &rows);
+        }
+        Ok(latest)
     }
 
     fn delta(

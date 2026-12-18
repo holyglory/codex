@@ -44,6 +44,17 @@ pub(crate) fn open_background_report(database: &Path, spill: &Path) -> duckdb::R
     Connection::open_with_flags(database, config)
 }
 
+/// One publication or retention step can touch many short-lived Parquet
+/// batches. Never keep file blocks from earlier batches until the step ends.
+pub(crate) fn open_maintenance() -> duckdb::Result<Connection> {
+    let config = Config::default()
+        .enable_autoload_extension(/*enabled*/ false)?
+        .threads(/*thread_num*/ 1)?
+        .max_memory("512MiB")?
+        .with("enable_external_file_cache", "false")?;
+    Connection::open_in_memory_with_flags(config)
+}
+
 /// Use the bundled JSON and Parquet support without downloading extensions.
 pub(crate) fn open_in_memory() -> duckdb::Result<Connection> {
     let config = Config::default().enable_autoload_extension(/*enabled*/ false)?;
