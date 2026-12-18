@@ -160,11 +160,11 @@ pub(crate) fn typed_context_rows_query(contributions: &str, prices: MetricPrices
     metric_projection_query(contributions, prices, "")
 }
 
-/// A view has no implicit row ID. Carry the immutable evidence table's ID
+/// A view has no implicit row ID. Carry the immutable evidence source's key
 /// through token filtering so attribution and pricing join the same row.
-pub(crate) fn resolved_metric_view() -> String {
+pub(crate) fn resolved_metric_view(key: &str) -> String {
     metric_projection_query(
-        "SELECT rowid AS rowid,* FROM report_slice.evidence",
+        &format!("SELECT {key} AS rowid,* FROM report_slice.evidence"),
         MetricPrices::Resolved,
         "rowid AS rowid,",
     )

@@ -243,12 +243,18 @@ pub(super) fn materialize_measurements(
     cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<()> {
     let columns = measurement_columns(/*has_response*/ true);
+    // Background reports have no detail pages and no connection-local
+    // journal tables. Link through the exact record ID instead of physical
+    // row order, so the pinned, prepriced measurements stay in Parquet.
+    let lazy = cancellation.is_some() && batches.len() == 1;
     for (index, group) in batches.iter().enumerate() {
         if batches.len() > 1 {
             crate::duckdb_connection::reset_external_file_cache(connection)?;
         }
         let source = batch_source(group, index == 0)?;
-        let write = if index == 0 {
+        let write = if lazy {
+            "CREATE VIEW report_slice.evidence AS"
+        } else if index == 0 {
             "CREATE TABLE report_slice.evidence AS"
         } else {
             "INSERT INTO report_slice.evidence BY NAME"
@@ -266,7 +272,8 @@ pub(super) fn materialize_measurements(
     let facts = wide_tokens(
         "SELECT * EXCLUDE(context_size,cost_provenance,actual_billing_micros) FROM report_slice.evidence",
     );
-    let metrics = crate::report_metrics::resolved_metric_view();
+    let metrics =
+        crate::report_metrics::resolved_metric_view(if lazy { "record_id" } else { "rowid" });
     connection
         .execute_batch(&format!(
             "CREATE TEMP VIEW selected_contributions AS {facts}; \

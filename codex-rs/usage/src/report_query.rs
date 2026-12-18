@@ -659,7 +659,14 @@ impl ReportQuery {
             }
             Ok(rows)
         };
-        let batches = if typed_batches {
+        // Prepriced immutable measurements have unique record IDs and can
+        // supply a single lazy view. Preserve bounded batches for wider rows.
+        let batches = if background
+            && cluster_input == selection::ClusterInput::Measurements
+            && contribution_files.len() <= crate::review_storage::MAX_PARQUET_FILES
+        {
+            vec![contribution_files.as_slice()]
+        } else if typed_batches {
             crate::report_sources::cluster_batches(&contribution_files, filter)
         } else if background
             || large_selection && (complete_contributions || weighted_contributions)

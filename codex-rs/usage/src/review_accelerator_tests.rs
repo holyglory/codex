@@ -216,6 +216,37 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
             reader.review_from_query(range, &thread, &canonical)?
         );
     }
+    // Resolve the same mixed immutable, appended and journal evidence in
+    // the background, where repeated scans cannot rely on Parquet row order.
+    {
+        let reader = UsageReader::open_at(root)?;
+        let filter = UsageFilter::default();
+        let range = TimeRange::all();
+        let expected = reader.performance_review(range, &filter)?;
+        let spill = root.join("spill");
+        fs::create_dir(&spill)?;
+        let db =
+            crate::duckdb_connection::open_background_report(&root.join("test.duckdb"), &spill)
+                .map_err(crate::review_storage::query_error)?;
+        let query = crate::report_query::ReportQuery::with_connection(
+            &reader,
+            range,
+            &filter,
+            db,
+            crate::report_query::Materialization::Background,
+            Some(crate::global_review_cancel::GlobalReviewCancellation::for_store(root)),
+        )?;
+        let key: String = query
+            .connection
+            .query_row(
+                "SELECT typeof(rowid) FROM report_slice.token_metrics LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(crate::review_storage::query_error)?;
+        assert_eq!(key, "VARCHAR");
+        assert_eq!(reader.review_from_query(range, &filter, &query)?, expected);
+    }
     // Corrections may create new measurements or leave an estimate intact.
     journal.append_correction(crate::UsageCorrection::new(
         "remove",
