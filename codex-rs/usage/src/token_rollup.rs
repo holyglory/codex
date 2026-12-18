@@ -294,10 +294,11 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
 
 pub(crate) fn source(
     reader: &UsageReader,
+    files: &[String],
     range: TimeRange,
     filter: &UsageFilter,
 ) -> Result<String> {
-    if reader.manifest.token_rollup_files.is_empty() {
+    if files.is_empty() {
         return Ok(crate::reader_query::empty_source(&[
             ("repository_id", "VARCHAR"),
             ("first_at_ms", "BIGINT"),
@@ -309,8 +310,7 @@ pub(crate) fn source(
             ("records", "UBIGINT"),
         ]));
     }
-    let source =
-        crate::review_storage::parquet_source(&reader.root, &reader.manifest.token_rollup_files)?;
+    let source = crate::review_storage::parquet_source(&reader.root, files)?;
     let mut predicates = vec![format!(
         "first_at_ms >= {} AND last_at_ms < {}",
         range.start_ms(),

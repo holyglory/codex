@@ -1,20 +1,19 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use duckdb::Connection;
 use serde::Serialize;
 
-use crate::RecordCursor;
-use crate::RecordKind;
-use crate::RepositoryUsage;
 use crate::Result;
 use crate::StorageError;
 use crate::TimeRange;
 use crate::UsageFilter;
 use crate::UsageReader;
-use crate::UsageRecord;
-use crate::UsageTotals;
 use crate::duckdb_connection::ReadBudget;
 use crate::review_storage::parquet_batches;
+
+#[cfg(test)]
+use crate::UsageTotals;
 
 pub(crate) const RECORD_COLUMNS: &[(&str, &str)] = &[
     ("id", "VARCHAR"),
@@ -70,275 +69,247 @@ pub(crate) const CORRECTION_COLUMNS: &[(&str, &str)] = &[
     ("reasoning_output_tokens_delta", "BIGINT"),
 ];
 
-pub(crate) struct SnapshotQuery {
+#[path = "reader_query_aggregate.rs"]
+mod aggregate;
+#[path = "reader_query_page.rs"]
+mod page;
+
+pub(crate) struct SnapshotQuery<'a> {
     _registration: crate::read_cancel::Registration,
-    pub(crate) connection: Connection,
-    pub(crate) source: String,
-    pub(crate) corrections: String,
-    rollups: String,
+    connection: Connection,
+    reader: &'a UsageReader,
+    range: TimeRange,
+    filter: &'a UsageFilter,
+    files: Vec<&'a str>,
+    canonical: bool,
+    predicate: String,
+    tail: String,
 }
 
-impl SnapshotQuery {
+impl<'a> SnapshotQuery<'a> {
     pub(crate) fn new(
-        reader: &UsageReader,
+        reader: &'a UsageReader,
         range: TimeRange,
-        filter: &UsageFilter,
+        filter: &'a UsageFilter,
     ) -> Result<Self> {
-        let connection = crate::duckdb_connection::open_read_in_memory(ReadBudget::Report)
-            .map_err(query_error)?;
-        let files = matching_files(&connection, reader, range, filter)?;
-        Self::from_files(connection, reader, range, filter, &files)
+        crate::read_cancel::check()?;
+        let connection =
+            crate::duckdb_connection::open_read_in_memory(ReadBudget::Raw).map_err(query_error)?;
+        let mut query = Self::from_files(connection, reader, range, filter, &[])?;
+        query.files = matching_files(&query.connection, reader, range, filter)?;
+        Ok(query)
     }
 
     fn from_files(
         connection: Connection,
-        reader: &UsageReader,
+        reader: &'a UsageReader,
         range: TimeRange,
-        filter: &UsageFilter,
-        files: &[impl AsRef<str>],
+        filter: &'a UsageFilter,
+        files: &'a [String],
     ) -> Result<Self> {
         let registration = crate::read_cancel::register(&connection)?;
-        let directory = reader.root.join("segments");
-        let immutable = parquet_source(&directory, files, RECORD_COLUMNS)?;
-        let tail = values_source(
-            &crate::report_query::canonical_tail(reader, &connection)?,
+        let tail = crate::report_query::foreground_tail(
+            &connection,
+            "raw_tail",
             RECORD_COLUMNS,
+            &crate::report_query::canonical_tail(reader, &connection)?,
         )?;
-        let mut predicates = vec![format!(
-            "effective_observed_at_ms >= {} AND effective_observed_at_ms < {}",
+        let predicate = format!(
+            "({}) AND effective_observed_at_ms >= {} AND effective_observed_at_ms < {}",
+            crate::report_query::dimension_predicate(filter),
             range.start_ms(),
             range.end_ms()
-        )];
-        for (column, value) in [
-            ("account_id", &filter.account_id),
-            ("thread_id", &filter.thread_id),
-            ("repository_id", &filter.repository_id),
-            ("model", &filter.model),
-        ] {
-            if let Some(value) = value {
-                predicates.push(format!("{column} = {}", quoted(value)));
-            }
-        }
-        if let Some(threads) = &filter.thread_ids {
-            predicates.push(if threads.is_empty() {
-                "false".to_string()
-            } else {
-                format!(
-                    "thread_id IN ({})",
-                    threads
-                        .iter()
-                        .map(|id| quoted(id))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            });
-        }
-        let milliseconds = ["observed_at", "started_at", "ended_at"]
-            .iter()
-            .map(|column| {
-                format!(
-                    "{} AS effective_{column}_ms",
-                    milliseconds_expression(column)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let source = format!(
-            "SELECT * EXCLUDE (source_priority) FROM \
-             (SELECT *, {milliseconds} FROM \
-              (SELECT *, 0 AS source_priority FROM ({immutable}) UNION ALL \
-               SELECT *, 1 AS source_priority FROM ({tail}))) \
-             WHERE {} QUALIFY row_number() OVER (PARTITION BY id ORDER BY source_priority) = 1",
-            predicates.join(" AND ")
         );
-        let correction_segments = parquet_source(
-            &directory,
-            &reader.manifest.correction_files,
-            CORRECTION_COLUMNS,
-        )?;
-        let correction_tail = values_source(&reader.corrections, CORRECTION_COLUMNS)?;
-        let eligible = eligible_corrections(&reader.manifest);
-        let corrections = format!(
-            "SELECT * FROM ({correction_segments} UNION ALL {correction_tail}) \
-             WHERE {eligible} \
-             QUALIFY row_number() OVER (PARTITION BY id ORDER BY observed_at) = 1"
-        );
+        let manifest = &reader.manifest;
+        let checkpoint = crate::JournalCheckpoint {
+            sequence: manifest.watermark,
+            byte_offset: manifest.journal_byte_offset,
+        };
+        let canonical = manifest.id_index_file.is_some()
+            && crate::load_id_index(&reader.root, manifest.id_index_file.as_deref(), checkpoint)
+                .is_ok_and(|index| {
+                    index.complete_from_sequence == 1 && index.watermark == checkpoint
+                });
         Ok(Self {
             _registration: registration,
             connection,
-            source,
-            corrections,
-            rollups: crate::token_rollup::source(reader, range, filter)?,
+            reader,
+            range,
+            filter,
+            files: files.iter().map(String::as_str).collect(),
+            canonical,
+            predicate,
+            tail,
         })
     }
 
-    pub(crate) fn totals(&self) -> Result<UsageTotals> {
-        let raw = format!(
-            "WITH records AS ({}), corrections AS ({}) \
-             SELECT CAST(COALESCE(SUM(r.input_tokens::HUGEINT + COALESCE(c.i, 0)), 0) AS BIGINT), \
-                    CAST(COALESCE(SUM(r.cached_input_tokens::HUGEINT + COALESCE(c.c, 0)), 0) AS BIGINT), \
-                    CAST(COALESCE(SUM(r.output_tokens::HUGEINT + COALESCE(c.o, 0)), 0) AS BIGINT), \
-                    CAST(COALESCE(SUM(r.reasoning_output_tokens::HUGEINT + COALESCE(c.r, 0)), 0) AS BIGINT), \
-                    COUNT(*) FROM records r LEFT JOIN \
-             (SELECT record_id, SUM(input_tokens_delta) i, SUM(cached_input_tokens_delta) c, \
-                     SUM(output_tokens_delta) o, SUM(reasoning_output_tokens_delta) r \
-              FROM corrections GROUP BY record_id) c ON r.id = c.record_id",
-            self.source, self.corrections
-        );
-        let query = format!(
-            "WITH combined(input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,records) AS \
-             ({raw} UNION ALL SELECT input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,records FROM ({})) \
-             SELECT COALESCE(sum(input_tokens),0)::BIGINT, COALESCE(sum(cached_input_tokens),0)::BIGINT, \
-             COALESCE(sum(output_tokens),0)::BIGINT, COALESCE(sum(reasoning_output_tokens),0)::BIGINT, \
-             COALESCE(sum(records),0)::UBIGINT FROM combined",
-            self.rollups
-        );
-        self.connection
-            .query_row(&query, [], |row| {
-                Ok(UsageTotals {
-                    input_tokens: row.get(0)?,
-                    cached_input_tokens: row.get(1)?,
-                    output_tokens: row.get(2)?,
-                    reasoning_output_tokens: row.get(3)?,
-                    records: row.get(4)?,
-                })
-            })
-            .map_err(query_error)
-    }
-
-    pub(crate) fn records(
-        &self,
-        kind: RecordKind,
-        after: Option<&RecordCursor>,
-        limit: usize,
-    ) -> Result<Vec<UsageRecord>> {
-        let mut predicates = vec![match kind {
-            RecordKind::All => "true".to_string(),
-            RecordKind::Tool => "tool IS NOT NULL".to_string(),
-            RecordKind::Activity => "activity IS NOT NULL".to_string(),
-            RecordKind::Tokens => crate::review_aggregate::TOKEN_PREDICATE.to_owned(),
-            RecordKind::Threads => "event IN ('thread_started','thread_stopped')".to_string(),
-            RecordKind::Turns => "event IN ('turn_started','turn_finished')".to_string(),
-            RecordKind::Classifications => "event = 'classification_correction' OR (starts_with(event,'activity_') AND NOT starts_with(event,'activity_span_'))".to_string(),
-            RecordKind::ActivitySpans => "starts_with(event,'activity_span_')".to_string(),
-            RecordKind::Coverage => "event = 'coverage_gap' OR missing_observations IS NOT NULL".to_string(),
-            RecordKind::Lifecycle => "starts_with(event,'process_') OR starts_with(event,'thread_') OR starts_with(event,'turn_') OR starts_with(event,'agent_') OR starts_with(event,'activity_') OR starts_with(event,'retry_wait_')".to_string(),
-            RecordKind::Repositories => "starts_with(event,'repository_')".to_string(),
-            RecordKind::RepositoryIdentities => "event = 'repository_identity_observed'".to_string(),
-            RecordKind::RepositoryAttributions => "event = 'repository_attributed'".to_string(),
-            RecordKind::RepositoryEvents => "event = 'repository_seen'".to_string(),
-            RecordKind::Approvals => "event = 'tool_approval' OR starts_with(event,'tool_approval_')".to_string(),
-            RecordKind::Processes => "starts_with(event,'process_')".to_string(),
-            RecordKind::Agents => "starts_with(event,'agent_')".to_string(),
-            RecordKind::Taxonomies => "event = 'taxonomy_registered'".to_string(),
-        }];
-        // Select the latest entity/span state before applying the page cursor.
-        // Applying the cursor first would resurrect older snapshots on later pages.
-        let entity_key = match kind {
-            RecordKind::Processes => Some("process_id"),
-            RecordKind::Agents => Some("COALESCE(operation_id, agent_id)"),
-            RecordKind::ActivitySpans => Some("operation_id"),
-            RecordKind::RepositoryIdentities => Some("repository_id"),
-            RecordKind::Taxonomies => Some("taxonomy_version"),
-            RecordKind::All
-            | RecordKind::Tool
-            | RecordKind::Activity
-            | RecordKind::Tokens
-            | RecordKind::Threads
-            | RecordKind::Turns
-            | RecordKind::Classifications
-            | RecordKind::Coverage
-            | RecordKind::Lifecycle
-            | RecordKind::Repositories
-            | RecordKind::RepositoryAttributions
-            | RecordKind::RepositoryEvents
-            | RecordKind::Approvals => None,
+    fn source(&self, files: &[&str]) -> Result<String> {
+        crate::read_cancel::check()?;
+        let input = if files.is_empty() {
+            self.tail.clone()
+        } else {
+            parquet_source(&self.reader.root.join("segments"), files, RECORD_COLUMNS)?
         };
-        let source = entity_key.map_or_else(|| self.source.clone(), |key| format!(
-            "SELECT * FROM ({}) WHERE ({}) QUALIFY row_number() OVER \
-             (PARTITION BY {key} ORDER BY effective_observed_at_ms DESC, effective_ended_at_ms DESC NULLS LAST, heartbeat_count DESC NULLS LAST, id DESC) = 1",
-            self.source, predicates[0]
-        ));
-        if let Some(after) = after {
-            predicates.push(format!(
-                "(effective_observed_at_ms, id) > ({}, {})",
-                after.observed_at_ms,
-                quoted(&after.id)
-            ));
-        }
-        let query = format!(
-            "SELECT * FROM ({}) WHERE {} ORDER BY effective_observed_at_ms, id LIMIT {limit}",
-            source,
-            predicates
-                .iter()
-                .map(|predicate| format!("({predicate})"))
-                .collect::<Vec<_>>()
-                .join(" AND ")
-        );
-        let mut statement = self.connection.prepare(&query).map_err(query_error)?;
-        let mut rows = statement.query([]).map_err(query_error)?;
-        let mut records = Vec::new();
-        while let Some(row) = rows.next().map_err(query_error)? {
-            records.push(crate::duckdb_snapshot::read_record(row)?);
-        }
-        Ok(records)
+        let (input, dedup) = if self.canonical || files.is_empty() {
+            (input, "")
+        } else {
+            (
+                format!("SELECT *, row_number() OVER () AS source_row FROM ({input})"),
+                "QUALIFY row_number() OVER (PARTITION BY id ORDER BY source_row) = 1",
+            )
+        };
+        Ok(format!(
+            "SELECT *, {} AS effective_observed_at_ms, {} AS effective_ended_at_ms \
+             FROM ({input}) r WHERE {} {dedup}",
+            milliseconds_expression("observed_at"),
+            milliseconds_expression("ended_at"),
+            self.predicate
+        ))
     }
 
-    pub(crate) fn repositories(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<RepositoryUsage>> {
-        let after = after.map_or_else(
-            || "true".to_string(),
-            |id| format!("repository_id > {}", quoted(id)),
-        );
-        let raw = format!(
-            "WITH records AS ({}), corrections AS ({}) \
-             SELECT repository_id, MIN(r.effective_observed_at_ms), MAX(r.effective_observed_at_ms), \
-                    CAST(COALESCE(SUM(r.input_tokens::HUGEINT + COALESCE(c.i, 0)), 0) AS BIGINT), \
-                    CAST(COALESCE(SUM(r.cached_input_tokens::HUGEINT + COALESCE(c.c, 0)), 0) AS BIGINT), \
-                    CAST(COALESCE(SUM(r.output_tokens::HUGEINT + COALESCE(c.o, 0)), 0) AS BIGINT), \
-                    CAST(COALESCE(SUM(r.reasoning_output_tokens::HUGEINT + COALESCE(c.r, 0)), 0) AS BIGINT), \
-                    COUNT(*) FROM records r LEFT JOIN \
-             (SELECT record_id, SUM(input_tokens_delta) i, SUM(cached_input_tokens_delta) c, \
-                     SUM(output_tokens_delta) o, SUM(reasoning_output_tokens_delta) r \
-              FROM corrections GROUP BY record_id) c ON r.id = c.record_id \
-             WHERE repository_id IS NOT NULL GROUP BY repository_id",
-            self.source, self.corrections
-        );
-        let query = format!(
-            "WITH combined(repository_id,first_at_ms,last_at_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,records) AS \
-             ({raw} UNION ALL SELECT repository_id,first_at_ms,last_at_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,records FROM ({})) \
-             SELECT repository_id,min(first_at_ms),max(last_at_ms),sum(input_tokens)::BIGINT, \
-             sum(cached_input_tokens)::BIGINT,sum(output_tokens)::BIGINT,sum(reasoning_output_tokens)::BIGINT, \
-             sum(records)::UBIGINT FROM combined WHERE repository_id IS NOT NULL AND {after} \
-             GROUP BY repository_id ORDER BY repository_id LIMIT {limit}",
-            self.rollups
-        );
-        let mut statement = self.connection.prepare(&query).map_err(query_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                let first_observed_at_ms: i64 = row.get(1)?;
-                let last_observed_at_ms: i64 = row.get(2)?;
-                Ok(RepositoryUsage {
-                    id: row.get(0)?,
-                    first_observed_at: first_observed_at_ms.div_euclid(1_000),
-                    last_observed_at: last_observed_at_ms.div_euclid(1_000),
-                    first_observed_at_ms,
-                    last_observed_at_ms,
-                    totals: UsageTotals {
-                        input_tokens: row.get(3)?,
-                        cached_input_tokens: row.get(4)?,
-                        output_tokens: row.get(5)?,
-                        reasoning_output_tokens: row.get(6)?,
-                        records: row.get(7)?,
-                    },
-                })
-            })
-            .map_err(query_error)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(query_error)
+    /// Keep a single file group alive in DuckDB. Published raw IDs are first-write
+    /// immutable and the reader already reconciled its tail with the pinned index.
+    /// The older snapshot writer only deduplicated IDs within an hour.
+    fn scan<'q>(&'q self, mut visit: impl FnMut(&'q [&'a str], &str) -> Result<()>) -> Result<()> {
+        let mut batches =
+            parquet_batches(&self.reader.root, &self.files, crate::read_cancel::check)?;
+        if !self.files.is_empty() && !self.reader.records.is_empty() {
+            batches.push(&[]);
+        }
+        if self.canonical || batches.len() == 1 {
+            for files in batches {
+                visit(files, &self.source(files)?)?;
+            }
+            return Ok(());
+        }
+        // Resolve source priority across files before applying a detail kind,
+        // cursor or aggregate. Keep only the batch number per ID.
+        key_windows(
+            |window| {
+                for (index, files) in batches.iter().enumerate() {
+                    let sql = format!(
+                        "SELECT id FROM ({}) WHERE {}",
+                        self.source(files)?,
+                        window.predicate("id")
+                    );
+                    let mut statement = self.connection.prepare(&sql).map_err(query_error)?;
+                    let rows = statement
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(query_error)?;
+                    for (n, id) in rows.enumerate() {
+                        if n % 1024 == 0 {
+                            crate::read_cancel::check()?;
+                        }
+                        window.insert(
+                            id.map_err(query_error)?,
+                            index,
+                            /*extra*/ 0,
+                            |_, _| false,
+                        );
+                    }
+                }
+                Ok(())
+            },
+            |winners| {
+                let mut by_batch = BTreeMap::<usize, Vec<String>>::new();
+                for (id, (index, _)) in winners {
+                    by_batch.entry(index).or_default().push(id);
+                }
+                for (index, ids) in by_batch {
+                    let files = batches[index];
+                    for ids in ids.chunks(512) {
+                        let list = ids
+                            .iter()
+                            .map(|id| quoted(id))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        visit(
+                            files,
+                            &format!(
+                                "SELECT * FROM ({}) WHERE id IN ({list})",
+                                self.source(files)?
+                            ),
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+/// Keep a complete prefix of ordered keys. Eviction only shrinks its upper
+/// bound, so a partially seen key cannot re-enter. Replay the pinned inputs
+/// past the last complete key only when the working set exceeds the budget.
+struct KeyWindow<T> {
+    after: Option<String>,
+    entries: BTreeMap<String, (T, usize)>,
+    bytes: usize,
+    more: bool,
+}
+
+impl<T> KeyWindow<T> {
+    fn predicate(&self, key: &str) -> String {
+        self.after.as_ref().map_or_else(
+            || "true".into(),
+            |after| format!("{key} > {}", quoted(after)),
+        )
+    }
+
+    fn insert(
+        &mut self,
+        key: String,
+        value: T,
+        extra: usize,
+        replace: impl FnOnce(&T, &T) -> bool,
+    ) {
+        const BUDGET: usize = 8 * 1024 * 1024;
+        if self.after.as_ref().is_some_and(|after| key <= *after)
+            || self.more
+                && self
+                    .entries
+                    .last_key_value()
+                    .is_some_and(|(last, _)| key > *last)
+        {
+            return;
+        }
+        if let Some((old, bytes)) = self.entries.get(&key) {
+            if !replace(old, &value) {
+                return;
+            }
+            self.bytes -= bytes;
+        }
+        let size = 2 * std::mem::size_of::<(String, T)>() + 64 + key.capacity() + extra;
+        self.bytes += size;
+        self.entries.insert(key, (value, size));
+        while self.bytes > BUDGET && self.entries.len() > 1 {
+            if let Some((_, (_, bytes))) = self.entries.pop_last() {
+                self.bytes -= bytes;
+                self.more = true;
+            }
+        }
+    }
+}
+
+fn key_windows<T>(
+    mut scan: impl FnMut(&mut KeyWindow<T>) -> Result<()>,
+    mut visit: impl FnMut(BTreeMap<String, (T, usize)>) -> Result<()>,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        crate::read_cancel::check()?;
+        let mut window = KeyWindow {
+            after,
+            entries: BTreeMap::new(),
+            bytes: 0,
+            more: false,
+        };
+        scan(&mut window)?;
+        after = window.entries.last_key_value().map(|(key, _)| key.clone());
+        visit(window.entries)?;
+        if !window.more {
+            return Ok(());
+        }
     }
 }
 

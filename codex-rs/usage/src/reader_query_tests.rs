@@ -1,6 +1,9 @@
 //! Reference the full published raw index without generation pruning.
 
 use super::*;
+use crate::RecordKind;
+use crate::UsageRecord;
+use pretty_assertions::assert_eq;
 
 pub(crate) fn full_index_totals(
     reader: &UsageReader,
@@ -18,7 +21,8 @@ pub(crate) fn full_index_totals(
     } else {
         indexed_files(&connection, reader, range, filter, memberships)?
     };
-    SnapshotQuery::from_files(connection, reader, range, filter, &files)?.totals()
+    let query = SnapshotQuery::from_files(connection, reader, range, filter, &files)?;
+    query.totals()
 }
 
 pub(crate) fn assert_generation_bounds(reader: &UsageReader) -> Result<()> {
@@ -292,4 +296,118 @@ fn abandoned_reads_interrupt_duckdb_and_release_the_blocking_thread() {
         .unwrap();
     worker.join().unwrap();
     assert!(error.to_ascii_lowercase().contains("interrupt"), "{error}");
+}
+
+#[test]
+fn raw_pages_merge_entity_states_corrections_and_late_tail_across_batches() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut writer = crate::UsageStore::open(home.path())?;
+    let mut expected = Vec::new();
+    for hour in 0..132 {
+        let mut row = UsageRecord::new_millis(
+            format!("record-{hour}"),
+            hour * 3_600_000 + 5,
+            /*input_tokens*/ 2,
+            /*output_tokens*/ 3,
+        )
+        .with_repository(if hour % 2 == 0 { "a" } else { "b" })
+        .with_operation(format!("span-{}", hour % 3));
+        row.event = Some("activity_span_updated".into());
+        row.heartbeat_count = Some(hour as u64);
+        writer.append_record(row.clone())?;
+        expected.push(row);
+    }
+    let published =
+        crate::UsagePublisher::open_at(writer.root())?.publish_batch(crate::JournalReadLimits {
+            max_bytes: 1024 * 1024,
+            max_entries: 150,
+        })?;
+    assert!(published.segment_files.len() > crate::review_storage::MAX_PARQUET_FILES);
+    let pinned = UsageReader::open(home.path())?;
+    let mut later = expected[129].clone();
+    later.id = "ends'late".into();
+    later.heartbeat_count = Some(999);
+    writer.append_record(later.clone())?;
+    let earlier = UsageRecord::new_millis(
+        "before'everything",
+        /*observed_at_ms*/ 1,
+        /*input_tokens*/ 9,
+        /*output_tokens*/ 4,
+    )
+    .with_repository("b");
+    writer.append_record(earlier.clone())?;
+    let adjust = crate::UsageCorrection::new(
+        "late-change",
+        "record-0",
+        /*observed_at*/ 700_000,
+        /*input_tokens_delta*/ -1,
+        /*output_tokens_delta*/ 4,
+        "corrected",
+    );
+    writer.append_correction(adjust.clone())?;
+    writer.append_correction(adjust)?;
+    let reader = UsageReader::open(home.path())?;
+    let filter = UsageFilter::default();
+    let all = TimeRange::all();
+    let states = RecordKind::ActivitySpans;
+    let first = reader.page(all, &filter, states, /*after*/ None, /*limit*/ 1)?;
+    assert_eq!(first.records, vec![later]);
+    let next = reader.page(all, &filter, states, first.next.as_ref(), /*limit*/ 2)?;
+    assert_eq!(next.records, expected[130..]);
+    assert_eq!(next.next, None);
+    assert_eq!(
+        pinned
+            .page(all, &filter, states, /*after*/ None, /*limit*/ 3)?
+            .records,
+        expected[129..]
+    );
+    assert_eq!(
+        reader
+            .page(
+                all,
+                &filter,
+                RecordKind::All,
+                /*after*/ None,
+                /*limit*/ 2
+            )?
+            .records,
+        vec![earlier, expected[0].clone()]
+    );
+    let rows = reader.repositories(all, &filter, /*after*/ None, /*limit*/ 1)?;
+    let a = UsageTotals {
+        records: 66,
+        input_tokens: 131,
+        output_tokens: 202,
+        ..Default::default()
+    };
+    let b = UsageTotals {
+        records: 68,
+        input_tokens: 143,
+        output_tokens: 205,
+        ..Default::default()
+    };
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.totals.clone()))
+            .collect::<Vec<_>>(),
+        vec![("a", a.clone()), ("b", b.clone())]
+    );
+    assert_eq!(
+        reader.repositories(all, &filter, Some("a"), /*limit*/ 1)?[0].totals,
+        b
+    );
+    assert_eq!(
+        reader.totals(all, &UsageFilter::default().for_repository("a"))?,
+        a
+    );
+    assert_eq!(
+        reader.totals(all, &filter)?,
+        UsageTotals {
+            records: 134,
+            input_tokens: 274,
+            output_tokens: 407,
+            ..Default::default()
+        }
+    );
+    Ok(())
 }
