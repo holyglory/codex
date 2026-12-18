@@ -250,3 +250,46 @@ fn opaque_raw_and_membership_names_keep_the_full_index_conservative() -> Result<
     pretty_assertions::assert_eq!(full_index_totals(&reader, range, &filter)?, expected);
     Ok(())
 }
+
+#[test]
+fn abandoned_reads_interrupt_duckdb_and_release_the_blocking_thread() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (guard, skipped) = crate::cancellable_read::<()>(|| panic!("cancelled before scheduling"));
+    drop(guard);
+    assert!(skipped().is_none());
+
+    let (ready, waiting) = mpsc::channel();
+    let (sender, completed) = mpsc::channel();
+    let (guard, read) = crate::cancellable_read(move || {
+        let connection = crate::duckdb_connection::open_read_in_memory(ReadBudget::Raw).unwrap();
+        let _registration = crate::read_cancel::register(&connection).unwrap();
+        let mut query = connection
+            .prepare("SELECT count(*) FROM range(10000000) a, range(1000000) b")
+            .unwrap();
+        ready.send(()).unwrap();
+        let error = query
+            .execute([])
+            .expect_err("native scan should be interrupted");
+        assert!(crate::read_cancel::check().is_err());
+        error.to_string()
+    });
+    let worker = std::thread::spawn(move || {
+        let result = read();
+        // Reusing the blocking thread must not cancel the next read.
+        crate::read_cancel::check().unwrap();
+        sender.send(result).unwrap();
+    });
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(
+        completed.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(guard);
+    let error = completed
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    worker.join().unwrap();
+    assert!(error.to_ascii_lowercase().contains("interrupt"), "{error}");
+}

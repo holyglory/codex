@@ -70,6 +70,7 @@ pub(crate) const CORRECTION_COLUMNS: &[(&str, &str)] = &[
 ];
 
 pub(crate) struct SnapshotQuery {
+    _registration: crate::read_cancel::Registration,
     pub(crate) connection: Connection,
     pub(crate) source: String,
     pub(crate) corrections: String,
@@ -95,6 +96,7 @@ impl SnapshotQuery {
         filter: &UsageFilter,
         files: &[String],
     ) -> Result<Self> {
+        let registration = crate::read_cancel::register(&connection)?;
         let directory = reader.root.join("segments");
         let immutable = parquet_source(&directory, files, RECORD_COLUMNS)?;
         let tail = values_source(
@@ -161,6 +163,7 @@ impl SnapshotQuery {
              QUALIFY row_number() OVER (PARTITION BY id ORDER BY observed_at) = 1"
         );
         Ok(Self {
+            _registration: registration,
             connection,
             source,
             corrections,

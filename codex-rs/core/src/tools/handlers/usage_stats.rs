@@ -34,6 +34,9 @@ mod snapshots;
 mod spec;
 
 const TOOL_NAME: &str = "usage_stats";
+// The handler lock is local to one chat. Bound simultaneous raw scans across
+// chats as well, without making summary or review pages wait in this queue.
+static RAW_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 // Use the same estimate as history truncation, leaving headroom for dense JSON.
 // This bounds each model-visible page independently of the size of the review.
 const MAX_OUTPUT_BYTES: usize = approx_bytes_for_tokens(/*tokens*/ 6_000);
@@ -165,13 +168,28 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
             } else {
                 Some(Arc::clone(&self.query_lock).lock_owned().await)
             };
-            let value = tokio::task::spawn_blocking(move || {
-                // Cancellation of the caller does not stop a running query.
-                let _guard = guard;
+            let raw = match args.action {
+                UsageStatsAction::Repositories
+                | UsageStatsAction::Events
+                | UsageStatsAction::Details
+                | UsageStatsAction::Tools
+                | UsageStatsAction::Activities => {
+                    Some(RAW_READS.acquire().await.map_err(|_| storage_error())?)
+                }
+                UsageStatsAction::Summary
+                | UsageStatsAction::PerformanceReview
+                | UsageStatsAction::TaskTreeSummary => None,
+            };
+            // The async owner interrupts a detached blocking scan on drop.
+            // Keep the storage permit on the worker until it has really stopped.
+            let (_cancel, read) = codex_usage::cancellable_read(move || {
+                let _guards = (guard, raw);
                 snapshots::execute_request(&context, args)
-            })
-            .await
-            .map_err(|_| storage_error())??;
+            });
+            let value = tokio::task::spawn_blocking(read)
+                .await
+                .map_err(|_| storage_error())?
+                .ok_or_else(storage_error)??;
             Ok(boxed_tool_output(bounded_output(value, page_bytes)?))
         })
     }

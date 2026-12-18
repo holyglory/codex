@@ -84,3 +84,41 @@ async fn coalesces_before_admission_and_bounds_active_and_pending_reads() {
             .all(|result| result.as_ref().unwrap_err().message == "fixture source result")
     );
 }
+
+#[tokio::test]
+async fn local_usage_cancels_only_when_the_last_reader_leaves() {
+    let admission = Arc::new(Admission::default());
+    let key = (PathBuf::from("fixture"), vec![1]);
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (finish, gate) = std::sync::mpsc::channel();
+    let mut first = Box::pin(Arc::clone(&admission).read(key.clone(), move || {
+        start.send(()).unwrap();
+        gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        Err(internal_error("shared result"))
+    }));
+    assert!(futures::poll!(&mut first).is_pending());
+    started.await.unwrap();
+    let mut second = Box::pin(
+        Arc::clone(&admission).read(key.clone(), || panic!("live readers must share a worker")),
+    );
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(first);
+    finish.send(()).unwrap();
+    assert_eq!(second.await.unwrap_err().message, "shared result");
+
+    // A queued request with no remaining client should immediately release
+    // its place. The same key can then be read afresh by a new request.
+    let blocked = admission.active.acquire_many(2).await.unwrap();
+    let mut waiting = Box::pin(
+        Arc::clone(&admission).read(key.clone(), || panic!("abandoned request must not execute")),
+    );
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(admission.admitted.available_permits(), 9);
+    drop(waiting);
+    assert_eq!(admission.admitted.available_permits(), 10);
+    drop(blocked);
+    let next = admission
+        .read(key, || Err(internal_error("fresh result")))
+        .await;
+    assert_eq!(next.unwrap_err().message, "fresh result");
+}

@@ -363,6 +363,7 @@ impl ReportProfile<'_> {
                 json!({"stage":stage,"state":"started"})
             );
         }
+        crate::read_cancel::check()?;
         let result = match self.cancellation {
             Some(cancellation) => cancellation.run_stage(build),
             None => build(),

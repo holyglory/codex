@@ -6,6 +6,7 @@ use duckdb::Connection;
 /// Foreground reads receive independent, bounded query-engine resources.
 pub(crate) enum ReadBudget {
     Report,
+    Raw,
     TokenHeadline,
 }
 
@@ -14,7 +15,7 @@ pub(crate) enum ReadBudget {
 pub(crate) fn open_read_in_memory(budget: ReadBudget) -> duckdb::Result<Connection> {
     let (threads, memory) = match budget {
         ReadBudget::Report => (2, "512MiB"),
-        ReadBudget::TokenHeadline => (1, "64MiB"),
+        ReadBudget::Raw | ReadBudget::TokenHeadline => (1, "64MiB"),
     };
     let config = Config::default()
         .enable_autoload_extension(/*enabled*/ false)?
@@ -22,6 +23,12 @@ pub(crate) fn open_read_in_memory(budget: ReadBudget) -> duckdb::Result<Connecti
         .max_memory(memory)?
         .with("temp_directory", "")?
         .with("max_temp_directory_size", "0B")?;
+    // Raw history spans many short-lived statements. Keeping previous files
+    // in the external cache defeats the per-batch working set.
+    let config = match budget {
+        ReadBudget::Raw => config.with("enable_external_file_cache", "false")?,
+        ReadBudget::Report | ReadBudget::TokenHeadline => config,
+    };
     Connection::open_in_memory_with_flags(config)
 }
 

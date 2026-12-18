@@ -1,0 +1,106 @@
+//! A synchronous reader can outlive the async request that started it.
+//! Attach cancellation to the request, never to its reusable snapshot.
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use duckdb::Connection;
+use duckdb::InterruptHandle;
+
+use crate::Result;
+use crate::StorageError;
+
+#[derive(Default)]
+struct Request {
+    cancelled: AtomicBool,
+    // A prepared window can be alive while its raw fallback runs.
+    active: Mutex<Vec<Arc<InterruptHandle>>>,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Request>>> = const { RefCell::new(None) };
+}
+
+/// Return a guard for the async caller and a closure for its blocking worker.
+/// Dropping the guard interrupts only this request's queries. An abandoned
+/// worker that has yet to start skips the read entirely and returns None.
+pub fn cancellable_read<T>(
+    read: impl FnOnce() -> T,
+) -> (impl Drop + Send, impl FnOnce() -> Option<T>) {
+    struct Guard(Arc<Request>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.cancelled.store(true, Ordering::Release);
+            let active = self
+                .0
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for handle in active.iter() {
+                handle.interrupt();
+            }
+        }
+    }
+
+    // Blocking-pool threads are reused. Restore even on panic or nested reads.
+    struct Scope(Option<Arc<Request>>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CURRENT.replace(self.0.take());
+        }
+    }
+
+    let request = Arc::new(Request::default());
+    (Guard(Arc::clone(&request)), move || {
+        let _scope = Scope(CURRENT.replace(Some(request)));
+        check().ok()?;
+        Some(read())
+    })
+}
+
+/// Interrupting an idle DuckDB connection has no effect on a future query.
+/// Check the latched signal between batches and at statement boundaries.
+pub(crate) fn check() -> Result<()> {
+    CURRENT.with_borrow(|request| {
+        if request
+            .as_ref()
+            .is_some_and(|r| r.cancelled.load(Ordering::Acquire))
+        {
+            return Err(StorageError::InvalidData("usage read cancelled".into()));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) struct Registration(Option<(Arc<Request>, Arc<InterruptHandle>)>);
+
+/// Unregister under the same lock as interruption before closing the connection.
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some((request, handle)) = &self.0 {
+            request
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|registered| !Arc::ptr_eq(registered, handle));
+        }
+    }
+}
+
+pub(crate) fn register(connection: &Connection) -> Result<Registration> {
+    let Some(request) = CURRENT.with_borrow(Clone::clone) else {
+        return Ok(Registration(None));
+    };
+    let handle = connection.interrupt_handle();
+    {
+        let mut active = request
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        check()?;
+        active.push(Arc::clone(&handle));
+    }
+    Ok(Registration(Some((request, handle))))
+}

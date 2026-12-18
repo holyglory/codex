@@ -45,6 +45,7 @@ impl TailTables<'_> {
         }
         .map_err(query_error)?;
         for chunk in rows.chunks(256) {
+            crate::read_cancel::check()?;
             if let Some(cancellation) = self.cancellation {
                 cancellation.check()?;
             }

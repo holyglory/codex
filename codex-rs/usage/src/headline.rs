@@ -206,6 +206,7 @@ impl UsageHeadlineReader {
             crate::duckdb_connection::ReadBudget::TokenHeadline,
         )
         .map_err(query_error)?;
+        let _registration = crate::read_cancel::register(&connection)?;
         let path = data_path(&self.root, &self.descriptor.data_file)?;
         let mut predicates = Vec::new();
         for (column, value) in [

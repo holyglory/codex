@@ -27,8 +27,14 @@ pub(super) fn populate(
     materialization: Materialization,
     cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<()> {
-    let check = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check);
-    let check_stage = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check_stage);
+    let check =
+        || cancellation.map_or_else(crate::read_cancel::check, GlobalReviewCancellation::check);
+    let check_stage = || {
+        cancellation.map_or_else(
+            crate::read_cancel::check,
+            GlobalReviewCancellation::check_stage,
+        )
+    };
     let table = materialization.table();
     check_stage()?;
     connection
