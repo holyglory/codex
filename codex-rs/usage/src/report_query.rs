@@ -39,6 +39,8 @@ mod selection;
 pub(crate) use selection::operation_batch_size;
 #[path = "report_tail.rs"]
 mod tail;
+#[path = "report_timeline.rs"]
+mod timeline;
 #[path = "report_work_lookup.rs"]
 mod work_lookup;
 
@@ -756,11 +758,29 @@ impl ReportQuery {
             |range| crate::review_aggregate::retained_statistics_source(&rollups, range, filter);
         let retained_operation_statistics = retained(range);
         let lifetime_retained_operation_statistics = retained(TimeRange::all());
+        let timeline = if parallel_preparation && let Some(selected) = &clustered {
+            timeline::Timeline::select(
+                &reader.root,
+                selected,
+                &operation_files,
+                &predicate,
+                range,
+                &replacements,
+                |files| operation_batch(files, /*first_batch*/ true),
+            )?
+        } else {
+            None
+        };
+        let report_operations = if timeline.is_some() {
+            "SELECT * FROM all_selected_operations"
+        } else {
+            "SELECT * FROM selected_operations"
+        };
         // Every report facet uses the same additive operation counters.
         // Fold the pruned thread slice only. A global group-by on arbitrary
         // work dimensions could exceed the background memory allowance.
         let operation_statistics = crate::review_aggregate::statistics_source(
-            "SELECT * FROM selected_operations",
+            report_operations,
             &retained_operation_statistics,
             range,
             batched_operations,
@@ -813,11 +833,15 @@ impl ReportQuery {
         let mut prepared_records = None;
         let operation_details = if parallel_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
+            let compact = timeline.as_ref();
             let (records, ()) = crate::read_cancel::parallel(
                 &connection,
                 prepare_contributions,
                 |worker| {
                     crate::report::ReportProfile::preparation().stage("selected_operations", || {
+                        if let Some(compact) = compact {
+                            return compact.materialize(worker);
+                        }
                         worker
                             .execute_batch(&format!(
                                 "CREATE TABLE report_slice.scoped_operations AS SELECT first_sequence,{} FROM ({operations})",
@@ -827,9 +851,15 @@ impl ReportQuery {
                     })
                 },
             )?;
-            execute(
-                "CREATE VIEW selected_operations AS SELECT * FROM report_slice.scoped_operations",
-            )?;
+            if timeline.is_some() {
+                profile.stage("timeline_links", || {
+                    timeline::Timeline::select_links(&connection)
+                })?;
+            } else {
+                execute(
+                    "CREATE VIEW selected_operations AS SELECT * FROM report_slice.scoped_operations",
+                )?;
+            }
             prepared_records = Some(records);
             vec![operations]
         } else if clustered.is_some() && batched_operations {
@@ -1067,7 +1097,7 @@ impl ReportQuery {
             connection,
             _inputs: clustered,
             background_cancellation,
-            operations: "SELECT * FROM selected_operations".into(),
+            operations: report_operations.into(),
             activity_operations: links.operations,
             operation_details,
             operation_statistics: "SELECT * FROM selected_operation_statistics".into(),

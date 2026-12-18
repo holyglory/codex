@@ -632,6 +632,9 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     for index in 0..8 {
         publish(&journal, &mut publisher, index)?;
     }
+    // Keep an ordinary reader with the real journal for comparison against
+    // the same operation rows once the fixture has immutable partitions.
+    let original = UsageReader::open_at(&root)?;
     // Split only the operation fixture across real Parquet partitions so the
     // normal page writer and maintenance path can run without capturing over
     // a hundred thousand unrelated entries to advance the sequence.
@@ -657,6 +660,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         partition.operation_index_file = format!("fixture-index-{number}.parquet");
         partition.partition = number as u64;
         partition.operation_count = 1;
+        if number == 1 || number == 3 {
+            row.kind = crate::review_state::ReviewOperationKind::Tool;
+            row.tool = Some("fixture-tool".into());
+        }
         row.first_sequence = partition.partition * crate::review_state::REVIEW_PARTITION_SIZE + 1;
         row.source_sequence = row.first_sequence;
         crate::review_operation_storage::write_operation_rows(
@@ -738,6 +745,63 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let selected = select(&pages).unwrap();
     assert_eq!(selected.operations.len(), 1);
     assert_eq!(operations(&selected.operations)?, expected);
+    let timelines = selected.timeline_files(&selected.operations).unwrap();
+    let thread = UsageFilter::default().for_thread("thread-1");
+    let mut scoped = header.clone();
+    // Only the original eight contributions belong to this reader. The
+    // synthetic large run below serves the independent storage-bound test.
+    scoped.contribution_fragments = review_fragments(&root, &pages)?;
+    scoped.contribution_fragments.retain(|f| f.file != whole);
+    scoped.watermark.sequence = original.manifest().watermark;
+    scoped.operation_id_index_file = None;
+    for range in [
+        TimeRange::all(),
+        TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_165)?,
+    ] {
+        let prepare = |clustered| {
+            let connection = crate::duckdb_connection::open_read_in_memory(
+                crate::duckdb_connection::ReadBudget::Report,
+            )
+            .map_err(crate::review_storage::query_error)?;
+            crate::report_query::ReportQuery::from_sources(
+                &original,
+                range,
+                &thread,
+                connection,
+                crate::report_query::Materialization::Foreground,
+                /*background_cancellation*/ None,
+                crate::report_sources::Sources {
+                    descriptor: Some(std::sync::Arc::new(scoped.clone())),
+                    clustered,
+                },
+            )
+        };
+        let accelerated = prepare(selection(&root, &scoped, range, &thread))?;
+        // Compare with exactly the same run list, only disabling timelines.
+        let mut ordinary = selection(&root, &scoped, range, &thread).unwrap();
+        ordinary.timelines = timeline::Inputs::default();
+        let canonical = prepare(Some(ordinary))?;
+        let count: u64 = accelerated
+            .connection
+            .query_row("SELECT count(*) FROM report_slice.spans", [], |row| {
+                row.get(0)
+            })
+            .map_err(crate::review_storage::query_error)?;
+        assert_eq!(count, if range == TimeRange::all() { 2 } else { 1 });
+        assert_eq!(
+            original.review_from_query(range, &thread, &accelerated)?,
+            original.review_from_query(range, &thread, &canonical)?,
+        );
+        assert_eq!(
+            original.summary_from_query(range, &thread, &accelerated)?,
+            original.summary_from_query(range, &thread, &canonical)?,
+        );
+    }
+    fs::write(root.join("segments").join(&timelines[0]), b"damaged")?;
+    let fallback = select(&pages).unwrap();
+    assert_eq!(fallback.timeline_files(&fallback.operations), None);
+    assert_eq!(operations(&fallback.operations)?, expected);
+    drop(fallback);
     // Both thread identities survive even when the caller's operation
     // window excludes them. Only the unknown alias can skip an exact probe.
     let narrow = select_paged(

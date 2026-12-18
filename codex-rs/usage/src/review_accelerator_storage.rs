@@ -206,7 +206,11 @@ pub(super) fn load(root: &Path) -> Option<Index> {
     index
         .measurements
         .retain(|_, run| valid(Contents::Parquet, run) && run.source_count == 1);
+    index
+        .timelines
+        .retain(|_, run| valid(Contents::Parquet, run) && run.source_count == 1 && run.rows > 0);
     if used > DISK_BUDGET {
+        index.timelines.clear();
         index.measurements.clear();
     }
     Some(index)
@@ -255,6 +259,7 @@ impl<'a> Writer<'a> {
             .iter()
             .chain(&index.contributions)
             .chain(index.measurements.values())
+            .chain(index.timelines.values())
             .chain(
                 index
                     .proof
@@ -360,6 +365,10 @@ impl<'a> Writer<'a> {
 
     pub(super) fn publish(&self, index: &mut Index) -> Result<()> {
         let mut bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        if bytes.len() as u64 > MAX_METADATA && !index.timelines.is_empty() {
+            index.timelines.clear();
+            bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        }
         if bytes.len() as u64 > MAX_METADATA && !index.measurements.is_empty() {
             index.measurements.clear();
             bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;

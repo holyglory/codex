@@ -26,6 +26,8 @@ mod operations;
 mod proof;
 #[path = "review_accelerator_storage.rs"]
 mod storage;
+#[path = "review_accelerator_timeline.rs"]
+mod timeline;
 
 pub(crate) use maintenance::maintain;
 pub(crate) use proof::exact_record_ids;
@@ -43,6 +45,8 @@ struct Index {
     operation_proofs: Vec<proof::Proof>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     measurements: BTreeMap<String, Run>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    timelines: BTreeMap<String, Run>,
 }
 
 /// The exact canonical page commitments at the last completed pass. The
@@ -87,6 +91,7 @@ pub(crate) struct Selection {
     proof: Option<proof::Selected>,
     operation_proofs: Vec<proof::Proof>,
     measurements: measurements::Inputs,
+    timelines: timeline::Inputs,
     full_contribution_window: bool,
 }
 
@@ -239,12 +244,9 @@ impl Selection {
         self.operation_proofs = index.operation_proofs;
         // Exact dimension and interval predicates are still applied by
         // ReportQuery, including journal replacements and late corrections.
-        self.operations = index
-            .operations
-            .into_iter()
-            .filter(|run| run.overlaps(range))
-            .map(|run| run.file)
-            .collect();
+        index.operations.retain(|run| run.overlaps(range));
+        self.timelines = timeline::Inputs::new(root, &index.operations, index.timelines);
+        self.operations = index.operations.into_iter().map(|run| run.file).collect();
         self.operations.extend(
             descriptor
                 .partitions

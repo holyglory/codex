@@ -352,6 +352,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             || !index.contributions.is_empty()
             || !index.operation_proofs.is_empty()
             || !index.measurements.is_empty()
+            || !index.timelines.is_empty()
         {
             writer.publish(&mut Index::default())?;
             writer.sweep(&Index::default())?;
@@ -455,6 +456,15 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         builder
             .index
             .refresh_measurements(&mut builder.writer, started, PASS);
+    // On failure sweep the unfinished copy before permitting another write.
+    let pending_supplements = pending_measurements.and_then(|more| {
+        if more {
+            return Ok(true);
+        }
+        builder
+            .index
+            .refresh_timelines(&mut builder.writer, started, PASS)
+    });
     tail.retain(|fragment| !builder.covered.contains(&fragment.file));
     if !pages.is_empty()
         && tail.len() <= MAX_PARQUET_FILES
@@ -472,7 +482,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     }
     // A failed optional copy must never prevent publication or leave its
     // partial output charged outside the shared budget.
-    if changed || pending_measurements.is_err() {
+    if changed || pending_supplements.is_err() {
         builder.writer.sweep(&builder.index)?;
     }
     let more = [Family::Operations, Family::Contributions]
@@ -487,7 +497,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
                 == FAN_IN
         });
     Ok(
-        (more || pending_filters || pending_measurements.unwrap_or_default())
+        (more || pending_filters || pending_supplements.unwrap_or_default())
             && !builder.writer.full(),
     )
 }
