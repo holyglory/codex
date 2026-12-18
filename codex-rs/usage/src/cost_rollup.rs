@@ -18,6 +18,13 @@ pub(crate) fn provenance_type() -> &'static str {
     cacheWriteCostUnknown UBIGINT,outputCostUnknown UBIGINT,reasoningCostUnknown UBIGINT,componentUnknown UBIGINT))"
 }
 
+pub(crate) fn parsed_provenance() -> String {
+    format!(
+        "TRY_CAST(TRY_CAST(cost_provenance AS JSON) AS {})",
+        provenance_type()
+    )
+}
+
 pub(crate) fn unknown(field: &str, counter: &str) -> String {
     format!(
         "COALESCE(provenance.costCoverage.{counter}Unknown,
@@ -29,6 +36,14 @@ pub(crate) fn unknown(field: &str, counter: &str) -> String {
 /// valuation before live aggregation or retirement. A net-zero correction
 /// keeps the original estimate. The independent provider bill is untouched.
 pub(crate) fn corrected_provenance(fact: &str) -> String {
+    corrected_price(fact, "VARCHAR")
+}
+
+pub(crate) fn corrected_typed_provenance(fact: &str) -> String {
+    corrected_price(fact, provenance_type())
+}
+
+fn corrected_price(fact: &str, data_type: &str) -> String {
     let mut patch = serde_json::json!({
         "unavailableReason":"token_components_corrected",
         "rateCard":null, "rateCardVersion":null, "rateContextClass":null,
@@ -39,8 +54,8 @@ pub(crate) fn corrected_provenance(fact: &str) -> String {
     }
     format!(
         "CASE WHEN d.i<>0 OR d.c<>0 OR d.o<>0 OR d.r<>0
-              THEN json_merge_patch(COALESCE(TRY_CAST({fact}.cost_provenance AS JSON),'{{}}'),
-                   '{patch}')::VARCHAR ELSE {fact}.cost_provenance END"
+              THEN TRY_CAST(json_merge_patch(COALESCE(TRY_CAST({fact}.cost_provenance AS JSON),'{{}}'),
+                   '{patch}') AS {data_type}) ELSE {fact}.cost_provenance END"
     )
 }
 
@@ -48,8 +63,16 @@ pub(crate) fn corrected_provenance(fact: &str) -> String {
 /// recorded every pricing input. Never apply per-request thresholds or rounding
 /// to an aggregate, assume a write lifetime, or modify the capture journal.
 pub(crate) fn rollup(source: &str) -> String {
+    typed_rollup(&format!(
+        "(SELECT * REPLACE ({} AS cost_provenance) FROM {source})",
+        parsed_provenance()
+    ))
+}
+
+/// A clustered run stores captured pricing inputs only. Look up applicable
+/// rate cards here, after applying any corrections, even on a warm read.
+pub(crate) fn typed_rollup(source: &str) -> String {
     use crate::reader_query::quoted;
-    let provenance_type = provenance_type();
     let rates = crate::rate_card::astra_rates()
         .map(|rate| {
             let until = rate
@@ -93,7 +116,7 @@ pub(crate) fn rollup(source: &str) -> String {
         "WITH rates(tier,ctx,starts_at,ends_at,ordinary,cached,generated,threshold,card,ver,url,digest)
           AS (VALUES {rates}), parsed AS (
              SELECT * EXCLUDE(cost_provenance), COALESCE(observation_count,1)::UBIGINT observations,
-                TRY_CAST(TRY_CAST(cost_provenance AS JSON) AS {provenance_type}) p FROM {source}
+                cost_provenance p FROM {source}
           )
           SELECT f.* EXCLUDE(p),
             CASE WHEN p.pricingBasis='provider_api_equivalent'

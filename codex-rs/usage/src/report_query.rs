@@ -135,7 +135,15 @@ impl ReportQuery {
         let sources = profile.stage("review_projection", || {
             crate::report_sources::Sources::for_window(reader, range, filter)
         })?;
-        Self::from_sources(reader, range, filter, connection, materialization, background_cancellation, sources)
+        Self::from_sources(
+            reader,
+            range,
+            filter,
+            connection,
+            materialization,
+            background_cancellation,
+            sources,
+        )
     }
 
     pub(crate) fn from_sources(
@@ -176,7 +184,10 @@ impl ReportQuery {
         let finite_report =
             range != TimeRange::all() && matches!(materialization, Materialization::Foreground);
         let profile = crate::report::ReportProfile::preparation();
-        let crate::report_sources::Sources { descriptor, mut clustered } = sources;
+        let crate::report_sources::Sources {
+            descriptor,
+            mut clustered,
+        } = sources;
         let directory = reader.root.join("segments");
         let operation_columns = sql_columns(OPERATION_COLUMNS);
         let contribution_columns = sql_columns(CONTRIBUTION_COLUMNS);
@@ -186,7 +197,8 @@ impl ReportQuery {
         let mut classification_files = Vec::new();
         let uncorrected =
             reader.manifest.correction_files.is_empty() && reader.corrections.is_empty();
-        let hourly_contribution_source = if clustered.is_none() && uncorrected
+        let hourly_contribution_source = if clustered.is_none()
+            && uncorrected
             && reader.manifest.review_retention_cutoff_at_ms.is_none()
             && !crate::review_compaction::has_index(&reader.root)
         {
@@ -196,7 +208,10 @@ impl ReportQuery {
             None
         };
         let exact_record_ids = reader.manifest.retired_observations == 0
-            || reader.manifest.raw_admission_cutoff_at_ms.is_some_and(|cutoff| range.start_ms() >= cutoff)
+            || reader
+                .manifest
+                .raw_admission_cutoff_at_ms
+                .is_some_and(|cutoff| range.start_ms() >= cutoff)
             || clustered.as_ref().is_some_and(|selected| {
                 crate::review_accelerator::exact_record_ids(reader, selected, &connection)
             });
@@ -224,16 +239,22 @@ impl ReportQuery {
             classification_files.clone_from(&descriptor.classification_files);
         }
         let large_selection = !background
-            && (clustered.is_some() || finite_report
-                && reader.manifest.retired_observations != 0
-                && reader.manifest.watermark > crate::review_state::REVIEW_PARTITION_SIZE
+            && (clustered.is_some()
+                || finite_report
+                    && reader.manifest.retired_observations != 0
+                    && reader.manifest.watermark > crate::review_state::REVIEW_PARTITION_SIZE
                 || contribution_files.len() > crate::review_storage::MAX_PARQUET_FILES
                 || operation_files.len() > crate::review_storage::MAX_PARQUET_FILES);
         if clustered.is_some() {
             // The thread-ordered inputs have fewer but larger row groups.
             // Keep space for Arrow, the overlay and native allocations outside
             // the database buffer pool inside the process-wide ceiling.
-            execute("SET memory_limit='2560MiB'; SET threads=4")?;
+            execute("SET memory_limit='2560MiB'")?;
+            execute(if filter.thread_id.is_some() && !background {
+                "SET threads=8"
+            } else {
+                "SET threads=4"
+            })?;
         }
         if large_selection || background {
             // Both paths retain the selected facts. Release file buffers
@@ -282,7 +303,9 @@ impl ReportQuery {
             .filter(|row| lifecycle(row).is_some())
             .filter_map(|row| row.operation_id.clone())
             .collect::<BTreeSet<_>>();
-        let mut states = if !operation_ids.is_empty() && let Some(descriptor) = &descriptor {
+        let mut states = if !operation_ids.is_empty()
+            && let Some(descriptor) = &descriptor
+        {
             check()?;
             load_review_operations_checked(
                 &reader.root,
@@ -378,6 +401,7 @@ impl ReportQuery {
             &classification_columns,
             &classifications,
         )?;
+        let needs_classification = !classification_files.is_empty() || !classifications.is_empty();
         let classifications = format!(
             "SELECT * FROM ({classification_source} UNION ALL {classification_tail}) \
              QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
@@ -419,10 +443,18 @@ impl ReportQuery {
                 // Its first sequences are still globally unique, including
                 // under ID reuse. Exclude all journal replacements there.
                 let excluded = if clustered.is_some() {
-                    replacements.values().flatten().map(u64::to_string).collect::<Vec<_>>()
+                    replacements
+                        .values()
+                        .flatten()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
                 } else {
-                    files.iter().filter_map(|file| replacements.get(file.as_str()))
-                        .flatten().map(u64::to_string).collect()
+                    files
+                        .iter()
+                        .filter_map(|file| replacements.get(file.as_str()))
+                        .flatten()
+                        .map(u64::to_string)
+                        .collect()
                 };
                 if !excluded.is_empty() {
                     selected.push_str(&format!(
@@ -458,13 +490,16 @@ impl ReportQuery {
                      QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
                 )
             };
-            Ok(format!(
-                "WITH latest AS ({latest}) \
-                 SELECT r.* EXCLUDE (phase, activity, classification), \
+            let classified = if needs_classification {
+                "SELECT r.* EXCLUDE (phase, activity, classification), \
                         COALESCE(c.phase,r.phase) phase, COALESCE(c.activity,r.activity) activity, \
                         COALESCE(c.classification,r.classification) classification \
-                 FROM latest r LEFT JOIN selected_classifications c USING (operation_id) \
-                 WHERE {predicate} AND (started_at_ms IS NULL OR started_at_ms < {}) \
+                 FROM latest r LEFT JOIN selected_classifications c USING (operation_id)"
+            } else {
+                "SELECT r.* EXCLUDE (phase, activity, classification), r.phase, r.activity, r.classification FROM latest r"
+            };
+            Ok(format!(
+                "WITH latest AS ({latest}) {classified} WHERE {predicate} AND (started_at_ms IS NULL OR started_at_ms < {}) \
                  AND (ended_at_ms IS NULL OR ended_at_ms > {} \
                       OR (started_at_ms = ended_at_ms AND ended_at_ms = {}))",
                 range.end_ms(),
@@ -489,12 +524,21 @@ impl ReportQuery {
                 range.end_ms()
             )
         };
-        let contribution_tail = scope(&contribution_tail);
+        let typed_batches =
+            clustered.is_some() && (complete_contributions || weighted_contributions);
         let batch_source = |files: &[String], first_batch: bool| -> Result<String> {
             if let Some(cancellation) = inputs.cancellation {
                 cancellation.check_stage()?;
             }
             check()?;
+            if typed_batches {
+                return Ok(scope(&selection::clustered_batch(
+                    &directory,
+                    files,
+                    &contribution_columns,
+                    first_batch.then_some(contribution_tail.as_str()),
+                )?));
+            }
             let mut rows = if let Some(hourly) = &hourly_contribution_source {
                 scope(hourly)
             } else if files.len() > crate::review_storage::MAX_PARQUET_FILES {
@@ -506,11 +550,11 @@ impl ReportQuery {
             };
             if first_batch {
                 rows.push_str(" UNION ALL ");
-                rows.push_str(&contribution_tail);
+                rows.push_str(&scope(&contribution_tail));
             }
             Ok(rows)
         };
-        let batches = if clustered.is_some() && (complete_contributions || weighted_contributions) {
+        let batches = if typed_batches {
             crate::report_sources::cluster_batches(&contribution_files, filter)
         } else if background
             || large_selection && (complete_contributions || weighted_contributions)
@@ -587,17 +631,27 @@ impl ReportQuery {
                             r.output_tokens::HUGEINT + COALESCE(d.o,0) output_tokens, \
                             r.reasoning_output_tokens::HUGEINT + COALESCE(d.r,0) reasoning_output_tokens \
                      FROM facts r LEFT JOIN deltas d USING(record_id) WHERE {predicate}",
-                    corrected_price = crate::cost_rollup::corrected_provenance("r"),
+                    corrected_price = if typed_batches {
+                        crate::cost_rollup::corrected_typed_provenance("r")
+                    } else {
+                        crate::cost_rollup::corrected_provenance("r")
+                    },
                 )
             };
             // Lifecycle-only events count towards the summary. All other report
             // queries consume only corrected token measurements and coverage gaps.
-            if selected_record_count.is_some() || compressed_metrics {
-                format!(
-                    "SELECT * FROM ({contributions}) WHERE ({}) OR event='coverage_gap' \
-                     OR missing_observations IS NOT NULL OR missing_observations_sum IS NOT NULL",
-                    crate::review_aggregate::TOKEN_PREDICATE,
-                )
+            if typed_batches && uncorrected {
+                format!("SELECT * FROM ({contributions}) WHERE has_measurement")
+            } else if selected_record_count.is_some() || compressed_metrics {
+                let rows = format!(
+                    "SELECT * FROM ({contributions}) WHERE {}",
+                    crate::report_metrics::evidence_predicate(),
+                );
+                if compressed_metrics && !typed_batches {
+                    crate::report_metrics::decode_metrics(&rows)
+                } else {
+                    rows
+                }
             } else {
                 contributions
             }
@@ -700,7 +754,8 @@ impl ReportQuery {
         };
         // Detail-only statistics read the already selected operation table.
         // Keep immutable rollups materialized for reuse across report facets.
-        let statistics = if (clustered.is_some() || matches!(materialization, Materialization::Foreground))
+        let statistics = if (clustered.is_some()
+            || matches!(materialization, Materialization::Foreground))
             && descriptor
                 .as_ref()
                 .is_none_or(|value| value.operation_rollup_files.is_empty())
@@ -717,7 +772,11 @@ impl ReportQuery {
         if compressed_metrics {
             selected_record_count = Some(profile.stage("selected_contributions", || {
                 selection::materialize_contributions(
-                    if direct_metrics { selection::MetricStorage::Direct } else { selection::MetricStorage::Compressed },
+                    if direct_metrics {
+                        selection::MetricStorage::Direct
+                    } else {
+                        selection::MetricStorage::Compressed
+                    },
                     &connection,
                     &batches,
                     selected_record_count,
@@ -759,7 +818,7 @@ impl ReportQuery {
                 needs_lookup: true,
             }
         };
-        if links.needs_lookup
+        let links_covered = if links.needs_lookup
             && let Some(descriptor) = &descriptor
         {
             check()?;
@@ -769,10 +828,18 @@ impl ReportQuery {
                     descriptor,
                     &connection,
                     materialization,
+                    batched_operations.then(|| {
+                        states
+                            .iter()
+                            .filter(|state| state.first_sequence > descriptor.watermark.sequence)
+                            .count()
+                    }),
                     background_cancellation.as_deref(),
                 )
-            })?;
-        }
+            })?
+        } else {
+            false
+        };
         check()?;
         // The lookup contains exactly one row per requested ID missing from
         // selected_operations. Only a journal overlay can duplicate these IDs.
@@ -812,8 +879,12 @@ impl ReportQuery {
                 execute(&links::projection(
                     &links.operations,
                     names,
+                    (states.is_empty()
+                        || links_covered
+                        || (batched_operations && links::overlay_in_window(&states, range)))
+                    .then_some(&connection),
                     &work_source("SELECT * FROM token_operations"),
-                ))?;
+                )?)?;
                 check()?;
                 links::check_cardinality(&connection)
             })?;

@@ -191,7 +191,7 @@ PYRAW
 fi
 flock -u 9
 touch "$root/.private-replay"
-export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1
+if [[ "$mode" != chats ]]; then export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1; fi
 if [[ "$mode" == global || "$mode" == chats ]]; then export CODEX_USAGE_PROFILE_REPORT=1; fi
 CODEX_USAGE_REPLAY_ROOT="$root" just test --locked "${options[@]}" -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
   -E "test(=${suite}::$check)"

@@ -13,6 +13,10 @@ use crate::review_storage::query_rows;
 #[path = "report_metrics_sql.rs"]
 mod sql;
 pub(crate) use sql::context_rows_query;
+pub(crate) use sql::decode_metrics;
+pub(crate) use sql::evidence_predicate;
+pub(crate) use sql::metric_projection;
+pub(crate) use sql::typed_context_rows_query;
 
 #[path = "report_intervals.rs"]
 mod intervals;
@@ -94,12 +98,20 @@ fn measurement(measured: u64, unknown: u64, observations: u64) -> Value {
 /// Only query provider evidence. Missing measurements remain distinct from zero.
 pub(crate) fn token_counts(query: &ReportQuery, exact: bool) -> Result<(Value, Vec<Value>)> {
     let categories = [
-        ("total_tokens", "provider_total_tokens", "provider_total_unknowns"),
+        (
+            "total_tokens",
+            "provider_total_tokens",
+            "provider_total_unknowns",
+        ),
         ("input_tokens", "input_tokens", "NULL"),
         ("cached_input_tokens", "cached_input_tokens", "NULL"),
         ("output_tokens", "output_tokens", "NULL"),
         ("reasoning_output_tokens", "reasoning_output_tokens", "NULL"),
-        ("cache_write_input_tokens", "cache_write_input_tokens", "cache_write_unknowns"),
+        (
+            "cache_write_input_tokens",
+            "cache_write_input_tokens",
+            "cache_write_unknowns",
+        ),
     ];
     let mut sql = String::from(
         "SELECT COALESCE(sum(COALESCE(observation_count,1)),0)::UBIGINT observations,
@@ -112,7 +124,9 @@ pub(crate) fn token_counts(query: &ReportQuery, exact: bool) -> Result<(Value, V
         ));
     }
     sql.push_str(&format!(
-        " FROM ({}) WHERE {}", query.contributions, crate::review_aggregate::TOKEN_PREDICATE,
+        " FROM ({}) WHERE {}",
+        query.contributions,
+        crate::review_aggregate::TOKEN_PREDICATE,
     ));
     let mut counts = query_rows::<Value>(&query.connection, &sql, /*max_rows*/ 1)?.remove(0);
     counts["provider_total"] = counts["total_tokens"].clone();

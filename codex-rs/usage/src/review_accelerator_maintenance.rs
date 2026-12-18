@@ -117,20 +117,53 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn flush(&mut self, family: Family, mut batch: Batch) -> Result<()> {
-        if self.connection.is_none() {
-            let connection = crate::duckdb_connection::open_read_in_memory(ReadBudget::Report)
-                .map_err(query_error)?;
-            connection
-                .execute_batch("SET memory_limit='3GiB'")
-                .map_err(query_error)?;
-            self.connection = Some(connection);
-        }
-        let connection = self.connection.as_ref().expect("opened above");
+        let connection = match self.connection.as_ref() {
+            Some(connection) => connection,
+            None => {
+                let connection = crate::duckdb_connection::open_read_in_memory(ReadBudget::Report)
+                    .map_err(query_error)?;
+                connection
+                    .execute_batch("SET memory_limit='3GiB'")
+                    .map_err(query_error)?;
+                self.connection.insert(connection)
+            }
+        };
         crate::duckdb_connection::reset_external_file_cache(connection)?;
-        let source = parquet_source(self.writer.root, &batch.files)?;
-        let time = match family {
-            Family::Operations => "started_at_ms",
-            Family::Contributions => "observed_at_ms",
+        let coalescing = matches!(family, Family::Contributions)
+            && batch
+                .files
+                .iter()
+                .all(|file| self.index.contributions.iter().any(|old| &old.file == file));
+        let root = self.writer.root;
+        let ordered = match family {
+            Family::Operations => {
+                let source = parquet_source(root, &batch.files)?;
+                format!("SELECT * FROM {source} ORDER BY thread_id, started_at_ms")
+            }
+            Family::Contributions if coalescing => {
+                let source = parquet_source(root, &batch.files)?;
+                format!(
+                    "SELECT * FROM {source} ORDER BY has_measurement DESC, thread_id, observed_at_ms"
+                )
+            }
+            Family::Contributions => {
+                // First separate measurements so Parquet can prune entire
+                // lifecycle-only row groups. Decode after sorting, preserving
+                // the original columns for incomplete projection fallbacks.
+                let columns =
+                    crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS);
+                let source = crate::reader_query::parquet_source(
+                    &root.join("segments"),
+                    &batch.files,
+                    &columns,
+                )?;
+                format!(
+                    "SELECT *, {} FROM (SELECT * FROM ({source}) \
+                     ORDER BY COALESCE({}, false) DESC, thread_id, observed_at_ms)",
+                    crate::report_metrics::metric_projection(),
+                    crate::report_metrics::evidence_predicate(),
+                )
+            }
         };
         let run = self.writer.write_run(
             &mut batch.sources,
@@ -140,7 +173,7 @@ impl Builder<'_> {
             |path| {
                 let dest = quoted(&path.to_string_lossy());
                 let sql = format!(
-                    "COPY (SELECT * FROM {source} ORDER BY thread_id, {time}) \
+                    "COPY ({ordered}) \
                      TO {dest} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)"
                 );
                 connection.execute_batch(&sql).map_err(query_error)?;
@@ -154,10 +187,17 @@ impl Builder<'_> {
             // Coalescing only permutes already proven rows. A canonical
             // append has to be checked before its output is made visible.
             if let Some(proof) = &mut self.index.proof
-                && !batch.files.iter().all(|file| self.index.contributions.iter().any(|old| &old.file == file))
+                && !coalescing
             {
                 proof.through = proof.through.min(run.first);
-                if proof.excludes_append(self.writer.root, connection, std::slice::from_ref(&run.file)).is_none() {
+                if proof
+                    .excludes_append(
+                        self.writer.root,
+                        connection,
+                        std::slice::from_ref(&run.file),
+                    )
+                    .is_none()
+                {
                     self.index.proof = None;
                 }
             }
@@ -347,9 +387,14 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         && manifest.value.retired_observations != 0
         && manifest.value.retired_review_contributions == 0
         && !builder.index.contributions.is_empty()
-        && builder.index.proof.as_ref().is_none_or(|proof| !proof.covers(cutoff))
+        && builder
+            .index
+            .proof
+            .as_ref()
+            .is_none_or(|proof| !proof.covers(cutoff))
     {
-        builder.index.proof = Proof::build(root, &manifest.value, &builder.index.contributions, cutoff);
+        builder.index.proof =
+            Proof::build(root, &manifest.value, &builder.index.contributions, cutoff);
     }
     tail.retain(|fragment| !builder.covered.contains(&fragment.file));
     if !pages.is_empty()

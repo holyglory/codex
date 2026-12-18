@@ -25,6 +25,7 @@ mod storage;
 pub(crate) use maintenance::maintain;
 pub(crate) use proof::exact_record_ids;
 use storage::Run;
+pub(crate) use storage::valid_name as is_clustered_file;
 
 #[derive(Default, Deserialize, Serialize)]
 struct Index {
@@ -228,7 +229,9 @@ impl Selection {
             .map(|run| run.file)
             .collect();
         if tail.len() <= MAX_PARQUET_FILES {
-            self.proof = index.proof.map(|proof| proof.select(self.contributions.len(), tail));
+            self.proof = index
+                .proof
+                .map(|proof| proof.select(self.contributions.len(), tail));
         }
         if tail.len() > MAX_PARQUET_FILES {
             // Recover existing validated compactions for the unbuilt suffix.

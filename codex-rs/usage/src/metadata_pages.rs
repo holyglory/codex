@@ -424,8 +424,10 @@ impl RawPages {
             pages = None;
             // Only the header is read. Cache its complete identity together
             // with the page list, never a partial manifest in the full cache.
-            static CACHE: crate::metadata_cache::JsonCache<(std::sync::Arc<UsageManifest>, Option<Index>)> =
-                crate::metadata_cache::JsonCache::new();
+            static CACHE: crate::metadata_cache::JsonCache<(
+                std::sync::Arc<UsageManifest>,
+                Option<Index>,
+            )> = crate::metadata_cache::JsonCache::new();
             let header = match CACHE.load_with(store.path(), |bytes| {
                 let mut manifest: UsageManifest = serde_json::from_slice(bytes)?;
                 let index = if manifest.format_version == PAGED_MANIFEST {
@@ -436,8 +438,9 @@ impl RawPages {
                 };
                 Ok(((std::sync::Arc::new(manifest), index), bytes.len()))
             }) {
-                Err(crate::StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound =>
-                    return store.load_shared(),
+                Err(crate::StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    return store.load_shared();
+                }
                 result => result?,
             };
             if let Some(index) = &header.value.1 {
@@ -452,12 +455,16 @@ impl RawPages {
                 identity: header.identity,
             })
         })?;
-        Ok((pin, parsed, pages.map(|(segments, memberships)| Self {
-            _guard: guard,
-            segments,
-            memberships,
-            loaded: std::sync::OnceLock::new(),
-        })))
+        Ok((
+            pin,
+            parsed,
+            pages.map(|(segments, memberships)| Self {
+                _guard: guard,
+                segments,
+                memberships,
+                loaded: std::sync::OnceLock::new(),
+            }),
+        ))
     }
 
     pub(crate) fn files(&self, root: &Path) -> Result<(&[String], &[String])> {
@@ -468,7 +475,10 @@ impl RawPages {
             let memberships = read(&directory, &self.memberships, &mut size)?;
             let _ = self.loaded.set((segments, memberships));
         }
-        let (segments, memberships) = self.loaded.get().expect("initialized above");
+        let (segments, memberships) = self
+            .loaded
+            .get()
+            .ok_or_else(|| invalid("missing initialized usage pages"))?;
         Ok((segments, memberships))
     }
 }

@@ -11,6 +11,122 @@ use crate::review_compaction::tests::publish;
 use crate::review_projection::load_review_projection;
 
 #[test]
+fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(root)?;
+    let at = 1_796_947_200_000i64;
+    let limits = crate::reader::REPORT_TAIL_LIMITS;
+    let token = |id: &str| {
+        let mut row = crate::UsageRecord::new_millis(
+            id, at, /*input_tokens*/ 5, /*output_tokens*/ 2,
+        )
+        .with_thread("priced");
+        row.event = Some("token_observation".into());
+        row.provider_total_tokens = Some(7);
+        row.cache_write_input_tokens = Some(0);
+        row.actual_billing_micros = Some(1);
+        row.context_size = Some(crate::UsageContextSize {
+            context_tokens: Some(5),
+            context_window_tokens: Some(16),
+            window_class: Some("short".into()),
+            ..Default::default()
+        });
+        row.cost_provenance = Some(crate::UsageCostProvenance {
+            model: Some("gpt-6.3-astra".into()),
+            priced_model: Some("gpt-6.3-astra".into()),
+            provider: Some("OpenAI".into()),
+            service_tier: Some("standard".into()),
+            context_class: Some("short".into()),
+            rate_context_class: Some("short".into()),
+            pricing_basis: Some("api_equivalent_rate_card".into()),
+            pricing_calculation: Some("token-components-v2".into()),
+            unavailable_reason: Some("rate_card_missing".into()),
+            ..Default::default()
+        });
+        row
+    };
+    let mut gap = crate::UsageRecord::new_millis(
+        "empty", at, /*input_tokens*/ 0, /*output_tokens*/ 0,
+    )
+    .with_thread("priced");
+    journal.append_record(gap.clone())?;
+    gap.id = "gap".into();
+    gap.event = Some("coverage_gap".into());
+    gap.missing_observations = Some(3);
+    journal.append_record(gap)?;
+    for index in 0..8 {
+        journal.append_record(token(&format!("published-{index}")))?;
+        publisher.publish_batch(limits)?;
+    }
+    let range = TimeRange::all();
+    let thread = UsageFilter::default().for_thread("priced");
+    let report = || UsageReader::open_at(root)?.performance_review(range, &thread);
+    let expected = report()?;
+    assert_eq!(expected["cost"]["pricedObservations"], 8);
+    assert_eq!(expected["contextSize"]["contextTokens"]["measured"], 40);
+    assert!(!maintain(root)?);
+    let index = storage::load(root).unwrap();
+    let file = &index.contributions[0].file;
+    let db =
+        crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
+            .map_err(crate::review_storage::query_error)?;
+    let rows = crate::review_storage::parquet_source(root, std::slice::from_ref(file))?;
+    let stored: (u64, u64, u64) = db.query_row(
+        &format!(
+            "SELECT count(*) FILTER (WHERE has_measurement), count(metric_context.contextTokens), \
+                    count(*) FILTER (WHERE metric_provenance.unavailableReason = 'rate_card_missing' \
+                      AND metric_provenance.rateCard IS NULL) FROM {rows}"
+        ),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).map_err(crate::review_storage::query_error)?;
+    assert_eq!(stored, (9, 8, 8));
+    assert_eq!(report()?, expected);
+    // Mix clustered data, one unclustered append and the live journal.
+    // Corrections may create new measurements or leave an estimate intact.
+    journal.append_record(token("append"))?;
+    journal.append_correction(crate::UsageCorrection::new(
+        "remove",
+        "published-0",
+        at / 1000,
+        /*input_tokens_delta*/ -7,
+        /*output_tokens_delta*/ -3,
+        "provider adjustment",
+    ))?;
+    publisher.publish_batch(limits)?;
+    journal.append_record(token("tail"))?;
+    for (id, record, delta) in [
+        ("added", "empty", 1),
+        ("first", "published-1", 1),
+        ("reverse", "published-1", -1),
+    ] {
+        journal.append_correction(crate::UsageCorrection::new(
+            id,
+            record,
+            at / 1000,
+            delta,
+            /*output_tokens_delta*/ 0,
+            "provider adjustment",
+        ))?;
+    }
+    let mixed = report()?;
+    assert_eq!(mixed["cost"]["inputTokens"], 44);
+    assert_eq!(mixed["cost"]["outputTokens"], 17);
+    assert_eq!(mixed["cost"]["pricedObservations"], 9);
+    assert_eq!(mixed["cost"]["actualBillingMicros"]["measured"], 10);
+    assert_eq!(
+        mixed["cost"]["unavailableReasons"]["token_components_corrected"],
+        2
+    );
+    drop(db);
+    fs::write(root.join("segments").join(file), b"truncated")?;
+    assert_eq!(report()?, mixed);
+    Ok(())
+}
+
+#[test]
 fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> Result<()> {
     const DAY: i64 = 86_400_000;
     let directory = tempfile::tempdir()?;
@@ -41,8 +157,12 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     crate::token_rollup::compact_one(root, policy, 10 * DAY)?;
     retention.step_index(root, /*max_entries*/ 64)?;
     journal.append_correction(crate::UsageCorrection::new(
-        "adjustment", "current-1", 9 * DAY / 1_000,
-        /*input_tokens_delta*/ -2, /*output_tokens_delta*/ 0, "provider adjustment",
+        "adjustment",
+        "current-1",
+        9 * DAY / 1_000,
+        /*input_tokens_delta*/ -2,
+        /*output_tokens_delta*/ 0,
+        "provider adjustment",
     ))?;
     publisher.publish_batch(limits)?;
     assert!(!maintain(root)?);
@@ -53,16 +173,25 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
         let reader = UsageReader::open_at(root)?;
         assert_eq!(reader.manifest().retired_observations, 1);
         let range = TimeRange::from_millis(/*start_ms*/ 0, 10 * DAY)?;
-        let db = crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
-            .map_err(crate::review_storage::query_error)?;
+        let db = crate::duckdb_connection::open_read_in_memory(
+            crate::duckdb_connection::ReadBudget::Report,
+        )
+        .map_err(crate::review_storage::query_error)?;
         let sources = crate::report_sources::Sources::for_window(&reader, range, filter)?;
         let proven = exact_record_ids(&reader, sources.clustered.as_ref().unwrap(), &db);
         let actual = reader.performance_review(range, filter)?;
         let canonical = crate::report_query::ReportQuery::from_sources(
-            &reader, range, filter, db, crate::report_query::Materialization::Foreground,
+            &reader,
+            range,
+            filter,
+            db,
+            crate::report_query::Materialization::Foreground,
             /*background_cancellation*/ None,
             crate::report_sources::Sources {
-                descriptor: crate::review_projection::load_review_projection_shared(root, reader.manifest())?,
+                descriptor: crate::review_projection::load_review_projection_shared(
+                    root,
+                    reader.manifest(),
+                )?,
                 clustered: None,
             },
         )?;
@@ -259,8 +388,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     assert!(!maintain(&root)?);
     let (header, mut pages) = crate::metadata_pages::review_header(&root, file)?;
     // A hit on the shared parsed-page cache must still check the source.
-    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(root.join("segments").join(file))?)?;
-    let page = root.join(crate::metadata_pages::REVIEW_PAGES)
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("segments").join(file))?)?;
+    let page = root
+        .join(crate::metadata_pages::REVIEW_PAGES)
         .join(metadata["metadataPages"][1][0].as_str().unwrap());
     let saved = fs::read(&page)?;
     fs::write(&page, b"[]")?;

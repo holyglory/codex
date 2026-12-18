@@ -75,9 +75,48 @@ pub(super) fn grouped_interval_query(operations: &str, start_ms: i64, end_ms: i6
     )
 }
 
+const CONTEXT_TYPE: &str =
+    "STRUCT(promptTokens UBIGINT, contextTokens UBIGINT, cacheTokens UBIGINT,
+    compactionCount UBIGINT, contextWindowTokens UBIGINT, windowClass VARCHAR)";
+
+/// Keep the predicate identical across canonical inputs, clustered row
+/// groups and post-correction filtering. A delta can turn a zero into a
+/// measurement (or vice versa), so the stored flag is only a direct-read hint.
+pub(crate) fn evidence_predicate() -> String {
+    format!(
+        "({}) OR event='coverage_gap' OR missing_observations IS NOT NULL \
+         OR missing_observations_sum IS NOT NULL",
+        crate::review_aggregate::TOKEN_PREDICATE,
+    )
+}
+
+/// Only decode provider fields. Pricing and correction eligibility depend
+/// on the reader's snapshot, never on when a clustered file was written.
+pub(crate) fn metric_projection() -> String {
+    format!(
+        "TRY_CAST(TRY_CAST(context_size AS JSON) AS {CONTEXT_TYPE}) metric_context, \
+         {} metric_provenance, COALESCE({}, false) has_measurement",
+        crate::cost_rollup::parsed_provenance(),
+        evidence_predicate(),
+    )
+}
+
+pub(crate) fn decode_metrics(contributions: &str) -> String {
+    format!(
+        "SELECT * EXCLUDE(metric_context,metric_provenance) \
+                REPLACE (metric_context AS context_size,metric_provenance AS cost_provenance) \
+         FROM (SELECT *, {} FROM ({contributions}))",
+        metric_projection(),
+    )
+}
+
 pub(crate) fn context_rows_query(contributions: &str) -> String {
+    typed_context_rows_query(&decode_metrics(contributions))
+}
+
+pub(crate) fn typed_context_rows_query(contributions: &str) -> String {
     let predicate = crate::review_aggregate::TOKEN_PREDICATE;
-    let source = crate::cost_rollup::rollup(&format!(
+    let source = crate::cost_rollup::typed_rollup(&format!(
         "(SELECT * FROM ({contributions}) WHERE {predicate})"
     ));
     format!(
@@ -87,11 +126,7 @@ pub(crate) fn context_rows_query(contributions: &str) -> String {
                 provider_total_unknowns,cache_write_unknowns,observation_count,
                 observations,input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
                 reasoning_output_tokens,provider_total_tokens,actual_billing_micros,provenance,
-                CASE WHEN observations = 1 THEN
-                    TRY_CAST(TRY_CAST(context_size AS JSON) AS STRUCT(
-                        promptTokens UBIGINT, contextTokens UBIGINT, cacheTokens UBIGINT,
-                        compactionCount UBIGINT, contextWindowTokens UBIGINT, windowClass VARCHAR
-                    )) END context
+                CASE WHEN observations = 1 THEN context_size END context
             FROM ({source})"
     )
 }

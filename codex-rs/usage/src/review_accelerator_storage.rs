@@ -114,7 +114,7 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name.strip_prefix(PREFIX)
         .and_then(|id| id.strip_suffix(".parquet"))
         .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -124,6 +124,17 @@ pub(super) fn digest(value: &impl Serialize) -> Result<String> {
     Ok(blake3::hash(&serde_json::to_vec(value)?)
         .to_hex()
         .to_string())
+}
+
+/// Bind every run to the decoded field types and evidence predicate. Older
+/// runs must fall back to canonical sources until rebuilt. The page hashes
+/// and marker contents continue to cover exactly the canonical source names.
+fn index_digest(index: &Index) -> Result<String> {
+    digest(&(
+        "typed-inputs-v1",
+        crate::report_metrics::metric_projection(),
+        index,
+    ))
 }
 
 pub(super) fn load(root: &Path) -> Option<Index> {
@@ -138,7 +149,7 @@ pub(super) fn load(root: &Path) -> Option<Index> {
     }
     let (checksum, index): (String, Index) = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let mut files = HashSet::new();
-    if digest(&index).ok()? != checksum
+    if index_digest(&index).ok()? != checksum
         || !index
             .operations
             .iter()
@@ -293,7 +304,7 @@ impl<'a> Writer<'a> {
     }
 
     pub(super) fn publish(&self, index: &Index) -> Result<()> {
-        let bytes = serde_json::to_vec(&(digest(index)?, index))?;
+        let bytes = serde_json::to_vec(&(index_digest(index)?, index))?;
         if bytes.len() as u64 > MAX_METADATA {
             return Err(invalid("oversized clustered review metadata"));
         }

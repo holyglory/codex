@@ -1,5 +1,6 @@
 //! Bounded report selection across the raw record-ID retention boundary.
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use duckdb::Connection;
 
@@ -163,6 +164,44 @@ pub(super) fn wide_tokens(source: &str) -> String {
     )
 }
 
+/// Published clusters form a prefix. Raw appends and retained groups follow
+/// it, and the journal belongs to the first batch only. Project identical
+/// column names in canonical order so duplicate selection can span batches.
+pub(super) fn clustered_batch(
+    directory: &Path,
+    files: &[String],
+    columns: &[(&str, &str)],
+    tail: Option<&str>,
+) -> Result<String> {
+    let prefix = files.partition_point(|file| crate::review_accelerator::is_clustered_file(file));
+    let (runs, fresh) = files.split_at(prefix);
+    let mut parts = Vec::new();
+    if !runs.is_empty() {
+        let mut stored = columns.to_vec();
+        for (name, _) in &mut stored {
+            match *name {
+                "context_size" => *name = "metric_context",
+                "cost_provenance" => *name = "metric_provenance",
+                _ => {}
+            }
+        }
+        stored.push(("has_measurement", "BOOLEAN"));
+        let rows = crate::reader_query::parquet_source(directory, runs, &stored)?;
+        parts.push(format!(
+            "SELECT * RENAME (metric_context AS context_size,metric_provenance AS cost_provenance) FROM ({rows})"
+        ));
+    }
+    if !fresh.is_empty() || runs.is_empty() || tail.is_some() {
+        let mut rows = crate::reader_query::parquet_source(directory, fresh, columns)?;
+        if let Some(tail) = tail {
+            rows.push_str(" UNION ALL ");
+            rows.push_str(tail);
+        }
+        parts.push(crate::report_metrics::decode_metrics(&rows));
+    }
+    Ok(parts.join(" UNION ALL "))
+}
+
 /// Only corrected token observations and coverage evidence need wide rows.
 /// Count the rest by scanning just the scope and time columns when a prior
 /// uniqueness pass has not already counted the complete selection.
@@ -188,7 +227,8 @@ pub(super) fn materialize_contributions(
     } else {
         "report_slice.token_facts"
     };
-    let metric_rows = crate::report_metrics::context_rows_query("SELECT * FROM selected_batch");
+    let metric_rows =
+        crate::report_metrics::typed_context_rows_query("SELECT * FROM selected_batch");
     // A later batch can supply a direct operation ID that makes an earlier
     // response link relevant. Keep all response IDs on the retained rows.
     let columns = measurement_columns(/*has_response*/ true);
