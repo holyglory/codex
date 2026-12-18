@@ -34,7 +34,7 @@ const DATA_PREFIX: &str = "analytics-review-compacted-";
 const MEMBERSHIP_PREFIX: &str = "analytics-review-compacted-membership-";
 const MAX_INPUT_FILES: usize = 128;
 const INGEST_BATCH_FILES: usize = 32;
-const MIN_FRAGMENTS: usize = 16;
+pub(crate) const MIN_FRAGMENTS: usize = 16;
 const MAX_ROWS: u64 = 65_536;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SOURCES: usize = 16_384;
@@ -109,7 +109,7 @@ impl Run {
             .all(|(file, bytes, modified)| {
                 segment_path(root, file)
                     .ok()
-                    .and_then(|path| std::fs::metadata(path).ok())
+                    .and_then(|path| std::fs::symlink_metadata(path).ok())
                     .is_some_and(|metadata| {
                         metadata.is_file()
                             && metadata.len() == bytes
@@ -133,8 +133,9 @@ fn modified_ns(metadata: &std::fs::Metadata) -> Option<u128> {
 fn load(root: &Path) -> Result<Option<Arc<Index>>> {
     static CACHE: crate::metadata_cache::JsonCache<Index> = crate::metadata_cache::JsonCache::new();
     let path = root.join(INDEX);
-    match std::fs::metadata(&path) {
-        Ok(_) => {}
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(invalid("invalid review compaction index type")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
@@ -153,18 +154,59 @@ pub(crate) fn has_index(root: &Path) -> bool {
         .is_some_and(|index| !index.runs.is_empty())
 }
 
+/// Supply the original immutable identities as well as the physical input.
+/// The clustered index can outlive a reorganization of this derived index.
+pub(crate) fn visit_inputs<'a>(
+    root: &Path,
+    fragments: &'a [ReviewContributionFragment],
+    mut visit: impl FnMut(&str, &[String], u64, i64, i64),
+) -> Vec<&'a ReviewContributionFragment> {
+    let Some(index) = load(root).ok().flatten() else {
+        return fragments.iter().collect();
+    };
+    let mut available = fragments
+        .iter()
+        .map(|fragment| (fragment.file.as_str(), fragment))
+        .collect::<Canonical<'_>>();
+    for run in &index.runs {
+        if run.matches(root, &available) {
+            for name in &run.sources {
+                available.remove(name.as_str());
+            }
+            visit(
+                &run.data_file,
+                &run.sources,
+                run.rows,
+                run.min_observed_at_ms,
+                run.max_observed_at_ms,
+            );
+        }
+    }
+    fragments
+        .iter()
+        .filter(|f| available.contains_key(f.file.as_str()))
+        .collect()
+}
+
 /// Substitute only whole runs from this exact canonical file set, before opening memberships.
 pub(crate) fn selection(
     root: &Path,
     descriptor: &ReviewProjectionDescriptor,
     range: TimeRange,
 ) -> Option<Vec<(String, String)>> {
+    select_fragments(root, &descriptor.contribution_fragments, range)
+}
+
+pub(crate) fn select_fragments(
+    root: &Path,
+    fragments: &[ReviewContributionFragment],
+    range: TimeRange,
+) -> Option<Vec<(String, String)>> {
     let index = load(root).ok().flatten()?;
     if range.start_ms() >= range.end_ms() {
         return Some(Vec::new());
     }
-    let canonical = descriptor
-        .contribution_fragments
+    let canonical = fragments
         .iter()
         .map(|fragment| (fragment.file.as_str(), fragment))
         .collect::<Canonical<'_>>();
@@ -190,8 +232,7 @@ pub(crate) fn selection(
         return None;
     }
     result.extend(
-        descriptor
-            .contribution_fragments
+        fragments
             .iter()
             .filter(|fragment| {
                 !covered.contains(fragment.file.as_str())
@@ -570,4 +611,4 @@ pub fn compact_one(root: &Path) -> Result<bool> {
 
 #[cfg(test)]
 #[path = "review_compaction_tests.rs"]
-mod tests;
+pub(crate) mod tests;

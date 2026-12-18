@@ -14,7 +14,11 @@ use crate::UsageReader;
 use crate::UsageRecord;
 use crate::review_index::select_review_contribution_files;
 
-fn publish(journal: &UsageJournal, publisher: &mut UsagePublisher, index: u64) -> Result<()> {
+pub(crate) fn publish(
+    journal: &UsageJournal,
+    publisher: &mut UsagePublisher,
+    index: u64,
+) -> Result<()> {
     let start = 1_000 + index as i64 * 10;
     let mut fact = UsageRecord::new_millis(
         format!("fact-{index}"),
