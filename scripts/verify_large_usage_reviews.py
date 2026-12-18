@@ -54,7 +54,9 @@ def validate(result, thread, finish):
     operations = totals["operations"]
     require(operations > 0, "empty historical selection")
     require(sum(row["operations"] for row in activities) == operations, "activity gap")
-    require(valid_cost(totals["cost"], totals["model_requests"], source=True), "cost gap")
+    require(
+        valid_cost(totals["cost"], totals["model_requests"], source=True), "cost gap"
+    )
     outcomes = review["outcomes"]
     require(len(outcomes["rows"]) == outcomes["totalRows"], "outcome gap")
     return operations, len(activities), len(outcomes["rows"])
@@ -67,16 +69,21 @@ def measure(plan, rounds):
         peer = connected_peer(server.connection)
         pid = peer["pid"]
         require(
-            peer["managed"] and peer["uid"] == os.getuid()
+            peer["managed"]
+            and peer["uid"] == os.getuid()
             and peer["executableSha256"] == plan["executableSha256"]
-            and pid == json.loads((home / "app-server-daemon/daemon.pid").read_bytes())["pid"],
+            and pid
+            == json.loads((home / "app-server-daemon/daemon.pid").read_bytes())["pid"],
             "unexpected serving process",
         )
         server.connection.settimeout(65)
-        server.call("initialize", {
-            "clientInfo": {"name": "local_review_latency", "version": "1"},
-            "capabilities": {"experimentalApi": True},
-        })
+        server.call(
+            "initialize",
+            {
+                "clientInfo": {"name": "local_review_latency", "version": "1"},
+                "capabilities": {"experimentalApi": True},
+            },
+        )
         server.send({"method": "initialized", "params": {}})
         root = home / "usage-v2"
         totals = json.loads((root / "manifest.json").read_bytes())["threadTotals"]
@@ -95,30 +102,58 @@ def measure(plan, rounds):
             snapshot = None
             for rank, thread in enumerate(chats, 1):
                 start = time.perf_counter_ns()
-                result = server.call("localUsage/summary", {
-                    "fromAtMs": 0, "toAtMs": finish, "threadId": thread, "includeReview": True,
-                    "expectedSnapshot": snapshot,
-                })
+                result = server.call(
+                    "localUsage/summary",
+                    {
+                        "fromAtMs": 0,
+                        "toAtMs": finish,
+                        "threadId": thread,
+                        "includeReview": True,
+                        "expectedSnapshot": snapshot,
+                    },
+                )
                 elapsed = (time.perf_counter_ns() - start) / 1_000_000
                 actual = result["snapshot"]["sourceWatermark"]
-                require(snapshot is None or snapshot == actual, "snapshot changed within a pass")
+                require(
+                    snapshot is None or snapshot == actual,
+                    "snapshot changed within a pass",
+                )
                 snapshot = actual
                 operations, groups, rows = validate(result, thread, finish)
                 worker, peak = review_process(pid)
                 workers.add(worker)
                 samples.append(elapsed)
-                print(json.dumps({
-                    "pass": iteration + 1, "rank": rank, "records": totals[thread]["records"],
-                    "operations": operations, "activities": groups, "outcomes": rows,
-                    "elapsedMs": round(elapsed, 2), "workerPeakKiB": peak,
-                }), flush=True)
-        require(connected_peer(server.connection) == peer, "daemon changed during review")
+                print(
+                    json.dumps(
+                        {
+                            "pass": iteration + 1,
+                            "rank": rank,
+                            "records": totals[thread]["records"],
+                            "operations": operations,
+                            "activities": groups,
+                            "outcomes": rows,
+                            "elapsedMs": round(elapsed, 2),
+                            "workerPeakKiB": peak,
+                        }
+                    ),
+                    flush=True,
+                )
+        require(
+            connected_peer(server.connection) == peer, "daemon changed during review"
+        )
         samples.sort()
-        print(json.dumps({
-            "samples": len(samples), "maxMs": round(samples[-1], 2),
-            "medianMs": round(samples[len(samples) // 2], 2), "workers": len(workers),
-            "daemonRssDeltaKiB": status(pid, "VmRSS") - before,
-        }), flush=True)
+        print(
+            json.dumps(
+                {
+                    "samples": len(samples),
+                    "maxMs": round(samples[-1], 2),
+                    "medianMs": round(samples[len(samples) // 2], 2),
+                    "workers": len(workers),
+                    "daemonRssDeltaKiB": status(pid, "VmRSS") - before,
+                }
+            ),
+            flush=True,
+        )
         require(max(samples) < 1000, "large-chat review exceeded one second")
     finally:
         server.connection.close()

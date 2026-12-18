@@ -61,7 +61,8 @@ async fn pre_sampling_compaction_tries_the_current_model_before_switching(
             errors.push(error.clone());
         }
         matches!(event, EventMsg::TurnComplete(_))
-    }).await;
+    })
+    .await;
     let requests = mock.requests();
     let mut expected = vec![("a", previous), ("a", previous), ("a", current)];
     if current_model_rejections > 0 {
@@ -70,67 +71,117 @@ async fn pre_sampling_compaction_tries_the_current_model_before_switching(
     }
     if current_model_rejections == 2 {
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].codex_error_info, Some(CodexErrorInfo::ModelNotFound));
+        assert_eq!(
+            errors[0].codex_error_info,
+            Some(CodexErrorInfo::ModelNotFound)
+        );
         assert!(errors[0].message.contains(current));
     } else {
         assert!(errors.is_empty(), "{errors:?}");
-        let owner = if current_model_rejections == 0 { "a" } else { "b" };
+        let owner = if current_model_rejections == 0 {
+            "a"
+        } else {
+            "b"
+        };
         expected.push((owner, current));
-        assert!(requests.last().expect("answer").body_contains_text("Continue on the selected model"));
+        assert!(
+            requests
+                .last()
+                .expect("answer")
+                .body_contains_text("Continue on the selected model")
+        );
     }
     assert_eq!(
-        requests.iter().map(|request| (
-            request.header("authorization"),
-            request.body_json()["model"].clone(),
-        )).collect::<Vec<_>>(),
-        expected.into_iter().map(|(owner, model)| (
-            Some(format!("Bearer {owner}-access")), json!(model),
-        )).collect::<Vec<_>>()
+        requests
+            .iter()
+            .map(|request| (
+                request.header("authorization"),
+                request.body_json()["model"].clone(),
+            ))
+            .collect::<Vec<_>>(),
+        expected
+            .into_iter()
+            .map(|(owner, model)| (Some(format!("Bearer {owner}-access")), json!(model),))
+            .collect::<Vec<_>>()
     );
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restarted_turn_prefers_a_newly_available_backup_for_the_rejected_model_only() -> Result<()> {
+async fn restarted_turn_prefers_a_newly_available_backup_for_the_rejected_model_only() -> Result<()>
+{
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
     let store = RegistryStore::new(home.path());
-    store.compare_and_swap(/*expected_generation*/ 1, |registry| registry.accounts[1].enabled = false)?;
-    let mock = responses::mount_response_sequence(&server, vec![
-        rejection("gpt-5.5"),
-        rejection("gpt-5.5"),
-        answer("backup"),
-        answer("other"),
-    ]).await;
-    let initial = failover_builder(Arc::clone(&home), &server).build_with_auto_env(&server).await?;
+    store.compare_and_swap(
+        /*expected_generation*/ 1,
+        |registry| registry.accounts[1].enabled = false,
+    )?;
+    let mock = responses::mount_response_sequence(
+        &server,
+        vec![
+            rejection("gpt-5.5"),
+            rejection("gpt-5.5"),
+            answer("backup"),
+            answer("other"),
+        ],
+    )
+    .await;
+    let initial = failover_builder(Arc::clone(&home), &server)
+        .build_with_auto_env(&server)
+        .await?;
     // A soft penalty permits another user turn if no alternative can be admitted.
     for prompt in ["Try the only available account", "Try again"] {
         let events = turn_events(&initial, prompt).await?;
-        assert!(events.iter().any(|event| matches!(event, EventMsg::Error(error)
-            if error.codex_error_info == Some(CodexErrorInfo::ModelNotFound))));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EventMsg::Error(error)
+            if error.codex_error_info == Some(CodexErrorInfo::ModelNotFound)))
+        );
     }
-    store.compare_and_swap(/*expected_generation*/ 2, |registry| registry.accounts[1].enabled = true)?;
+    store.compare_and_swap(
+        /*expected_generation*/ 2,
+        |registry| registry.accounts[1].enabled = true,
+    )?;
     let resumed = failover_builder(Arc::clone(&home), &server)
-        .restart_with_auto_env(&server, &initial).await?;
+        .restart_with_auto_env(&server, &initial)
+        .await?;
     resumed.submit_text_turn("Use an available account").await?;
     resumed.codex.shutdown_and_wait().await?;
     let other = failover_builder(home, &server)
         .with_model("gpt-5.4")
-        .build_with_auto_env(&server).await?;
+        .build_with_auto_env(&server)
+        .await?;
     other.submit_text_turn("Use a different model").await?;
     other.codex.shutdown_and_wait().await?;
     assert_eq!(
-        mock.requests().iter().map(|request| request.header("authorization")).collect::<Vec<_>>(),
-        ["a", "a", "b", "a"].map(|alias| Some(format!("Bearer {alias}-access"))).to_vec()
+        mock.requests()
+            .iter()
+            .map(|request| request.header("authorization"))
+            .collect::<Vec<_>>(),
+        ["a", "a", "b", "a"]
+            .map(|alias| Some(format!("Bearer {alias}-access")))
+            .to_vec()
     );
     let registry = store.read()?;
     assert_eq!(registry.generation, 3);
-    assert_eq!(store.turn_outcome_counts(&other.config.sqlite).await?,
-        registry.accounts.into_iter().map(|account| (account.id, AccountTurnCounts {
-            success: 1, server_overloaded: 0,
-        })).collect::<HashMap<_, _>>());
+    assert_eq!(
+        store.turn_outcome_counts(&other.config.sqlite).await?,
+        registry
+            .accounts
+            .into_iter()
+            .map(|account| (
+                account.id,
+                AccountTurnCounts {
+                    success: 1,
+                    server_overloaded: 0,
+                }
+            ))
+            .collect::<HashMap<_, _>>()
+    );
     Ok(())
 }
 
@@ -155,14 +206,21 @@ async fn only_account_specific_provider_errors_trigger_model_access_failover() -
         })),
         answer("backup"),
     ]).await;
-    let test = failover_builder(home, &server).build_with_auto_env(&server).await?;
+    let test = failover_builder(home, &server)
+        .build_with_auto_env(&server)
+        .await?;
     for prompt in ["Mismatched model", "Unknown deployment", "Invalid request"] {
         assert_eq!(error_summaries(&turn_events(&test, prompt).await?).len(), 1);
     }
     assert!(error_summaries(&turn_events(&test, "Unavailable model on account").await?).is_empty());
     assert_eq!(
-        mock.requests().iter().map(|request| request.header("authorization")).collect::<Vec<_>>(),
-        ["a", "a", "a", "a", "b", "c"].map(|alias| Some(format!("Bearer {alias}-access"))).to_vec()
+        mock.requests()
+            .iter()
+            .map(|request| request.header("authorization"))
+            .collect::<Vec<_>>(),
+        ["a", "a", "a", "a", "b", "c"]
+            .map(|alias| Some(format!("Bearer {alias}-access")))
+            .to_vec()
     );
     test.codex.shutdown_and_wait().await?;
     Ok(())

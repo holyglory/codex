@@ -849,8 +849,14 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
             },
         })
         .await?;
-    assert_eq!(restarted.summary["inputTokens"], finite.summary["inputTokens"]);
-    assert_ne!(restarted.snapshot.source_watermark, finite.snapshot.source_watermark);
+    assert_eq!(
+        restarted.summary["inputTokens"],
+        finite.summary["inputTokens"]
+    );
+    assert_ne!(
+        restarted.snapshot.source_watermark,
+        finite.snapshot.source_watermark
+    );
     #[cfg(target_os = "linux")]
     assert_ne!(worker::local_process(&mut server).await?, active_worker);
     Ok(())

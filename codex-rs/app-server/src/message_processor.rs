@@ -1383,7 +1383,8 @@ impl MessageProcessor {
             | ClientRequest::AccountProfileRateLimitRead { .. }
             | ClientRequest::AccountAutoSelectionRead { .. }
             | ClientRequest::AccountAutoSelectionWrite { .. }) => {
-                self.handle_local_client_request(request, request_context.received_at).await
+                self.handle_local_client_request(request, request_context.received_at)
+                    .await
             }
             ClientRequest::EventSubscriptionWakePolicy { params, .. } => {
                 // Only protected operator connections may manage background wake grants.

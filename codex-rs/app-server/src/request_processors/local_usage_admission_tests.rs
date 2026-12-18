@@ -144,8 +144,8 @@ async fn review_deadline_includes_time_before_admission() {
     // Both readers are still busy. Expiring the queued request must free its
     // admission slot without starting a worker or disturbing either reader.
     let active = RICH.active.acquire_many(2).await.unwrap();
-    let received_at = Instant::now() - codex_usage::review_worker::TIME_LIMIT
-        + Duration::from_millis(250);
+    let received_at =
+        Instant::now() - codex_usage::review_worker::TIME_LIMIT + Duration::from_millis(250);
     let mut queued = Box::pin(super::super::local_usage_processor::summary(
         home.path().to_path_buf(),
         params,
@@ -154,7 +154,9 @@ async fn review_deadline_includes_time_before_admission() {
     assert!(futures::poll!(&mut queued).is_pending());
     assert_eq!(RICH.admitted.available_permits(), 9);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), queued).await.unwrap(),
+        tokio::time::timeout(Duration::from_secs(2), queued)
+            .await
+            .unwrap(),
         Err(unavailable("review_deadline_exceeded"))
     );
     assert_eq!(RICH.admitted.available_permits(), 10);

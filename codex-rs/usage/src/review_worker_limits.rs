@@ -29,7 +29,10 @@ pub(super) fn memory() -> io::Result<libc::proc_taskinfo> {
 
 #[cfg(unix)]
 pub(super) fn enforce() -> io::Result<()> {
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
     // SAFETY: getrlimit and setrlimit take a pointer to a live, initialized
     // rlimit. This is the child before starting its first thread.
     unsafe {
@@ -43,16 +46,23 @@ pub(super) fn enforce() -> io::Result<()> {
         #[cfg(target_os = "macos")]
         let bytes = {
             let current = memory()?;
-            let remaining = MAX_BYTES.checked_sub(current.pti_resident_size)
+            let remaining = MAX_BYTES
+                .checked_sub(current.pti_resident_size)
                 .ok_or(io::ErrorKind::OutOfMemory)?;
             current.pti_virtual_size.saturating_add(remaining)
         };
         let bytes = bytes.min(limit.rlim_cur).min(limit.rlim_max);
-        let limit = libc::rlimit { rlim_cur: bytes, rlim_max: bytes };
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: bytes,
+        };
         if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
             return Err(io::Error::last_os_error());
         }
-        let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -86,7 +96,8 @@ pub(super) fn enforce() -> io::Result<()> {
             JobObjectExtendedLimitInformation,
             (&raw const limits).cast(),
             size_of_val(&limits) as u32,
-        ) != 0 && AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+        ) != 0
+            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
         let result = if configured {
             Ok(())
         } else {

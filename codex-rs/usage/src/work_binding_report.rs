@@ -100,7 +100,9 @@ pub(crate) fn bound_work_effort_from_query(
 ) -> Result<Vec<BoundWorkEffort>> {
     // A finite RPC reads the native report, then adapts its sparse work
     // assignments. Only that same prepared scope may reuse a complete result.
-    if exceptional.is_empty() && let Some(rows) = query.default_work_effort.get() {
+    if exceptional.is_empty()
+        && let Some(rows) = query.default_work_effort.get()
+    {
         return Ok(rows.clone());
     }
     let predicate = |column: &str| {

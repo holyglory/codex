@@ -79,16 +79,37 @@ fn model_access_rejection_expires_independently_of_capacity() -> io::Result<()> 
     let expiry = store.record_model_access_rejection(&account, "restricted", /*now*/ 10)?;
     assert_eq!(expiry, 10 + PENALTY_DURATION_SECONDS);
     // Neither repeated rejections nor a capacity streak reset can extend or erase it.
-    assert_eq!(store.record_model_access_rejection(&account, "restricted", /*now*/ 11)?, expiry);
-    store.record(thread, &account, ModelCapacityOutcome::AtCapacity, /*now*/ 12)?;
-    store.record(thread, &account, ModelCapacityOutcome::Other, /*now*/ 13)?;
+    assert_eq!(
+        store.record_model_access_rejection(&account, "restricted", /*now*/ 11)?,
+        expiry
+    );
+    store.record(
+        thread,
+        &account,
+        ModelCapacityOutcome::AtCapacity,
+        /*now*/ 12,
+    )?;
+    store.record(
+        thread,
+        &account,
+        ModelCapacityOutcome::Other,
+        /*now*/ 13,
+    )?;
     let reopened = CapacityPenaltyStore::new(home.path());
-    assert!(reopened.active_penalty_counts(Some("other"), /*now*/ 14)?.is_empty());
+    assert!(
+        reopened
+            .active_penalty_counts(Some("other"), /*now*/ 14)?
+            .is_empty()
+    );
     assert_eq!(
         reopened.active_penalty_counts(Some("restricted"), expiry - 1)?,
         HashMap::from([(account, 1)])
     );
-    assert!(reopened.active_penalty_counts(Some("restricted"), expiry)?.is_empty());
+    assert!(
+        reopened
+            .active_penalty_counts(Some("restricted"), expiry)?
+            .is_empty()
+    );
     Ok(())
 }
 

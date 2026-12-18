@@ -140,9 +140,7 @@ pub(crate) fn operation_facet(connection: &Connection, groups: &str) -> Result<V
 }
 
 /// The interval pass measured each phase independently of its activities.
-pub(crate) fn timing_facets(
-    timings: &crate::OutcomeTimings,
-) -> Result<(Vec<Value>, Vec<Value>)> {
+pub(crate) fn timing_facets(timings: &crate::OutcomeTimings) -> Result<(Vec<Value>, Vec<Value>)> {
     let mut phases = Vec::new();
     let mut activities = Vec::new();
     for (key, metrics) in &timings.facets {

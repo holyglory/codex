@@ -187,12 +187,18 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
                         .await
                         .map_err(|_| storage_error())?
                         .ok_or_else(storage_error)?
-                        .map_err(|_| tool_error("performance review worker stopped or reached its resource limit"))?
+                        .map_err(|_| {
+                            tool_error(
+                                "performance review worker stopped or reached its resource limit",
+                            )
+                        })?
                         .map_err(FunctionCallError::RespondToModel)
                 };
                 let value = tokio::time::timeout_at(until.into(), review)
                     .await
-                    .map_err(|_| tool_error("performance review exceeded its 60-second deadline"))??;
+                    .map_err(|_| {
+                        tool_error("performance review exceeded its 60-second deadline")
+                    })??;
                 return Ok(boxed_tool_output(bounded_output(value, page_bytes)?));
             }
             // Review continuations only read a frozen result. Serialize storage
@@ -232,9 +238,15 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
 /// Handle one private pipe request in a resource-limited worker. Keep the
 /// frozen report and cursor validation in the same process on every page.
 pub fn run_usage_review(request: &[u8]) -> std::io::Result<Vec<u8>> {
-    let (home, cwd, thread_id, page_bytes, args): (OsString, OsString, String, usize, UsageStatsArgs) =
-        serde_json::from_slice(request)?;
-    if page_bytes > MAX_OUTPUT_BYTES || !matches!(args.action, UsageStatsAction::PerformanceReview) {
+    let (home, cwd, thread_id, page_bytes, args): (
+        OsString,
+        OsString,
+        String,
+        usize,
+        UsageStatsArgs,
+    ) = serde_json::from_slice(request)?;
+    if page_bytes > MAX_OUTPUT_BYTES || !matches!(args.action, UsageStatsAction::PerformanceReview)
+    {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let context = UsageStatsContext {

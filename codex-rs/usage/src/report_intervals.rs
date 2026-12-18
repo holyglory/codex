@@ -65,13 +65,16 @@ pub(crate) fn interval_metrics(
     // Arrow cannot distinguish a failed fetch from EOF. Count input rows,
     // including unknown and retired intervals, on the same immutable slice.
     let expected: usize = connection
-        .query_row(&format!("SELECT count(*) FROM ({operations})"), [], |row| row.get(0))
+        .query_row(&format!("SELECT count(*) FROM ({operations})"), [], |row| {
+            row.get(0)
+        })
         .map_err(query_error)?;
     check_stage()?;
     let mut groups = Groups::new();
     let mut owners = Dictionary::default();
     let mut spans = Vec::new();
-    spans.try_reserve_exact(expected.min(MAX_SPANS))
+    spans
+        .try_reserve_exact(expected.min(MAX_SPANS))
         .map_err(|_| invalid("cannot allocate review interval spans"))?;
     let mut consumed = 0_usize;
     {
@@ -85,8 +88,16 @@ pub(crate) fn interval_metrics(
             Field::new("native_project_id", DataType::Utf8, /*nullable*/ true),
             Field::new("workstream_id", DataType::Utf8, /*nullable*/ true),
             Field::new("outcome_id", DataType::Utf8, /*nullable*/ true),
-            Field::new("observation_weight", DataType::UInt64, /*nullable*/ false),
-            Field::new("retired_interval", DataType::Boolean, /*nullable*/ false),
+            Field::new(
+                "observation_weight",
+                DataType::UInt64,
+                /*nullable*/ false,
+            ),
+            Field::new(
+                "retired_interval",
+                DataType::Boolean,
+                /*nullable*/ false,
+            ),
         ]));
         let mut statement = connection
             .prepare(&format!(
@@ -121,7 +132,10 @@ pub(crate) fn interval_metrics(
 }
 
 fn column<T: 'static>(batch: &RecordBatch, index: usize) -> Result<&T> {
-    batch.column(index).as_any().downcast_ref::<T>()
+    batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<T>()
         .ok_or_else(|| invalid("invalid review interval column"))
 }
 
@@ -156,7 +170,9 @@ fn observe(
         let phase = text(phases, i).unwrap_or("unknown");
         let activity = text(activities, i).unwrap_or("unknown");
         let key = (work, phase, activity);
-        let membership = if let Some((prior, membership)) = previous && prior == key {
+        let membership = if let Some((prior, membership)) = previous
+            && prior == key
+        {
             membership
         } else {
             let membership = groups.resolve(work, phase, activity)?;
@@ -185,7 +201,9 @@ fn observe(
                 let owner = if wait {
                     Owner::Wait
                 } else if let Some(agent) = text(agents, i) {
-                    if let Some((prior, owner)) = previous_owner && prior == agent {
+                    if let Some((prior, owner)) = previous_owner
+                        && prior == agent
+                    {
                         owner
                     } else {
                         let owner = Owner::Agent(owners.id(agent)?);
@@ -201,13 +219,20 @@ fn observe(
                 if spans.len() == MAX_SPANS {
                     return Err(invalid("review interval spans exceed their capacity"));
                 }
-                spans.push(Span { start, end, owner, membership });
+                spans.push(Span {
+                    start,
+                    end,
+                    owner,
+                    membership,
+                });
             }
         }
         let unknown = reason.map(|reason| format!("{kind}:{reason}"));
         for group in membership.indices() {
             let metrics = &mut groups.metrics[group];
-            metrics.operations = metrics.operations.checked_add(weight)
+            metrics.operations = metrics
+                .operations
+                .checked_add(weight)
                 .ok_or_else(|| invalid("review interval count overflow"))?;
             // All other counters are nonnegative subsets of operations.
             if wait {
@@ -216,7 +241,8 @@ fn observe(
                 metrics.execution_observations += weight;
             }
             if let Some((start, end)) = endpoints {
-                metrics.first_started_at_ms = Some(metrics.first_started_at_ms.unwrap_or(start).min(start));
+                metrics.first_started_at_ms =
+                    Some(metrics.first_started_at_ms.unwrap_or(start).min(start));
                 metrics.last_ended_at_ms = Some(metrics.last_ended_at_ms.unwrap_or(end).max(end));
             }
             if let Some(reason) = &unknown {
@@ -281,7 +307,8 @@ fn merge(
 fn extend(duration: &mut u64, covered: &mut i64, span: &Span) -> Result<()> {
     let start = span.start.max(*covered);
     if span.end > start {
-        *duration = duration.checked_add(span.end.abs_diff(start))
+        *duration = duration
+            .checked_add(span.end.abs_diff(start))
             .ok_or_else(|| invalid("timing duration overflow"))?;
         *covered = span.end;
     }

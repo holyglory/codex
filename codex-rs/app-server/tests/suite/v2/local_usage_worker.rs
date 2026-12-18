@@ -40,8 +40,15 @@ async fn review_worker_enforces_memory_deadline_and_abandoned_pipe() -> Result<(
     let home = TempDir::new()?;
     let mut store = UsageStore::open(home.path())?;
     for id in 0..96 {
-        let fact = fixture_fact(&format!("op-{id}"), "agent", "turn", "repo", /*base*/ 100, /*tokens*/ 1)
-            .with_activity(format!("activity-{id}"), "implementation");
+        let fact = fixture_fact(
+            &format!("op-{id}"),
+            "agent",
+            "turn",
+            "repo",
+            /*base*/ 100,
+            /*tokens*/ 1,
+        )
+        .with_activity(format!("activity-{id}"), "implementation");
         store.append_record(fact)?;
     }
     UsagePublisher::open_at(store.root())?.publish_batch(JournalReadLimits {
@@ -50,8 +57,12 @@ async fn review_worker_enforces_memory_deadline_and_abandoned_pipe() -> Result<(
     })?;
     let pin = store.root().join(".readers.lock");
     drop(store);
-    let issue = async |input: &mut ChildStdin, budget: Duration, cursor: Option<&str>| -> Result<()> {
-        let args = json!({"action":"performance_review","scope":"current_chat","outcome_cursor":cursor});
+    let issue = async |input: &mut ChildStdin,
+                       budget: Duration,
+                       cursor: Option<&str>|
+           -> Result<()> {
+        let args =
+            json!({"action":"performance_review","scope":"current_chat","outcome_cursor":cursor});
         let home = home.path().as_os_str();
         let bytes = serde_json::to_vec(&(home, home, "agent", 12_000, args))?;
         input.write_u64(u64::try_from(budget.as_nanos())?).await?;
@@ -80,13 +91,17 @@ async fn review_worker_enforces_memory_deadline_and_abandoned_pipe() -> Result<(
         let mut output = child.stdout.take().context("missing worker stdout")?;
         issue(&mut input, timeout_budget, /*cursor*/ None).await?;
         let first = timeout(timeout_budget, reply(&mut output)).await??;
-        let next = first["outcomes"]["nextCursor"].as_str().context("multi-page review")?;
+        let next = first["outcomes"]["nextCursor"]
+            .as_str()
+            .context("multi-page review")?;
         let pid = child.id().context("worker exited early")?;
         let limits = std::fs::read_to_string(format!("/proc/{pid}/limits"))?;
-        let address_space = limits.lines()
+        let address_space = limits
+            .lines()
             .find_map(|line| line.strip_prefix("Max address space"))
             .context("worker address-space limit")?;
-        let bounds = address_space.split_ascii_whitespace()
+        let bounds = address_space
+            .split_ascii_whitespace()
             .take(2)
             .map(str::parse::<u64>)
             .collect::<Result<Vec<_>, _>>()?;
@@ -96,17 +111,24 @@ async fn review_worker_enforces_memory_deadline_and_abandoned_pipe() -> Result<(
         // A continuation only copies the frozen result. A new review must
         // open a reader and block behind this same exclusive lock.
         let lock = std::fs::File::options().read(true).write(true).open(&pin)?;
-        lock.try_lock().context("a materialized review retained a source pin")?;
+        lock.try_lock()
+            .context("a materialized review retained a source pin")?;
         issue(&mut input, timeout_budget, Some(next)).await?;
         let second = timeout(timeout_budget, reply(&mut output)).await??;
-        assert_ne!(second["outcomes"]["nextCursor"], first["outcomes"]["nextCursor"]);
+        assert_ne!(
+            second["outcomes"]["nextCursor"],
+            first["outcomes"]["nextCursor"]
+        );
         if exit == 124 {
             issue(&mut input, Duration::from_millis(200), /*cursor*/ None).await?;
         } else {
             issue(&mut input, timeout_budget, /*cursor*/ None).await?;
             drop(input);
         }
-        assert_eq!(timeout(Duration::from_secs(5), child.wait()).await??.code(), Some(exit));
+        assert_eq!(
+            timeout(Duration::from_secs(5), child.wait()).await??.code(),
+            Some(exit)
+        );
     }
     Ok(())
 }

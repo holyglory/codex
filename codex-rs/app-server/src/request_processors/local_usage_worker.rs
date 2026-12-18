@@ -19,8 +19,7 @@ pub fn dispatch_usage_worker() {
             let _entered = runtime.as_ref().map_err(std::io::Error::kind)?.enter();
             let (home, params): (OsString, LocalUsageSummaryParams) =
                 serde_json::from_slice(request)?;
-            let response = super::validate(&params)
-                .and_then(|()| super::read(home.into(), params));
+            let response = super::validate(&params).and_then(|()| super::read(home.into(), params));
             Ok(serde_json::to_vec(&response)?)
         }
     });

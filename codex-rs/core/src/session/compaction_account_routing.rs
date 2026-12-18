@@ -38,8 +38,8 @@ impl Session {
                 metadata.phase(),
                 CompactionPhase::PreTurn | CompactionPhase::MidTurn | CompactionPhase::PostTurn
             );
-        let model_rejected = can_switch
-            && self.record_model_access_rejection(turn, sending_account, model, error);
+        let model_rejected =
+            can_switch && self.record_model_access_rejection(turn, sending_account, model, error);
         let streak = request_store.get_or_init(LongCapacityRejections::default);
         let rejected = match error.details() {
             CodexErrorDetails::UsageLimitReached(limit) => {
@@ -62,7 +62,10 @@ impl Session {
         // A retired previous model should not force an otherwise healthy chat off
         // its account. The remote compactor tries the current model first.
         if model_rejected
-            && matches!(metadata.implementation(), CompactionImplementation::ResponsesCompactionV2)
+            && matches!(
+                metadata.implementation(),
+                CompactionImplementation::ResponsesCompactionV2
+            )
             && should_retry_with_current_model(error, turn, &previous)
         {
             return Ok(None);

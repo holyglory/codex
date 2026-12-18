@@ -56,11 +56,11 @@ impl Sources {
         {
             return Err(invalid("review projection and manifest frontiers disagree"));
         }
-        let mut clustered = crate::review_accelerator::select_paged(
-            root, &projection, &pages, range, filter,
-        );
+        let mut clustered =
+            crate::review_accelerator::select_paged(root, &projection, &pages, range, filter);
         if clustered.is_none() && !pages.is_empty() {
-            projection.contribution_fragments = crate::metadata_pages::review_fragments(root, &pages)?;
+            projection.contribution_fragments =
+                crate::metadata_pages::review_fragments(root, &pages)?;
             clustered = crate::review_accelerator::selection(root, &projection, range, filter);
         }
         Ok(Self {

@@ -75,7 +75,9 @@ fn serve(
                     match timer.recv_timeout(left) {
                         Ok(None) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if !limits::memory().is_ok_and(|info| info.pti_resident_size <= limits::MAX_BYTES) {
+                            if !limits::memory()
+                                .is_ok_and(|info| info.pti_resident_size <= limits::MAX_BYTES)
+                            {
                                 stop(125);
                             }
                         }

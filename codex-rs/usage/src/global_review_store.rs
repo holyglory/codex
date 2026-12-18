@@ -133,7 +133,9 @@ impl GlobalReviewPublisher {
         // second compaction pass only delays publication.
         let all_sources = |reader: &UsageReader| {
             crate::report_sources::Sources::for_window(
-                reader, TimeRange::all(), &crate::UsageFilter::default(),
+                reader,
+                TimeRange::all(),
+                &crate::UsageFilter::default(),
             )
         };
         let mut sources = all_sources(&self.reader)?;
@@ -163,9 +165,9 @@ impl GlobalReviewPublisher {
         let _registration = self.cancellation.register(&connection)?;
         storage_file::protect_existing(&database)?;
         self.cancellation.check()?;
-        let report = self
-            .reader
-            .background_performance_review(connection, &self.cancellation, sources)?;
+        let report =
+            self.reader
+                .background_performance_review(connection, &self.cancellation, sources)?;
         self.cancellation.check()?;
         let manifest = self.reader.manifest();
         let latest = UsageJournal::new(self.root.join("events.jsonl")).checkpoint()?;
@@ -321,7 +323,13 @@ fn planning_ready(
             let selected =
                 crate::review_compaction::selection(&reader.root, descriptor, TimeRange::all());
             files.extend(selected.map_or_else(
-                || descriptor.contribution_fragments.iter().map(|f| f.file.clone()).collect(),
+                || {
+                    descriptor
+                        .contribution_fragments
+                        .iter()
+                        .map(|f| f.file.clone())
+                        .collect()
+                },
                 |rows| rows.into_iter().map(|(file, _)| file).collect::<Vec<_>>(),
             ));
         }

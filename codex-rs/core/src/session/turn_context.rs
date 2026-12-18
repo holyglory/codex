@@ -1455,7 +1455,8 @@ impl Session {
             .await;
         // Profile selection can probe credentials while this context is built during startup.
         // Keep that request state off the session initialization poll stack.
-        let turn_auth = Box::pin(self.select_turn_auth(&per_turn_config, &model_info.slug, build_mode)).await;
+        let turn_auth =
+            Box::pin(self.select_turn_auth(&per_turn_config, &model_info.slug, build_mode)).await;
         let turn_auth_manager = turn_auth
             .lease
             .as_ref()

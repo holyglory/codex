@@ -59,13 +59,18 @@ struct Cache {
 
 impl Cache {
     const fn new() -> Self {
-        Self { idle: None, expiring: false }
+        Self {
+            idle: None,
+            expiring: false,
+        }
     }
 
     fn expire(cache: &'static Mutex<Self>, mut wait: Duration) {
         loop {
             thread::sleep(wait);
-            let mut slot = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((_, until)) = &slot.idle
                 && let Some(remaining) = until.checked_duration_since(Instant::now())
             {
@@ -93,7 +98,11 @@ impl ReviewWorker {
 
     /// Run from the caller's cancellable blocking task. Returning the worker to
     /// the cache requires consuming one complete, correctly typed reply.
-    pub fn request<T: DeserializeOwned>(self, request: &impl Serialize, until: Instant) -> Result<T> {
+    pub fn request<T: DeserializeOwned>(
+        self,
+        request: &impl Serialize,
+        until: Instant,
+    ) -> Result<T> {
         static TOOL: Mutex<Cache> = Mutex::new(Cache::new());
         static LOCAL: Mutex<Cache> = Mutex::new(Cache::new());
         let (cache, role) = match self {
@@ -147,7 +156,11 @@ pub(crate) fn publish_global(
     }
     // On interruption the next publisher reclaims the abandoned candidate
     // under its exclusive writer lock. Never extend the deadline for cleanup.
-    Worker::start("global")?.exchange(serde_json::to_vec(root.as_os_str())?, until, Some(cancellation))
+    Worker::start("global")?.exchange(
+        serde_json::to_vec(root.as_os_str())?,
+        until,
+        Some(cancellation),
+    )
 }
 
 fn publish(root: &Path, cancellation: Arc<GlobalReviewCancellation>) -> Result<()> {
@@ -168,7 +181,11 @@ pub(crate) fn maintain_index(
     if !enabled() {
         return crate::review_accelerator::maintain(root);
     }
-    Worker::start("index")?.exchange(serde_json::to_vec(root.as_os_str())?, until, Some(cancellation))
+    Worker::start("index")?.exchange(
+        serde_json::to_vec(root.as_os_str())?,
+        until,
+        Some(cancellation),
+    )
 }
 
 fn unavailable() -> StorageError {
@@ -240,28 +257,37 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()?;
         // Establish ownership before any fallible setup.
-        let mut worker = Self { child, sender: None, io: None };
+        let mut worker = Self {
+            child,
+            sender: None,
+            io: None,
+        };
         let mut input = worker.child.stdin.take().ok_or_else(unavailable)?;
         let mut output = worker.child.stdout.take().ok_or_else(unavailable)?;
         let (sender, receiver) = mpsc::sync_channel::<Exchange>(/*bound*/ 1);
         worker.sender = Some(sender);
         // A pipe write can block as well as a read. The owner always keeps
         // the process handle and can interrupt either operation by killing it.
-        worker.io = Some(thread::Builder::new()
-            .name("usage-review-pipe".into())
-            .spawn(move || {
-                for action in receiver {
-                    let left = action.until.saturating_duration_since(Instant::now()).min(TIME_LIMIT);
-                    let result = input
-                        .write_all(&(left.as_nanos() as u64).to_be_bytes())
-                        .and_then(|()| write_frame(&mut input, &action.request))
-                        .and_then(|()| read_frame(&mut output));
-                    let failed = result.is_err();
-                    if action.reply.send(result).is_err() || failed {
-                        break;
+        worker.io = Some(
+            thread::Builder::new()
+                .name("usage-review-pipe".into())
+                .spawn(move || {
+                    for action in receiver {
+                        let left = action
+                            .until
+                            .saturating_duration_since(Instant::now())
+                            .min(TIME_LIMIT);
+                        let result = input
+                            .write_all(&(left.as_nanos() as u64).to_be_bytes())
+                            .and_then(|()| write_frame(&mut input, &action.request))
+                            .and_then(|()| read_frame(&mut output));
+                        let failed = result.is_err();
+                        if action.reply.send(result).is_err() || failed {
+                            break;
+                        }
                     }
-                }
-            })?);
+                })?,
+        );
         Ok(worker)
     }
 
@@ -278,7 +304,11 @@ impl Worker {
         self.sender
             .as_ref()
             .ok_or_else(unavailable)?
-            .try_send(Exchange { request, until, reply })
+            .try_send(Exchange {
+                request,
+                until,
+                reply,
+            })
             .map_err(|_| unavailable())?;
         loop {
             let left = check(until, cancellation)?;

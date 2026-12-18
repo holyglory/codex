@@ -41,7 +41,11 @@ impl Default for Admission {
 static HEADLINES: LazyLock<Arc<Admission>> = LazyLock::new(Arc::default);
 static RICH: LazyLock<Arc<Admission>> = LazyLock::new(Arc::default);
 
-pub(super) async fn summary(home: PathBuf, params: LocalUsageSummaryParams, until: Instant) -> ReadResult {
+pub(super) async fn summary(
+    home: PathBuf,
+    params: LocalUsageSummaryParams,
+    until: Instant,
+) -> ReadResult {
     let headline =
         !params.include_review && params.record_limit == 0 && params.operation_limit == 0;
     if !headline && Instant::now() >= until {

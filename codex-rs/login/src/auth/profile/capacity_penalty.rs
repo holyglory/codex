@@ -88,7 +88,10 @@ impl CapacityPenaltyStore {
             .into_iter()
             .filter_map(|(account_id, account)| {
                 let mut count = account.penalties.len();
-                if model_key.as_ref().is_some_and(|key| account.rejected_models.contains_key(key)) {
+                if model_key
+                    .as_ref()
+                    .is_some_and(|key| account.rejected_models.contains_key(key))
+                {
                     count = count.saturating_add(access_penalty);
                 }
                 (count > 0).then_some((account_id, count))
@@ -111,7 +114,9 @@ impl CapacityPenaltyStore {
             return Ok(*expiry);
         }
         if account.rejected_models.len() >= MAX_REJECTED_MODELS
-            && let Some(oldest) = account.rejected_models.iter()
+            && let Some(oldest) = account
+                .rejected_models
+                .iter()
                 .min_by_key(|(_, expiry)| **expiry)
                 .map(|(key, _)| key.clone())
         {
@@ -166,7 +171,10 @@ impl CapacityPenaltyStore {
             }
         }
         let observation = observation(account, consecutive, penalty_applied);
-        if account.chats.is_empty() && account.penalties.is_empty() && account.rejected_models.is_empty() {
+        if account.chats.is_empty()
+            && account.penalties.is_empty()
+            && account.rejected_models.is_empty()
+        {
             state.accounts.remove(account_id);
         }
         self.save(&state)?;
@@ -237,7 +245,9 @@ fn prune_expired(state: &mut CapacityState, now: i64) -> bool {
         account.rejected_models.retain(|_, expiry| *expiry > now);
         changed |= old_models != account.rejected_models.len();
         account.chats.retain(|_, chat| chat.consecutive > 0);
-        !account.chats.is_empty() || !account.penalties.is_empty() || !account.rejected_models.is_empty()
+        !account.chats.is_empty()
+            || !account.penalties.is_empty()
+            || !account.rejected_models.is_empty()
     });
     changed
 }

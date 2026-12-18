@@ -12,25 +12,32 @@ use codex_protocol::error::CodexErrorSubreason;
 /// A missing deployment or misspelled model alone says nothing about account access.
 pub(crate) fn is_model_access_rejection(error: &CodexErr, model: &str) -> bool {
     let names_requested_model = |message: &str| {
-        message.trim().strip_prefix("The '").and_then(|message| {
-            message.strip_suffix("' model is not supported when using Codex with a ChatGPT account.")
-        }).map(|name| name == model)
+        message
+            .trim()
+            .strip_prefix("The '")
+            .and_then(|message| {
+                message.strip_suffix(
+                    "' model is not supported when using Codex with a ChatGPT account.",
+                )
+            })
+            .map(|name| name == model)
     };
     match error.details() {
         CodexErrorDetails::ModelNotFound {
             message,
             status: None | Some(http::StatusCode::BAD_REQUEST),
-        } => names_requested_model(message).unwrap_or(
-            error.subreason() == Some(CodexErrorSubreason::ModelNotInAccessibleCatalog)
-        ),
+        } => names_requested_model(message)
+            .unwrap_or(error.subreason() == Some(CodexErrorSubreason::ModelNotInAccessibleCatalog)),
         // Older HTTP 400 responses used a top-level detail instead of a typed error.
-        CodexErrorDetails::InvalidRequest(body) => {
-            serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+        CodexErrorDetails::InvalidRequest(body) => serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|value| {
                 value.get("error").is_none()
-                    && value.get("detail").and_then(serde_json::Value::as_str)
-                        .and_then(names_requested_model) == Some(true)
-            })
-        }
+                    && value
+                        .get("detail")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(names_requested_model)
+                        == Some(true)
+            }),
         _ => false,
     }
 }
@@ -49,17 +56,23 @@ impl Session {
         {
             return false;
         }
-        let Some(lease) = turn.extension_data.get::<AuthManagerLease>()
+        let Some(lease) = turn
+            .extension_data
+            .get::<AuthManagerLease>()
             .filter(|lease| lease.automatically_selected())
         else {
             return false;
         };
-        let Some(account_id) = managed_chatgpt_profile_id(&lease)
-            .filter(|id| Some(*id) == sending_account)
+        let Some(account_id) =
+            managed_chatgpt_profile_id(&lease).filter(|id| Some(*id) == sending_account)
         else {
             return false;
         };
-        let Some(router) = self.services.thread_extension_data.get::<SharedProfileAuthRouter>() else {
+        let Some(router) = self
+            .services
+            .thread_extension_data
+            .get::<SharedProfileAuthRouter>()
+        else {
             return false;
         };
         // This turn's exclusion set remains authoritative even if persistence fails.

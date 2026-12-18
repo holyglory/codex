@@ -550,8 +550,11 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
                 connection,
                 &builder.cancellation,
                 crate::report_sources::Sources::for_window(
-                    &builder.reader, TimeRange::all(), &UsageFilter::default(),
-                ).expect("admitted inputs"),
+                    &builder.reader,
+                    TimeRange::all(),
+                    &UsageFilter::default(),
+                )
+                .expect("admitted inputs"),
             )
             .expect("background same formulas"),
         expected
@@ -639,12 +642,23 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
     );
     let range = TimeRange::from_millis(/*start_ms*/ 4, /*end_ms*/ 56).expect("clipped interval");
     let expected = crate::report_metrics::grouped_interval_metrics(
-        &connection, &expanded, range.start_ms(), range.end_ms(),
-    ).expect("independent SQL timing groups");
+        &connection,
+        &expanded,
+        range.start_ms(),
+        range.end_ms(),
+    )
+    .expect("independent SQL timing groups");
     let actual = crate::report_metrics::interval_metrics(
-        &connection, operations, range, Some(&builder.cancellation),
-    ).expect("all timing groups");
-    let combined = actual.outcomes.into_iter().chain(actual.facets)
+        &connection,
+        operations,
+        range,
+        Some(&builder.cancellation),
+    )
+    .expect("all timing groups");
+    let combined = actual
+        .outcomes
+        .into_iter()
+        .chain(actual.facets)
         .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(combined, expected);
 }
@@ -1044,7 +1058,9 @@ fn global_analytics_manifest_replacement_during_admission_publishes_pinned_sourc
     let deadline = Instant::now() + Duration::from_secs(/*secs*/ 5);
     let (admitted, publication) = std::thread::scope(|scope| {
         let worker = scope.spawn(move || builder.publish());
-        while Arc::strong_count(&original_manifest) <= original_references && Instant::now() < deadline {
+        while Arc::strong_count(&original_manifest) <= original_references
+            && Instant::now() < deadline
+        {
             std::thread::yield_now();
         }
         let admitted = Arc::strong_count(&original_manifest) > original_references;

@@ -92,10 +92,13 @@ impl Groups {
         activity: &str,
     ) -> Result<Membership> {
         let outcome = if work[2].is_some() {
-            let [project, stream, outcome] = work.map(|field| {
-                field.map(|value| self.names.id(value)).transpose()
-            });
-            index(&mut self.metrics, &mut self.outcomes, [project?, stream?, outcome?])?
+            let [project, stream, outcome] =
+                work.map(|field| field.map(|value| self.names.id(value)).transpose());
+            index(
+                &mut self.metrics,
+                &mut self.outcomes,
+                [project?, stream?, outcome?],
+            )?
         } else {
             UNATTRIBUTED
         };
@@ -111,7 +114,11 @@ impl Groups {
             &mut self.facets,
             (phase_name, Some(activity_name)),
         )?;
-        Ok(Membership { outcome, phase, activity })
+        Ok(Membership {
+            outcome,
+            phase,
+            activity,
+        })
     }
 
     // Encode only final labels, not one JSON array per operation. Keep the
@@ -126,14 +133,18 @@ impl Groups {
         // A single interned label may occur in many output keys.
         let mut remaining = MAX_LABEL_BYTES;
         let mut charge = |bytes: usize| -> Result<()> {
-            remaining = remaining.checked_sub(bytes)
+            remaining = remaining
+                .checked_sub(bytes)
                 .ok_or_else(|| invalid("review interval labels exceed their capacity"))?;
             Ok(())
         };
         let mut activities = HashMap::<u16, Vec<String>>::new();
         for (bucket, activity) in self.activities {
             charge(name(activity).len())?;
-            activities.entry(bucket).or_default().push(name(activity).to_owned());
+            activities
+                .entry(bucket)
+                .or_default()
+                .push(name(activity).to_owned());
         }
         let mut emit = |id: u16, label: String| {
             let metrics = mem::take(&mut self.metrics[usize::from(id)]);
@@ -160,7 +171,9 @@ impl Groups {
                 None => serde_json::to_string(&[phase])?,
             };
             charge(key.len())?;
-            report.facets.insert(key, mem::take(&mut self.metrics[usize::from(id)]));
+            report
+                .facets
+                .insert(key, mem::take(&mut self.metrics[usize::from(id)]));
         }
         Ok(report)
     }

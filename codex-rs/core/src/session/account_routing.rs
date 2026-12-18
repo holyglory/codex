@@ -302,7 +302,11 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "only one caller may transfer the turn's admission slot, and competing callers use try_lock"
     )]
-    pub(super) async fn failover_turn_auth(&self, turn: &TurnContext, model: &str) -> Option<TurnContext> {
+    pub(super) async fn failover_turn_auth(
+        &self,
+        turn: &TurnContext,
+        model: &str,
+    ) -> Option<TurnContext> {
         let lease = turn.extension_data.get::<AuthManagerLease>()?;
         let account_id = managed_chatgpt_profile_id(lease.as_ref())?;
         let rejected = turn.extension_data.get_or_init(RejectedProfiles::default);
