@@ -129,6 +129,7 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
 #[test]
 fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> Result<()> {
     const DAY: i64 = 86_400_000;
+    const HISTORY: usize = 16_384;
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let journal = UsageJournal::new(root.join("events.jsonl"));
@@ -146,7 +147,28 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
         row
     };
     journal.append_record(token("reused", DAY, "first"))?;
-    publisher.publish_batch(limits)?;
+    // Cross the old proof limit with real retired rows from a single
+    // publication. They still participate in record-ID winner selection.
+    journal.append_batch(
+        (0..HISTORY)
+            .map(|n| {
+                crate::JournalPayload::Record(
+                    crate::UsageRecord::new_millis(
+                        format!("history-{n}"),
+                        DAY,
+                        /*input_tokens*/ 0,
+                        /*output_tokens*/ 0,
+                    )
+                    .with_repository("repo-a")
+                    .with_thread("first"),
+                )
+            })
+            .collect(),
+    )?;
+    publisher.publish_batch(crate::JournalReadLimits {
+        max_entries: HISTORY + 1,
+        max_bytes: 32 << 20,
+    })?;
     for n in 1..8 {
         journal.append_record(token(&format!("current-{n}"), 9 * DAY, "first"))?;
         publisher.publish_batch(limits)?;
@@ -155,7 +177,7 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     let mut retention = crate::detail_retention::Maintenance::default();
     retention.advance_admission(root, policy, 10 * DAY)?;
     crate::token_rollup::compact_one(root, policy, 10 * DAY)?;
-    retention.step_index(root, /*max_entries*/ 64)?;
+    retention.step_index(root, HISTORY + 2)?;
     journal.append_correction(crate::UsageCorrection::new(
         "adjustment",
         "current-1",
@@ -171,7 +193,7 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     // its canonical files and normal winner selection, including corrections.
     let compare = |filter: &UsageFilter| -> Result<bool> {
         let reader = UsageReader::open_at(root)?;
-        assert_eq!(reader.manifest().retired_observations, 1);
+        assert_eq!(reader.manifest().retired_observations, HISTORY as u64 + 1);
         let range = TimeRange::from_millis(/*start_ms*/ 0, 10 * DAY)?;
         let db = crate::duckdb_connection::open_read_in_memory(
             crate::duckdb_connection::ReadBudget::Report,
@@ -200,6 +222,21 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     };
     let both = UsageFilter::default().for_repository("repo-a");
     assert!(compare(&both)?);
+    // A fully checked history remains unique when the admission floor
+    // advances. A damaged filter disables the shortcut, and reclamation
+    // must keep its file until the last pin is released.
+    let proof = storage::load(root).unwrap().proof.unwrap();
+    assert!(proof.covers(11 * DAY));
+    let file = root.join("segments").join(&proof.filter.file);
+    let selected = proof.select(root, /*append_start*/ 1, &[]).unwrap();
+    fs::write(&file, b"incomplete")?;
+    assert!(!compare(&both)?);
+    assert!(!maintain(root)?);
+    assert!(file.is_file());
+    assert!(compare(&both)?);
+    drop(selected);
+    assert!(!maintain(root)?);
+    assert!(!file.exists());
     // A replay of an admitted ID is already reconciled by the journal.
     journal.append_record(token("current-1", 8 * DAY, "second"))?;
     journal.append_record(token("late", 4 * DAY, "second"))?;
@@ -299,6 +336,7 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let mut abandoned = None;
     let mut writer = storage::Writer::acquire(&root)?.unwrap();
     let result = writer.write_run(
+        storage::Contents::Parquet,
         &mut [descriptor.contribution_fragments[0].file.clone()],
         /*rows*/ 1,
         /*first*/ 1_100,

@@ -25,7 +25,7 @@ const PENDING: &str = ".clustered-review.tmp";
 const MARKERS: &str = "clustered-review";
 const PREFIX: &str = "clustered-review-";
 const MAX_METADATA: u64 = 8 << 20;
-const MAX_OUTPUT: u64 = 128 << 20;
+pub(super) const MAX_OUTPUT: u64 = 128 << 20;
 const DISK_BUDGET: u64 = 4 << 30;
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -114,10 +114,29 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Contents {
+    Parquet,
+    IdFilter,
+}
+
+impl Contents {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Parquet => ".parquet",
+            Self::IdFilter => ".ids",
+        }
+    }
+
+    fn accepts(self, name: &str) -> bool {
+        name.strip_prefix(PREFIX)
+            .and_then(|id| id.strip_suffix(self.suffix()))
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    }
+}
+
 pub(crate) fn valid_name(name: &str) -> bool {
-    name.strip_prefix(PREFIX)
-        .and_then(|id| id.strip_suffix(".parquet"))
-        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    Contents::Parquet.accepts(name)
 }
 
 pub(super) fn digest(value: &impl Serialize) -> Result<String> {
@@ -154,8 +173,15 @@ pub(super) fn load(root: &Path) -> Option<Index> {
             .operations
             .iter()
             .chain(&index.contributions)
-            .all(|run| {
-                valid_name(&run.file)
+            .map(|run| (Contents::Parquet, run))
+            .chain(
+                index
+                    .proof
+                    .iter()
+                    .map(|proof| (Contents::IdFilter, &proof.filter)),
+            )
+            .all(|(contents, run)| {
+                contents.accepts(&run.file)
                     && files.insert(&run.file)
                     && (1..=MAX_OUTPUT).contains(&run.data.bytes)
                     && (1..=MAX_METADATA).contains(&run.proof.bytes)
@@ -211,13 +237,17 @@ impl<'a> Writer<'a> {
             .operations
             .iter()
             .chain(&index.contributions)
+            .chain(index.proof.iter().map(|proof| &proof.filter))
             .map(|run| run.file.as_str())
             .collect::<HashSet<_>>();
         let mut used = 0u64;
         for entry in fs::read_dir(self.root.join(MARKERS))? {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|name| valid_name(name)) else {
+            let Some(name) = name
+                .to_str()
+                .filter(|name| valid_name(name) || Contents::IdFilter.accepts(name))
+            else {
                 continue;
             };
             if !entry.file_type()?.is_file() {
@@ -257,6 +287,7 @@ impl<'a> Writer<'a> {
 
     pub(super) fn write_run(
         &mut self,
+        contents: Contents,
         sources: &mut [String],
         rows: u64,
         first: i64,
@@ -271,7 +302,7 @@ impl<'a> Writer<'a> {
         check_reserve(self.root, MAX_OUTPUT + MAX_METADATA)?;
         let sources_hash = blake3::hash(&bytes).to_hex().to_string();
         let id = digest(&(&sources_hash, std::process::id(), SystemTime::now()))?;
-        let file = format!("{PREFIX}{id}.parquet");
+        let file = format!("{PREFIX}{id}{}", contents.suffix());
         let marker = self.root.join(MARKERS).join(&file);
         let path = self.root.join("segments").join(&file);
         if exists(&path)? {

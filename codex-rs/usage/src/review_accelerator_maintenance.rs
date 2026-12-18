@@ -166,6 +166,7 @@ impl Builder<'_> {
             }
         };
         let run = self.writer.write_run(
+            storage::Contents::Parquet,
             &mut batch.sources,
             batch.rows,
             batch.first,
@@ -195,6 +196,7 @@ impl Builder<'_> {
                         self.writer.root,
                         connection,
                         std::slice::from_ref(&run.file),
+                        &[],
                     )
                     .is_none()
                 {
@@ -391,10 +393,16 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             .index
             .proof
             .as_ref()
-            .is_none_or(|proof| !proof.covers(cutoff))
+            .is_none_or(|proof| !proof.covers(cutoff) || proof.filter.pin(root).is_none())
     {
+        // Start a fresh bounded pass if the last sort used our scan budget.
+        // The worker never needs both DuckDB sort buffers and all ID hashes.
+        if started.elapsed() >= PASS && !builder.writer.full() {
+            return Ok(true);
+        }
+        drop(builder.connection.take());
         builder.index.proof =
-            Proof::build(root, &manifest.value, &builder.index.contributions, cutoff);
+            Proof::build(&mut builder.writer, &builder.index.contributions, started);
     }
     tail.retain(|fragment| !builder.covered.contains(&fragment.file));
     if !pages.is_empty()

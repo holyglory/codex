@@ -28,12 +28,17 @@ fn private_replay_large_chat_reviews() -> Result<()> {
         }
         assert!(passes < 100);
     }
-    let index: serde_json::Value = serde_json::from_slice(&fs::read(root.join("clustered-review.json"))?)?;
+    let index: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("clustered-review.json"))?)?;
     let runs = &index[1];
     let entries = |rows: &serde_json::Value| rows.as_array().map_or(0, Vec::len);
-    eprintln!("Index ready operations={} contributions={} admittedIds={} remaining={}",
-        entries(&runs["operations"]), entries(&runs["contributions"]),
-        entries(&runs["proof"]["hashes"]), entries(&runs["prefix"]["tail"]));
+    eprintln!(
+        "Index ready operations={} contributions={} admittedIds={} remaining={}",
+        entries(&runs["operations"]),
+        entries(&runs["contributions"]),
+        runs["proof"]["filter"]["rows"].as_u64().unwrap_or_default(),
+        entries(&runs["prefix"]["tail"])
+    );
     let source = UsageReader::open_review_at(root.clone())?;
     let manifest = source.manifest();
     assert_eq!(manifest.watermark, source.journal_watermark());
@@ -61,8 +66,14 @@ fn private_replay_large_chat_reviews() -> Result<()> {
             let report = reader.performance_review(TimeRange::all(), &filter)?;
             let elapsed = start.elapsed();
             let status = fs::read_to_string("/proc/self/status")?;
-            let peak = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
-            eprintln!("Chat records={} operations={count} iteration={iteration} open={opened:?} total={elapsed:?} {peak}", totals.records);
+            let peak = status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .unwrap();
+            eprintln!(
+                "Chat records={} operations={count} iteration={iteration} open={opened:?} total={elapsed:?} {peak}",
+                totals.records
+            );
             assert!(elapsed < TIME_LIMIT);
             assert_eq!(report["counts"]["operations"], count);
             for (category, expected) in [
@@ -71,8 +82,12 @@ fn private_replay_large_chat_reviews() -> Result<()> {
                 ("output_tokens", totals.output_tokens),
                 ("reasoning_output_tokens", totals.reasoning_output_tokens),
             ] {
-                let row = report["tokens"].as_array().unwrap().iter()
-                    .find(|row| row["category"] == category).expect("token category");
+                let row = report["tokens"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["category"] == category)
+                    .expect("token category");
                 assert_eq!(row["measuredTokens"], expected, "{category}");
             }
             assert_eq!(report["outcomes"]["timing"], report["timing"]);
@@ -85,18 +100,35 @@ fn private_replay_large_chat_reviews() -> Result<()> {
         let start = Instant::now();
         let reader = UsageReader::open_review_at(root.clone())?;
         let end = manifest.watermark_at_ms.saturating_add(1);
+        let range = TimeRange::from_millis(/*start_ms*/ 0, end)?;
+        let view = reader.prepare_window(range, &filter)?;
+        let summary = view.summary()?;
+        let report = view.performance_review()?;
+        eprintln!("Historical summary and review in {:?}", start.elapsed());
+        assert!(start.elapsed() < TIME_LIMIT);
+        assert_eq!(
+            summary["counts"]["operations"],
+            report["counts"]["operations"]
+        );
+        let start = Instant::now();
         let range = TimeRange::from_millis(end - 86_400_000, end)?;
         let view = reader.prepare_window(range, &filter)?;
         let summary = view.summary()?;
         let report = view.performance_review()?;
         eprintln!("Finite summary and review in {:?}", start.elapsed());
         assert!(start.elapsed() < TIME_LIMIT);
-        assert_eq!(summary["counts"]["operations"], report["counts"]["operations"]);
+        assert_eq!(
+            summary["counts"]["operations"],
+            report["counts"]["operations"]
+        );
     }
     drop(source);
     let start = Instant::now();
     crate::projection_storage::tests::verify_private_global_review(&root)?;
-    eprintln!("Verified global publication and restart in {:?}", start.elapsed());
+    eprintln!(
+        "Verified global publication and restart in {:?}",
+        start.elapsed()
+    );
     assert!(start.elapsed() < TIME_LIMIT);
     Ok(())
 }

@@ -231,7 +231,7 @@ impl Selection {
         if tail.len() <= MAX_PARQUET_FILES {
             self.proof = index
                 .proof
-                .map(|proof| proof.select(self.contributions.len(), tail));
+                .and_then(|proof| proof.select(root, self.contributions.len(), tail));
         }
         if tail.len() > MAX_PARQUET_FILES {
             // Recover existing validated compactions for the unbuilt suffix.

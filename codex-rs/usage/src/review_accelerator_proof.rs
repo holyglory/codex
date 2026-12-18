@@ -1,150 +1,260 @@
 //! A proof belongs to the immutable contribution runs in the checksummed
 //! index. Removing whole runs preserves uniqueness. Adding rows must either
 //! extend the proof or discard it before publishing the new index.
-use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
 
+use arrow_array::StringArray;
 use duckdb::Connection;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 use serde::Serialize;
 
 use super::Fragment;
 use super::Run;
 use super::Selection;
-use crate::JournalCheckpoint;
-use crate::RecordIdEntry;
-use crate::UsageManifest;
+use super::storage;
 use crate::UsageReader;
+use crate::UsageRecord;
 use crate::id_hash;
 use crate::id_index::ID_HASH_VERSION;
-use crate::id_index::exact_id_lookup;
-use crate::review_storage::MAX_PARQUET_FILES;
 use crate::review_storage::parquet_source;
+use crate::storage_file;
 
-const MAX_OLD_IDS: usize = 16_384;
 const MAX_APPEND_ROWS: usize = 16_384;
 const MAX_ID_BYTES: usize = 1_024;
-// Admission advances even during idle periods. Prove a little extra history
-// so that the next small advance need not invalidate an otherwise useful run.
-const LOOKAHEAD_MS: i64 = 5 * 60 * 1_000;
+const PAGE_ROWS: usize = 8_192;
+const KEY_BYTES: usize = size_of::<u32>();
+const PAGE_BYTES: usize = PAGE_ROWS * KEY_BYTES;
+// Reserve time for the bounded in-memory sort, write and atomic publish.
+const SCAN_DEADLINE: Duration = Duration::from_secs(45);
+
+#[derive(Deserialize, Serialize)]
+struct Page {
+    last: u64,
+    checksum: String,
+}
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Proof {
     pub(super) through: i64,
     hash_version: u32,
-    // Hashes can only rule out a collision. A hit always falls back to exact
-    // duplicate selection, even if it is merely a routing hash collision.
-    hashes: Vec<u64>,
+    pub(super) filter: Run,
+    pages: Vec<Page>,
 }
 
 pub(super) struct Selected {
     proof: Proof,
     append_start: usize,
+    _pin: File,
 }
 
 impl Proof {
     pub(super) fn covers(&self, cutoff: i64) -> bool {
-        self.hash_version == ID_HASH_VERSION && self.through >= cutoff
+        self.hash_version == ID_HASH_VERSION
+            && self.through >= cutoff
+            && self.filter.rows.checked_mul(KEY_BYTES as u64) == Some(self.filter.data_bytes())
+            && self.pages.len() as u64 == self.filter.rows.div_ceil(PAGE_ROWS as u64)
+            && self
+                .pages
+                .windows(2)
+                .all(|pair| pair[0].last < pair[1].last)
     }
 
+    /// Check all immutable IDs together, including those still in the raw
+    /// index. No cutoff or exact-index lookup is needed to prove that these
+    /// rows are distinct. A 64-bit collision rejects the proof outright.
     pub(super) fn build(
-        root: &Path,
-        manifest: &UsageManifest,
+        writer: &mut storage::Writer<'_>,
         runs: &[Run],
-        cutoff: i64,
+        started: Instant,
     ) -> Option<Self> {
-        let through = cutoff.saturating_add(LOOKAHEAD_MS);
-        let files = runs
+        let count = runs
             .iter()
-            .filter(|run| run.first < through)
-            .map(|run| run.file.clone())
-            .collect::<Vec<_>>();
-        let mut old = BTreeMap::new();
-        if !files.is_empty() {
-            let db = crate::duckdb_connection::open_maintenance().ok()?;
-            for batch in files.chunks(MAX_PARQUET_FILES) {
-                let source = parquet_source(root, batch).ok()?;
-                let limit = MAX_OLD_IDS + 1 - old.len();
-                let mut statement = db.prepare(&format!(
-                    "SELECT CASE WHEN octet_length(encode(record_id)) <= {MAX_ID_BYTES} \
-                            THEN record_id END, source_sequence \
-                     FROM {source} WHERE observed_at_ms < {through} LIMIT {limit}"
-                )).ok()?;
-                let mut rows = statement.query([]).ok()?;
-                while let Some(row) = rows.next().ok()? {
-                    let id = row.get::<_, String>(0).ok()?;
-                    let sequence = row.get::<_, u64>(1).ok()?;
-                    if old.len() == MAX_OLD_IDS || old.insert(id, sequence).is_some() {
+            .try_fold(0u64, |sum, run| sum.checked_add(run.rows))?;
+        // At most twice one output file (256 MiB) for the in-place sort.
+        if count == 0 || count > storage::MAX_OUTPUT / KEY_BYTES as u64 || writer.full() {
+            return None;
+        }
+        let mut hashes = Vec::new();
+        hashes
+            .try_reserve_exact(usize::try_from(count).ok()?)
+            .ok()?;
+        for run in runs {
+            let input = File::open(writer.root.join("segments").join(&run.file)).ok()?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(input).ok()?;
+            if u64::try_from(builder.metadata().file_metadata().num_rows()).ok()? != run.rows {
+                return None;
+            }
+            let mask = ProjectionMask::columns(builder.parquet_schema(), ["record_id"]);
+            let batches = builder
+                .with_projection(mask)
+                .with_batch_size(PAGE_ROWS)
+                .build()
+                .ok()?;
+            let mut remaining = run.rows;
+            for batch in batches {
+                if started.elapsed() >= SCAN_DEADLINE {
+                    return None;
+                }
+                let batch = batch.ok()?;
+                remaining = remaining.checked_sub(batch.num_rows() as u64)?;
+                let ids = batch
+                    .column_by_name("record_id")?
+                    .as_any()
+                    .downcast_ref::<StringArray>()?;
+                for id in ids.iter() {
+                    let id = id?;
+                    if id.len() > MAX_ID_BYTES {
                         return None;
                     }
+                    hashes.push(id_hash(id));
                 }
             }
-        }
-        // Every newer observation still has its exact ID in this pinned
-        // raw index. A retained old row can also still be there, but only
-        // at its own sequence. A different sequence proves ID reuse.
-        if !old.is_empty() {
-            let checkpoint = JournalCheckpoint {
-                sequence: manifest.watermark,
-                byte_offset: manifest.journal_byte_offset,
-            };
-            let raw = crate::load_id_index(root, manifest.id_index_file.as_deref(), checkpoint).ok()?;
-            // The manifest owns this exact run list. Correction-only or
-            // replay-only batches can advance its journal checkpoint without
-            // adding observations or replacing the raw index descriptor.
-            if raw.complete_from_sequence != 1
-                || raw.retained_from_at_ms.is_some_and(|floor| floor > cutoff)
-                || raw.runs.iter().any(|run| run.retained_from_at_ms.is_some_and(|floor| floor > cutoff))
-            {
-                return None;
-            }
-            let found = exact_id_lookup::lookup::<RecordIdEntry>(
-                root,
-                &raw.runs,
-                &old.keys().cloned().collect(),
-                id_hash,
-                exact_id_lookup::Duplicates::Reject,
-                |_| Ok(true),
-            ).ok()?;
-            if found.iter().any(|(id, entry)| old.get(id) != Some(&entry.first_sequence)) {
+            if remaining != 0 {
                 return None;
             }
         }
-        let mut hashes = old.keys().map(|id| id_hash(id)).collect::<Vec<_>>();
         hashes.sort_unstable();
-        Some(Self { through, hash_version: ID_HASH_VERSION, hashes })
+        if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+
+        // Route by the full hash. Within each page, retain only the low
+        // four bytes. False positives merely require normal winner selection.
+        // Each page has an independent digest in the authenticated index so
+        // a small journal need not read the entire filter on a cold request.
+        let mut pages = Vec::with_capacity(hashes.len().div_ceil(PAGE_ROWS));
+        let mut sources = runs.iter().map(|run| run.file.clone()).collect::<Vec<_>>();
+        let filter = writer
+            .write_run(
+                storage::Contents::IdFilter,
+                &mut sources,
+                count,
+                runs.iter().map(|run| run.first).min()?,
+                runs.iter().map(|run| run.last).max()?,
+                |path| {
+                    let mut output = storage_file::create_new(path)?;
+                    let mut keys = Vec::with_capacity(PAGE_ROWS);
+                    for page in hashes.chunks(PAGE_ROWS) {
+                        keys.clear();
+                        keys.extend(page.iter().map(|hash| (*hash as u32).to_be_bytes()));
+                        keys.sort_unstable();
+                        let bytes = keys.as_flattened();
+                        output.write_all(bytes)?;
+                        pages.push(Page {
+                            last: page[page.len() - 1],
+                            checksum: blake3::hash(bytes).to_hex().to_string(),
+                        });
+                    }
+                    Ok(())
+                },
+            )
+            .ok()?;
+        Some(Self {
+            // Complete coverage survives admission advances. Appends not
+            // stored in this filter narrow that horizon to their earliest
+            // timestamp, when they could first leave the exact raw index.
+            through: i64::MAX,
+            hash_version: ID_HASH_VERSION,
+            filter,
+            pages,
+        })
     }
 
-    pub(super) fn select(mut self, append_start: usize, tail: &[Fragment]) -> Selected {
-        // Appends need to be on the admitted side of the *reader's* floor.
-        // A late observation outside it would need a new proof of its own.
+    pub(super) fn select(
+        mut self,
+        root: &Path,
+        append_start: usize,
+        tail: &[Fragment],
+    ) -> Option<Selected> {
         for fragment in tail {
             self.through = self.through.min(fragment.min_observed_at_ms);
         }
-        Selected { proof: self, append_start }
+        let pin = self.filter.pin(root)?;
+        Some(Selected {
+            proof: self,
+            append_start,
+            _pin: pin,
+        })
     }
 
-    fn excludes(&self, id: &str) -> bool {
-        self.hashes.binary_search(&id_hash(id)).is_err()
-    }
-
-    pub(super) fn excludes_append(&self, root: &Path, db: &Connection, files: &[String]) -> Option<()> {
-        if files.is_empty() || self.hashes.is_empty() {
+    /// Every appended row is still admitted at the reader's cutoff, so
+    /// publication and journal reconciliation already cover append-to-append
+    /// reuse. Check for reuse of an older ID across the index boundary.
+    pub(super) fn excludes_append(
+        &self,
+        root: &Path,
+        db: &Connection,
+        files: &[String],
+        journal: &[UsageRecord],
+    ) -> Option<()> {
+        let mut hashes = journal
+            .iter()
+            .map(|row| id_hash(&row.id))
+            .collect::<Vec<_>>();
+        if !files.is_empty() {
+            let source = parquet_source(root, files).ok()?;
+            let limit = MAX_APPEND_ROWS + 1;
+            let mut statement = db
+                .prepare(&format!(
+                    "SELECT CASE WHEN octet_length(encode(record_id)) <= {MAX_ID_BYTES} \
+                        THEN record_id END FROM {source} LIMIT {limit}"
+                ))
+                .ok()?;
+            let mut rows = statement.query([]).ok()?;
+            while let Some(row) = rows.next().ok()? {
+                if hashes.len() >= MAX_APPEND_ROWS {
+                    return None;
+                }
+                hashes.push(id_hash(&row.get::<_, String>(0).ok()?));
+            }
+        }
+        if hashes.is_empty() {
             return Some(());
         }
-        let source = parquet_source(root, files).ok()?;
-        let limit = MAX_APPEND_ROWS + 1;
-        let mut statement = db.prepare(&format!(
-            "SELECT CASE WHEN octet_length(encode(record_id)) <= {MAX_ID_BYTES} \
-                    THEN record_id END FROM {source} LIMIT {limit}"
-        )).ok()?;
-        let mut rows = statement.query([]).ok()?;
-        let mut count = 0;
-        while let Some(row) = rows.next().ok()? {
-            count += 1;
-            if count > MAX_APPEND_ROWS || !self.excludes(&row.get::<_, String>(0).ok()?) {
+        hashes.sort_unstable();
+        if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        let mut input = File::open(root.join("segments").join(&self.filter.file)).ok()?;
+        let mut buffer = vec![0u8; PAGE_BYTES];
+        let mut pending = hashes.as_slice();
+        while let Some(&next) = pending.first() {
+            let index = self.pages.partition_point(|page| page.last < next);
+            let Some(page) = self.pages.get(index) else {
+                // All remaining hashes exceed the maximum indexed hash.
+                return Some(());
+            };
+            let start = (index * PAGE_BYTES) as u64;
+            let size = self
+                .filter
+                .data_bytes()
+                .checked_sub(start)?
+                .min(PAGE_BYTES as u64);
+            let bytes = &mut buffer[..size as usize];
+            input.seek(SeekFrom::Start(start)).ok()?;
+            input.read_exact(bytes).ok()?;
+            if blake3::hash(bytes).to_hex().as_str() != page.checksum {
                 return None;
             }
+            let (keys, extra) = bytes.as_chunks::<KEY_BYTES>();
+            let end = pending.partition_point(|hash| *hash <= page.last);
+            if !extra.is_empty()
+                || pending[..end]
+                    .iter()
+                    .any(|hash| keys.binary_search(&(*hash as u32).to_be_bytes()).is_ok())
+            {
+                return None;
+            }
+            pending = &pending[end..];
         }
         Some(())
     }
@@ -153,16 +263,29 @@ impl Proof {
 /// Check the still-unclustered suffix and the already reconciled journal
 /// before ReportQuery takes the selected file vectors. Never use a partial
 /// proof to suppress the normal first-write winner selection.
-pub(crate) fn exact_record_ids(reader: &UsageReader, selected: &Selection, db: &Connection) -> bool {
-    let Some(Selected { proof, append_start }) = &selected.proof else {
+pub(crate) fn exact_record_ids(
+    reader: &UsageReader,
+    selected: &Selection,
+    db: &Connection,
+) -> bool {
+    let Some(Selected {
+        proof,
+        append_start,
+        ..
+    }) = &selected.proof
+    else {
         return false;
     };
     let Some(cutoff) = reader.manifest.raw_admission_cutoff_at_ms else {
         return false;
     };
     proof.covers(cutoff)
-        && reader.records.iter().all(|row| proof.excludes(&row.id))
-        && selected.contributions.get(*append_start..).is_some_and(|files| {
-            proof.excludes_append(&reader.root, db, files).is_some()
-        })
+        && selected
+            .contributions
+            .get(*append_start..)
+            .is_some_and(|files| {
+                proof
+                    .excludes_append(&reader.root, db, files, &reader.records)
+                    .is_some()
+            })
 }
