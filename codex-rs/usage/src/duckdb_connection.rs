@@ -10,6 +10,16 @@ pub(crate) enum ReadBudget {
     TokenHeadline,
 }
 
+/// DuckDB 1.4 registers a path on every open, even with caching disabled.
+/// Reapplying the setting clears those entries. Restrict this to a private
+/// database between batches, after all preceding file handles have closed.
+pub(crate) fn reset_external_file_cache(connection: &Connection) -> crate::Result<()> {
+    crate::read_cancel::check()?;
+    connection
+        .execute_batch("SET enable_external_file_cache = false")
+        .map_err(|error| crate::StorageError::Columnar(format!("reset DuckDB file cache: {error}")))
+}
+
 /// Apply the read budget before DuckDB initializes its worker pool and buffers.
 /// The memory bound covers DuckDB-managed memory; reads never spill to disk.
 pub(crate) fn open_read_in_memory(budget: ReadBudget) -> duckdb::Result<Connection> {

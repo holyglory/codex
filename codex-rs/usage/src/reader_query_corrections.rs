@@ -49,7 +49,7 @@ pub(crate) fn for_each_correction_batch(
                 }
             };
             for files in &batches {
-                crate::read_cancel::check()?;
+                crate::duckdb_connection::reset_external_file_cache(connection)?;
                 let sql = parquet_source(&root.join("segments"), files, CORRECTION_COLUMNS)?;
                 let mut statement = connection.prepare(&sql).map_err(query_error)?;
                 let rows = statement

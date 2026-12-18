@@ -128,7 +128,7 @@ pub(super) fn indexed_files(
     };
     let mut files = Vec::new();
     for batch in parquet_batches(&reader.root, membership_files, crate::read_cancel::check)? {
-        crate::read_cancel::check()?;
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
         let source = parquet_source(
             &reader.root.join("segments"),
             batch,

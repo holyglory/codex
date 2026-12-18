@@ -158,6 +158,7 @@ impl<'a> SnapshotQuery<'a> {
         let input = if files.is_empty() {
             self.tail.clone()
         } else {
+            crate::duckdb_connection::reset_external_file_cache(&self.connection)?;
             parquet_source(&self.reader.root.join("segments"), files, RECORD_COLUMNS)?
         };
         let (input, dedup) = if self.canonical || files.is_empty() {

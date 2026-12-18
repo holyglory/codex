@@ -155,7 +155,7 @@ impl SnapshotQuery<'_> {
                 &reader.manifest.token_rollup_files,
                 crate::read_cancel::check,
             )? {
-                crate::read_cancel::check()?;
+                crate::duckdb_connection::reset_external_file_cache(&self.connection)?;
                 merge(&crate::token_rollup::source(
                     reader,
                     files,

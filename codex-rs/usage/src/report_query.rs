@@ -202,7 +202,7 @@ impl ReportQuery {
         if large_selection || background {
             // Both paths retain the selected facts. Release file buffers
             // between batches, including during a long background build.
-            execute("SET enable_external_file_cache = false")?;
+            crate::duckdb_connection::reset_external_file_cache(&connection)?;
         }
         if background {
             execute("CREATE SCHEMA report_slice")?;

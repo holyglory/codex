@@ -36,7 +36,7 @@ impl DuckDbSnapshot {
         let _registration = crate::read_cancel::register(&connection)?;
         let mut records = Vec::new();
         for files in segment_files.chunks(crate::review_storage::MAX_PARQUET_FILES) {
-            crate::read_cancel::check()?;
+            crate::duckdb_connection::reset_external_file_cache(&connection)?;
             let query = self.select_query(segments_directory, files, range, filter)?;
             let mut statement = connection.prepare(&query).map_err(duckdb_error)?;
             let mut rows = statement.query([]).map_err(duckdb_error)?;
@@ -68,7 +68,7 @@ impl DuckDbSnapshot {
         let _registration = crate::read_cancel::register(&connection)?;
         let mut totals = UsageTotals::default();
         for files in segment_files.chunks(crate::review_storage::MAX_PARQUET_FILES) {
-            crate::read_cancel::check()?;
+            crate::duckdb_connection::reset_external_file_cache(&connection)?;
             let source = self.select_query(segments_directory, files, range, filter)?;
             let query = format!(
                 "SELECT CAST(COALESCE(SUM(input_tokens), 0) AS BIGINT), \

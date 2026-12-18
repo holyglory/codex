@@ -70,6 +70,9 @@ impl Inputs<'_> {
         let mut expected = 0_u64;
         for (index, batch) in batches.iter().enumerate() {
             check()?;
+            if batches.len() > 1 && !batch.is_empty() {
+                crate::duckdb_connection::reset_external_file_cache(self.connection)?;
+            }
             let rows = source(batch, index == 0)?;
             self.connection
                 .execute_batch(&format!("CREATE TEMP TABLE input_batch AS {rows}"))

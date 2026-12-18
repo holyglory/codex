@@ -44,11 +44,8 @@ pub(super) fn contribution_source(
     let source = if groups.len() > 1 {
         // Preserve the hourly route when the raw index is the only complete
         // source. Scope each batch before the cross-file record ranking.
-        connection
-            .execute_batch("SET enable_external_file_cache = false")
-            .map_err(query_error)?;
         for (index, batch) in groups.into_iter().enumerate() {
-            crate::read_cancel::check()?;
+            crate::duckdb_connection::reset_external_file_cache(connection)?;
             let raw = parquet_source(&reader.root.join("segments"), batch, RECORD_COLUMNS)?;
             let write = if index == 0 {
                 "CREATE TEMP TABLE hourly_raw AS"

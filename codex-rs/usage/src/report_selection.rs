@@ -107,6 +107,9 @@ pub(super) fn materialize_operations(
         if end == start && start < files.len() {
             return Err(invalid("operation batch exceeds its row budget"));
         }
+        if start != 0 || end < files.len() {
+            crate::duckdb_connection::reset_external_file_cache(connection)?;
+        }
         let source = batch_source(&files[start..end], start == 0)?;
         let write = if start == 0 {
             "CREATE TABLE report_slice.operation_facts AS"
@@ -188,6 +191,9 @@ pub(super) fn materialize_contributions(
     let mut expected_facts = 0_u64;
     let mut expected_metrics = 0_u64;
     for (index, group) in batches.iter().enumerate() {
+        if batches.len() > 1 && !group.is_empty() {
+            crate::duckdb_connection::reset_external_file_cache(connection)?;
+        }
         let source = batch_source(group, index == 0)?;
         if selected_count.is_none() {
             // Exact IDs only. Corrections can change evidence membership,
@@ -409,6 +415,9 @@ pub(super) fn select(
             } else {
                 "INSERT INTO candidate_digests"
             };
+            if !group.is_empty() {
+                crate::duckdb_connection::reset_external_file_cache(connection)?;
+            }
             let rows = hashes(group, index == 0)?;
             connection
                 .execute_batch(&format!("{write} {rows}"))
@@ -487,6 +496,9 @@ pub(super) fn select(
     // Keep distinct colliding IDs and the earliest selected version of each
     // reused ID, even when a later version has a different event type.
     for (index, group) in batches.iter().enumerate() {
+        if batches.len() > 1 && !group.is_empty() {
+            crate::duckdb_connection::reset_external_file_cache(connection)?;
+        }
         let rows = source(group, index == 0)?;
         let write = if index == 0 {
             "CREATE TEMP TABLE repeated_candidates AS"
@@ -549,7 +561,7 @@ pub(super) fn covers_rollups(
         &reader.manifest.token_rollup_files,
         crate::read_cancel::check,
     )? {
-        crate::read_cancel::check()?;
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
         let rollups = crate::review_storage::parquet_source(&reader.root, batch)?;
         let query = format!(
             "SELECT min(first_at_ms), max(last_at_ms), \
