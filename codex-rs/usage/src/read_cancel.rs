@@ -128,3 +128,36 @@ pub(crate) fn register(connection: &Connection) -> Result<Registration> {
     }
     Ok(Registration(Some((request, handle))))
 }
+
+/// Run independent statements against the same pinned database and memory
+/// pool. The second connection can see committed tables, never the first
+/// connection's temporary objects. Join before releasing the owning connection.
+pub(crate) fn parallel<T, U: Send>(
+    connection: &Connection,
+    primary: impl FnOnce() -> Result<T>,
+    secondary: impl FnOnce(&Connection) -> Result<U> + Send,
+) -> Result<(T, U)> {
+    check()?;
+    let request = CURRENT.with_borrow(Clone::clone);
+    let sibling = connection
+        .try_clone()
+        .map_err(crate::reader_query::query_error)?;
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("usage-review-query".into())
+            .spawn_scoped(scope, move || {
+                // A fresh scoped thread exits at join. Its cancellation latch
+                // covers both already running and yet-to-start statements.
+                CURRENT.set(request);
+                let _registration = register(&sibling)?;
+                check()?;
+                secondary(&sibling)
+            })?;
+        let first = primary();
+        let second = handle
+            .join()
+            .map_err(|_| StorageError::Columnar("parallel review query failed".into()))?;
+        check()?;
+        Ok((first?, second?))
+    })
+}

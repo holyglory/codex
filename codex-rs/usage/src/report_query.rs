@@ -89,6 +89,7 @@ pub(crate) struct ReportQuery {
     pub(crate) lifetime_retained_operation_statistics: String,
     pub(crate) contributions: String,
     pub(crate) compressed_metrics: bool,
+    pub(crate) parallel_read: bool,
     #[cfg(test)]
     pub(crate) contribution_batch_count: usize,
     work_operations: String,
@@ -928,6 +929,7 @@ impl ReportQuery {
             lifetime_retained_operation_statistics,
             contributions: "SELECT * FROM selected_contributions".into(),
             compressed_metrics,
+            parallel_read: fold_statistics && compressed_metrics && !background,
             #[cfg(test)]
             contribution_batch_count: batches.len(),
             work_operations,

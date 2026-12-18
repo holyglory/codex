@@ -5,7 +5,6 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::Result;
-use crate::report::ReportProfile;
 use crate::report_query::ReportQuery;
 use crate::review_state::invalid;
 
@@ -31,24 +30,20 @@ pub(super) struct ActivityTokens {
 }
 
 impl OutcomeBreakdown {
-    pub(super) fn from_query(
-        query: &ReportQuery,
-        prepared: &PreparedOutcomeScope,
-        operation_activities: BTreeMap<String, Vec<String>>,
-    ) -> Result<Self> {
+    pub(super) fn cost_rows(query: &ReportQuery, prepared: &PreparedOutcomeScope) -> String {
         let attributed = &prepared.attributed;
         let assignment = format!(
             "CASE WHEN {attributed} THEN 'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR ELSE 'unattributed' END"
         );
         // Apply each declaration and price once, then partition the result. A
         // missing stream stays in the scoped totals as unattributed work.
-        let rows = resolved_facts(query, prepared, &assignment);
-        let costs = ReportProfile::preparation().stage("outcome_costs", || {
-            if let Some(cancellation) = &query.background_cancellation {
-                cancellation.check_stage()?;
-            }
-            crate::report_metrics::grouped_costs(&query.connection, &rows)
-        })?;
+        resolved_facts(query, prepared, &assignment)
+    }
+
+    pub(super) fn from_costs(
+        costs: BTreeMap<String, Value>,
+        operation_activities: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self> {
         let mut breakdown = Self::default();
         for (group, cost) in costs {
             if let Some(key) = group.strip_prefix("membership:") {
@@ -151,7 +146,7 @@ fn resolved_facts(
         return format!("SELECT * FROM ({resolved}) WHERE {scope}");
     }
     // Only the final scoped cost query needs the wide pricing structs.
-    // The immutable metric table and its links share this connection.
+    // The immutable metric table and its links share the database.
     format!(
         "SELECT m.* EXCLUDE (phase,activity,workstream_id),d.phase,d.activity,d.bucket
          FROM report_slice.token_metrics m

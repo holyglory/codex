@@ -190,18 +190,38 @@ pub(crate) fn from_query(
         attributed = prepared.attributed,
         operations = prepared.operations,
     );
-    let intervals = crate::report::ReportProfile::preparation().stage("timing_intervals", || {
-        interval_metrics(
-            &query.connection,
-            &operations,
-            range,
-            query.background_cancellation.as_deref(),
-        )
-    })?;
+    let timing = || {
+        crate::report::ReportProfile::preparation().stage("timing_intervals", || {
+            interval_metrics(
+                &query.connection,
+                &operations,
+                range,
+                query.background_cancellation.as_deref(),
+            )
+        })
+    };
+    let rows = OutcomeBreakdown::cost_rows(query, &prepared);
+    let costs = |connection: &duckdb::Connection| {
+        crate::report::ReportProfile::preparation().stage("outcome_costs", || {
+            crate::report_metrics::grouped_costs(connection, &rows)
+        })
+    };
+    // Per-thread metric tables are immutable and shared. Only interval
+    // queries need the connection-local operation tables. Keep background
+    // checkpoints and non-clustered reads strictly sequential.
+    let (intervals, costs) = if query.parallel_read {
+        crate::read_cancel::parallel(&query.connection, timing, costs)?
+    } else {
+        let intervals = timing()?;
+        if let Some(cancellation) = &query.background_cancellation {
+            cancellation.check_stage()?;
+        }
+        (intervals, costs(&query.connection)?)
+    };
     let timings = OutcomeTimings {
         groups: intervals.outcomes,
         facets: intervals.facets,
-        breakdown: OutcomeBreakdown::from_query(query, &prepared, intervals.activities)?,
+        breakdown: OutcomeBreakdown::from_costs(costs, intervals.activities)?,
     };
     // Keep one small successful result. Scoped or exceptional requests never
     // read or replace it, and a new prepared query always starts empty.
