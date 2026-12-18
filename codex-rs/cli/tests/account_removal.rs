@@ -1,15 +1,31 @@
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
+use app_test_support::MockResponsesConfig;
+use app_test_support::TestAppServer;
+use app_test_support::write_managed_chatgpt_profiles;
 use chrono::Utc;
 use codex_account_registry::AccountMetadata;
 use codex_account_registry::AccountRegistry;
 use codex_account_registry::RegistryStore;
+use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::DynamicToolFunctionSpec;
+use codex_app_server_protocol::DynamicToolSpec;
+use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadStartParams;
+use codex_app_server_protocol::TurnCompletedNotification;
+use codex_app_server_protocol::TurnStartParams;
+use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::config::ConfigBuilder;
+use codex_features::Feature;
 use codex_login::AuthKeyringBackendKind;
 use codex_login::ProfileAuthRouter;
 use codex_login::ProfileAuthRouterError;
@@ -18,6 +34,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::shell_environment::CODEX_THREAD_ID_ENV_VAR;
 use codex_protocol::shell_environment::CODEX_TOOL_CALL_ID_ENV_VAR;
+use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
@@ -25,6 +42,10 @@ use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::time::timeout;
+use wiremock::Mock;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::method;
+use wiremock::matchers::path;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -195,5 +216,140 @@ async fn account_remove_from_current_turn_finishes_on_last_release() -> Result<(
     assert!(store.read()?.accounts.is_empty());
     assert_eq!(profile.load()?, None);
     assert!(!profile.removal_pending()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_drains_a_real_app_server_turn_and_the_same_chat_continues() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let home = tempfile::tempdir()?;
+    write_managed_chatgpt_profiles(home.path(), &[("alpha", 3), ("beta", 2)])?;
+    MockResponsesConfig::new(&server.uri())
+        .with_provider_name("OpenAI")
+        .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
+        .with_root_config(&format!(
+            "cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"",
+            server.uri()
+        ))
+        .disable_feature(Feature::UseAgentIdentity)
+        .disable_feature(Feature::EnableRequestCompression)
+        .write(home.path())?;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/usage"))
+        .respond_with(ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
+            "plan_type":"pro", "rate_limit":{"allowed":true, "limit_reached":false,
+              "primary_window":{"used_percent":10, "limit_window_seconds":18000,
+                                "reset_after_seconds":3600,"reset_at":2000000000}}
+        })))
+        .mount(&server)
+        .await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(move |_: &wiremock::Request| {
+            let event = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                responses::ev_function_call("hold-alpha", "wait_for_client", "{}")
+            } else {
+                responses::ev_assistant_message("answer", "Done")
+            };
+            responses::sse_response(responses::sse(vec![event, responses::ev_completed("done")]))
+        })
+        .mount(&server)
+        .await;
+    let mut app = TestAppServer::builder()
+        .with_program(&codex_utils_cargo_bin::cargo_bin("codex")?)
+        .with_plugin_startup_tasks()
+        .with_args(&["app-server"])
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("CODEX_API_KEY", None),
+            ("CODEX_ACCESS_TOKEN", None),
+        ])
+        .build_initialized()
+        .await?;
+    let chat = app
+        .start_thread(ThreadStartParams {
+            dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                name: "wait_for_client".to_owned(),
+                description: "Wait for the client".to_owned(),
+                input_schema: json!({"type":"object","properties":{}}),
+                output_schema: None,
+                defer_loading: false,
+            })]),
+            ..Default::default()
+        })
+        .await?
+        .thread
+        .id;
+    let turn = |thread_id: &str| TurnStartParams {
+        thread_id: thread_id.to_owned(),
+        input: vec![UserInput::Text {
+            text: "Continue".into(),
+            text_elements: vec![],
+        }],
+        ..Default::default()
+    };
+    let held: TurnStartResponse = app
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: turn(&chat),
+        })
+        .await?;
+    let ServerRequest::DynamicToolCall { request_id, .. } =
+        timeout(DEADLINE, app.read_stream_until_request_message()).await??
+    else {
+        anyhow::bail!("expected an active turn waiting for client input")
+    };
+
+    let store = RegistryStore::new(home.path());
+    let initial = store.read()?;
+    let mut cli = remove(home.path())?.spawn()?;
+    let mut stderr = BufReader::new(cli.stderr.take().context("removal progress")?);
+    let mut line = String::new();
+    timeout(DEADLINE, stderr.read_line(&mut line)).await??;
+    assert_eq!(
+        line.trim(),
+        "Waiting for current work on account alpha to finish..."
+    );
+    // A second chat can already use the backup while the original is busy.
+    let other = app
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread
+        .id;
+    let next = app.start_turn_and_wait_for_completion(turn(&other)).await?;
+    assert_eq!(next.turn.status, TurnStatus::Completed);
+    assert!(cli.try_wait()?.is_none());
+    app.send_response(request_id, json!({"success":true,"contentItems":[]}))
+        .await?;
+    let completed: TurnCompletedNotification =
+        timeout(DEADLINE, app.read_notification("turn/completed")).await??;
+    assert_eq!(
+        (&completed.turn.id, &completed.turn.status),
+        (&held.turn.id, &TurnStatus::Completed)
+    );
+    let removed = timeout(DEADLINE, cli.wait_with_output()).await??;
+    assert!(removed.status.success(), "{removed:?}");
+    assert_eq!(store.read()?.accounts, vec![initial.accounts[1].clone()]);
+    let continued = app.start_turn_and_wait_for_completion(turn(&chat)).await?;
+    assert_eq!(continued.turn.status, TurnStatus::Completed);
+    let requests = server.received_requests().await.context("model requests")?;
+    let owners = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/responses")
+        .map(|r| r.headers["authorization"].to_str())
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        owners,
+        [
+            "Bearer alpha-access",
+            "Bearer beta-access",
+            "Bearer alpha-access",
+            "Bearer beta-access"
+        ]
+    );
+    app.shutdown_gracefully().await?;
     Ok(())
 }
