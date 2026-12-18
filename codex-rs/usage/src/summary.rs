@@ -177,6 +177,7 @@ impl UsageReader {
         }
         let connection = crate::duckdb_connection::open_read_in_memory(ReadBudget::Report)
             .map_err(query_error)?;
+        let _registration = crate::read_cancel::register(&connection)?;
         let tail = canonical_tail(self, &connection)?;
         let ids = tail
             .iter()
@@ -199,15 +200,32 @@ impl UsageReader {
             && !descriptor.classification_files.is_empty()
             && !ids.is_empty()
         {
-            let source = parquet_source(&self.root, &descriptor.classification_files)?;
             let selected = ids
                 .iter()
                 .map(|id| quoted(id))
                 .collect::<Vec<_>>()
                 .join(", ");
-            classifications = query_rows::<ReviewClassification>(&connection, &format!(
-                "SELECT * FROM {source} WHERE operation_id IN ({selected}) QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
-            ), ids.len())?.into_iter().map(|row| (row.operation_id.clone(), row)).collect();
+            for batch in crate::review_storage::parquet_batches(
+                &self.root,
+                &descriptor.classification_files,
+                crate::read_cancel::check,
+            )? {
+                let source = parquet_source(&self.root, batch)?;
+                for row in query_rows::<ReviewClassification>(
+                    &connection,
+                    &format!(
+                        "SELECT * FROM {source} WHERE operation_id IN ({selected}) QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
+                    ),
+                    ids.len(),
+                )? {
+                    if classifications
+                        .get(&row.operation_id)
+                        .is_none_or(|old| old.source_sequence < row.source_sequence)
+                    {
+                        classifications.insert(row.operation_id.clone(), row);
+                    }
+                }
+            }
         }
         for state in states
             .values()

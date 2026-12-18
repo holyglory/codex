@@ -238,43 +238,47 @@ fn select_memberships<'a>(
     if predicates.is_empty() {
         return Ok(candidates.into_keys().map(str::to_string).collect());
     }
-    let source = if let Some(file) = membership_index_file {
-        parquet_source(root, &[file.to_string()])?
-    } else {
-        parquet_source(
-            root,
-            &candidates
-                .values()
-                .map(std::string::ToString::to_string)
-                .collect::<Vec<_>>(),
-        )?
+    // Each fragment has its own complete dimension index, or the descriptor
+    // names one shared index. Keep all of one fragment in a single statement.
+    let files = match membership_index_file {
+        Some(file) => vec![file.to_owned()],
+        None => candidates
+            .values()
+            .map(std::string::ToString::to_string)
+            .collect(),
     };
-    let query = format!(
-        "SELECT segment_file FROM {source} WHERE \
+    let connection =
+        crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Raw)
+            .map_err(query_error)?;
+    let _registration = crate::read_cancel::register(&connection)?;
+    let mut matches = std::collections::BTreeSet::new();
+    for batch in crate::review_storage::parquet_batches(root, &files, crate::read_cancel::check)? {
+        crate::read_cancel::check()?;
+        let source = parquet_source(root, batch)?;
+        let query = format!(
+            "SELECT segment_file FROM {source} WHERE \
          (unknown_start OR min_started_at_ms IS NULL OR min_started_at_ms < {}) AND \
          (unknown_end OR max_ended_at_ms IS NULL OR max_ended_at_ms >= {}) AND \
          ({}) GROUP BY segment_file HAVING count(DISTINCT dimension_kind) = {} \
          ORDER BY segment_file",
-        range.end_ms(),
-        range.start_ms(),
-        predicates.join(" OR "),
-        predicates.len()
-    );
-    let connection =
-        crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
+            range.end_ms(),
+            range.start_ms(),
+            predicates.join(" OR "),
+            predicates.len()
+        );
+        let mut statement = connection.prepare(&query).map_err(query_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
             .map_err(query_error)?;
-    let mut statement = connection.prepare(&query).map_err(query_error)?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(query_error)?;
-    rows.map(|row| {
-        let file = row.map_err(query_error)?;
-        if !candidates.contains_key(file.as_str()) {
-            return Err(crate::review_state::invalid(
-                "membership references an unselected file",
-            ));
+        for row in rows {
+            let file = row.map_err(query_error)?;
+            if !candidates.contains_key(file.as_str()) {
+                return Err(crate::review_state::invalid(
+                    "membership references an unselected file",
+                ));
+            }
+            matches.insert(file);
         }
-        Ok(file)
-    })
-    .collect()
+    }
+    Ok(matches.into_iter().collect())
 }

@@ -275,72 +275,12 @@ impl SnapshotQuery {
                 .join(" AND ")
         );
         let mut statement = self.connection.prepare(&query).map_err(query_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok(UsageRecord {
-                    id: row.get(0)?,
-                    observed_at: row.get(1)?,
-                    operation_id: row.get(2)?,
-                    thread_id: row.get(3)?,
-                    repository_id: row.get(4)?,
-                    account_id: row.get(5)?,
-                    model: row.get(6)?,
-                    tool: row.get(7)?,
-                    activity: row.get(8)?,
-                    phase: row.get(9)?,
-                    classification: row.get(10)?,
-                    event: row.get(11)?,
-                    coverage: row.get(12)?,
-                    started_at: row.get(13)?,
-                    ended_at: row.get(14)?,
-                    input_tokens: row.get(15)?,
-                    cached_input_tokens: row.get(16)?,
-                    output_tokens: row.get(17)?,
-                    reasoning_output_tokens: row.get(18)?,
-                    parent_thread_id: row.get(19)?,
-                    turn_id: row.get(20)?,
-                    response_id: row.get(21)?,
-                    outcome: row.get(22)?,
-                    duration_ms: row.get(23)?,
-                    attempt_number: row.get(24)?,
-                    provider_total_tokens: row.get(25)?,
-                    cache_write_input_tokens: row.get(26)?,
-                    missing_observations: row.get(27)?,
-                    rework_of_operation_id: row.get(28)?,
-                    observed_at_ms: row.get(29)?,
-                    started_at_ms: row.get(30)?,
-                    ended_at_ms: row.get(31)?,
-                    process_id: row.get(32)?,
-                    agent_id: row.get(33)?,
-                    approval_decision: row
-                        .get::<_, Option<String>>(34)?
-                        .map(|value| value.parse())
-                        .transpose()
-                        .map_err(|_| duckdb::Error::InvalidQuery)?,
-                    approval_source: row
-                        .get::<_, Option<String>>(35)?
-                        .map(|value| value.parse())
-                        .transpose()
-                        .map_err(|_| duckdb::Error::InvalidQuery)?,
-                    taxonomy_version: row.get(36)?,
-                    heartbeat_count: row.get(37)?,
-                    retry_of_operation_id: row.get(38)?,
-                    context_size: row
-                        .get::<_, Option<String>>(39)?
-                        .map(|value| serde_json::from_str(&value))
-                        .transpose()
-                        .map_err(|_| duckdb::Error::InvalidQuery)?,
-                    cost_provenance: row
-                        .get::<_, Option<String>>(40)?
-                        .map(|value| serde_json::from_str(&value))
-                        .transpose()
-                        .map_err(|_| duckdb::Error::InvalidQuery)?,
-                    actual_billing_micros: row.get(41)?,
-                })
-            })
-            .map_err(query_error)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(query_error)
+        let mut rows = statement.query([]).map_err(query_error)?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().map_err(query_error)? {
+            records.push(crate::duckdb_snapshot::read_record(row)?);
+        }
+        Ok(records)
     }
 
     pub(crate) fn repositories(

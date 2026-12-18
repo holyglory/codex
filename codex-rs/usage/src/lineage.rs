@@ -119,6 +119,7 @@ fn load_graph(root: &Path, file: Option<&str>) -> Result<BTreeMap<String, String
     let connection =
         crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
             .map_err(query_error)?;
+    let _registration = crate::read_cancel::register(&connection)?;
     let mut statement = connection.prepare(&format!("SELECT child_thread_id, parent_thread_id FROM read_parquet({}) ORDER BY child_thread_id, parent_thread_id", quoted(&path.to_string_lossy()))).map_err(query_error)?;
     let mut rows = statement.query([]).map_err(query_error)?;
     while let Some(row) = rows.next().map_err(query_error)? {
@@ -170,12 +171,21 @@ fn published_ids(
     if candidates.is_empty() || manifest.segment_files.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let paths = manifest
-        .segment_files
-        .iter()
-        .map(|file| lineage_path(root, file).map(|path| quoted(&path.to_string_lossy())))
-        .collect::<Result<Vec<_>>>()?
-        .join(", ");
+    let checkpoint = crate::JournalCheckpoint {
+        sequence: manifest.watermark,
+        byte_offset: manifest.journal_byte_offset,
+    };
+    if let Some(file) = manifest.id_index_file.as_deref()
+        && let Ok(index) = crate::load_id_index(root, Some(file), checkpoint)
+        && index.complete_from_sequence == 1
+        && index.watermark == checkpoint
+        && candidates.len().saturating_mul(index.runs.len()) <= 256
+    {
+        let ids = candidates.iter().copied().map(str::to_string).collect();
+        if let Ok(lookup) = crate::lookup_ids(root, &index, &ids) {
+            return Ok(lookup.found.into_keys().collect());
+        }
+    }
     let candidates = candidates
         .into_iter()
         .map(quoted)
@@ -184,16 +194,28 @@ fn published_ids(
     let connection =
         crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
             .map_err(query_error)?;
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT DISTINCT id FROM read_parquet([{paths}]) WHERE id IN ({candidates})"
-        ))
-        .map_err(query_error)?;
-    let rows = statement
-        .query_map([], |row| row.get(0))
-        .map_err(query_error)?;
-    rows.collect::<std::result::Result<BTreeSet<_>, _>>()
-        .map_err(query_error)
+    let _registration = crate::read_cancel::register(&connection)?;
+    let mut ids = BTreeSet::new();
+    for batch in crate::review_storage::parquet_batches(
+        root,
+        &manifest.segment_files,
+        crate::read_cancel::check,
+    )? {
+        crate::read_cancel::check()?;
+        let source = crate::review_storage::parquet_source(root, batch)?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT DISTINCT id FROM {source} WHERE id IN ({candidates})"
+            ))
+            .map_err(query_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(query_error)?;
+        for row in rows {
+            ids.insert(row.map_err(query_error)?);
+        }
+    }
+    Ok(ids)
 }
 
 fn lineage_path(root: &Path, file: &str) -> Result<PathBuf> {

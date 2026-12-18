@@ -139,6 +139,7 @@ impl UsageReader {
 
     /// Pin published metadata and a bounded, complete journal tail.
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Self> {
+        crate::read_cancel::check()?;
         let root = root.into();
         let (pin, parsed) = crate::reclamation::SnapshotPin::load(&root)?;
         let metadata_revision = parsed.revision;
@@ -330,6 +331,7 @@ impl UsageReader {
     /// Historical windows include only aggregate buckets wholly contained in
     /// the window; coverage discloses partial retention.
     pub fn totals(&self, range: TimeRange, filter: &UsageFilter) -> Result<UsageTotals> {
+        crate::read_cancel::check()?;
         if range == TimeRange::all()
             && self.corrections.is_empty()
             && (self.manifest.correction_files.is_empty()
@@ -381,15 +383,10 @@ impl UsageReader {
                 }
             };
             if let Some(mut totals) = totals {
-                if !self.records.is_empty() {
-                    let connection = crate::duckdb_connection::open_read_in_memory(
-                        crate::duckdb_connection::ReadBudget::Report,
-                    )
-                    .map_err(crate::reader_query::query_error)?;
-                    for record in crate::report_query::canonical_tail(self, &connection)? {
-                        if filter.matches(record) {
-                            totals.add_assign(&record.totals());
-                        }
+                // The pinned tail has already been reconciled with published IDs.
+                for record in &self.records {
+                    if filter.matches(record) {
+                        totals.add_assign(&record.totals());
                     }
                 }
                 return Ok(totals);
@@ -398,7 +395,7 @@ impl UsageReader {
         SnapshotQuery::new(self, range, filter)?.totals()
     }
 
-    /// Apply filters, stable ordering and the page bound inside DuckDB.
+    /// Merge a stable, bounded page across the pinned file groups and journal.
     pub fn page(
         &self,
         range: TimeRange,

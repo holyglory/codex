@@ -177,6 +177,7 @@ pub(crate) fn query_rows<T: DeserializeOwned>(
     source: &str,
     max_rows: usize,
 ) -> Result<Vec<T>> {
+    crate::read_cancel::check()?;
     let limit = max_rows.saturating_add(1);
     let mut statement = connection
         .prepare(&format!(
@@ -198,14 +199,15 @@ pub(crate) fn query_rows<T: DeserializeOwned>(
 /// Maximum individual footer admitted by the background publisher.
 pub(crate) const FOOTER_BUDGET: u64 = 64 * 1024 * 1024;
 
+pub(crate) const MAX_PARQUET_FILES: usize = 128;
+
 /// Bound simultaneous Parquet schemas for tiny publications and keep large
 /// compressed runs separate. File sizes only guide batching, never selection.
-pub(crate) fn parquet_batches<'a>(
+pub(crate) fn parquet_batches<'a, T: AsRef<str>>(
     root: &Path,
-    files: &'a [String],
+    files: &'a [T],
     check: impl Fn() -> Result<()>,
-) -> Result<Vec<&'a [String]>> {
-    const MAX_FILES: usize = 128;
+) -> Result<Vec<&'a [T]>> {
     const TARGET_BYTES: u64 = 4 * 1024 * 1024;
     // A group with multiple files cannot exceed this many footer bytes
     // even if every input is almost entirely metadata. A larger file is
@@ -216,9 +218,9 @@ pub(crate) fn parquet_batches<'a>(
     let mut bytes = 0u64;
     for (index, file) in files.iter().enumerate() {
         check()?;
-        let size = segment_path(root, file)?.metadata()?.len();
+        let size = segment_path(root, file.as_ref())?.metadata()?.len();
         if start < index
-            && (index - start >= MAX_FILES || bytes.saturating_add(size) > TARGET_BYTES)
+            && (index - start >= MAX_PARQUET_FILES || bytes.saturating_add(size) > TARGET_BYTES)
         {
             groups.push(&files[start..index]);
             bytes = 0;
