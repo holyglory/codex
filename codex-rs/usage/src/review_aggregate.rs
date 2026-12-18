@@ -1,4 +1,5 @@
 //! Retained statistics without observation or operation identities.
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -8,18 +9,20 @@ use crate::Result;
 use crate::TimeRange;
 use crate::UsageFilter;
 use crate::UsageManifest;
-use crate::reader_query::CORRECTION_COLUMNS;
-use crate::reader_query::eligible_corrections;
+use crate::reader_query::empty_source;
 use crate::reader_query::parquet_source as typed_source;
-use crate::reader_query::values_source;
+use crate::reader_query::retirement_deltas;
 use crate::report_query::dimension_predicate;
+use crate::report_query::foreground_tail;
 use crate::report_query::sql_columns;
 use crate::review_projection::ReviewProjectionDescriptor;
+use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::ReviewOperation;
 use crate::review_storage::CLASSIFICATION_COLUMNS;
 use crate::review_storage::OPERATION_COLUMNS;
+use crate::review_storage::parquet_batches;
 use crate::review_storage::parquet_source;
-use crate::review_storage::query_rows;
+use crate::review_storage::query_error;
 use crate::review_storage::write_query;
 
 const DIMENSIONS: &str = "account_id, thread_id, repository_id, model, tool, kind, outcome, phase, activity, classification, coverage, work_native_project_id, workstream_id, work_outcome_id";
@@ -61,16 +64,92 @@ pub(crate) const COLUMNS: &[(&str, &str)] = &[
 
 pub(crate) const TOKEN_PREDICATE: &str = "event = 'token_observation' OR provider_total_tokens IS NOT NULL OR input_tokens <> 0 OR output_tokens <> 0 OR cached_input_tokens <> 0 OR reasoning_output_tokens <> 0 OR cache_write_input_tokens <> 0";
 
-fn classifications(root: &Path, descriptor: &ReviewProjectionDescriptor) -> Result<String> {
-    let source = typed_source(
-        &root.join("segments"),
+/// Only current addresses count, even when an ID has been reused after
+/// retirement. Each request comes from one publication sidecar.
+pub(crate) fn operation_addresses(
+    root: &Path,
+    connection: &Connection,
+    descriptor: &ReviewProjectionDescriptor,
+    source: &str,
+) -> Result<BTreeMap<String, u64>> {
+    if descriptor.partitions.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ids = connection
+        .prepare(&format!(
+            "SELECT DISTINCT operation_id FROM {source} WHERE operation_id IS NOT NULL"
+        ))
+        .map_err(query_error)?
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(query_error)?
+        .collect::<duckdb::Result<Vec<_>>>()
+        .map_err(query_error)?;
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let partitions = descriptor
+        .partitions
+        .iter()
+        .map(|partition| (partition.partition, partition.clone()))
+        .collect();
+    let index = crate::operation_id_index::load(root, descriptor)?;
+    crate::review_projection::find_addresses(
+        root,
+        &partitions,
+        ids,
+        index.as_ref(),
+        connection,
+        crate::read_cancel::check,
+    )
+}
+
+/// The retained set after every statement is bounded by the current
+/// partition's IDs or the current fragment's links, even for repeated keys.
+fn retain_matches(
+    root: &Path,
+    connection: &Connection,
+    table: &str,
+    files: &[String],
+    columns: &[(&str, &str)],
+    predicate: &str,
+    winners: &str,
+) -> Result<()> {
+    let empty = empty_source(columns);
+    connection
+        .execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {table} AS {empty}"))
+        .map_err(query_error)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    for batch in parquet_batches(root, files, crate::read_cancel::check)? {
+        let rows = typed_source(&root.join("segments"), batch, columns)?;
+        connection
+            .execute_batch(&format!(
+                "CREATE TEMP TABLE next_matches AS SELECT * FROM (\
+                SELECT * FROM {table} UNION ALL SELECT * FROM ({rows}) WHERE {predicate}\
+             ) QUALIFY {winners}; \
+             DROP TABLE {table}; ALTER TABLE next_matches RENAME TO {table}"
+            ))
+            .map_err(query_error)?;
+    }
+    Ok(())
+}
+
+fn classifications(
+    root: &Path,
+    connection: &Connection,
+    descriptor: &ReviewProjectionDescriptor,
+    targets: &str,
+) -> Result<()> {
+    retain_matches(
+        root,
+        connection,
+        "retirement_classes",
         &descriptor.classification_files,
         &sql_columns(CLASSIFICATION_COLUMNS),
-    )?;
-    Ok(format!(
-        "SELECT * FROM ({source}) QUALIFY row_number() OVER \
-         (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
-    ))
+        &format!("operation_id IN ({targets})"),
+        "row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1",
+    )
 }
 
 /// Keep the operation's taxonomy available until its token links have been
@@ -84,27 +163,47 @@ pub(crate) fn referenced_operations(
     if descriptor.contribution_fragments.is_empty() || operations.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let files = descriptor
-        .contribution_fragments
-        .iter()
-        .map(|fragment| fragment.file.clone())
-        .collect::<Vec<_>>();
-    let source = parquet_source(root, &files)?;
-    let candidates = values_source(operations, &sql_columns(OPERATION_COLUMNS))?;
-    let rows = query_rows::<serde_json::Value>(
+    let files: Vec<_> =
+        match crate::review_compaction::selection(root, descriptor, TimeRange::all()) {
+            Some(compacted)
+                if descriptor
+                    .contribution_fragments
+                    .iter()
+                    .all(|fragment| fragment.min_observed_at_ms < i64::MAX) =>
+            {
+                compacted.into_iter().map(|(file, _)| file).collect()
+            }
+            _ => descriptor
+                .contribution_fragments
+                .iter()
+                .map(|fragment| fragment.file.clone())
+                .collect(),
+        };
+    let candidates = foreground_tail(
         connection,
-        &format!(
-            "SELECT DISTINCT o.operation_id FROM ({candidates}) o WHERE EXISTS \
-             (SELECT 1 FROM {source} c WHERE ({TOKEN_PREDICATE}) AND \
-              (c.operation_id = o.operation_id OR \
-               (c.response_id IS NOT NULL AND c.response_id = o.response_id)))"
-        ),
-        operations.len(),
+        "candidate_operations",
+        &[("operation_id", "VARCHAR"), ("response_id", "VARCHAR")],
+        operations,
     )?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| row["operation_id"].as_str().map(str::to_owned))
-        .collect())
+    let mut referenced = BTreeSet::new();
+    for batch in parquet_batches(root, &files, crate::read_cancel::check)? {
+        let source = parquet_source(root, batch)?;
+        let mut statement = connection.prepare(&format!(
+            "WITH links AS (SELECT operation_id, response_id FROM {source} WHERE {TOKEN_PREDICATE}) \
+             SELECT operation_id FROM ({candidates}) WHERE operation_id IN (SELECT operation_id FROM links) \
+             OR response_id IN (SELECT response_id FROM links)"
+        )).map_err(query_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(query_error)?;
+        for id in rows {
+            referenced.insert(id.map_err(query_error)?);
+        }
+        if referenced.len() == operations.len() {
+            break;
+        }
+    }
+    Ok(referenced)
 }
 
 pub(crate) fn retain_operations(
@@ -118,13 +217,23 @@ pub(crate) fn retain_operations(
     if operations.is_empty() {
         return Ok(());
     }
-    let source = values_source(operations, &sql_columns(OPERATION_COLUMNS))?;
-    let classifications = classifications(root, descriptor)?;
+    let source = foreground_tail(
+        connection,
+        "retiring_operations",
+        &sql_columns(OPERATION_COLUMNS),
+        operations,
+    )?;
+    classifications(
+        root,
+        connection,
+        descriptor,
+        "SELECT operation_id FROM retiring_operations",
+    )?;
     let source = format!(
         "SELECT o.* EXCLUDE (phase, activity, classification), \
          COALESCE(c.phase,o.phase) phase, COALESCE(c.activity,o.activity) activity, \
          COALESCE(c.classification,o.classification) classification \
-         FROM ({source}) o LEFT JOIN ({classifications}) c USING (operation_id)"
+         FROM ({source}) o LEFT JOIN retirement_classes c USING (operation_id)"
     );
     let at = "COALESCE(ended_at_ms, started_at_ms, observed_at_ms)::HUGEINT";
     let bucket = format!(
@@ -290,40 +399,83 @@ pub(crate) fn work_contribution_source(contributions: &str, operations: &str) ->
 /// still exist. The resulting rollup no longer depends on correction sidecars.
 pub(crate) fn retained_contribution_source(
     root: &Path,
+    connection: &Connection,
     manifest: &UsageManifest,
     descriptor: &ReviewProjectionDescriptor,
     source: &str,
 ) -> Result<String> {
-    let files = descriptor
-        .partitions
-        .iter()
-        .map(|partition| partition.file.clone())
-        .collect::<Vec<_>>();
-    let operations = typed_source(
-        &root.join("segments"),
+    connection.execute_batch(&format!(
+        "CREATE TEMP TABLE retiring_keys AS SELECT record_id, operation_id, response_id FROM {source}"
+    )).map_err(query_error)?;
+    retirement_deltas(
+        root,
+        connection,
+        manifest,
+        "SELECT record_id FROM retiring_keys",
+    )?;
+    // Response-only links have no operation-ID index. Check every partition
+    // for those, retaining all direct links but just two witnesses per
+    // response to distinguish a unique response from an ambiguous one.
+    let responses: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM retiring_keys WHERE response_id IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(query_error)?;
+    let files = if responses {
+        descriptor
+            .partitions
+            .iter()
+            .map(|partition| partition.file.clone())
+            .collect::<Vec<_>>()
+    } else {
+        let addresses = operation_addresses(root, connection, descriptor, "retiring_keys")?;
+        let partitions = addresses
+            .values()
+            .map(|sequence| (sequence - 1) / REVIEW_PARTITION_SIZE)
+            .collect::<BTreeSet<_>>();
+        descriptor
+            .partitions
+            .iter()
+            .filter(|partition| partitions.contains(&partition.partition))
+            .map(|partition| partition.file.clone())
+            .collect()
+    };
+    let direct = "operation_id IN (SELECT operation_id FROM retiring_keys)";
+    retain_matches(
+        root,
+        connection,
+        "retirement_links",
         &files,
-        &sql_columns(OPERATION_COLUMNS),
+        &[
+            ("operation_id", "VARCHAR"),
+            ("response_id", "VARCHAR"),
+            ("phase", "VARCHAR"),
+            ("activity", "VARCHAR"),
+            ("classification", "VARCHAR"),
+            ("work_native_project_id", "VARCHAR"),
+            ("workstream_id", "VARCHAR"),
+            ("work_outcome_id", "VARCHAR"),
+        ],
+        &format!("{direct} OR response_id IN (SELECT response_id FROM retiring_keys)"),
+        &format!(
+            "{direct} OR row_number() OVER (PARTITION BY response_id ORDER BY operation_id) <= 2"
+        ),
     )?;
-    let classifications = classifications(root, descriptor)?;
-    let corrections = typed_source(
-        &root.join("segments"),
-        &manifest.correction_files,
-        CORRECTION_COLUMNS,
+    classifications(
+        root,
+        connection,
+        descriptor,
+        "SELECT operation_id FROM retiring_keys UNION ALL SELECT operation_id FROM retirement_links",
     )?;
-    let eligible = eligible_corrections(manifest);
-    let work = work_contribution_source(&format!("SELECT * FROM {source}"), &operations);
+    let operations = "SELECT * FROM retirement_links";
+    let work = work_contribution_source(&format!("SELECT * FROM {source}"), operations);
     Ok(format!(
         "WITH facts AS ({work}), \
-         ops AS (SELECT * FROM ({operations}) WHERE operation_id IN \
-             (SELECT operation_id FROM facts WHERE operation_id IS NOT NULL) OR response_id IN \
-             (SELECT response_id FROM facts WHERE response_id IS NOT NULL)), \
+         ops AS ({operations}), \
          links AS (SELECT response_id,min(operation_id) operation_id FROM ops \
              WHERE response_id IS NOT NULL GROUP BY response_id HAVING count(*)=1), \
-         deltas AS (SELECT record_id,sum(input_tokens_delta)::HUGEINT i, \
-             sum(cached_input_tokens_delta)::HUGEINT c,sum(output_tokens_delta)::HUGEINT o, \
-             sum(reasoning_output_tokens_delta)::HUGEINT r FROM \
-             (SELECT * FROM ({corrections}) WHERE {eligible} \
-              QUALIFY row_number() OVER (PARTITION BY id ORDER BY observed_at)=1) GROUP BY record_id), \
          attributed AS (SELECT f.*,COALESCE(o.operation_id,l.operation_id,f.operation_id) linked_operation \
              FROM facts f LEFT JOIN ops o ON f.operation_id=o.operation_id \
              LEFT JOIN links l ON f.response_id=l.response_id) \
@@ -335,9 +487,9 @@ pub(crate) fn retained_contribution_source(
          f.reasoning_output_tokens::HUGEINT+COALESCE(d.r,0) reasoning_output_tokens, \
          COALESCE(c.phase,o.phase,f.phase) phase, COALESCE(c.activity,o.activity,f.activity) activity, \
          COALESCE(c.classification,o.classification,f.classification) classification \
-         FROM attributed f LEFT JOIN deltas d USING(record_id) \
+         FROM attributed f LEFT JOIN retirement_deltas d USING(record_id) \
          LEFT JOIN ops o ON f.linked_operation=o.operation_id \
-         LEFT JOIN ({classifications}) c ON f.linked_operation=c.operation_id",
+         LEFT JOIN retirement_classes c ON f.linked_operation=c.operation_id",
         corrected_price = crate::cost_rollup::corrected_provenance("f"),
     ))
 }

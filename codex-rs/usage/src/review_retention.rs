@@ -21,6 +21,7 @@ use crate::review_projection::operation_bloom;
 use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::ReviewOperation;
 use crate::review_storage::CONTRIBUTION_COLUMNS;
+use crate::review_storage::parquet_batches;
 use crate::review_storage::parquet_source;
 use crate::review_storage::query_error;
 use crate::review_storage::query_rows_with_provenance;
@@ -152,7 +153,7 @@ fn retire(
         descriptor.retention_scan_offset = index.saturating_add(1);
         descriptor.retention_scan_remaining -= 1;
     }
-    let connection = crate::duckdb_connection::open_in_memory().map_err(query_error)?;
+    let connection = crate::duckdb_connection::open_maintenance().map_err(query_error)?;
     let inactive_threads = manifest
         .thread_last_activity_at_ms
         .iter()
@@ -322,22 +323,45 @@ fn retire(
             .segment_files
             .iter()
             .all(|file| manifest.review_segment_contributions.contains_key(file));
-        let raw_files = manifest
-            .segment_files
-            .iter()
-            .filter(|file| {
-                !mapping_complete
-                    || manifest.review_segment_contributions[*file].contains(&fragment.file)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let raw_retired = if raw_files.is_empty() {
-            "true".into()
-        } else {
-            let raw = parquet_source(root, &raw_files)?;
-            format!("NOT EXISTS (SELECT 1 FROM {raw} raw WHERE raw.id = record_id)")
-        };
-        let predicate = format!("(observed_at_ms < {cutoff} OR {inactive}) AND ({raw_retired})");
+        let mapped = mapping_complete.then(|| {
+            manifest
+                .segment_files
+                .iter()
+                .filter(|file| {
+                    manifest.review_segment_contributions[*file].contains(&fragment.file)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let raw_files = mapped.as_ref().unwrap_or(&manifest.segment_files);
+        let mut predicate = format!("(observed_at_ms < {cutoff} OR {inactive})");
+        if !raw_files.is_empty() {
+            // Legacy mappings may require every raw file. Subtract live IDs
+            // from just this fragment, including matches in later batches.
+            connection
+                .execute_batch(&format!(
+                    "CREATE TEMP TABLE retirement_candidates AS \
+                 SELECT DISTINCT record_id FROM {source} WHERE {predicate}"
+                ))
+                .map_err(query_error)?;
+            for batch in parquet_batches(root, raw_files, crate::read_cancel::check)? {
+                if !connection
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM retirement_candidates)",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(query_error)?
+                {
+                    break;
+                }
+                let raw = parquet_source(root, batch)?;
+                connection.execute_batch(&format!(
+                    "DELETE FROM retirement_candidates WHERE record_id IN (SELECT id FROM {raw})"
+                )).map_err(query_error)?;
+            }
+            predicate.push_str(" AND record_id IN (SELECT record_id FROM retirement_candidates)");
+        }
         retired_contributions = connection
             .query_row(
                 &format!("SELECT count(*) FROM {source} WHERE {predicate}"),
@@ -350,6 +374,7 @@ fn retire(
             let bucket = format!("CASE WHEN {inactive} THEN NULL ELSE {} END", hour_bucket());
             let retiring = crate::review_aggregate::retained_contribution_source(
                 root,
+                &connection,
                 manifest,
                 &descriptor,
                 &format!("(SELECT * FROM {source} WHERE {predicate})"),
@@ -431,16 +456,17 @@ fn retire(
     let mut retired_classifications = 0_u64;
     if assignment_ready && let Some(file) = descriptor.classification_files.get(index).cloned() {
         let source = parquet_source(root, std::slice::from_ref(&file))?;
-        let indexes = descriptor
-            .partitions
-            .iter()
-            .map(|partition| partition.operation_index_file.clone())
-            .collect::<Vec<_>>();
-        let live = if indexes.is_empty() {
+        let addresses =
+            crate::review_aggregate::operation_addresses(root, &connection, &descriptor, &source)?;
+        let live = if addresses.is_empty() {
             "false".to_string()
         } else {
-            let indexes = parquet_source(root, &indexes)?;
-            format!("EXISTS (SELECT 1 FROM {indexes} i WHERE i.operation_id = c.operation_id)")
+            let ids = addresses
+                .keys()
+                .map(|id| quoted(id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("c.operation_id IN ({ids})")
         };
         let retired_ids = if retired_operation_ids.is_empty() {
             "false".to_string()

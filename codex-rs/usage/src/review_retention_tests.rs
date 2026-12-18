@@ -479,6 +479,202 @@ fn mixed_detail_retires_without_losing_live_membership_or_resumed_chat_totals() 
 }
 
 #[test]
+fn retention_resolves_late_targets_before_opening_unneeded_history() -> Result<()> {
+    let home = tempdir()?;
+    let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut model = started("model", DAY, "active");
+    model.event = Some("model_request_started".into());
+    model.response_id = Some("late-response".into());
+    let mut terminal = finished(&model);
+    terminal.event = Some("model_request_finished".into());
+    let mut class = started("model", DAY, "active").with_activity("coding", "implementation");
+    class.id = "old-class".into();
+    class.event = Some("classification_correction".into());
+    journal.append_batch(vec![
+        JournalPayload::Record(model),
+        JournalPayload::Record(terminal),
+        JournalPayload::Record(class.clone()),
+        JournalPayload::Record(token("early", DAY, "active", /*input*/ 3)),
+    ])?;
+    let first = publish(&root).segment_files[0].clone();
+    let mut late = token("late", 2 * DAY, "active", /*input*/ 7);
+    late.response_id = Some("late-response".into());
+    class.id = "new-class".into();
+    class.observed_at_ms = Some(2 * DAY);
+    class.observed_at = 2 * DAY / 1_000;
+    class = class.with_activity("integration_testing", "testing");
+    journal.append_batch(vec![
+        JournalPayload::Record(late),
+        JournalPayload::Record(class),
+        JournalPayload::Correction(UsageCorrection::new(
+            "a",
+            "early",
+            3 * DAY / 1_000,
+            /*input_tokens_delta*/ 2,
+            /*output_tokens_delta*/ 0,
+            "early target",
+        )),
+        JournalPayload::Correction(UsageCorrection::new(
+            "b",
+            "late",
+            3 * DAY / 1_000,
+            /*input_tokens_delta*/ -4,
+            /*output_tokens_delta*/ 0,
+            "late target",
+        )),
+    ])?;
+    let mut manifest = publish(&root);
+    let mut projection = descriptor(&root);
+    let width = crate::review_storage::MAX_PARQUET_FILES;
+    // Repeat immutable inputs to span batches without hundreds of publications.
+    // The final file has metadata but no readable schema. Binding all inputs
+    // up front fails even though both targets are known after the second group.
+    let unused = "unused.parquet";
+    std::fs::write(root.join("segments").join(unused), b"unreadable")?;
+    let second = manifest
+        .segment_files
+        .iter()
+        .find(|file| **file != first)
+        .expect("late raw file")
+        .clone();
+    manifest.segment_files = vec![second; 2 * width + 1];
+    manifest.segment_files[width] = first;
+    manifest.segment_files.push(unused.into());
+    manifest.review_segment_contributions.clear();
+    manifest.raw_admission_cutoff_at_ms = Some(5 * DAY);
+    let late = projection
+        .contribution_fragments
+        .pop()
+        .expect("late fragment");
+    projection.contribution_fragments =
+        vec![projection.contribution_fragments[0].clone(); 2 * width + 2];
+    projection.contribution_fragments[width] = late;
+    projection.contribution_fragments[2 * width + 1].file = unused.into();
+    let latest = projection.classification_files.pop().expect("new taxonomy");
+    projection.classification_files = vec![projection.classification_files[0].clone(); width];
+    projection.classification_files.push(latest);
+    let store = ManifestStore::new(root.join("manifest.json"));
+    crate::review_storage::write_json(&root, "wide.json", &projection)?;
+    manifest.review_projection_file = Some("wide.json".into());
+    store.save(&manifest)?;
+    let mut corrections = crate::correction_retention::Maintenance::default();
+    assert!(!corrections.step(&root)?);
+    maintain(&root, 5 * DAY, /*inactive_cutoff*/ 0)?;
+    let mut manifest = store.load()?;
+    assert_eq!(
+        (
+            manifest.retired_review_operations,
+            manifest.retired_review_contributions
+        ),
+        (0, 0)
+    );
+    manifest.segment_files.clear();
+    store.save(&manifest)?;
+    assert!(!corrections.step(&root)?);
+    assert_eq!(store.load()?.correction_files, manifest.correction_files);
+
+    // Fold the second fragment with copies of the same corrections in a
+    // later batch. Inherit the latest taxonomy and apply each delta once.
+    projection.retention_scan_offset = width;
+    projection.retention_scan_remaining = 1;
+    crate::review_storage::write_json(&root, "late.json", &projection)?;
+    manifest.review_projection_file = Some("late.json".into());
+    manifest.correction_files = vec![manifest.correction_files[0].clone(); width + 1];
+    store.save(&manifest)?;
+    assert!(maintain(&root, 5 * DAY, /*inactive_cutoff*/ 0)?);
+    let retained = descriptor(&root);
+    let rollup = parquet_source(&root, &retained.contribution_rollup_files)?;
+    let connection = crate::duckdb_connection::open_in_memory().map_err(query_error)?;
+    let actual: (i64, String, u64) = connection.query_row(
+        &format!("SELECT input_tokens, activity, provider_total_tokens FROM {rollup} WHERE event='token_observation'"),
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).map_err(query_error)?;
+    assert_eq!(actual, (3, "integration_testing".into(), 8));
+    Ok(())
+}
+
+#[test]
+fn pending_correction_in_last_batch_keeps_only_its_target_until_resolved() -> Result<()> {
+    let home = tempdir()?;
+    let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    journal.append_batch(vec![
+        JournalPayload::Record(token("ready", DAY, "old", /*input*/ 3)),
+        JournalPayload::Record(token("waiting", DAY + 1, "old", /*input*/ 5)),
+        JournalPayload::Correction(UsageCorrection::new(
+            "settled",
+            "ready",
+            DAY / 1_000,
+            /*input_tokens_delta*/ -1,
+            /*output_tokens_delta*/ 2,
+            "applied",
+        )),
+        JournalPayload::Correction(UsageCorrection::new(
+            "last",
+            "waiting",
+            2 * DAY / 1_000,
+            /*input_tokens_delta*/ 4,
+            /*output_tokens_delta*/ -1,
+            "delayed",
+        )),
+    ])?;
+    let mut manifest = publish(&root);
+    let expected = manifest.snapshot_totals.clone();
+    let last = manifest
+        .correction_files
+        .pop()
+        .expect("second correction hour");
+    manifest.correction_files =
+        vec![manifest.correction_files[0].clone(); crate::review_storage::MAX_PARQUET_FILES];
+    manifest.correction_files.push(last);
+    manifest.applied_correction_ids.remove("last");
+    manifest.add_pending_correction("last");
+    manifest.summaries_include_corrections = false;
+    let store = ManifestStore::new(root.join("manifest.json"));
+    store.save(&manifest)?;
+    let policy = RetentionPolicy::default();
+    for waiting in [true, false] {
+        assert!(crate::token_rollup::compact_one(&root, policy, 12 * DAY)?);
+        let reader = UsageReader::open_at(&root)?;
+        let filter = UsageFilter::default();
+        let page = reader.page(
+            TimeRange::all(),
+            &filter,
+            crate::RecordKind::All,
+            /*after*/ None,
+            /*limit*/ 10,
+        )?;
+        assert_eq!(
+            page.records
+                .into_iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>(),
+            if waiting {
+                vec!["waiting".to_string()]
+            } else {
+                Vec::new()
+            }
+        );
+        let rows = reader.repositories(
+            TimeRange::all(),
+            &filter,
+            /*after*/ None,
+            /*limit*/ 1,
+        )?;
+        assert_eq!(rows[0].totals, expected);
+        if waiting {
+            let mut manifest = store.load()?;
+            assert!(manifest.acknowledge_correction("last"));
+            manifest.applied_correction_ids.insert("last".into());
+            manifest.summaries_include_corrections = true;
+            store.save(&manifest)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resume() {
     let home = tempdir().expect("home");
     let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
