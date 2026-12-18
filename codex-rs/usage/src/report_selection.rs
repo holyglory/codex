@@ -166,7 +166,12 @@ pub(super) fn materialize_contributions(
     measurements: impl Fn(String, bool) -> String,
     cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<u64> {
-    let check = || cancellation.map_or(Ok(()), GlobalReviewCancellation::check_stage);
+    let check = || {
+        cancellation.map_or_else(
+            crate::read_cancel::check,
+            GlobalReviewCancellation::check_stage,
+        )
+    };
     // The background database is already disk-backed. Write its ordinary
     // tables directly and let DuckDB checkpoint them as needed.
     let facts_table = if cancellation.is_some() {
@@ -433,9 +438,10 @@ pub(super) fn select(
         1
     };
     for shard in 0..shards {
-        if let Some(cancellation) = cancellation {
-            cancellation.check_stage()?;
-        }
+        cancellation.map_or_else(
+            crate::read_cancel::check,
+            GlobalReviewCancellation::check_stage,
+        )?;
         let write = if shard == 0 {
             "CREATE TEMP TABLE contribution_keys AS"
         } else {
@@ -493,9 +499,10 @@ pub(super) fn select(
             ))
             .map_err(query_error)?;
     }
-    if let Some(cancellation) = cancellation {
-        cancellation.check_stage()?;
-    }
+    cancellation.map_or_else(
+        crate::read_cancel::check,
+        GlobalReviewCancellation::check_stage,
+    )?;
     connection
         .execute_batch(
             "CREATE TEMP TABLE repeated_contributions AS SELECT * FROM repeated_candidates \
@@ -533,27 +540,35 @@ pub(super) fn covers_rollups(
     if reader.manifest.token_rollup_files.is_empty() {
         return Ok(false);
     }
-    let rollups =
-        crate::review_storage::parquet_source(&reader.root, &reader.manifest.token_rollup_files)?;
     let start = range.start_ms();
     let end = range.end_ms();
-    // Review rollups can combine multiple raw files, even across hours for
-    // inactive threads. In that case prove the whole retired span is either
-    // included or excluded before reusing weighted totals for the summary.
-    let query = if weighted {
-        format!(
-            "SELECT COALESCE((min(first_at_ms) >= {start} AND max(last_at_ms) < {end}) \
-                OR max(last_at_ms) < {start} OR min(first_at_ms) >= {end}, true) \
+    let mut first = i64::MAX;
+    let mut last = i64::MIN;
+    for batch in crate::review_storage::parquet_batches(
+        &reader.root,
+        &reader.manifest.token_rollup_files,
+        crate::read_cancel::check,
+    )? {
+        crate::read_cancel::check()?;
+        let rollups = crate::review_storage::parquet_source(&reader.root, batch)?;
+        let query = format!(
+            "SELECT min(first_at_ms), max(last_at_ms), \
+             bool_or(first_at_ms < {end} AND last_at_ms >= {start} \
+                AND (first_at_ms < {start} OR last_at_ms >= {end})) \
              FROM {rollups} r WHERE {predicate}"
-        )
-    } else {
-        format!(
-            "SELECT NOT EXISTS (SELECT 1 FROM {rollups} r WHERE {predicate} \
-             AND first_at_ms < {end} AND last_at_ms >= {start} \
-             AND (first_at_ms < {start} OR last_at_ms >= {end}))"
-        )
-    };
-    connection
-        .query_row(&query, [], |row| row.get(0))
-        .map_err(query_error)
+        );
+        let (low, high, partial): (Option<i64>, Option<i64>, Option<bool>) = connection
+            .query_row(&query, [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(query_error)?;
+        if partial == Some(true) {
+            return Ok(false);
+        }
+        first = first.min(low.unwrap_or(i64::MAX));
+        last = last.max(high.unwrap_or(i64::MIN));
+    }
+    // Weighted rollups can combine raw files across hours. Prove the whole
+    // span is included or excluded, even if it straddles a batch boundary.
+    Ok(!weighted || (first >= start && last < end) || last < start || first >= end)
 }

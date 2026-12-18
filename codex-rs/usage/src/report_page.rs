@@ -69,16 +69,28 @@ impl UsageReader {
                 quoted(&after.id)
             ));
         }
-        let mut data = query_rows_with_provenance::<ReviewOperation>(
-            &query.connection,
-            &format!(
-                "SELECT * FROM ({}) WHERE {} ORDER BY COALESCE(started_at_ms,observed_at_ms),operation_id LIMIT {}",
-                query.operation_details,
-                predicates.join(" AND "),
-                limit + 1
-            ),
-            limit + 1,
-        )?;
+        let order = |row: &ReviewOperation| row.started_at_ms.unwrap_or(row.observed_at_ms);
+        let predicate = predicates.join(" AND ");
+        let mut data = Vec::new();
+        // Each canonical operation belongs to one source. Global page winners
+        // must be within the first limit + 1 eligible rows in their source.
+        for source in &query.operation_details {
+            crate::read_cancel::check()?;
+            data.extend(query_rows_with_provenance::<ReviewOperation>(
+                &query.connection,
+                &format!(
+                    "SELECT * FROM ({source}) WHERE {predicate} ORDER BY COALESCE(started_at_ms,observed_at_ms),operation_id LIMIT {}",
+                    limit + 1
+                ),
+                limit + 1,
+            )?);
+            data.sort_unstable_by(|a, b| {
+                order(a)
+                    .cmp(&order(b))
+                    .then_with(|| a.operation_id.cmp(&b.operation_id))
+            });
+            data.truncate(limit + 1);
+        }
         let has_more = data.len() > limit;
         data.truncate(limit);
         let next_cursor = if has_more {

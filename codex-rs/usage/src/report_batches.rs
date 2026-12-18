@@ -18,7 +18,7 @@ pub(super) struct Inputs<'a> {
 
 impl Inputs<'_> {
     /// Gather a side input before applying any global winners, deltas or
-    /// rollup predicates. Foreground reads retain their lazy Parquet plans.
+    /// rollup predicates. Keep small foreground inputs lazy.
     pub(super) fn source(
         &self,
         table: &str,
@@ -28,10 +28,14 @@ impl Inputs<'_> {
         let directory = self.root.join("segments");
         // Even a single correction file could consume the whole metadata
         // budget. Close its reader before joining any contribution batch.
-        if let Some(cancellation) = self.cancellation
-            && !files.is_empty()
+        if !files.is_empty()
+            && (self.cancellation.is_some()
+                || files.len() > crate::review_storage::MAX_PARQUET_FILES)
         {
-            let batches = parquet_batches(self.root, files, || cancellation.check())?;
+            let batches = parquet_batches(self.root, files, || {
+                self.cancellation
+                    .map_or_else(crate::read_cancel::check, GlobalReviewCancellation::check)
+            })?;
             self.materialize(table, &batches, |batch, _| {
                 parquet_source(&directory, batch, columns)
             })?;
@@ -50,8 +54,10 @@ impl Inputs<'_> {
         source: impl Fn(&[String], bool) -> Result<String>,
     ) -> Result<()> {
         let check = || {
-            self.cancellation
-                .map_or(Ok(()), GlobalReviewCancellation::check_stage)
+            self.cancellation.map_or_else(
+                crate::read_cancel::check,
+                GlobalReviewCancellation::check_stage,
+            )
         };
         let count = |name| {
             check()?;

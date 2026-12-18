@@ -12,10 +12,7 @@ use crate::UsageFilter;
 use crate::UsageReader;
 use crate::duckdb_connection::ReadBudget;
 use crate::reader_query::CORRECTION_COLUMNS;
-use crate::reader_query::RECORD_COLUMNS;
 use crate::reader_query::empty_source;
-use crate::reader_query::matching_files;
-use crate::reader_query::milliseconds_expression;
 use crate::reader_query::parquet_source;
 use crate::reader_query::query_error;
 use crate::reader_query::quoted;
@@ -34,6 +31,8 @@ use crate::review_storage::parquet_batches;
 
 #[path = "report_batches.rs"]
 mod batches;
+#[path = "report_hourly.rs"]
+mod hourly;
 #[path = "report_selection.rs"]
 mod selection;
 #[cfg(test)]
@@ -42,6 +41,22 @@ pub(crate) use selection::operation_batch_size;
 mod tail;
 #[path = "report_work_lookup.rs"]
 mod work_lookup;
+
+/// Load the pinned journal overlay once. In particular, avoid planning an
+/// expression per cell for every raw history batch.
+pub(crate) fn foreground_tail<T: serde::Serialize>(
+    connection: &Connection,
+    name: &str,
+    columns: &[(&str, &str)],
+    rows: &[T],
+) -> Result<String> {
+    tail::TailTables {
+        connection,
+        materialization: Materialization::Foreground,
+        cancellation: None,
+    }
+    .write(name, columns, rows)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Materialization {
@@ -59,6 +74,8 @@ impl Materialization {
 }
 
 pub(crate) struct ReportQuery {
+    // Drop the interrupt registration under its lock before disconnecting.
+    _registration: crate::read_cancel::Registration,
     pub(crate) connection: Connection,
     pub(crate) large_selection: bool,
     pub(crate) materialization: Materialization,
@@ -66,7 +83,7 @@ pub(crate) struct ReportQuery {
         Option<std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>>,
     pub(crate) operations: String,
     pub(crate) activity_operations: String,
-    pub(crate) operation_details: String,
+    pub(crate) operation_details: Vec<String>,
     pub(crate) operation_statistics: String,
     pub(crate) retained_operation_statistics: String,
     pub(crate) lifetime_retained_operation_statistics: String,
@@ -113,13 +130,16 @@ impl ReportQuery {
             std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>,
         >,
     ) -> Result<Self> {
+        let registration = crate::read_cancel::register(&connection)?;
         let check = || {
+            crate::read_cancel::check()?;
             background_cancellation.as_deref().map_or(
                 Ok(()),
                 crate::global_review_cancel::GlobalReviewCancellation::check,
             )
         };
         let execute = |sql: &str| {
+            crate::read_cancel::check()?;
             let stage = || connection.execute_batch(sql).map_err(query_error);
             match background_cancellation.as_deref() {
                 Some(cancellation) => cancellation.run_stage(stage),
@@ -136,19 +156,6 @@ impl ReportQuery {
         let background = inputs.cancellation.is_some();
         let finite_report =
             range != TimeRange::all() && matches!(materialization, Materialization::Foreground);
-        let large_selection = finite_report
-            && reader.manifest.retired_observations != 0
-            && reader.manifest.watermark > crate::review_state::REVIEW_PARTITION_SIZE;
-        if large_selection || background {
-            // Both paths retain the selected facts. Release file buffers
-            // between batches, including during a long background build.
-            execute("SET enable_external_file_cache = false")?;
-        }
-        if background {
-            execute("CREATE SCHEMA report_slice")?;
-        } else if large_selection {
-            execute("ATTACH ':memory:' AS report_slice (COMPRESS)")?;
-        }
         let profile = crate::report::ReportProfile::preparation();
         let descriptor = profile.stage("review_projection", || {
             load_review_projection(&reader.root, &reader.manifest)
@@ -167,7 +174,7 @@ impl ReportQuery {
             && !crate::review_compaction::has_index(&reader.root)
         {
             check()?;
-            hourly_contribution_source(&connection, reader, range, filter)?
+            hourly::contribution_source(&connection, reader, range, filter)?
         } else {
             None
         };
@@ -186,6 +193,22 @@ impl ReportQuery {
                 contribution_files.extend(descriptor.contribution_rollup_files.iter().cloned());
             }
             classification_files.clone_from(&descriptor.classification_files);
+        }
+        let large_selection = !background
+            && (finite_report
+                && reader.manifest.retired_observations != 0
+                && reader.manifest.watermark > crate::review_state::REVIEW_PARTITION_SIZE
+                || contribution_files.len() > crate::review_storage::MAX_PARQUET_FILES
+                || operation_files.len() > crate::review_storage::MAX_PARQUET_FILES);
+        if large_selection || background {
+            // Both paths retain the selected facts. Release file buffers
+            // between batches, including during a long background build.
+            execute("SET enable_external_file_cache = false")?;
+        }
+        if background {
+            execute("CREATE SCHEMA report_slice")?;
+        } else if large_selection {
+            execute("ATTACH ':memory:' AS report_slice (COMPRESS)")?;
         }
         // Raw observation retirement does not change the operation index.
         // A single open operation can keep an old partition eligible. Sorting
@@ -338,6 +361,7 @@ impl ReportQuery {
         // predicates stay after latest so an older open state cannot reappear.
         let operation_tail = format!("SELECT * FROM ({operation_tail}) AS r WHERE {predicate}");
         let operation_batch = |files: &[String], first_batch: bool| -> Result<String> {
+            check()?;
             let operation_source = if canonical_operations {
                 parquet_source(&directory, files, &operation_columns)?
             } else {
@@ -435,8 +459,13 @@ impl ReportQuery {
             if let Some(cancellation) = inputs.cancellation {
                 cancellation.check_stage()?;
             }
+            check()?;
             let mut rows = if let Some(hourly) = &hourly_contribution_source {
                 scope(hourly)
+            } else if files.len() > crate::review_storage::MAX_PARQUET_FILES {
+                // Incomplete projections must choose winners across *all*
+                // fragments. Materialize in bounded statements before ranking.
+                scope(&inputs.source("contribution_versions", files, &contribution_columns)?)
             } else {
                 scope(&parquet_source(&directory, files, &contribution_columns)?)
             };
@@ -470,7 +499,9 @@ impl ReportQuery {
         // With exact IDs a narrow scope count suffices. Only older windows
         // require an independent uniqueness pass.
         if !complete_selection
-            && (background || (complete_contributions || weighted_contributions) && finite_report)
+            && (background
+                || (complete_contributions || weighted_contributions)
+                    && (finite_report || large_selection))
         {
             let scoped = profile.stage("contribution_keys", || {
                 selection::select(
@@ -581,9 +612,16 @@ impl ReportQuery {
                     ))
                 })
             })?;
-            "SELECT * FROM selected_operations".into()
+            vec!["SELECT * FROM selected_operations".into()]
         } else if batched_operations {
-            let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
+            // Keep the full-detail projection lazy, with a separate bounded
+            // statement per group. Only the first group owns the journal tail.
+            let groups = parquet_batches(&reader.root, &operation_files, check)?;
+            let operations = groups
+                .into_iter()
+                .enumerate()
+                .map(|(index, files)| operation_batch(files, index == 0))
+                .collect::<Result<Vec<_>>>()?;
             profile.stage("selected_operations", || {
                 selection::materialize_operations(
                     &connection,
@@ -599,7 +637,7 @@ impl ReportQuery {
             execute(&format!(
                 "CREATE {table} selected_operations AS {operations}"
             ))?;
-            "SELECT * FROM selected_operations".into()
+            vec!["SELECT * FROM selected_operations".into()]
         };
         // Detail-only statistics read the already selected operation table.
         // Keep immutable rollups materialized for reuse across report facets.
@@ -723,6 +761,7 @@ impl ReportQuery {
                         weighted_contributions,
                     )?));
         Ok(Self {
+            _registration: registration,
             connection,
             large_selection,
             materialization,
@@ -753,110 +792,6 @@ impl ReportQuery {
 
     pub(crate) fn with_work_links(&self, source: &str) -> String {
         crate::review_aggregate::work_contribution_source(source, &self.work_operations)
-    }
-}
-
-/// Read finite dimension contributions from the hourly membership index. The
-/// immutable review contribution fragments are intentionally append-only and
-/// broad, so scanning them for one repository would decode the full history.
-/// Hourly segments retain the same facts with a much narrower file set.
-fn hourly_contribution_source(
-    connection: &Connection,
-    reader: &UsageReader,
-    range: TimeRange,
-    filter: &UsageFilter,
-) -> Result<Option<String>> {
-    if range == TimeRange::all()
-        || filter.model.is_some()
-        || filter.account_id.is_none()
-            && filter.repository_id.is_none()
-            && filter.thread_id.is_none()
-            && filter.thread_ids.is_none()
-        || reader.manifest.membership_files.is_empty() && reader.manifest.membership_file.is_none()
-    {
-        return Ok(None);
-    }
-    let files = matching_files(connection, reader, range, filter)?;
-    if files.is_empty() {
-        return Ok(Some(crate::reader_query::empty_source(&sql_columns(
-            CONTRIBUTION_COLUMNS,
-        ))));
-    }
-    let source = parquet_source(&reader.root.join("segments"), &files, RECORD_COLUMNS)?;
-    let predicate = raw_dimension_predicate(filter);
-    let observed_at_ms = milliseconds_expression("observed_at");
-    let fields = [
-        "id AS record_id".into(),
-        format!("row_number() OVER (ORDER BY {observed_at_ms}, id)::UBIGINT AS source_sequence"),
-        format!("{observed_at_ms} AS observed_at_ms"),
-        "operation_id".into(),
-        "response_id".into(),
-        "account_id".into(),
-        "thread_id".into(),
-        "repository_id".into(),
-        "model".into(),
-        "tool".into(),
-        "event".into(),
-        "coverage".into(),
-        "phase".into(),
-        "activity".into(),
-        "classification".into(),
-        "input_tokens".into(),
-        "cached_input_tokens".into(),
-        "output_tokens".into(),
-        "reasoning_output_tokens".into(),
-        "provider_total_tokens".into(),
-        "cache_write_input_tokens".into(),
-        "missing_observations".into(),
-        "NULL::UBIGINT observation_count".into(),
-        "NULL::UBIGINT provider_total_unknowns".into(),
-        "NULL::UBIGINT cache_write_unknowns".into(),
-        "NULL::UBIGINT missing_observations_sum".into(),
-        "attempt_number".into(),
-        "rework_of_operation_id".into(),
-        "NULL::VARCHAR work_native_project_id".into(),
-        "NULL::VARCHAR workstream_id".into(),
-        "NULL::VARCHAR work_outcome_id".into(),
-        "context_size".into(),
-        "cost_provenance".into(),
-        "actual_billing_micros".into(),
-    ]
-    .join(", ");
-    Ok(Some(format!(
-        "SELECT * FROM (SELECT {fields} FROM ({source}) AS r WHERE {predicate}) AS facts \
-         QUALIFY row_number() OVER (PARTITION BY record_id ORDER BY source_sequence) = 1"
-    )))
-}
-
-fn raw_dimension_predicate(filter: &UsageFilter) -> String {
-    let mut predicates = Vec::new();
-    for (column, value) in [
-        ("account_id", &filter.account_id),
-        ("repository_id", &filter.repository_id),
-        ("thread_id", &filter.thread_id),
-    ] {
-        if let Some(value) = value {
-            predicates.push(format!("{column} = {}", quoted(value)));
-        }
-    }
-    if let Some(threads) = &filter.thread_ids {
-        predicates.push(if threads.is_empty() {
-            "false".into()
-        } else {
-            format!(
-                "thread_id IN ({})",
-                threads
-                    .iter()
-                    .map(|id| quoted(id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
-    }
-    if predicates.is_empty() {
-        "true".into()
-    } else {
-        predicates.join(" AND ")
     }
 }
 
