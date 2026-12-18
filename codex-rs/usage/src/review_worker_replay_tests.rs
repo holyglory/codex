@@ -53,16 +53,13 @@ fn private_replay_large_chat_reviews() -> Result<()> {
     {
         chats.push(chat);
     }
-    for (rank, (id, totals)) in chats.into_iter().enumerate() {
+    for (id, totals) in chats {
         let filter = UsageFilter {
             thread_id: Some(id.clone()),
             ..UsageFilter::default()
         };
         let count = manifest.review_counts[&format!("thread:{id}")].operations;
         let mut previous = None;
-        if rank == 0 {
-            profile_large_operations(&source, &filter)?;
-        }
         for iteration in 0..2 {
             let start = Instant::now();
             let reader = UsageReader::open_review_at(root.clone())?;
@@ -152,78 +149,5 @@ fn private_replay_large_chat_reviews() -> Result<()> {
         start.elapsed()
     );
     assert!(start.elapsed() < TIME_LIMIT);
-    Ok(())
-}
-
-// Only report operator counters. The query text, plan details and values can
-// include local thread, account and work identifiers.
-fn profile_large_operations(reader: &UsageReader, filter: &UsageFilter) -> Result<()> {
-    use crate::review_storage::query_error;
-    let query = crate::report_query::ReportQuery::new(reader, TimeRange::all(), filter)?;
-    let db = &query.connection;
-    let detail = &query.operation_details[0];
-    let ops = crate::report_query::PROFILE_OPERATIONS;
-    let raw = format!("SELECT {ops} FROM ({detail})");
-    let keys=db.query_row("SELECT count(*), count(response_id),count(work_native_project_id), count(distinct thread_id),count(distinct agent_id) FROM selected_operations",[],|row|Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?,row.get::<_,u64>(2)?,row.get::<_,u64>(3)?,row.get::<_,u64>(4)?))).map_err(query_error)?;
-    let tokens=db.query_row("SELECT count(*),count(operation_id),count(response_id),count(work_operation_id),count(work_native_project_id) FROM report_slice.token_links",[],|row|Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?,row.get::<_,u64>(2)?,row.get::<_,u64>(3)?,row.get::<_,u64>(4)?))).map_err(query_error)?;
-    eprintln!("Profile link counts operation={keys:?} token={tokens:?}");
-    let facts = crate::report_query::shared_projection_for_profile(
-        &query.activity_operations,
-        "operation_id,response_id,work_native_project_id,workstream_id,work_outcome_id",
-        Some(db),
-        "SELECT * FROM token_operations",
-    )?;
-    fn summarize(v: &serde_json::Value, data: &mut Vec<String>) {
-        if let Some(name) = v["operator_name"].as_str() {
-            data.push(format!(
-                "{}:{}:{}ms",
-                name,
-                v["operator_cardinality"],
-                (v["operator_timing"].as_f64().unwrap_or(0.0) * 1000.0) as u64
-            ));
-        }
-        if let Some(items) = v["children"].as_array() {
-            for op in items {
-                summarize(op, data);
-            }
-        }
-    }
-    for (label, sql) in [
-        ("operations", format!("CREATE TEMP TABLE copies AS {raw}")),
-        (
-            "links",
-            facts.replace(
-                "CREATE TABLE report_slice.token_links",
-                "CREATE TEMP TABLE linked",
-            ),
-        ),
-        (
-            "narrow",
-            format!(
-                "CREATE TEMP TABLE timing_only AS SELECT kind,phase,activity,started_at_ms,ended_at_ms,agent_id,thread_id,work_native_project_id,workstream_id,work_outcome_id FROM ({detail})"
-            ),
-        ),
-        (
-            "repack",
-            format!("CREATE TEMP TABLE compacted AS SELECT {ops} FROM selected_operations"),
-        ),
-        (
-            "matched",
-            format!(
-                "CREATE TEMP TABLE matched AS SELECT operation_id,response_id,phase,activity,classification,work_native_project_id,workstream_id,work_outcome_id FROM ({detail}) WHERE kind='model_request' OR response_id IS NOT NULL"
-            ),
-        ),
-    ] {
-        let start = Instant::now();
-        let data: String = db
-            .query_row(&format!("EXPLAIN (ANALYZE,FORMAT JSON) {sql}"), [], |row| {
-                row.get(1)
-            })
-            .map_err(query_error)?;
-        let plan = serde_json::from_str::<serde_json::Value>(&data)?;
-        let mut ops = vec![];
-        summarize(&plan, &mut ops);
-        eprintln!("Profile {label} {:?} {ops:?}", start.elapsed());
-    }
     Ok(())
 }

@@ -36,10 +36,6 @@ mod links;
 #[path = "report_selection.rs"]
 mod selection;
 #[cfg(test)]
-pub(crate) use links::projection as shared_projection_for_profile;
-#[cfg(test)]
-pub(crate) use selection::OPERATION_FACTS as PROFILE_OPERATIONS;
-#[cfg(test)]
 pub(crate) use selection::operation_batch_size;
 #[path = "report_tail.rs"]
 mod tail;
