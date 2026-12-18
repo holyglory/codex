@@ -373,6 +373,12 @@ impl<'a> Writer<'a> {
 
     pub(super) fn publish(&self, index: &mut Index) -> Result<()> {
         let mut bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        // Drop the outermost cache first. Blocks cannot be used without the
+        // typed runs they reference and must not crowd them out of the index.
+        if bytes.len() as u64 > MAX_METADATA && !index.blocks.is_empty() {
+            index.blocks.clear();
+            bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        }
         if bytes.len() as u64 > MAX_METADATA && !index.timelines.is_empty() {
             index.timelines.clear();
             bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;

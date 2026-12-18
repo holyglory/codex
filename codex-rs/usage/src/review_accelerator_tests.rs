@@ -823,6 +823,33 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             )?)
         };
         assert_eq!(work(&accelerated)?, work(&canonical)?);
+        if range == TimeRange::all() {
+            // Damage a directory after its reader acquired the original stamp.
+            // That reader must detect it, and the next report must use the
+            // original measurement input without losing any categories.
+            let metrics = selected
+                .measurement_files(&selected.contributions[..1])
+                .unwrap();
+            let pinned = selected.blocks(&root, "thread-1", &metrics).unwrap();
+            let index = storage::load(&root).unwrap();
+            let block = index
+                .blocks
+                .values()
+                .find(|run| run.sources(&root).is_ok_and(|sources| sources == metrics))
+                .unwrap();
+            let path = root.join("segments").join(&block.file);
+            let mut data = fs::read(&path)?;
+            let checksum = data.len() - 36;
+            data[checksum] ^= 1;
+            fs::write(path, data)?;
+            assert!(pinned.visit(|_| Ok(())).is_err());
+            let fallback = prepare(selection(&root, &scoped, range, &thread))?;
+            assert!(fallback.chat_facets().is_none());
+            assert_eq!(
+                original.review_from_query(range, &thread, &fallback)?,
+                original.review_from_query(range, &thread, &canonical)?,
+            );
+        }
     }
     // A replacement may move out of the selected window. A fresh point
     // exactly at its start must still be counted, alongside untouched rows.

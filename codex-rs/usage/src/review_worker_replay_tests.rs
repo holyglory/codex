@@ -31,12 +31,16 @@ fn private_replay_large_chat_reviews() -> Result<()> {
     let runs = &index[1];
     let entries = |rows: &serde_json::Value| rows.as_array().map_or(0, Vec::len);
     eprintln!(
-        "Index ready operations={} contributions={} measurements={} admittedIds={} remaining={}",
+        "Index ready operations={} contributions={} measurements={} timelines={} blocks={} admittedIds={} remaining={}",
         entries(&runs["operations"]),
         entries(&runs["contributions"]),
         runs["measurements"]
             .as_object()
             .map_or(0, serde_json::Map::len),
+        runs["timelines"]
+            .as_object()
+            .map_or(0, serde_json::Map::len),
+        runs["blocks"].as_object().map_or(0, serde_json::Map::len),
         runs["proof"]["filter"]["rows"].as_u64().unwrap_or_default(),
         entries(&runs["prefix"]["tail"])
     );

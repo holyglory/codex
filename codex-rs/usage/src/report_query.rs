@@ -897,10 +897,8 @@ impl ReportQuery {
                         check()?;
                         connection.execute_batch("ROLLBACK").map_err(query_error)?;
                         if let Err(error) = other {
-                            tracing::debug!(%error,"using canonical chat measurements");
-                            if std::env::var_os("CODEX_USAGE_PROFILE_REPORT").is_some() {
-                                eprintln!("usage-report-stage packed fallback {error}");
-                            }
+                            // Database errors can contain row contents and local paths.
+                            tracing::debug!(kind = ?std::mem::discriminant(&error), "using canonical chat measurements");
                         }
                     }
                 }
