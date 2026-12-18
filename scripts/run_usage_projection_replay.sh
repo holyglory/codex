@@ -5,9 +5,13 @@ set -euo pipefail
 umask 077
 source_root="$HOME/.codex/usage-v2"
 mode=${2:-projection}
+profile=()
 case "$mode" in
   projection) check=private_replay_keeps_reports_advancing ;;
-  raw) check=private_replay_bounds_raw_pages ;;
+  raw)
+    check=private_replay_bounds_raw_pages
+    profile=(--release --lib)
+    ;;
   global)
     check=private_replay_rebuilds_global_review
     # Control and candidate checkouts can have identically named cargo
@@ -21,6 +25,7 @@ esac
 test -f "$source_root/.segment-readers.lock"
 scratch=$(mktemp -d -- "$1/projection-replay.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
+export TMPDIR="$scratch"
 root="$scratch/usage-v2"
 mkdir "$root" "$root/segments"
 exec 9<"$source_root/.segment-readers.lock"
@@ -151,7 +156,7 @@ PY
 )
 
 # Copy the raw inputs only after releasing the mutable descriptor and journal.
-# The shared segment pin keeps immutable inputs alive during this short copy.
+# The shared segment pin keeps immutable inputs alive until the copy is complete.
 if [[ "$mode" == raw ]]; then
   python3 - "$source_root" "$root" <<'PYRAW'
 import json, pathlib, shutil, sys
@@ -175,5 +180,5 @@ flock -u 9
 touch "$root/.private-replay"
 export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1
 if [[ "$mode" == global ]]; then export CODEX_USAGE_PROFILE_REPORT=1; fi
-CODEX_USAGE_REPLAY_ROOT="$root" just test --locked -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
+CODEX_USAGE_REPLAY_ROOT="$root" just test --locked "${profile[@]}" -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
   --success-output immediate -E "test(=projection_storage::tests::$check)"

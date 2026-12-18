@@ -716,8 +716,9 @@ timeout_seconds = 9400
 command = ["bash", "scripts/run_usage_projection_replay.sh", "/mnt/build-storage/codex/rebase173-tmp", "global"]
 
 [test.usage-raw-replay]
-timeout_seconds = 9600
+timeout_seconds = 28800
 [test.usage-raw-replay.env]
+CARGO_PROFILE_RELEASE_LTO = "false"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
@@ -725,7 +726,7 @@ INSTA_UPDATE = "no"
 [[test.usage-raw-replay.check]]
 name = "measure-private-usage-reads"
 tier = "release"
-timeout_seconds = 9400
+timeout_seconds = 28200
 command = ["bash", "scripts/run_usage_projection_replay.sh", "/mnt/build-storage/codex/rebase173-tmp", "raw"]
 
 [test.usage-global-scale]
