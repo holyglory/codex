@@ -177,9 +177,11 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
         assert_eq!(summary["inputTokens"], totals.input_tokens);
         let historical_report = slice.performance_review()?;
         assert_eq!(historical_report["cost"]["pricedObservations"], 9);
+        // All ten observations contribute context, including the unpriced
+        // cache write in the fresh append.
         assert_eq!(
             historical_report["contextSize"]["contextTokens"]["measured"],
-            45
+            50
         );
         assert_eq!(
             historical_report["operationsByActivity"],
