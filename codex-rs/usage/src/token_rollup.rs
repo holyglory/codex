@@ -248,6 +248,10 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
         .collect::<BTreeSet<_>>();
     let mut rewritten = Vec::new();
     for (index, membership) in memberships.into_iter().enumerate() {
+        // Old snapshots can have a separate membership index per publication.
+        if index.is_multiple_of(crate::review_storage::MAX_PARQUET_FILES) {
+            crate::duckdb_connection::reset_external_file_cache(&connection)?;
+        }
         let path = quoted(&segment_path(root, &membership)?.to_string_lossy());
         let selected = quoted(&file);
         let affected: bool = connection.query_row(&format!(

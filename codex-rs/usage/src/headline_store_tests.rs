@@ -48,26 +48,39 @@ fn interrupted_writer_releases_lock_with_duplicated_descriptor() {
     let home = tempdir().expect("home");
     let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
     let journal = UsageJournal::new(root.join("events.jsonl"));
-    journal
-        .append_record(UsageRecord::new_millis(
-            "one", /*observed_at_ms*/ 1_000, /*input_tokens*/ 11,
-            /*output_tokens*/ 3,
-        ))
-        .expect("capture record");
+    let file_count = super::FILE_BATCH + 1;
+    let records = (0..file_count)
+        .map(|index| {
+            let at = index as i64 * crate::HOUR_SECONDS * 1_000 + 1_000;
+            let mut record = UsageRecord::new_millis(
+                format!("observation-{index}"),
+                at,
+                /*input_tokens*/ 11,
+                /*output_tokens*/ 3,
+            );
+            record.event = Some("token_observation".into());
+            record.provider_total_tokens = Some(14);
+            crate::JournalPayload::Record(record)
+        })
+        .collect();
+    journal.append_batch(records).expect("capture records");
     let checkpoint = journal.checkpoint().expect("captured frontier");
     UsagePublisher::open_at(&root)
         .expect("canonical publisher")
         .publish_batch(JournalReadLimits {
             max_bytes: 1024 * 1024,
-            max_entries: 1,
+            max_entries: file_count,
         })
         .expect("publish captured record");
 
     let mut interrupted = UsageHeadlinePublisher::open_at(&root)
         .expect("writer")
         .expect("unpublished prefix");
-    assert!(!interrupted.step().expect("commit one import"));
-    assert_eq!(interrupted.imported_files(), 1);
+    assert!(!interrupted.step().expect("commit first import"));
+    assert_eq!(interrupted.imported_files(), super::FILE_BATCH);
+    // Exercise a second import on the same connection before interruption.
+    assert!(!interrupted.step().expect("commit next import"));
+    assert_eq!(interrupted.imported_files(), file_count);
     // A duplicate shares the kernel lock just like a descriptor temporarily
     // inherited by a child process before it execs.
     let duplicate = interrupted
@@ -91,5 +104,13 @@ fn interrupted_writer_releases_lock_with_duplicated_descriptor() {
         .expect("headline reader")
         .expect("completed publication");
     assert_eq!(reader.snapshot().source_watermark, checkpoint);
+    let totals = reader
+        .totals(crate::TimeRange::all(), &crate::UsageFilter::default())
+        .expect("published totals")
+        .expect("complete coverage");
+    assert_eq!(
+        (totals.token_observations, totals.provider_total_tokens),
+        (file_count as u64, Some(14 * file_count as u64))
+    );
     drop(duplicate);
 }

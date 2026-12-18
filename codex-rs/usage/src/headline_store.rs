@@ -395,6 +395,9 @@ impl UsageHeadlinePublisher {
         }
         let start = self.pending.len().saturating_sub(FILE_BATCH);
         let files = &self.pending[start..];
+        // The writer holds one database through the entire catch-up. Clear
+        // paths only between committed imports, before opening the next one.
+        crate::duckdb_connection::reset_external_file_cache(&self.connection)?;
         let tx = self
             .connection
             .transaction()

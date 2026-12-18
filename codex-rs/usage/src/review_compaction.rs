@@ -462,6 +462,7 @@ pub fn compact_one(root: &Path) -> Result<bool> {
         .execute_batch("SET threads=1; SET memory_limit='128MB'; SET max_temp_directory_size='0B'")
         .map_err(query_error)?;
     for (batch, chunk) in inputs.chunks(INGEST_BATCH_FILES).enumerate() {
+        crate::duckdb_connection::reset_external_file_cache(&connection)?;
         for (table, files) in [
             (
                 "compaction_rows",
