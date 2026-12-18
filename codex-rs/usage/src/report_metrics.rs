@@ -134,7 +134,11 @@ pub(crate) fn token_counts(query: &ReportQuery, exact: bool) -> Result<(Value, V
         query.contributions,
         crate::review_aggregate::TOKEN_PREDICATE,
     ));
-    let mut counts = query_rows::<Value>(&query.connection, &sql, /*max_rows*/ 1)?.remove(0);
+    let mut counts = if let Some(facets) = query.chat_facets() {
+        facets.tokens.clone()
+    } else {
+        query_rows::<Value>(&query.connection, &sql, /*max_rows*/ 1)?.remove(0)
+    };
     counts["provider_total"] = counts["total_tokens"].clone();
     counts["unknown_totals"] = counts["missing_total_tokens"].clone();
     let observations = &counts["observations"];
@@ -159,6 +163,9 @@ pub(crate) fn metric_rows(query: &ReportQuery) -> String {
 }
 
 pub(crate) fn context_metrics(query: &ReportQuery) -> Result<Value> {
+    if let Some(facets) = query.chat_facets() {
+        return Ok(serde_json::from_value::<ContextTotals>(facets.context.clone())?.value());
+    }
     let totals = query_rows::<ContextTotals>(
         &query.connection,
         &sql::context_query(&metric_rows(query)),
@@ -172,6 +179,20 @@ pub(crate) fn grouped_costs(
     connection: &Connection,
     rows: &str,
 ) -> Result<BTreeMap<String, Value>> {
+    cost_groups(connection, sql::CostSource::Measurements(rows))
+}
+
+pub(crate) fn grouped_cost_subtotals(
+    connection: &Connection,
+    rows: &str,
+) -> Result<BTreeMap<String, Value>> {
+    cost_groups(connection, sql::CostSource::Subtotals(rows))
+}
+
+fn cost_groups(
+    connection: &Connection,
+    source: sql::CostSource<'_>,
+) -> Result<BTreeMap<String, Value>> {
     #[derive(Deserialize)]
     struct Group {
         cost_group: String,
@@ -180,7 +201,7 @@ pub(crate) fn grouped_costs(
     }
     let groups = query_rows::<Group>(
         connection,
-        &sql::cost_query(rows),
+        &sql::cost_query(source),
         /*max_rows*/ 262_144,
     )?;
     Ok(groups
