@@ -185,6 +185,9 @@ pub(crate) fn from_query(
     if default_scope && let Some(timings) = query.default_outcome_timings.get() {
         return Ok(timings.clone());
     }
+    if !default_scope {
+        query.ensure_token_detail()?;
+    }
     let prepared = prepare_scope(query, overrides, workstream)?;
     let operations = format!(
         "SELECT * REPLACE (CASE WHEN {attributed} THEN outcome_id END AS outcome_id)
@@ -203,8 +206,12 @@ pub(crate) fn from_query(
         })
     };
     let rows = OutcomeBreakdown::cost_rows(query, &prepared);
+    let packed = query.chat_facets();
     let costs = |connection: &duckdb::Connection| {
         crate::report::ReportProfile::preparation().stage("outcome_costs", || {
+            if default_scope && let Some(facets) = packed {
+                return Ok(facets.costs.clone());
+            }
             crate::report_metrics::grouped_costs(connection, &rows)
         })
     };

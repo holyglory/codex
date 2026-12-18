@@ -213,6 +213,7 @@ impl UsageReader {
             .map(|id| quoted(id))
             .collect::<Vec<_>>()
             .join(", ");
+        query.ensure_token_detail()?;
         let statistics = detail_statistics(&query.operations, range);
         query_rows(
             &query.connection,

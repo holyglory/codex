@@ -26,19 +26,27 @@ const PHASES: [&str; 5] = [
 
 /// Compute sparse hours and activity from the same observation set. Missing
 /// provider totals stay unknown even when individual components are present.
+pub(crate) fn hourly(range: TimeRange, complete_from_sequence: u64) -> bool {
+    let start = range.start_ms();
+    let end = range.end_ms();
+    complete_from_sequence == 1
+        && start < end
+        && end != i64::MAX
+        && start % HOUR_MS == 0
+        && end.saturating_sub(start) <= HOUR_MS * MAX_HOURS as i64
+}
+
 pub(crate) fn token_activity(
     query: &ReportQuery,
     range: TimeRange,
     totals: &Value,
     retained: bool,
 ) -> Result<(Vec<Value>, Option<Vec<Value>>)> {
-    let start = range.start_ms();
     let end = range.end_ms();
-    let hourly = query.complete_from_sequence == 1
-        && start < end
-        && end != i64::MAX
-        && start % HOUR_MS == 0
-        && end.saturating_sub(start) <= HOUR_MS * MAX_HOURS as i64;
+    if let Some(facets) = query.chat_facets() {
+        return Ok((facets.activities.clone(), None));
+    }
+    let hourly = hourly(range, query.complete_from_sequence);
     let mut fields = String::new();
     let mut measures = String::new();
     let mut grouping = "GROUP BY phase,activity,provenance ORDER BY phase,activity,provenance";

@@ -95,7 +95,25 @@ impl UsageReader {
         filter: &UsageFilter,
         query: &ReportQuery,
     ) -> Result<Value> {
-        let totals = if query.complete_observations {
+        let totals = if query.complete_observations
+            && let Some(facets) = query.chat_facets()
+        {
+            let [
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_output_tokens,
+            ] = facets.totals;
+            crate::UsageTotals {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_output_tokens,
+                records: query
+                    .selected_record_count
+                    .ok_or_else(|| crate::review_state::invalid("missing selected record count"))?,
+            }
+        } else if query.complete_observations {
             query
                 .connection
                 .query_row(

@@ -138,7 +138,9 @@ impl UsageReader {
                 self.manifest.retired_review_contributions != 0,
             )
         })?;
-        let gaps = profile.stage("coverage", || query_rows::<Value>(
+        let gaps = profile.stage("coverage", || {
+            if let Some(facets)=query.chat_facets() {return Ok(facets.gaps.clone());}
+            query_rows::<Value>(
             &query.connection,
             &format!(
                 "SELECT COALESCE(coverage,'unknown') state, \
@@ -148,7 +150,7 @@ impl UsageReader {
                 query.contributions
             ),
             32,
-        ))?;
+        )})?;
         let retries = profile.stage("retry_evidence", || {
             crate::report_retries::RetryEvidence::read(query)
         })?;

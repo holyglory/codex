@@ -791,6 +791,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         let canonical = prepare(Some(ordinary))?;
         let count = accelerated.timeline.as_ref().unwrap().detail_count;
         assert!(canonical.timeline.is_none());
+        assert_eq!(
+            accelerated.chat_facets().is_some(),
+            range == TimeRange::all()
+        );
         assert_eq!(count, if range == TimeRange::all() { 4 } else { 3 });
         assert_eq!(
             original.review_from_query(range, &thread, &accelerated)?,
@@ -800,6 +804,25 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             original.summary_from_query(range, &thread, &accelerated)?,
             original.summary_from_query(range, &thread, &canonical)?,
         );
+        let explicit = std::collections::BTreeSet::from(["operation-5".to_string()]);
+        assert_eq!(
+            serde_json::to_value(original.bound_effort_from_query(
+                range,
+                &explicit,
+                &accelerated
+            )?)?,
+            serde_json::to_value(original.bound_effort_from_query(range, &explicit, &canonical)?)?,
+        );
+        let work = |query: &crate::report_query::ReportQuery| -> Result<_> {
+            let rows =
+                crate::work_binding_report::bound_work_effort_from_query(query, range, &explicit)?;
+            Ok(serde_json::to_value(
+                rows.into_iter()
+                    .map(|row| (row.context, row.effort))
+                    .collect::<Vec<_>>(),
+            )?)
+        };
+        assert_eq!(work(&accelerated)?, work(&canonical)?);
     }
     // A replacement may move out of the selected window. A fresh point
     // exactly at its start must still be counted, alongside untouched rows.

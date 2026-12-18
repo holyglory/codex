@@ -135,7 +135,12 @@ pub(crate) fn bound_work_effort_from_query(
             query.retained_operation_statistics
         )
     };
-    let work = query.work_measurements();
+    let work = if exceptional.is_empty() && query.chat_facets().is_some() {
+        "SELECT * FROM chat_work".to_owned()
+    } else {
+        query.ensure_token_detail()?;
+        query.work_measurements()
+    };
     let sql = format!(
         "WITH effort AS (SELECT work_native_project_id,workstream_id,work_outcome_id,thread_id, \
          CASE WHEN kind <> 'wait' THEN operation_count ELSE 0 END::UBIGINT operations,retry_operations,rework_operations, \
