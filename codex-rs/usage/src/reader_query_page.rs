@@ -176,7 +176,11 @@ impl SnapshotQuery<'_> {
                 .push(format!("({ms}, {})", quoted(&id)));
         }
         let mut records = Vec::new();
+        let multiple = winners.len() > 1;
         for (files, keys) in winners {
+            if multiple && !files.is_empty() {
+                crate::duckdb_connection::reset_external_file_cache(&self.connection)?;
+            }
             let sql = format!(
                 "SELECT * FROM ({}) WHERE (effective_observed_at_ms, id) IN ({})",
                 self.source(files)?,

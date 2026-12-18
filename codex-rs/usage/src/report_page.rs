@@ -76,6 +76,9 @@ impl UsageReader {
         // must be within the first limit + 1 eligible rows in their source.
         for source in &query.operation_details {
             crate::read_cancel::check()?;
+            if query.operation_details.len() > 1 {
+                crate::duckdb_connection::reset_external_file_cache(&query.connection)?;
+            }
             data.extend(query_rows_with_provenance::<ReviewOperation>(
                 &query.connection,
                 &format!(

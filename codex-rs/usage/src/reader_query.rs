@@ -158,7 +158,6 @@ impl<'a> SnapshotQuery<'a> {
         let input = if files.is_empty() {
             self.tail.clone()
         } else {
-            crate::duckdb_connection::reset_external_file_cache(&self.connection)?;
             parquet_source(&self.reader.root.join("segments"), files, RECORD_COLUMNS)?
         };
         let (input, dedup) = if self.canonical || files.is_empty() {
@@ -184,12 +183,19 @@ impl<'a> SnapshotQuery<'a> {
     fn scan<'q>(&'q self, mut visit: impl FnMut(&'q [&'a str], &str) -> Result<()>) -> Result<()> {
         let mut batches =
             parquet_batches(&self.reader.root, &self.files, crate::read_cancel::check)?;
+        let multiple = batches.len() > 1;
+        let batch_source = |files: &[&str]| {
+            if multiple && !files.is_empty() {
+                crate::duckdb_connection::reset_external_file_cache(&self.connection)?;
+            }
+            self.source(files)
+        };
         if !self.files.is_empty() && !self.reader.records.is_empty() {
             batches.push(&[]);
         }
         if self.canonical || batches.len() == 1 {
             for files in batches {
-                visit(files, &self.source(files)?)?;
+                visit(files, &batch_source(files)?)?;
             }
             return Ok(());
         }
@@ -200,7 +206,7 @@ impl<'a> SnapshotQuery<'a> {
                 for (index, files) in batches.iter().enumerate() {
                     let sql = format!(
                         "SELECT id FROM ({}) WHERE {}",
-                        self.source(files)?,
+                        batch_source(files)?,
                         window.predicate("id")
                     );
                     let mut statement = self.connection.prepare(&sql).map_err(query_error)?;
@@ -228,7 +234,9 @@ impl<'a> SnapshotQuery<'a> {
                 }
                 for (index, ids) in by_batch {
                     let files = batches[index];
+                    let source = batch_source(files)?;
                     for ids in ids.chunks(512) {
+                        crate::read_cancel::check()?;
                         let list = ids
                             .iter()
                             .map(|id| quoted(id))
@@ -236,10 +244,7 @@ impl<'a> SnapshotQuery<'a> {
                             .join(", ");
                         visit(
                             files,
-                            &format!(
-                                "SELECT * FROM ({}) WHERE id IN ({list})",
-                                self.source(files)?
-                            ),
+                            &format!("SELECT * FROM ({source}) WHERE id IN ({list})"),
                         )?;
                     }
                 }
