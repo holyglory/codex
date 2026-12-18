@@ -1,10 +1,13 @@
 //! A synchronous reader can outlive the async request that started it.
 //! Attach cancellation to the request, never to its reusable snapshot.
 use std::cell::RefCell;
+use std::fs::File;
+use std::fs::TryLockError;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use duckdb::Connection;
 use duckdb::InterruptHandle;
@@ -72,6 +75,27 @@ pub(crate) fn check() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Preserve blocking locks for maintenance. A foreground read must be able
+/// to abandon a contended pin even before it opens a query connection.
+pub(crate) fn lock_shared(file: &File) -> std::io::Result<()> {
+    if CURRENT.with_borrow(Option::is_none) {
+        return file.lock_shared();
+    }
+    let mut delay = Duration::from_millis(1);
+    loop {
+        // Buffered journal readers automatically retry Interrupted errors.
+        check().map_err(std::io::Error::other)?;
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(16));
+            }
+        }
+    }
 }
 
 pub(crate) struct Registration(Option<(Arc<Request>, Arc<InterruptHandle>)>);

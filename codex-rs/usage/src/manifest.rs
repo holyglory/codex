@@ -273,7 +273,7 @@ impl ManifestStore {
                     let guard = storage_file::open_read_write(
                         &self.path.with_file_name(".manifest-pages.lock"),
                     )?;
-                    guard.lock_shared()?;
+                    crate::read_cancel::lock_shared(&guard)?;
                     return load();
                 }
                 Ok(crate::metadata_cache::Parsed {

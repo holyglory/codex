@@ -142,6 +142,7 @@ fn read<T: DeserializeOwned>(
 ) -> Result<Vec<T>> {
     let mut rows = Vec::new();
     for name in names {
+        crate::read_cancel::check()?;
         let hash = blake3::Hash::from_hex(name).map_err(|_| invalid("invalid usage page name"))?;
         let path = directory.join(name);
         if !fs::symlink_metadata(&path)?.is_file() {

@@ -135,14 +135,14 @@ impl UsageHeadlineReader {
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Option<Self>> {
         let root = root.into();
         let admission = storage_file::open_read_write(&root.join(".headline-readers.lock"))?;
-        admission.lock_shared()?;
+        crate::read_cancel::lock_shared(&admission)?;
         let Some(mut descriptor) = descriptor(&root)? else {
             return Ok(None);
         };
         let pin = storage_file::open_read_write(
             &data_path(&root, &descriptor.data_file)?.with_extension("pin"),
         )?;
-        pin.lock_shared()?;
+        crate::read_cancel::lock_shared(&pin)?;
         drop(admission);
         let latest = UsageJournal::new(root.join("events.jsonl")).checkpoint()?;
         let snapshot = &mut descriptor.snapshot;

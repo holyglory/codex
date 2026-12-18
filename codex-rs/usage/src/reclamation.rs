@@ -65,7 +65,7 @@ impl SnapshotPin {
 
     fn lock(root: &Path, name: &str) -> Result<Self> {
         let file = storage_file::open_read_write(&root.join(name))?;
-        file.lock_shared()?;
+        crate::read_cancel::lock_shared(&file)?;
         Ok(Self {
             _file: file,
             projection: None,

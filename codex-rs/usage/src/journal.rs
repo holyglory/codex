@@ -274,7 +274,7 @@ impl UsageJournal {
         }
         let mut file = File::open(&self.path)?;
         storage_file::protect_existing(&self.path)?;
-        file.lock_shared()?;
+        crate::read_cancel::lock_shared(&file)?;
         let base = JournalBase::read(&mut file)?;
         if after.sequence < base.checkpoint.sequence {
             return Err(StorageError::InvalidData(
@@ -426,7 +426,7 @@ impl UsageJournal {
             Err(error) => return Err(error.into()),
         };
         storage_file::protect_existing(&self.path)?;
-        file.lock_shared()?;
+        crate::read_cancel::lock_shared(&file)?;
         let length = file.metadata()?.len();
         let checkpoint = tail_checkpoint(&mut file, length)?;
         Ok(Some((file, checkpoint)))
@@ -476,7 +476,7 @@ struct SnapshotReader(File);
 impl Read for SnapshotReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         // Windows file locks also restrict reads from handles without a lock.
-        self.0.lock_shared()?;
+        crate::read_cancel::lock_shared(&self.0)?;
         let result = self.0.read(buffer);
         self.0.unlock()?;
         result

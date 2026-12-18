@@ -72,6 +72,74 @@ fn summary_respects_current_chat_and_account_filters() {
     assert_eq!(value["scope"], json!("current_chat"));
 }
 
+#[tokio::test]
+async fn cancelled_usage_stats_releases_reader_pin_and_query_slot_while_journal_is_busy()
+-> anyhow::Result<()> {
+    use crate::session::tests::make_session_and_context;
+    use crate::tools::registry::tests::test_invocation;
+    use std::fs::File;
+    use std::fs::TryLockError;
+    use std::time::Duration;
+
+    let home = tempdir()?;
+    let root = home.path().join(codex_usage::USAGE_DIRECTORY_NAME);
+    let path = root.join("events.jsonl");
+    codex_usage::UsageJournal::new(&path)
+        .append_record(record("queued", /*observed_at*/ 10))?;
+    let writer = File::options().read(true).write(true).open(&path)?;
+    let readers = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(".readers.lock"))?;
+    writer.lock()?;
+
+    let (session, mut turn) = make_session_and_context().await;
+    Arc::make_mut(&mut turn.config).codex_home = home.path().try_into()?;
+    let handler = UsageStatsHandler::default();
+    let mut invocation = test_invocation(
+        session.into(),
+        turn.into(),
+        "usage-read",
+        handler.tool_name(),
+    );
+    invocation.payload = ToolPayload::Function {
+        arguments: json!({"action":"details","scope":"all","detail":"threads","limit":50})
+            .to_string(),
+    };
+    let mut read = handler.handle(invocation.clone());
+    let timeout = Duration::from_secs(10);
+    // Wait until this exact worker owns the snapshot pin. The journal
+    // remains exclusively locked throughout cancellation and cleanup.
+    tokio::select! {
+        _ = &mut read => panic!("read completed while the journal was locked"),
+        ready = tokio::time::timeout(timeout, async {
+            loop {
+                match readers.try_lock() {
+                    Ok(()) => readers.unlock().expect("release probe"),
+                    Err(TryLockError::WouldBlock) => break,
+                    Err(TryLockError::Error(error)) => panic!("probe failed: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => ready?,
+    }
+    drop(read);
+    drop(tokio::time::timeout(timeout, handler.query_lock.lock()).await?);
+    readers
+        .try_lock()
+        .expect("cancelled worker released the snapshot");
+    readers.unlock()?;
+    writer.unlock()?;
+    assert!(
+        tokio::time::timeout(timeout, handler.handle(invocation))
+            .await?
+            .is_ok()
+    );
+    Ok(())
+}
+
 #[test]
 fn event_queries_return_metadata_and_a_cursor() {
     let directory = tempdir().expect("temporary directory");

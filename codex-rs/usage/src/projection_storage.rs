@@ -50,7 +50,7 @@ pub(crate) fn pin(root: &Path, name: &str) -> Result<Option<fs::File>> {
         return Ok(None);
     };
     let file = slot_lock(root, index)?;
-    file.lock_shared()?;
+    crate::read_cancel::lock_shared(&file)?;
     Ok(Some(file))
 }
 
