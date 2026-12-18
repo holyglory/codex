@@ -1,0 +1,102 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use pretty_assertions::assert_eq;
+
+use crate::Result;
+use crate::TimeRange;
+use crate::UsageFilter;
+use crate::UsageReader;
+use crate::review_worker::TIME_LIMIT;
+
+#[test]
+#[ignore = "requires a private replay in a dedicated nextest process"]
+fn private_replay_large_chat_reviews() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
+    assert!(root.join(".private-replay").is_file());
+    super::limits::enforce()?;
+    let mut passes = 0;
+    loop {
+        let start = Instant::now();
+        let more = crate::review_accelerator::maintain(&root)?;
+        passes += 1;
+        eprintln!("Index pass={passes} time={:?} more={more}", start.elapsed());
+        assert!(start.elapsed() < TIME_LIMIT);
+        if !more {
+            break;
+        }
+        assert!(passes < 100);
+    }
+    let index: serde_json::Value = serde_json::from_slice(&fs::read(root.join("clustered-review.json"))?)?;
+    let runs = &index[1];
+    let entries = |rows: &serde_json::Value| rows.as_array().map_or(0, Vec::len);
+    eprintln!("Index ready operations={} contributions={} admittedIds={} remaining={}",
+        entries(&runs["operations"]), entries(&runs["contributions"]),
+        entries(&runs["proof"]["hashes"]), entries(&runs["prefix"]["tail"]));
+    let source = UsageReader::open_review_at(root.clone())?;
+    let manifest = source.manifest();
+    assert_eq!(manifest.watermark, source.journal_watermark());
+    let mut chats: Vec<_> = manifest.thread_totals.iter().collect();
+    chats.sort_by_key(|(_, totals)| std::cmp::Reverse(totals.records));
+    chats.truncate(5);
+    assert_eq!(chats.len(), 5);
+    if let Ok(id) = std::env::var("CODEX_THREAD_ID")
+        && let Some(chat) = manifest.thread_totals.get_key_value(&id)
+        && !chats.contains(&chat)
+    {
+        chats.push(chat);
+    }
+    for (id, totals) in chats {
+        let filter = UsageFilter {
+            thread_id: Some(id.clone()),
+            ..UsageFilter::default()
+        };
+        let count = manifest.review_counts[&format!("thread:{id}")].operations;
+        let mut previous = None;
+        for iteration in 0..2 {
+            let start = Instant::now();
+            let reader = UsageReader::open_review_at(root.clone())?;
+            let opened = start.elapsed();
+            let report = reader.performance_review(TimeRange::all(), &filter)?;
+            let elapsed = start.elapsed();
+            let status = fs::read_to_string("/proc/self/status")?;
+            let peak = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+            eprintln!("Chat records={} operations={count} iteration={iteration} open={opened:?} total={elapsed:?} {peak}", totals.records);
+            assert!(elapsed < TIME_LIMIT);
+            assert_eq!(report["counts"]["operations"], count);
+            for (category, expected) in [
+                ("input_tokens", totals.input_tokens),
+                ("cached_input_tokens", totals.cached_input_tokens),
+                ("output_tokens", totals.output_tokens),
+                ("reasoning_output_tokens", totals.reasoning_output_tokens),
+            ] {
+                let row = report["tokens"].as_array().unwrap().iter()
+                    .find(|row| row["category"] == category).expect("token category");
+                assert_eq!(row["measuredTokens"], expected, "{category}");
+            }
+            assert_eq!(report["outcomes"]["timing"], report["timing"]);
+            assert_eq!(report["outcomes"]["cost"], report["cost"]);
+            if let Some(first) = previous.as_ref() {
+                assert!(&report == first, "reopened report differs");
+            }
+            previous = Some(report);
+        }
+        let start = Instant::now();
+        let reader = UsageReader::open_review_at(root.clone())?;
+        let end = manifest.watermark_at_ms.saturating_add(1);
+        let range = TimeRange::from_millis(end - 86_400_000, end)?;
+        let view = reader.prepare_window(range, &filter)?;
+        let summary = view.summary()?;
+        let report = view.performance_review()?;
+        eprintln!("Finite summary and review in {:?}", start.elapsed());
+        assert!(start.elapsed() < TIME_LIMIT);
+        assert_eq!(summary["counts"]["operations"], report["counts"]["operations"]);
+    }
+    drop(source);
+    let start = Instant::now();
+    crate::projection_storage::tests::verify_private_global_review(&root)?;
+    eprintln!("Verified global publication and restart in {:?}", start.elapsed());
+    assert!(start.elapsed() < TIME_LIMIT);
+    Ok(())
+}

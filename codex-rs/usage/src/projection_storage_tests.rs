@@ -32,6 +32,12 @@ fn metadata_files(root: &Path) -> Result<std::collections::BTreeMap<std::path::P
 #[test]
 #[ignore = "requires isolated copies of the complete global review inputs"]
 fn private_replay_rebuilds_global_review() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
+    assert!(root.join(".private-replay").is_file());
+    verify_private_global_review(&root)
+}
+
+pub(crate) fn verify_private_global_review(root: &Path) -> Result<()> {
     use crate::GlobalReviewPublication;
     use crate::GlobalReviewPublisher;
     use crate::GlobalReviewReader;
@@ -39,18 +45,16 @@ fn private_replay_rebuilds_global_review() -> Result<()> {
     use crate::UsageReader;
     use crate::UsageRecord;
 
-    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
-    assert!(root.join(".private-replay").is_file());
-    let source = UsageReader::open_at(&root)?;
+    let source = UsageReader::open_review_at(root.to_owned())?;
     let manifest = source.manifest();
     let journal = UsageJournal::new(root.join("events.jsonl"));
     assert_eq!(journal.checkpoint()?.sequence, manifest.watermark);
-    assert!(GlobalReviewReader::open_at(&root)?.is_none());
+    assert!(GlobalReviewReader::open_at(root)?.is_none());
     let start = std::time::Instant::now();
-    let mut publisher = GlobalReviewPublisher::open_at(&root)?.expect("new private store");
+    let mut publisher = GlobalReviewPublisher::open_at(root)?.expect("new private store");
     assert_eq!(publisher.publish()?, GlobalReviewPublication::Published);
     drop(publisher);
-    let first = GlobalReviewReader::open_at(&root)?.expect("completed report");
+    let first = GlobalReviewReader::open_at(root)?.expect("completed report");
     assert_eq!(
         first.snapshot().included_journal_watermark,
         manifest.watermark
@@ -162,7 +166,7 @@ fn private_replay_rebuilds_global_review() -> Result<()> {
         /*input_tokens*/ 1,
         /*output_tokens*/ 1,
     ))?;
-    let reopened = GlobalReviewReader::open_at(&root)?.expect("report survives new capture");
+    let reopened = GlobalReviewReader::open_at(root)?.expect("report survives new capture");
     assert_eq!(reopened.snapshot().pending_entries, 1);
     assert_eq!(reopened.report(), report);
     eprintln!(
@@ -303,6 +307,14 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     publish(&mut manifest, &review)?;
     let first = UsageReader::open_at(root)?;
     assert_eq!(first.manifest(), &manifest);
+    let lazy = UsageReader::open_review_at(root.to_owned())?;
+    assert!(lazy.manifest().segment_files.is_empty());
+    let (mut eager, pages) = metadata_pages::review_header(
+        root,
+        manifest.review_projection_file.as_deref().unwrap(),
+    )?;
+    eager.contribution_fragments = metadata_pages::review_fragments(root, &pages)?;
+    assert_eq!(eager, review);
     let initial = metadata_files(root)?;
     let prior = review.clone();
     extend(&mut manifest, &mut review, 16_384);
@@ -329,6 +341,13 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     );
     assert!(added < initial.len() / 2);
     assert_eq!(load_review_projection(root, first.manifest())?, Some(prior));
+    // The full listing is first requested *after* another publication and
+    // page sweep, and must still describe the original snapshot.
+    assert_eq!(
+        lazy.raw_files()?,
+        (first.manifest().segment_files.as_slice(), first.manifest().membership_files.as_slice()),
+    );
+    drop(lazy);
     drop(first);
     publish(&mut manifest, &review)?;
     assert_eq!(load_review_projection(root, &store.load()?)?, Some(review));

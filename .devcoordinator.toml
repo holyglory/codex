@@ -659,6 +659,35 @@ command = [
     "-p", "codex-core", "-p", "codex-account-registry", "-p", "codex-cli", "-p", "codex-app-server",
 ]
 
+[test.review-storage]
+timeout_seconds = 19000
+[test.review-storage.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-scan-safety-1779"
+CARGO_PROFILE_RELEASE_LTO = "false"
+INSTA_UPDATE = "no"
+[[test.review-storage.check]]
+name = "large-chat-replay"
+tier = "release"
+timeout_seconds = 9400
+command = ["bash", "scripts/run_usage_projection_replay.sh", "/mnt/build-storage/codex/rebase173-tmp", "chats"]
+[[test.review-storage.check]]
+name = "review-storage"
+tier = "release"
+timeout_seconds = 9400
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--retries", "0", "--test-threads", "4"]
+
+[test.large-chat-live]
+timeout_seconds = 1800
+[test.large-chat-live.env]
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.large-chat-live.check]]
+name = "live-review-latency"
+tier = "release"
+timeout_seconds = 1600
+command = ["bash", "-ec", "plan=codex-rs/target/stable177-3-local-plan.json; if [[ -e codex-rs/target/stable177-3-desktop-plan.json ]]; then plan=codex-rs/target/stable177-3-desktop-plan.json; fi; exec python3 scripts/verify_large_usage_reviews.py --plan \"$plan\""]
+
 [test.usage-projection]
 timeout_seconds = 11000
 [test.usage-projection.env]

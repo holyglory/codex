@@ -237,4 +237,4 @@ fn available_space(root: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 #[path = "projection_storage_tests.rs"]
-mod tests;
+pub(crate) mod tests;
