@@ -27,9 +27,16 @@ impl SnapshotPin {
     /// it, even at the same watermark. Verify the opened manifest's identity
     /// after locking. On a race, prevent pruning for just one fresh read.
     pub(crate) fn load(root: &Path) -> Result<(Self, Parsed<UsageManifest>)> {
+        Self::load_using(root, ManifestStore::load_shared)
+    }
+
+    pub(crate) fn load_using(
+        root: &Path,
+        mut load: impl FnMut(&ManifestStore) -> Result<Parsed<UsageManifest>>,
+    ) -> Result<(Self, Parsed<UsageManifest>)> {
         let mut pin = Self::acquire(root)?;
         let store = ManifestStore::new(root.join("manifest.json"));
-        let mut parsed = store.load_shared()?;
+        let mut parsed = load(&store)?;
         if let Some(name) = parsed.value.review_projection_file.as_deref()
             && let Some(slot) = projection_storage::pin(root, name)?
         {
@@ -39,7 +46,7 @@ impl SnapshotPin {
             } else {
                 drop(slot);
                 let _admission = Self::lock(root, projection_storage::ADMISSION_LOCK)?;
-                parsed = store.load_shared()?;
+                parsed = load(&store)?;
                 if let Some(name) = parsed.value.review_projection_file.as_deref() {
                     pin.projection = projection_storage::pin(root, name)?;
                 }

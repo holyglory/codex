@@ -31,6 +31,7 @@ pub struct UsageReader {
     _pin: crate::reclamation::SnapshotPin,
     pub(crate) root: PathBuf,
     pub(crate) manifest: std::sync::Arc<UsageManifest>,
+    raw_pages: Option<crate::metadata_pages::RawPages>,
     pub(crate) metadata_revision: u64,
     pub(crate) metadata_identity: Option<crate::metadata_cache::Identity>,
     pub(crate) records: Vec<UsageRecord>,
@@ -137,11 +138,32 @@ impl UsageReader {
         Self::open_at(codex_home.into().join(USAGE_DIRECTORY_NAME))
     }
 
+    /// Pin a report snapshot. Its manifest exposes the summary metadata,
+    /// with paged raw filenames resolved separately by detail queries.
+    pub fn open_for_review(codex_home: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_review_at(codex_home.into().join(USAGE_DIRECTORY_NAME))
+    }
+
+    pub(crate) fn open_review_at(root: PathBuf) -> Result<Self> {
+        crate::read_cancel::check()?;
+        let (pin, parsed, pages) = crate::metadata_pages::RawPages::open(&root)?;
+        Self::from_snapshot(root, pin, parsed, pages)
+    }
+
     /// Pin published metadata and a bounded, complete journal tail.
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Self> {
         crate::read_cancel::check()?;
         let root = root.into();
         let (pin, parsed) = crate::reclamation::SnapshotPin::load(&root)?;
+        Self::from_snapshot(root, pin, parsed, /*raw_pages*/ None)
+    }
+
+    fn from_snapshot(
+        root: PathBuf,
+        pin: crate::reclamation::SnapshotPin,
+        parsed: crate::metadata_cache::Parsed<UsageManifest>,
+        raw_pages: Option<crate::metadata_pages::RawPages>,
+    ) -> Result<Self> {
         let metadata_revision = parsed.revision;
         let metadata_identity = parsed.identity;
         let manifest = parsed.value;
@@ -252,6 +274,7 @@ impl UsageReader {
         let work_binding_snapshot = crate::work_binding_snapshot::WorkBindingSnapshot::pin(&root);
         Ok(Self {
             _pin: pin,
+            raw_pages,
             root,
             manifest,
             metadata_revision,
@@ -269,6 +292,18 @@ impl UsageReader {
     /// Metadata of the immutable generation used by this reader.
     pub fn manifest(&self) -> &UsageManifest {
         &self.manifest
+    }
+
+    pub(crate) fn raw_files(&self) -> Result<(&[String], &[String])> {
+        if let Some(pages) = &self.raw_pages {
+            return pages.files(&self.root);
+        }
+        let memberships = if self.manifest.membership_files.is_empty() {
+            self.manifest.membership_file.as_slice()
+        } else {
+            &self.manifest.membership_files
+        };
+        Ok((&self.manifest.segment_files, memberships))
     }
 
     /// Entries beyond the complete view, awaiting independent publication.

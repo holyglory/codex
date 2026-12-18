@@ -148,7 +148,7 @@ pub(crate) struct JsonCache<T> {
     max_encoded_bytes: usize,
 }
 
-impl<T: DeserializeOwned> JsonCache<T> {
+impl<T> JsonCache<T> {
     pub const fn new() -> Self {
         Self {
             entries: Mutex::new(VecDeque::new()),
@@ -168,7 +168,10 @@ impl<T: DeserializeOwned> JsonCache<T> {
         }
     }
 
-    pub fn load(&self, path: &Path) -> Result<Parsed<T>> {
+    pub fn load(&self, path: &Path) -> Result<Parsed<T>>
+    where
+        T: DeserializeOwned,
+    {
         self.load_with(path, |bytes| {
             Ok((serde_json::from_slice(bytes)?, bytes.len()))
         })
