@@ -701,6 +701,11 @@ strip = false
 # Balance parallel release code generation against binary size.
 codegen-units = 4
 
+# libduckdb-sys treats even line-table debug info as a debug C++ build.
+# Use its release assertion policy for the embedded analytical engine.
+[profile.release.package.libduckdb-sys]
+debug = "none"
+
 [profile.profiling]
 inherits = "release"
 debug = "full"
