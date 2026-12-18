@@ -72,7 +72,7 @@ pub(super) fn projection(
 fn shared_projection(keys: &str, responses: bool) -> String {
     let (sources, response_join, work_id, override_id) = if responses {
         (
-            "WITH response_links AS (
+            "WITH response_links AS NOT MATERIALIZED (
                     SELECT response_id,min(operation_id) operation_id,
                         min(work_native_project_id) work_native_project_id,
                         min(workstream_id) workstream_id,min(work_outcome_id) work_outcome_id,

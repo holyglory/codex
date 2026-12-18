@@ -164,7 +164,16 @@ PY
   # Retain binding history until the copy covers the captured journal.
   if [[ "$mode" == projection ]]; then cp "$source_root/events.jsonl" "$root"; fi
   for data in work-bindings.jsonl work-binding-store; do
-    if [[ -e "$source_root/$data" ]]; then cp -R "$source_root/$data" "$root/"; fi
+    if [[ "$mode" == chats && "$data" == work-binding-store && -f "$source_root/$data/active.json" ]]; then
+      # This mode seals the journal exactly at the published frontier. Its
+      # operation rows already carry the work assignments. Preserve the active
+      # page and all transition history, without thousands of secondary files
+      # used only to look up new operations in a non-empty journal overlay.
+      mkdir "$root/$data"
+      cp -R "$source_root/$data/active.json" "$source_root/$data/pages" "$root/$data/"
+    elif [[ -e "$source_root/$data" ]]; then
+      cp -R "$source_root/$data" "$root/"
+    fi
   done
 )
 

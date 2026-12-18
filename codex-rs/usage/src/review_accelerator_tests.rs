@@ -175,7 +175,16 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
         let totals = reader.totals(range, &thread)?;
         assert_eq!(summary["records"], totals.records - 1);
         assert_eq!(summary["inputTokens"], totals.input_tokens);
-        assert_eq!(slice.performance_review()?["cost"]["pricedObservations"], 9);
+        let historical_report = slice.performance_review()?;
+        assert_eq!(historical_report["cost"]["pricedObservations"], 9);
+        assert_eq!(
+            historical_report["contextSize"]["contextTokens"]["measured"],
+            45
+        );
+        assert_eq!(
+            historical_report["operationsByActivity"],
+            expected["operationsByActivity"]
+        );
         let empty = TimeRange::from_millis(/*start_ms*/ 0, at)?;
         let earlier = reader.prepare_window(empty, &thread)?;
         assert_eq!(earlier.summary()?["records"], 0);

@@ -110,7 +110,19 @@ fn private_replay_large_chat_reviews() -> Result<()> {
         assert_eq!(summary["records"], totals.records);
         assert_eq!(summary["inputTokens"], totals.input_tokens);
         assert_eq!(summary["outputTokens"], totals.output_tokens);
-        assert_eq!(report["cost"], previous.as_ref().unwrap()["cost"]);
+        for section in [
+            "cost",
+            "contextSize",
+            "tokensByActivity",
+            "costsByActivity",
+            "operationsByActivity",
+        ] {
+            assert_eq!(
+                report[section],
+                previous.as_ref().unwrap()[section],
+                "{section}"
+            );
+        }
         eprintln!("Historical summary and review in {:?}", start.elapsed());
         assert!(start.elapsed() < TIME_LIMIT);
         assert_eq!(

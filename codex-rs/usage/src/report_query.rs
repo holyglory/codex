@@ -252,7 +252,7 @@ impl ReportQuery {
             // the database buffer pool inside the process-wide ceiling.
             execute("SET memory_limit='2560MiB'")?;
             execute(if filter.thread_id.is_some() && !background {
-                "SET threads=8"
+                "SET threads=12"
             } else {
                 "SET threads=4"
             })?;
@@ -534,7 +534,7 @@ impl ReportQuery {
                 "SELECT r.* EXCLUDE (phase, activity, classification), r.phase, r.activity, r.classification FROM latest r"
             };
             Ok(format!(
-                "WITH latest AS ({latest}) {classified} WHERE {predicate} AND (started_at_ms IS NULL OR started_at_ms < {}) \
+                "WITH latest AS NOT MATERIALIZED ({latest}) {classified} WHERE {predicate} AND (started_at_ms IS NULL OR started_at_ms < {}) \
                  AND (ended_at_ms IS NULL OR ended_at_ms > {} \
                       OR (started_at_ms = ended_at_ms AND ended_at_ms = {}))",
                 range.end_ms(),
@@ -896,13 +896,13 @@ impl ReportQuery {
         {
             "TEMP VIEW"
         } else {
-            table
+            operation_tables.materialization.table()
         };
-        profile.stage("selected_operation_statistics", || {
-            execute(&format!(
-                "CREATE {statistics} selected_operation_statistics AS {operation_statistics}"
-            ))
-        })?;
+        let stats_sql =
+            format!("CREATE {statistics} selected_operation_statistics AS {operation_statistics}");
+        if !parallel_preparation {
+            profile.stage("selected_operation_statistics", || execute(&stats_sql))?;
+        }
         if compressed_metrics {
             selected_record_count = Some(match prepared_records {
                 Some(records) => records,
@@ -999,19 +999,34 @@ impl ReportQuery {
         };
         let work_operations = work_source(&links.operations);
         if compressed_metrics {
-            profile.stage("resolved_token_links", || {
-                execute(&links::projection(
-                    &links.operations,
-                    names,
-                    (states.is_empty()
-                        || links_covered
-                        || (batched_operations && links::overlay_in_window(&states, range)))
-                    .then_some(&connection),
-                    &work_source("SELECT * FROM token_operations"),
-                )?)?;
-                check()?;
-                links::check_cardinality(&connection)
-            })?;
+            let resolve = || {
+                profile.stage("resolved_token_links", || {
+                    execute(&links::projection(
+                        &links.operations,
+                        names,
+                        (states.is_empty()
+                            || links_covered
+                            || (batched_operations && links::overlay_in_window(&states, range)))
+                        .then_some(&connection),
+                        &work_source("SELECT * FROM token_operations"),
+                    )?)?;
+                    check()?;
+                    links::check_cardinality(&connection)
+                })
+            };
+            if parallel_preparation {
+                // Both statements only read the committed, scoped operations.
+                // The sibling publishes the grouped counts as an ordinary
+                // table in this request's private in-memory database.
+                crate::read_cancel::parallel(&connection, resolve, |worker| {
+                    crate::report::ReportProfile::preparation()
+                        .stage("selected_operation_statistics", || {
+                            worker.execute_batch(&stats_sql).map_err(query_error)
+                        })
+                })?;
+            } else {
+                resolve()?;
+            }
         }
         // Only a foreground summary can substitute review observations for
         // the raw summary. A background review never opens raw token rollups.

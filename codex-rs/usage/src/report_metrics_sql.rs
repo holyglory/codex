@@ -227,7 +227,7 @@ pub(super) fn context_query(rows: &str) -> String {
     ));
     let aggregates = aggregates.join(", ");
     format!(
-        "WITH token_rows AS ({rows}), windows AS (
+        "WITH token_rows AS (SELECT observations,context FROM ({rows})), windows AS (
             SELECT context.windowClass AS window_class, sum(observations)::UBIGINT observations
             FROM token_rows WHERE context.windowClass IS NOT NULL GROUP BY ALL
         ) SELECT {aggregates},

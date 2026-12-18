@@ -120,8 +120,19 @@ fn resolved_facts(
     prepared: &PreparedOutcomeScope,
     assignment: &str,
 ) -> String {
-    let resolved = format!(
-        "WITH declarations AS ({declarations}),
+    let resolved = if prepared.use_captured_bindings {
+        format!(
+            "WITH resolved AS NOT MATERIALIZED (
+                SELECT metric_inputs.* EXCLUDE (work_native_project_id,work_outcome_id),
+                       work_native_project_id native_project_id,work_outcome_id outcome_id
+                FROM ({work}) metric_inputs
+             )
+             SELECT *,{assignment} bucket FROM resolved",
+            work = query.outcome_measurements(),
+        )
+    } else {
+        format!(
+            "WITH declarations AS ({declarations}),
          resolved AS (
              SELECT f.* EXCLUDE (work_native_project_id,workstream_id,work_outcome_id),
                  CASE WHEN direct.operation_id IS NOT NULL THEN direct.native_project_id
@@ -138,9 +149,10 @@ fn resolved_facts(
              LEFT JOIN declarations linked ON linked.operation_id = f.work_operation_id
          )
          SELECT *,{assignment} bucket FROM resolved",
-        declarations = prepared.declarations,
-        work = query.outcome_measurements(),
-    );
+            declarations = prepared.declarations,
+            work = query.outcome_measurements(),
+        )
+    };
     let scope = &prepared.scope;
     if !query.compressed_metrics {
         return format!("SELECT * FROM ({resolved}) WHERE {scope}");

@@ -37,6 +37,7 @@ pub struct OutcomeTimings {
 /// Keeping the declarations and scope predicates together prevents a report
 /// from attributing lifecycle and token facts through different bindings.
 struct PreparedOutcomeScope {
+    use_captured_bindings: bool,
     operations: String,
     declarations: String,
     scope: String,
@@ -166,6 +167,7 @@ fn prepare_scope(
         operations = query.operations,
     );
     Ok(PreparedOutcomeScope {
+        use_captured_bindings: overrides.is_empty(),
         operations,
         declarations,
         scope,
