@@ -268,12 +268,7 @@ pub(crate) async fn run_turn(
 
     let turn_model_client = turn_context.model_client(&sess)?;
     let mut client_session = prewarmed_client_session
-        .filter(|client| {
-            turn_context
-                .extension_data
-                .get::<codex_login::AuthManagerLease>()
-                .is_none_or(|lease| client.auth_manager_matches(lease.auth_manager()))
-        })
+        .and_then(|client| client.resume_startup_prewarm(&turn_model_client))
         .unwrap_or_else(|| turn_model_client.new_session());
     let reads_host_roster = sess.host_roster_reader(&turn_context).is_some();
     // TODO(ccunningham): Pre-turn compaction runs before context updates and the
@@ -752,7 +747,8 @@ pub(crate) async fn run_turn(
         let model = &step_context.settings.model_info.slug;
         let switch_account = if let Err(error) = &sampling_request_result {
             if let CodexErrorDetails::UsageLimitReached(limit) = error.details() {
-                sess.record_usage_limit_rejection(&turn_context, limit).await
+                sess.record_usage_limit_rejection(&turn_context, limit)
+                    .await
                     && !response_progress.blocks_account_switch(error)
             } else {
                 !response_progress.blocks_account_switch(error)
@@ -2481,7 +2477,10 @@ async fn run_sampling_request(
                     || super::account_routing::is_model_access_rejection(
                         &err,
                         &step_context.settings.model_info.slug,
-                    ) => return Err(err),
+                    ) =>
+                {
+                    return Err(err);
+                }
                 _ => err,
             },
         };
@@ -2527,12 +2526,11 @@ async fn run_sampling_request(
         }
         if retry_state.capacity_failover_requested(&err)
             && !response_progress.blocks_account_switch(&err)
-            && let Some(next_turn) = Box::pin(sess.failover_turn_auth(
-                &turn_context,
-                &step_context.settings.model_info.slug,
-            ))
-                .or_cancel(&cancellation_token)
-                .await?
+            && let Some(next_turn) = Box::pin(
+                sess.failover_turn_auth(&turn_context, &step_context.settings.model_info.slug),
+            )
+            .or_cancel(&cancellation_token)
+            .await?
         {
             sess.publish_failover_turn_auth(&turn_context, &Arc::new(next_turn))
                 .or_cancel(&cancellation_token)

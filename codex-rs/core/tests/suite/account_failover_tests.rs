@@ -778,7 +778,9 @@ async fn required_compaction_refuses_started_responses_pins_and_unavailable_back
 #[test_case::test_case(usage_rejection(); "usage_limit")]
 #[test_case::test_case(model_access::rejection("gpt-5.5"); "model_access")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn account_failover_keeps_completed_tools_and_usage_lineage(rejection: ResponseTemplate) -> Result<()> {
+async fn account_failover_keeps_completed_tools_and_usage_lineage(
+    rejection: ResponseTemplate,
+) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
@@ -977,9 +979,14 @@ async fn account_failover_respects_pins_manual_external_unknown_and_exhausted_pr
             "Continue only when the selected account can safely change",
         )
         .await?;
-        assert!(events.iter().any(|event| matches!(event, EventMsg::Error(error)
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EventMsg::Error(error)
             if error.codex_error_info.as_ref() == Some(&expected_error))),
-            "{case}: expected {expected_error:?}; observed errors: {:?}", error_summaries(&events));
+            "{case}: expected {expected_error:?}; observed errors: {:?}",
+            error_summaries(&events)
+        );
         let expected = match case {
             "external" => vec![Some("Bearer external".to_string())],
             "exhausted" => vec![
@@ -1128,6 +1135,73 @@ async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
         test.codex.shutdown_and_wait().await?;
         server.shutdown().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_startup_prewarm_does_not_hold_removed_profile() -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let probes = responses::start_mock_server().await;
+    let home = failover_home(&probes).await?;
+    let store = RegistryStore::new(home.path());
+    let registry = store.read()?;
+    let server = responses::start_websocket_server(vec![
+        vec![vec![
+            responses::ev_response_created("prewarm"),
+            responses::ev_completed("prewarm"),
+        ]],
+        vec![vec![
+            responses::ev_response_created("backup"),
+            responses::ev_assistant_message("backup-message", "continued"),
+            responses::ev_completed("backup"),
+        ]],
+    ])
+    .await;
+    let test = failover_builder(home, &probes)
+        .build_with_websocket_server(&server)
+        .await?;
+    let deadline = std::time::Duration::from_secs(15);
+    tokio::time::timeout(
+        deadline,
+        server.wait_for_request(/*connection_index*/ 0, /*request_index*/ 0),
+    )
+    .await?;
+    // The prewarm may still be receiving its response. No user turn should be
+    // needed for its completed session to release account A.
+    let removed = tokio::time::timeout(deadline, async {
+        loop {
+            match codex_login::ProfileAuthRouter::remove_persistent_account(
+                &test.config.auth_config(),
+                &registry.accounts[0].id,
+                registry.generation,
+            ) {
+                Err(codex_login::ProfileAuthRouterError::AccountInUse) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        removed.default_account_id,
+        Some(registry.accounts[1].id.clone())
+    );
+    let events = turn_events(&test, "Continue with the remaining account").await?;
+    assert!(error_summaries(&events).is_empty());
+    assert_eq!(
+        server
+            .handshakes()
+            .iter()
+            .map(|handshake| handshake.header("authorization"))
+            .collect::<Vec<_>>(),
+        vec![
+            Some("Bearer a-access".to_string()),
+            Some("Bearer b-access".to_string())
+        ],
+    );
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
     Ok(())
 }
 

@@ -244,6 +244,20 @@ impl ModelClient {
 }
 
 impl ModelClientSession {
+    /// Completed startup work can sit idle indefinitely before the first turn.
+    pub(crate) fn park_startup_prewarm(mut self) -> Self {
+        self.client._auth_lease = None;
+        self
+    }
+
+    pub(crate) fn resume_startup_prewarm(mut self, current: &ModelClient) -> Option<Self> {
+        if !Arc::ptr_eq(&self.client.state, &current.state) {
+            return None;
+        }
+        self.client = current.clone();
+        Some(self)
+    }
+
     pub(crate) fn local_profile_id(&self) -> Option<&AccountId> {
         self.client
             ._auth_lease
