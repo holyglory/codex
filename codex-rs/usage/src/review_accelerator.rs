@@ -17,10 +17,13 @@ use crate::review_storage::MAX_PARQUET_FILES;
 
 #[path = "review_accelerator_maintenance.rs"]
 mod maintenance;
+#[path = "review_accelerator_proof.rs"]
+mod proof;
 #[path = "review_accelerator_storage.rs"]
 mod storage;
 
 pub(crate) use maintenance::maintain;
+pub(crate) use proof::exact_record_ids;
 use storage::Run;
 
 #[derive(Default, Deserialize, Serialize)]
@@ -28,6 +31,8 @@ struct Index {
     operations: Vec<Run>,
     contributions: Vec<Run>,
     prefix: Option<Prefix>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof: Option<proof::Proof>,
 }
 
 /// The exact canonical page commitments at the last completed pass. The
@@ -69,6 +74,7 @@ pub(crate) struct Selection {
     pub(crate) operations: Vec<String>,
     pub(crate) contributions: Vec<String>,
     pins: Vec<File>,
+    proof: Option<proof::Selected>,
 }
 
 /// A replacement or retirement invalidates only runs using that input. The
@@ -221,6 +227,9 @@ impl Selection {
             .filter(|run| run.overlaps(range))
             .map(|run| run.file)
             .collect();
+        if tail.len() <= MAX_PARQUET_FILES {
+            self.proof = index.proof.map(|proof| proof.select(self.contributions.len(), tail));
+        }
         if tail.len() > MAX_PARQUET_FILES {
             // Recover existing validated compactions for the unbuilt suffix.
             // Never reopen hundreds of thousands of fragments unnecessarily.

@@ -546,7 +546,13 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
     assert_eq!(
         builder
             .reader
-            .background_performance_review(connection, &builder.cancellation)
+            .background_performance_review(
+                connection,
+                &builder.cancellation,
+                crate::report_sources::Sources::for_window(
+                    &builder.reader, TimeRange::all(), &UsageFilter::default(),
+                ).expect("admitted inputs"),
+            )
             .expect("background same formulas"),
         expected
     );
@@ -1018,10 +1024,11 @@ fn global_analytics_manifest_replacement_during_admission_publishes_pinned_sourc
         .expect("builder")
         .expect("unpublished source");
     let store = crate::ManifestStore::new(root.join("manifest.json"));
-    let parsed = store.load_shared().expect("original parsed manifest");
-    let original_identity = parsed.identity.clone();
-    let original_manifest = (*parsed.value).clone();
-    let original_references = Arc::strong_count(&parsed.value);
+    // Watch the actual reader. A full history reader and a report reader
+    // deliberately have separate caches, even for an inline manifest.
+    let original_identity = builder.reader.metadata_identity.clone();
+    let original_manifest = Arc::clone(&builder.reader.manifest);
+    let original_references = Arc::strong_count(&original_manifest);
     // These normal locks are test barriers only. A busy compactor bypasses its
     // source scan, and the journal lock pauses the refreshed reader after its
     // manifest Arc was retained, before the reader admission has completed.
@@ -1037,11 +1044,11 @@ fn global_analytics_manifest_replacement_during_admission_publishes_pinned_sourc
     let deadline = Instant::now() + Duration::from_secs(/*secs*/ 5);
     let (admitted, publication) = std::thread::scope(|scope| {
         let worker = scope.spawn(move || builder.publish());
-        while Arc::strong_count(&parsed.value) <= original_references && Instant::now() < deadline {
+        while Arc::strong_count(&original_manifest) <= original_references && Instant::now() < deadline {
             std::thread::yield_now();
         }
-        let admitted = Arc::strong_count(&parsed.value) > original_references;
-        let mut replacement = original_manifest.clone();
+        let admitted = Arc::strong_count(&original_manifest) > original_references;
+        let mut replacement = (*original_manifest).clone();
         replacement.unapplied_retention_records = 1;
         replacement.unapplied_retention_corrections = 2;
         let replaced = store.save(&replacement);

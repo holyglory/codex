@@ -3,6 +3,7 @@
 use super::*;
 use codex_app_server_protocol::ServerDiagnosticsParams;
 use codex_app_server_protocol::ServerDiagnosticsResponse;
+use pretty_assertions::assert_eq;
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;

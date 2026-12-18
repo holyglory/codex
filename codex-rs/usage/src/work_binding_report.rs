@@ -13,7 +13,6 @@ use crate::UsageFilter;
 use crate::UsageReader;
 use crate::reader_query::quoted;
 use crate::report_query::ReportQuery;
-use crate::review_aggregate::TOKEN_PREDICATE;
 use crate::review_aggregate::detail_statistics;
 use crate::review_storage::query_rows;
 
@@ -99,6 +98,11 @@ pub(crate) fn bound_work_effort_from_query(
     range: TimeRange,
     exceptional: &BTreeSet<String>,
 ) -> Result<Vec<BoundWorkEffort>> {
+    // A finite RPC reads the native report, then adapts its sparse work
+    // assignments. Only that same prepared scope may reuse a complete result.
+    if exceptional.is_empty() && let Some(rows) = query.default_work_effort.get() {
+        return Ok(rows.clone());
+    }
     let predicate = |column: &str| {
         if exceptional.is_empty() {
             "true".into()
@@ -129,7 +133,7 @@ pub(crate) fn bound_work_effort_from_query(
             query.retained_operation_statistics
         )
     };
-    let work = query.work_contributions();
+    let work = query.work_measurements();
     let sql = format!(
         "WITH effort AS (SELECT work_native_project_id,workstream_id,work_outcome_id,thread_id, \
          CASE WHEN kind <> 'wait' THEN operation_count ELSE 0 END::UBIGINT operations,retry_operations,rework_operations, \
@@ -141,7 +145,7 @@ pub(crate) fn bound_work_effort_from_query(
          SELECT work_native_project_id,workstream_id,work_outcome_id,thread_id,0,0,0, \
          COALESCE(provider_total_tokens,0)::UBIGINT,COALESCE(observation_count,1)::UBIGINT, \
          COALESCE(provider_total_unknowns,CASE WHEN provider_total_tokens IS NULL THEN COALESCE(observation_count,1) ELSE 0 END)::UBIGINT,0,0,0 \
-         FROM ({work}) WHERE work_native_project_id IS NOT NULL AND ({TOKEN_PREDICATE}) AND {token_filter}) \
+         FROM ({work}) WHERE work_native_project_id IS NOT NULL AND {token_filter}) \
          SELECT work_native_project_id native_project_id,workstream_id,work_outcome_id outcome_id, \
          CASE WHEN count(DISTINCT thread_id)=1 AND count(*) FILTER (WHERE thread_id IS NULL)=0 THEN min(thread_id) ELSE NULL END thread_id, \
          sum(operations)::UBIGINT operations,sum(retry_operations)::UBIGINT retry_operations,sum(rework_operations)::UBIGINT rework_operations, \
@@ -153,7 +157,11 @@ pub(crate) fn bound_work_effort_from_query(
     );
     // Existing model/IPC response bounds still apply. Larger views must be
     // narrowed, never silently truncated or mistaken for complete accounting.
-    query_rows(&query.connection, &sql, /*max_rows*/ 16_384)
+    let rows = query_rows(&query.connection, &sql, /*max_rows*/ 16_384)?;
+    if exceptional.is_empty() && rows.len() <= 64 {
+        let _ = query.default_work_effort.set(rows.clone());
+    }
+    Ok(rows)
 }
 
 pub(crate) fn apply_sparse_report(report: &mut Value, sparse: &[BoundWorkEffort]) -> Result<()> {

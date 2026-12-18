@@ -90,6 +90,44 @@ fn measurement(measured: u64, unknown: u64, observations: u64) -> Value {
     })
 }
 
+/// Preserve the per-category unknown counts even for weighted observations.
+/// Only query provider evidence. Missing measurements remain distinct from zero.
+pub(crate) fn token_counts(query: &ReportQuery, exact: bool) -> Result<(Value, Vec<Value>)> {
+    let categories = [
+        ("total_tokens", "provider_total_tokens", "provider_total_unknowns"),
+        ("input_tokens", "input_tokens", "NULL"),
+        ("cached_input_tokens", "cached_input_tokens", "NULL"),
+        ("output_tokens", "output_tokens", "NULL"),
+        ("reasoning_output_tokens", "reasoning_output_tokens", "NULL"),
+        ("cache_write_input_tokens", "cache_write_input_tokens", "cache_write_unknowns"),
+    ];
+    let mut sql = String::from(
+        "SELECT COALESCE(sum(COALESCE(observation_count,1)),0)::UBIGINT observations,
+                COALESCE(sum(CASE WHEN coverage IS DISTINCT FROM 'recorded' THEN COALESCE(observation_count,1) ELSE 0 END),0)::UBIGINT incomplete",
+    );
+    for (name, column, unknowns) in categories {
+        sql.push_str(&format!(
+            ",COALESCE(sum({column}),0)::BIGINT AS {name},
+            COALESCE(sum(COALESCE({unknowns}, CASE WHEN {column} IS NULL THEN COALESCE(observation_count,1) ELSE 0 END)),0)::UBIGINT AS missing_{name}"
+        ));
+    }
+    sql.push_str(&format!(
+        " FROM ({}) WHERE {}", query.contributions, crate::review_aggregate::TOKEN_PREDICATE,
+    ));
+    let mut counts = query_rows::<Value>(&query.connection, &sql, /*max_rows*/ 1)?.remove(0);
+    counts["provider_total"] = counts["total_tokens"].clone();
+    counts["unknown_totals"] = counts["missing_total_tokens"].clone();
+    let observations = &counts["observations"];
+    let tokens = categories.iter().map(|(name, _, _)| {
+        let measured = &counts[*name];
+        let unknown = &counts[format!("missing_{name}")];
+        json!({"category":name, "provenance":"provider_reported",
+            "measuredTokens":measured, "exactTokens":(exact && *unknown == 0 && *observations != 0).then_some(measured),
+            "observations":observations, "unknownObservations":unknown})
+    }).collect();
+    Ok((counts, tokens))
+}
+
 /// Keep the same parsed, signed token inputs for small windows and the
 /// batched, disk-backed report. Bindings are applied after capture.
 pub(crate) fn metric_rows(query: &ReportQuery) -> String {

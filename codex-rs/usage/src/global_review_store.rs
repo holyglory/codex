@@ -128,21 +128,30 @@ impl GlobalReviewPublisher {
     /// failed candidate never replaces the previous completed publication.
     pub fn publish(&mut self) -> Result<GlobalReviewPublication> {
         self.cancellation.check()?;
-        // Preparation is a finite bounded batch even if capture keeps adding
-        // fragments. The ordinary derived index preserves progress across wakes.
-        let started = Instant::now();
-        for _ in 0..64 {
-            self.cancellation.check_stage()?;
-            if started.elapsed() >= Duration::from_secs(10)
-                || !crate::review_compaction::compact_one(&self.root)?
-            {
-                break;
+        // The retention worker also compacts fragments. Once a complete
+        // alternative selection exists, reopening all their names for a
+        // second compaction pass only delays publication.
+        let all_sources = |reader: &UsageReader| {
+            crate::report_sources::Sources::for_window(
+                reader, TimeRange::all(), &crate::UsageFilter::default(),
+            )
+        };
+        let mut sources = all_sources(&self.reader)?;
+        if sources.clustered.is_none() {
+            let started = Instant::now();
+            for _ in 0..64 {
+                self.cancellation.check_stage()?;
+                if started.elapsed() >= Duration::from_secs(10)
+                    || !crate::review_compaction::compact_one(&self.root)?
+                {
+                    break;
+                }
             }
+            (self.reader, self.source_manifest_identity) = source_reader(&self.root)?;
+            sources = all_sources(&self.reader)?;
         }
-        // Only this refresh can advance the candidate; every formula below uses
-        // this same pinned immutable generation and bounded complete journal tail.
-        (self.reader, self.source_manifest_identity) = source_reader(&self.root)?;
-        if !planning_ready(&self.reader, &self.cancellation)? {
+        // Use the very same pinned files for footer admission and execution.
+        if !planning_ready(&self.reader, &sources, &self.cancellation)? {
             return Ok(GlobalReviewPublication::AwaitingCompaction);
         }
         check_reserve(&self.root, /*bytes*/ 0)?;
@@ -156,7 +165,7 @@ impl GlobalReviewPublisher {
         self.cancellation.check()?;
         let report = self
             .reader
-            .background_performance_review(connection, &self.cancellation)?;
+            .background_performance_review(connection, &self.cancellation, sources)?;
         self.cancellation.check()?;
         let manifest = self.reader.manifest();
         let latest = UsageJournal::new(self.root.join("events.jsonl")).checkpoint()?;
@@ -282,12 +291,15 @@ impl Write for LimitedWriter<'_> {
 
 /// Check each file independently. Each scan opens at most one large file
 /// or a bounded group of smaller files (see review_storage::parquet_batches).
-fn planning_ready(reader: &UsageReader, cancellation: &GlobalReviewCancellation) -> Result<bool> {
+fn planning_ready(
+    reader: &UsageReader,
+    sources: &crate::report_sources::Sources,
+    cancellation: &GlobalReviewCancellation,
+) -> Result<bool> {
     cancellation.check()?;
     let mut files = BTreeSet::new();
-    if let Some(descriptor) =
-        crate::review_projection::load_review_projection_shared(&reader.root, &reader.manifest)?
-    {
+    if let Some(descriptor) = &sources.descriptor {
+        // Exact lookups for the journal can still open original partitions.
         files.extend(
             descriptor
                 .partitions
@@ -302,18 +314,17 @@ fn planning_ready(reader: &UsageReader, cancellation: &GlobalReviewCancellation)
                     .map(|partition| partition.operation_index_file.clone()),
             );
         }
-        let selected =
-            crate::review_compaction::selection(&reader.root, &descriptor, TimeRange::all());
-        files.extend(selected.map_or_else(
-            || {
-                descriptor
-                    .contribution_fragments
-                    .iter()
-                    .map(|fragment| fragment.file.clone())
-                    .collect()
-            },
-            |rows| rows.into_iter().map(|(file, _)| file).collect::<Vec<_>>(),
-        ));
+        if let Some(clustered) = &sources.clustered {
+            files.extend(clustered.operations.iter().cloned());
+            files.extend(clustered.contributions.iter().cloned());
+        } else {
+            let selected =
+                crate::review_compaction::selection(&reader.root, descriptor, TimeRange::all());
+            files.extend(selected.map_or_else(
+                || descriptor.contribution_fragments.iter().map(|f| f.file.clone()).collect(),
+                |rows| rows.into_iter().map(|(file, _)| file).collect::<Vec<_>>(),
+            ));
+        }
         files.extend(descriptor.classification_files.iter().cloned());
         files.extend(descriptor.operation_rollup_files.iter().cloned());
         files.extend(descriptor.contribution_rollup_files.iter().cloned());

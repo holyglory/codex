@@ -11,6 +11,89 @@ use crate::review_compaction::tests::publish;
 use crate::review_projection::load_review_projection;
 
 #[test]
+fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> Result<()> {
+    const DAY: i64 = 86_400_000;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(root)?;
+    let limits = crate::reader::REPORT_TAIL_LIMITS;
+    let token = |id: &str, at: i64, thread: &str| {
+        let mut row = crate::UsageRecord::new_millis(
+            id, at, /*input_tokens*/ 5, /*output_tokens*/ 0,
+        )
+        .with_repository("repo-a")
+        .with_thread(thread);
+        row.event = Some("token_observation".into());
+        row.provider_total_tokens = Some(5);
+        row.coverage = Some("recorded".into());
+        row
+    };
+    journal.append_record(token("reused", DAY, "first"))?;
+    publisher.publish_batch(limits)?;
+    for n in 1..8 {
+        journal.append_record(token(&format!("current-{n}"), 9 * DAY, "first"))?;
+        publisher.publish_batch(limits)?;
+    }
+    let policy = crate::RetentionPolicy::default();
+    let mut retention = crate::detail_retention::Maintenance::default();
+    retention.advance_admission(root, policy, 10 * DAY)?;
+    crate::token_rollup::compact_one(root, policy, 10 * DAY)?;
+    retention.step_index(root, /*max_entries*/ 64)?;
+    journal.append_correction(crate::UsageCorrection::new(
+        "adjustment", "current-1", 9 * DAY / 1_000,
+        /*input_tokens_delta*/ -2, /*output_tokens_delta*/ 0, "provider adjustment",
+    ))?;
+    publisher.publish_batch(limits)?;
+    assert!(!maintain(root)?);
+
+    // Compare the entire returned review to the same pinned snapshot with
+    // its canonical files and normal winner selection, including corrections.
+    let compare = |filter: &UsageFilter| -> Result<bool> {
+        let reader = UsageReader::open_at(root)?;
+        assert_eq!(reader.manifest().retired_observations, 1);
+        let range = TimeRange::from_millis(/*start_ms*/ 0, 10 * DAY)?;
+        let db = crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
+            .map_err(crate::review_storage::query_error)?;
+        let sources = crate::report_sources::Sources::for_window(&reader, range, filter)?;
+        let proven = exact_record_ids(&reader, sources.clustered.as_ref().unwrap(), &db);
+        let actual = reader.performance_review(range, filter)?;
+        let canonical = crate::report_query::ReportQuery::from_sources(
+            &reader, range, filter, db, crate::report_query::Materialization::Foreground,
+            /*background_cancellation*/ None,
+            crate::report_sources::Sources {
+                descriptor: crate::review_projection::load_review_projection_shared(root, reader.manifest())?,
+                clustered: None,
+            },
+        )?;
+        assert_eq!(actual, reader.review_from_query(range, filter, &canonical)?);
+        Ok(proven)
+    };
+    let both = UsageFilter::default().for_repository("repo-a");
+    assert!(compare(&both)?);
+    // A replay of an admitted ID is already reconciled by the journal.
+    journal.append_record(token("current-1", 8 * DAY, "second"))?;
+    journal.append_record(token("late", 4 * DAY, "second"))?;
+    assert!(compare(&both)?);
+    publisher.publish_batch(limits)?;
+    assert!(compare(&both)?);
+    // An expired ID can legitimately be admitted again. Its newer copy
+    // only wins where the older copy is outside the requested dimensions.
+    journal.append_record(token("reused", 8 * DAY, "second"))?;
+    assert!(!compare(&both)?);
+    publisher.publish_batch(limits)?;
+    assert!(!compare(&UsageFilter::default().for_thread("second"))?);
+    for n in 0..6 {
+        journal.append_record(token(&format!("more-{n}"), 8 * DAY, "first"))?;
+        publisher.publish_batch(limits)?;
+    }
+    assert!(!maintain(root)?);
+    assert!(!compare(&both)?);
+    assert!(!compare(&UsageFilter::default().for_thread("second"))?);
+    Ok(())
+}
+
+#[test]
 fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("usage-v2");
@@ -175,6 +258,15 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     store.save(&manifest)?;
     assert!(!maintain(&root)?);
     let (header, mut pages) = crate::metadata_pages::review_header(&root, file)?;
+    // A hit on the shared parsed-page cache must still check the source.
+    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(root.join("segments").join(file))?)?;
+    let page = root.join(crate::metadata_pages::REVIEW_PAGES)
+        .join(metadata["metadataPages"][1][0].as_str().unwrap());
+    let saved = fs::read(&page)?;
+    fs::write(&page, b"[]")?;
+    assert!(crate::metadata_pages::review_header(&root, file).is_err());
+    fs::write(&page, saved)?;
+    assert_eq!(crate::metadata_pages::review_header(&root, file)?.0, header);
     let select = |names: &[String]| {
         select_paged(
             &root,

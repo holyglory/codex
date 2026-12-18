@@ -6,7 +6,6 @@ use serde_json::json;
 use crate::Result;
 use crate::TimeRange;
 use crate::report_query::ReportQuery;
-use crate::review_aggregate::TOKEN_PREDICATE;
 use crate::review_state::invalid;
 use crate::review_storage::query_rows;
 
@@ -40,7 +39,6 @@ pub(crate) fn token_activity(
         && end != i64::MAX
         && start % HOUR_MS == 0
         && end.saturating_sub(start) <= HOUR_MS * MAX_HOURS as i64;
-    let predicate = TOKEN_PREDICATE;
     let mut fields = String::new();
     let mut measures = String::new();
     let mut grouping = "GROUP BY phase,activity,provenance ORDER BY phase,activity,provenance";
@@ -51,7 +49,7 @@ pub(crate) fn token_activity(
         // share a provable hour only for a fully included hourly rollup.
         let uncertain = if retained {
             format!(
-                "COALESCE(f.observation_count,1)>1 AND (NOT starts_with(f.record_id,'review-rollup:') OR ({hour})::HUGEINT + {HOUR_MS} > {end})"
+                "COALESCE(f.observation_count,1)>1 AND (NOT f.review_rollup OR ({hour})::HUGEINT + {HOUR_MS} > {end})"
             )
         } else {
             "false".into()
@@ -74,26 +72,16 @@ pub(crate) fn token_activity(
              ORDER BY hour_start NULLS FIRST,phase,activity,provenance";
     }
     let sql = format!(
-        "WITH ops AS (SELECT operation_id,response_id,phase,activity,classification FROM ({ops})),
-         response_links AS (SELECT response_id, min(operation_id) operation_id,
-             min(phase) phase, min(activity) activity, min(classification) classification
-             FROM ops WHERE response_id IS NOT NULL GROUP BY response_id HAVING count(*) = 1),
-         attributed AS (
-             SELECT COALESCE(c.phase,IF(d.operation_id IS NULL,l.phase,d.phase),f.phase,'unknown') phase,
-                    COALESCE(c.activity,IF(d.operation_id IS NULL,l.activity,d.activity),f.activity,'unknown') activity,
-                    COALESCE(c.classification,IF(d.operation_id IS NULL,l.classification,d.classification),f.classification,'unknown') provenance,
+        "WITH attributed AS (
+             SELECT f.phase,f.activity,f.classification provenance,
                     f.provider_total_tokens measured,
                     COALESCE(f.provider_total_unknowns,IF(f.provider_total_tokens IS NULL,COALESCE(f.observation_count,1),0)) unknowns
                     {fields}
-             FROM (SELECT * FROM ({facts}) WHERE {predicate}) f
-             LEFT JOIN ops d ON f.operation_id = d.operation_id
-             LEFT JOIN response_links l ON f.response_id = l.response_id
-             LEFT JOIN selected_classifications c ON COALESCE(d.operation_id,l.operation_id,f.operation_id) = c.operation_id)
+             FROM ({facts}) f)
          SELECT phase,activity,provenance,COALESCE(sum(measured),0)::UBIGINT \"measuredTokens\",
                 sum(unknowns)::UBIGINT \"unknownObservations\" {measures}
          FROM attributed {grouping}",
-        ops = query.activity_operations,
-        facts = query.contributions,
+        facts = query.activity_measurements(),
     );
     let rows = query_rows::<Value>(
         &query.connection,

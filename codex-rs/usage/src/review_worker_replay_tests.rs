@@ -28,6 +28,12 @@ fn private_replay_large_chat_reviews() -> Result<()> {
         }
         assert!(passes < 100);
     }
+    let index: serde_json::Value = serde_json::from_slice(&fs::read(root.join("clustered-review.json"))?)?;
+    let runs = &index[1];
+    let entries = |rows: &serde_json::Value| rows.as_array().map_or(0, Vec::len);
+    eprintln!("Index ready operations={} contributions={} admittedIds={} remaining={}",
+        entries(&runs["operations"]), entries(&runs["contributions"]),
+        entries(&runs["proof"]["hashes"]), entries(&runs["prefix"]["tail"]));
     let source = UsageReader::open_review_at(root.clone())?;
     let manifest = source.manifest();
     assert_eq!(manifest.watermark, source.journal_watermark());
@@ -87,5 +93,10 @@ fn private_replay_large_chat_reviews() -> Result<()> {
         assert!(start.elapsed() < TIME_LIMIT);
         assert_eq!(summary["counts"]["operations"], report["counts"]["operations"]);
     }
+    drop(source);
+    let start = Instant::now();
+    crate::projection_storage::tests::verify_private_global_review(&root)?;
+    eprintln!("Verified global publication and restart in {:?}", start.elapsed());
+    assert!(start.elapsed() < TIME_LIMIT);
     Ok(())
 }

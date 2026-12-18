@@ -32,6 +32,12 @@ fn metadata_files(root: &Path) -> Result<std::collections::BTreeMap<std::path::P
 #[test]
 #[ignore = "requires isolated copies of the complete global review inputs"]
 fn private_replay_rebuilds_global_review() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
+    assert!(root.join(".private-replay").is_file());
+    verify_private_global_review(&root)
+}
+
+pub(crate) fn verify_private_global_review(root: &Path) -> Result<()> {
     use crate::GlobalReviewPublication;
     use crate::GlobalReviewPublisher;
     use crate::GlobalReviewReader;
@@ -39,18 +45,16 @@ fn private_replay_rebuilds_global_review() -> Result<()> {
     use crate::UsageReader;
     use crate::UsageRecord;
 
-    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
-    assert!(root.join(".private-replay").is_file());
-    let source = UsageReader::open_at(&root)?;
+    let source = UsageReader::open_review_at(root.to_owned())?;
     let manifest = source.manifest();
     let journal = UsageJournal::new(root.join("events.jsonl"));
     assert_eq!(journal.checkpoint()?.sequence, manifest.watermark);
-    assert!(GlobalReviewReader::open_at(&root)?.is_none());
+    assert!(GlobalReviewReader::open_at(root)?.is_none());
     let start = std::time::Instant::now();
-    let mut publisher = GlobalReviewPublisher::open_at(&root)?.expect("new private store");
+    let mut publisher = GlobalReviewPublisher::open_at(root)?.expect("new private store");
     assert_eq!(publisher.publish()?, GlobalReviewPublication::Published);
     drop(publisher);
-    let first = GlobalReviewReader::open_at(&root)?.expect("completed report");
+    let first = GlobalReviewReader::open_at(root)?.expect("completed report");
     assert_eq!(
         first.snapshot().included_journal_watermark,
         manifest.watermark
@@ -162,7 +166,7 @@ fn private_replay_rebuilds_global_review() -> Result<()> {
         /*input_tokens*/ 1,
         /*output_tokens*/ 1,
     ))?;
-    let reopened = GlobalReviewReader::open_at(&root)?.expect("report survives new capture");
+    let reopened = GlobalReviewReader::open_at(root)?.expect("report survives new capture");
     assert_eq!(reopened.snapshot().pending_entries, 1);
     assert_eq!(reopened.report(), report);
     eprintln!(

@@ -11,6 +11,7 @@ use super::Fragment;
 use super::Index;
 use super::Prefix;
 use super::Run;
+use super::proof::Proof;
 use super::storage;
 use super::storage::Writer;
 use crate::Result;
@@ -149,13 +150,23 @@ impl Builder<'_> {
                 Ok(())
             },
         )?;
-        let runs = family.runs(&mut self.index);
-        runs.retain(|old| !batch.files.contains(&old.file));
-        runs.push(run);
         if matches!(family, Family::Contributions) {
+            // Coalescing only permutes already proven rows. A canonical
+            // append has to be checked before its output is made visible.
+            if let Some(proof) = &mut self.index.proof
+                && !batch.files.iter().all(|file| self.index.contributions.iter().any(|old| &old.file == file))
+            {
+                proof.through = proof.through.min(run.first);
+                if proof.excludes_append(self.writer.root, connection, std::slice::from_ref(&run.file)).is_none() {
+                    self.index.proof = None;
+                }
+            }
             self.covered.extend(batch.sources);
             self.index.prefix = None;
         }
+        let runs = family.runs(&mut self.index);
+        runs.retain(|old| !batch.files.contains(&old.file));
+        runs.push(run);
         // Each run is independently usable even if the worker dies while
         // sorting the next one. Never contend with the journal publisher.
         self.writer.publish(&self.index)
@@ -331,6 +342,14 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         || builder.build(Family::Contributions, contributions(root, &tail))?
     {
         return Ok(true);
+    }
+    if let Some(cutoff) = manifest.value.raw_admission_cutoff_at_ms
+        && manifest.value.retired_observations != 0
+        && manifest.value.retired_review_contributions == 0
+        && !builder.index.contributions.is_empty()
+        && builder.index.proof.as_ref().is_none_or(|proof| !proof.covers(cutoff))
+    {
+        builder.index.proof = Proof::build(root, &manifest.value, &builder.index.contributions, cutoff);
     }
     tail.retain(|fragment| !builder.covered.contains(&fragment.file));
     if !pages.is_empty()

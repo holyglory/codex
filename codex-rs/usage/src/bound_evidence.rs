@@ -214,7 +214,6 @@ impl UsageReader {
             .collect::<Vec<_>>()
             .join(", ");
         let statistics = detail_statistics(&query.operations, range);
-        let token_predicate = crate::review_aggregate::TOKEN_PREDICATE;
         query_rows(
             &query.connection,
             &format!(
@@ -229,7 +228,7 @@ impl UsageReader {
              COALESCE(sum(COALESCE(provider_total_unknowns, CASE WHEN provider_total_tokens IS NULL \
                THEN COALESCE(observation_count,1) ELSE 0 END)),0)::UBIGINT unknown_token_observations \
              FROM (SELECT *,CASE WHEN operation_id IN ({selected}) THEN operation_id ELSE work_operation_id END bound_operation_id \
-               FROM ({contributions})) WHERE bound_operation_id IN ({selected}) AND ({token_predicate}) GROUP BY bound_operation_id) \
+               FROM ({contributions})) WHERE bound_operation_id IN ({selected}) GROUP BY bound_operation_id) \
              SELECT COALESCE(o.operation_id,t.operation_id) operation_id, \
              COALESCE(o.operations,0)::UBIGINT operations, COALESCE(o.retry_operations,0)::UBIGINT retry_operations, \
              COALESCE(o.rework_operations,0)::UBIGINT rework_operations, \
@@ -240,7 +239,7 @@ impl UsageReader {
              COALESCE(o.unknown_execution_intervals,0)::UBIGINT unknown_execution_intervals, \
              COALESCE(o.recorded_wait_ms,0)::UBIGINT recorded_wait_ms \
              FROM ops o FULL OUTER JOIN tokens t USING(operation_id) ORDER BY operation_id",
-                contributions = query.work_contributions()
+                contributions = query.work_measurements()
             ),
             operation_ids.len(),
         )

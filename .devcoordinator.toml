@@ -678,6 +678,16 @@ tier = "release"
 timeout_seconds = 9400
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--retries", "0", "--test-threads", "4"]
 
+[test.large-chat-live]
+timeout_seconds = 1800
+[test.large-chat-live.env]
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.large-chat-live.check]]
+name = "live-review-latency"
+tier = "release"
+timeout_seconds = 1600
+command = ["bash", "-ec", "plan=codex-rs/target/stable177-3-local-plan.json; if [[ -e codex-rs/target/stable177-3-desktop-plan.json ]]; then plan=codex-rs/target/stable177-3-desktop-plan.json; fi; exec python3 scripts/verify_large_usage_reviews.py --plan \"$plan\""]
+
 [test.usage-projection]
 timeout_seconds = 11000
 [test.usage-projection.env]

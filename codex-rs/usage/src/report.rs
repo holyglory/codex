@@ -19,6 +19,7 @@ impl UsageReader {
         &self,
         connection: duckdb::Connection,
         cancellation: &std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>,
+        sources: crate::report_sources::Sources,
     ) -> Result<Value> {
         cancellation.check()?;
         let range = TimeRange::all();
@@ -28,13 +29,14 @@ impl UsageReader {
             cancellation: Some(cancellation.as_ref()),
         };
         let query = profile.stage("materialize", || {
-            ReportQuery::with_connection(
+            ReportQuery::from_sources(
                 self,
                 range,
                 &filter,
                 connection,
                 crate::report_query::Materialization::Background,
                 Some(std::sync::Arc::clone(cancellation)),
+                sources,
             )
         })?;
         cancellation.check()?;
@@ -123,48 +125,11 @@ impl UsageReader {
                 query.operation_statistics
             ),
         ))?;
-        let token_predicate = crate::review_aggregate::TOKEN_PREDICATE;
-        let token_counts = profile.stage("token_counts", || query_rows::<Value>(
-            &query.connection,
-            &format!(
-                "SELECT COALESCE(sum(COALESCE(observation_count, 1)),0)::UBIGINT observations, \
-             COALESCE(sum(CASE WHEN provider_total_unknowns IS NOT NULL THEN provider_total_unknowns \
-                              WHEN provider_total_tokens IS NULL THEN COALESCE(observation_count,1) ELSE 0 END),0)::UBIGINT unknown_totals, \
-             COALESCE(sum(provider_total_tokens),0)::UBIGINT provider_total, \
-             COALESCE(sum(CASE WHEN coverage IS DISTINCT FROM 'recorded' THEN COALESCE(observation_count,1) ELSE 0 END),0)::UBIGINT incomplete \
-             FROM ({}) WHERE {token_predicate}",
-                query.contributions
-            ),
-            1,
-        ))?
-        .remove(0);
-        let mut tokens = Vec::new();
-        for (category, column, unknown_column) in [
-            (
-                "total_tokens",
-                "provider_total_tokens",
-                "provider_total_unknowns",
-            ),
-            ("input_tokens", "input_tokens", "NULL"),
-            ("cached_input_tokens", "cached_input_tokens", "NULL"),
-            ("output_tokens", "output_tokens", "NULL"),
-            ("reasoning_output_tokens", "reasoning_output_tokens", "NULL"),
-            (
-                "cache_write_input_tokens",
-                "cache_write_input_tokens",
-                "cache_write_unknowns",
-            ),
-        ] {
-            let (measured, observations, unknown): (i64, u64, u64) = profile.stage(category, || query.connection.query_row(&format!(
-                "SELECT COALESCE(sum({column}),0)::BIGINT, \
-                 COALESCE(sum(COALESCE(observation_count,1)),0)::UBIGINT, \
-                 COALESCE(sum(COALESCE({unknown_column}, CASE WHEN {column} IS NULL THEN COALESCE(observation_count,1) ELSE 0 END)),0)::UBIGINT \
-                 FROM ({}) WHERE {token_predicate}", query.contributions
-            ), [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(query_error))?;
-            tokens.push(json!({"category": category, "provenance": "provider_reported",
-                "measuredTokens": measured, "exactTokens": (exact_token_window && unknown == 0 && observations > 0).then_some(measured),
-                "observations": observations, "unknownObservations": unknown}));
-        }
+        // All categories use the same measured observations. Keep the
+        // coverage counters and the signed sums in a single aggregate.
+        let (token_counts, tokens) = profile.stage("token_counts", || {
+            crate::report_metrics::token_counts(query, exact_token_window)
+        })?;
         let (by_activity, provider_token_hours) = profile.stage("token_activity", || {
             crate::report_facets::token_activity(
                 query,
@@ -205,7 +170,7 @@ impl UsageReader {
             query
                 .connection
                 .query_row(
-                    &model_total_coverage_query(&query.operations, &query.contributions),
+                    &model_total_coverage_query(&query.operations, query.model_total_inputs()),
                     [],
                     |row| row.get(0),
                 )

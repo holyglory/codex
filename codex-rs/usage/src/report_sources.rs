@@ -17,6 +17,22 @@ pub(crate) struct Sources {
     pub(crate) clustered: Option<Selection>,
 }
 
+/// One statement for a single-thread selection where statistics prune row
+/// groups. Global scans may need every row in a cluster, so stream a few
+/// files at a time. Even an empty selection can have a journal overlay.
+pub(crate) fn cluster_batches<'a>(files: &'a [String], filter: &UsageFilter) -> Vec<&'a [String]> {
+    let batch = if filter.thread_id.is_some() {
+        crate::review_storage::MAX_PARQUET_FILES
+    } else {
+        3
+    };
+    if files.is_empty() {
+        vec![files]
+    } else {
+        files.chunks(batch).collect()
+    }
+}
+
 impl Sources {
     pub(crate) fn for_window(
         reader: &UsageReader,

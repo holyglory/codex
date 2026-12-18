@@ -229,6 +229,13 @@ filter = 'package(codex-usage) & test(=review_retention::tests::work_tests::job_
 slow-timeout = { period = "1m", terminate-after = 3 }
 
 [[profile.local.overrides]]
+# This opt-in fixture prepares the index in resumable passes, then checks
+# multiple independent reviews. Each pass and review asserts its own limit.
+filter = 'package(codex-usage) & test(=review_worker::child::tests::private_replay_large_chat_reviews)'
+slow-timeout = { period = "1m", terminate-after = 20 }
+retries = 0
+
+[[profile.local.overrides]]
 # Private all-history checks read hundreds of thousands of files.
 filter = 'package(codex-usage) & test(=projection_storage::tests::private_replay_bounds_raw_pages)'
 slow-timeout = { period = "1m", terminate-after = 150 }

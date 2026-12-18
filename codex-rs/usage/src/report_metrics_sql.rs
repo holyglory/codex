@@ -82,6 +82,7 @@ pub(crate) fn context_rows_query(contributions: &str) -> String {
     ));
     format!(
         "SELECT observed_at_ms,operation_id,response_id,phase,activity,classification,
+                thread_id,starts_with(record_id,'review-rollup:') AS review_rollup,
                 work_native_project_id,workstream_id,work_outcome_id,event,
                 provider_total_unknowns,cache_write_unknowns,observation_count,
                 observations,input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,

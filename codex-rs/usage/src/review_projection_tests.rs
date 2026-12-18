@@ -133,7 +133,7 @@ fn assert_private_projection(root: &Path, manifest: &UsageManifest) {
 }
 
 #[test]
-fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() {
+fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() -> Result<()> {
     const HOUR: i64 = 3_600_000;
     let home = tempdir().expect("home");
     let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
@@ -149,7 +149,8 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
         ("other-account", None, "model_request"),
         ("other-thread", None, "model_request"),
         ("outside-window", None, "model_request"),
-        ("tool", None, "tool"),
+        ("tool", Some("ambiguous-response"), "tool"),
+        ("other-tool", Some("ambiguous-response"), "tool"),
     ] {
         let mut begin = started(id, kind, /*at_ms*/ 1000);
         begin.response_id = response.map(str::to_owned);
@@ -162,7 +163,7 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
         (
             "direct-total",
             Some("direct"),
-            None,
+            Some("known-response"),
             Some(7),
             "account-a",
             "thread-a",
@@ -216,7 +217,7 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
         (
             "orphan-total",
             None,
-            None,
+            Some("ambiguous-response"),
             Some(11),
             "account-a",
             "thread-a",
@@ -276,6 +277,12 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
     // Component-only observations belong to the total, but do not change
     // the historical activity facet's event predicate.
     facts.push(scoped("component-only", 4 * HOUR, /*input*/ 3));
+    let mut correction = scoped("reclassify-response", 5 * HOUR, /*input*/ 0)
+        .with_operation("response")
+        .with_activity("refactoring", "implementation");
+    correction.event = Some("classification_correction".into());
+    correction.classification = Some("agent_corrected".into());
+    facts.push(correction);
     journal
         .append_batch(facts.into_iter().map(JournalPayload::Record).collect())
         .expect("capture identities");
@@ -317,6 +324,41 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
             serde_json::json!(2),
             "{phase}"
         );
+        // Compare both the journal overlay and the indexed late lookup with
+        // the independent small-window report. Conflicting identities still
+        // cover model requests, but cannot supply a captured work assignment.
+        let late = TimeRange::from_millis(/*start_ms*/ 2400, /*end_ms*/ 2600)?;
+        for (window, expected, links) in [
+            (range, report, (2, 1, 0)),
+            (late, reader.performance_review(late, &filter)?, (0, 0, 1)),
+        ] {
+            let query = crate::report_query::ReportQuery::with_connection(
+                &reader,
+                window,
+                &filter,
+                crate::duckdb_connection::open_read_in_memory(
+                    crate::duckdb_connection::ReadBudget::Report,
+                )
+                .map_err(query_error)?,
+                crate::report_query::Materialization::Background,
+                Some(crate::global_review_cancel::GlobalReviewCancellation::for_store(&root)),
+            )?;
+            assert!(query.compressed_metrics);
+            assert_eq!(reader.review_from_query(window, &filter, &query)?, expected, "{phase}");
+            let actual: (u64, u64, u64) = query.connection.query_row(
+                &format!(
+                    "SELECT count(*) FILTER (WHERE work_operation_id IS NULL),
+                            count(*) FILTER (WHERE work_operation_id='response'
+                                AND activity='refactoring' AND classification='agent_corrected'),
+                            count(*) FILTER (WHERE work_operation_id='outside-window' AND activity='unknown')
+                     FROM ({})",
+                    query.work_measurements(),
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).map_err(query_error)?;
+            assert_eq!(actual, links, "{phase}");
+        }
     }
     let reader = crate::UsageReader::open_at(&root).expect("reader");
     let report = |from, to| {
@@ -338,6 +380,7 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
     );
     assert!(report(0, limit + 1).get("providerTokenHours").is_none());
     assert!(report(1, limit).get("providerTokenHours").is_none());
+    Ok(())
 }
 
 #[test]

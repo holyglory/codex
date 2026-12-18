@@ -50,6 +50,11 @@ fn checkpoint(connection: &Connection) -> Result<()> {
         .map_err(query_error)
 }
 
+pub(super) enum MetricStorage {
+    Compressed,
+    Direct,
+}
+
 const PARTITION_ROWS: usize = REVIEW_PARTITION_SIZE as usize;
 pub(super) const MAX_OPERATION_FILES: usize = 8;
 const MAX_OPERATION_ROWS: usize = MAX_OPERATION_FILES * PARTITION_ROWS;
@@ -162,6 +167,7 @@ pub(super) fn wide_tokens(source: &str) -> String {
 /// Count the rest by scanning just the scope and time columns when a prior
 /// uniqueness pass has not already counted the complete selection.
 pub(super) fn materialize_contributions(
+    storage: MetricStorage,
     connection: &Connection,
     batches: &[&[String]],
     selected_count: Option<u64>,
@@ -253,12 +259,12 @@ pub(super) fn materialize_contributions(
             .execute_batch("DROP TABLE selected_batch")
             .map_err(query_error)?;
         pending += facts;
-        if cancellation.is_none() && pending >= REVIEW_PARTITION_SIZE {
+        if matches!(storage, MetricStorage::Compressed) && pending >= REVIEW_PARTITION_SIZE {
             checkpoint(connection)?;
             pending = 0;
         }
     }
-    if cancellation.is_none() && pending > 0 {
+    if matches!(storage, MetricStorage::Compressed) && pending > 0 {
         checkpoint(connection)?;
     }
     // The full observation count is independent of evidence selection.

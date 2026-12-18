@@ -31,6 +31,8 @@ use crate::review_storage::parquet_batches;
 
 #[path = "report_hourly.rs"]
 mod hourly;
+#[path = "report_links.rs"]
+mod links;
 #[path = "report_selection.rs"]
 mod selection;
 #[cfg(test)]
@@ -98,6 +100,7 @@ pub(crate) struct ReportQuery {
     pub(crate) selected_record_count: Option<u64>,
     /// Only the default outcome timing of this immutable prepared selection.
     pub(crate) default_outcome_timings: OnceLock<crate::OutcomeTimings>,
+    pub(crate) default_work_effort: OnceLock<Vec<crate::BoundWorkEffort>>,
 }
 
 impl ReportQuery {
@@ -128,6 +131,24 @@ impl ReportQuery {
             std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>,
         >,
     ) -> Result<Self> {
+        let profile = crate::report::ReportProfile::preparation();
+        let sources = profile.stage("review_projection", || {
+            crate::report_sources::Sources::for_window(reader, range, filter)
+        })?;
+        Self::from_sources(reader, range, filter, connection, materialization, background_cancellation, sources)
+    }
+
+    pub(crate) fn from_sources(
+        reader: &UsageReader,
+        range: TimeRange,
+        filter: &UsageFilter,
+        connection: Connection,
+        materialization: Materialization,
+        background_cancellation: Option<
+            std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>,
+        >,
+        sources: crate::report_sources::Sources,
+    ) -> Result<Self> {
         let registration = crate::read_cancel::register(&connection)?;
         let check = || {
             crate::read_cancel::check()?;
@@ -155,9 +176,7 @@ impl ReportQuery {
         let finite_report =
             range != TimeRange::all() && matches!(materialization, Materialization::Foreground);
         let profile = crate::report::ReportProfile::preparation();
-        let crate::report_sources::Sources { descriptor, mut clustered } = profile.stage("review_projection", || {
-            crate::report_sources::Sources::for_window(reader, range, filter)
-        })?;
+        let crate::report_sources::Sources { descriptor, mut clustered } = sources;
         let directory = reader.root.join("segments");
         let operation_columns = sql_columns(OPERATION_COLUMNS);
         let contribution_columns = sql_columns(CONTRIBUTION_COLUMNS);
@@ -176,6 +195,11 @@ impl ReportQuery {
         } else {
             None
         };
+        let exact_record_ids = reader.manifest.retired_observations == 0
+            || reader.manifest.raw_admission_cutoff_at_ms.is_some_and(|cutoff| range.start_ms() >= cutoff)
+            || clustered.as_ref().is_some_and(|selected| {
+                crate::review_accelerator::exact_record_ids(reader, selected, &connection)
+            });
         let mut complete_from_sequence = reader.manifest.watermark.saturating_add(1);
         if let Some(descriptor) = &descriptor {
             complete_from_sequence = descriptor.complete_from_sequence;
@@ -205,12 +229,23 @@ impl ReportQuery {
                 && reader.manifest.watermark > crate::review_state::REVIEW_PARTITION_SIZE
                 || contribution_files.len() > crate::review_storage::MAX_PARQUET_FILES
                 || operation_files.len() > crate::review_storage::MAX_PARQUET_FILES);
+        if clustered.is_some() {
+            // The thread-ordered inputs have fewer but larger row groups.
+            // Keep space for Arrow, the overlay and native allocations outside
+            // the database buffer pool inside the process-wide ceiling.
+            execute("SET memory_limit='2560MiB'; SET threads=4")?;
+        }
         if large_selection || background {
             // Both paths retain the selected facts. Release file buffers
             // between batches, including during a long background build.
             execute("SET enable_external_file_cache = false")?;
         }
-        if background {
+        // A clustered chat has already been pruned by thread. Its facts fit
+        // in the bounded pool without a second compressed database and a
+        // synchronous checkpoint per batch. Keep the compressed path for
+        // broader, unbounded foreground scopes.
+        let direct_metrics = background || (clustered.is_some() && filter.thread_id.is_some());
+        if direct_metrics {
             execute("CREATE SCHEMA report_slice")?;
         } else if large_selection {
             execute("ATTACH ':memory:' AS report_slice (COMPRESS)")?;
@@ -228,14 +263,6 @@ impl ReportQuery {
                         && value.retired_operation_rows == 0
                         && value.operation_rollup_files.is_empty()))
         });
-        // Even when older raw detail has retired, the exact ID index keeps
-        // every observation at or after the admission cutoff. An older copy
-        // of a reused ID is outside this scope before duplicate selection.
-        let exact_record_ids = reader.manifest.retired_observations == 0
-            || reader
-                .manifest
-                .raw_admission_cutoff_at_ms
-                .is_some_and(|cutoff| range.start_ms() >= cutoff);
         let complete_contributions = reader.manifest.retired_review_contributions == 0
             && descriptor.as_ref().is_some_and(|value| {
                 value.complete_from_sequence == 1
@@ -483,8 +510,8 @@ impl ReportQuery {
             }
             Ok(rows)
         };
-        let batches = if clustered.is_some() && contribution_files.len() <= crate::review_storage::MAX_PARQUET_FILES {
-            vec![contribution_files.as_slice()]
+        let batches = if clustered.is_some() && (complete_contributions || weighted_contributions) {
+            crate::report_sources::cluster_batches(&contribution_files, filter)
         } else if background
             || large_selection && (complete_contributions || weighted_contributions)
         {
@@ -603,16 +630,28 @@ impl ReportQuery {
         }
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
-        let operation_details = if clustered.is_some() && batched_operations
-            && operation_files.len() <= crate::review_storage::MAX_PARQUET_FILES {
-            let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
+        let operation_details = if clustered.is_some() && batched_operations {
+            let groups = crate::report_sources::cluster_batches(&operation_files, filter);
             profile.stage("selected_operations", || {
-                execute(&format!(
-                    "CREATE {table} selected_operations AS SELECT {} FROM ({operations})",
-                    selection::OPERATION_FACTS,
-                ))
-            })?;
-            vec![operations]
+                let mut details = Vec::with_capacity(groups.len());
+                for (index, group) in groups.iter().enumerate() {
+                    if index > 0 {
+                        crate::duckdb_connection::reset_external_file_cache(&connection)?;
+                    }
+                    let operations = operation_batch(group, index == 0)?;
+                    let write = if index == 0 {
+                        format!("CREATE {table} selected_operations AS")
+                    } else {
+                        "INSERT INTO selected_operations BY NAME".into()
+                    };
+                    execute(&format!(
+                        "{write} SELECT {} FROM ({operations})",
+                        selection::OPERATION_FACTS,
+                    ))?;
+                    details.push(operations);
+                }
+                Ok(details)
+            })?
         } else if background && batched_operations {
             profile.stage("selected_operations", || {
                 // Compressed partitions can be small on disk but contain
@@ -661,7 +700,7 @@ impl ReportQuery {
         };
         // Detail-only statistics read the already selected operation table.
         // Keep immutable rollups materialized for reuse across report facets.
-        let statistics = if matches!(materialization, Materialization::Foreground)
+        let statistics = if (clustered.is_some() || matches!(materialization, Materialization::Foreground))
             && descriptor
                 .as_ref()
                 .is_none_or(|value| value.operation_rollup_files.is_empty())
@@ -678,6 +717,7 @@ impl ReportQuery {
         if compressed_metrics {
             selected_record_count = Some(profile.stage("selected_contributions", || {
                 selection::materialize_contributions(
+                    if direct_metrics { selection::MetricStorage::Direct } else { selection::MetricStorage::Compressed },
                     &connection,
                     &batches,
                     selected_record_count,
@@ -709,7 +749,7 @@ impl ReportQuery {
             "CREATE {table} work_operation_lookup AS {}",
             empty_source(&operation_columns)
         ))?;
-        let links = if compressed_metrics && !background {
+        let links = if compressed_metrics {
             profile.stage("operation_link_selection", || {
                 selection::linked_operations(&connection)
             })?
@@ -743,28 +783,41 @@ impl ReportQuery {
         } else {
             "operation_id,source_sequence,response_id,work_native_project_id,workstream_id,work_outcome_id"
         };
-        let work_operations = format!(
-            "SELECT {names} FROM ({}) UNION ALL \
-             SELECT {names} FROM work_operation_lookup",
-            links.operations
-        );
-        let work_operations = if states.is_empty() {
-            work_operations
-        } else if batched_operations {
-            // Both inputs are unique by operation ID. The journal always
-            // wins, including late token links outside the clipped interval.
-            // Preserve all response collisions without a full history sort.
-            format!(
-                "WITH overlay_operations AS MATERIALIZED (SELECT {names} FROM ({operation_tail})) \
-                 SELECT o.* FROM ({work_operations}) o ANTI JOIN overlay_operations USING (operation_id) \
-                 UNION ALL SELECT * FROM overlay_operations"
-            )
-        } else {
-            format!(
-                "SELECT * FROM ({work_operations} UNION ALL SELECT {names} FROM ({operation_tail})) \
-                 QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC)=1"
-            )
+        let work_source = |selected: &str| {
+            let work_operations = format!(
+                "SELECT {names} FROM ({selected}) UNION ALL \
+                 SELECT {names} FROM work_operation_lookup"
+            );
+            if states.is_empty() {
+                work_operations
+            } else if batched_operations {
+                // Both inputs are unique by operation ID. The journal always
+                // wins, including late token links outside the clipped interval.
+                // Preserve all response collisions without a full history sort.
+                format!(
+                    "WITH overlay_operations AS MATERIALIZED (SELECT {names} FROM ({operation_tail})) \
+                     SELECT o.* FROM ({work_operations}) o ANTI JOIN overlay_operations USING (operation_id) \
+                     UNION ALL SELECT * FROM overlay_operations"
+                )
+            } else {
+                format!(
+                    "SELECT * FROM ({work_operations} UNION ALL SELECT {names} FROM ({operation_tail})) \
+                     QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC)=1"
+                )
+            }
         };
+        let work_operations = work_source(&links.operations);
+        if compressed_metrics {
+            profile.stage("resolved_token_links", || {
+                execute(&links::projection(
+                    &links.operations,
+                    names,
+                    &work_source("SELECT * FROM token_operations"),
+                ))?;
+                check()?;
+                links::check_cardinality(&connection)
+            })?;
+        }
         // Only a foreground summary can substitute review observations for
         // the raw summary. A background review never opens raw token rollups.
         let complete_observations = !background
@@ -799,6 +852,7 @@ impl ReportQuery {
             complete_from_sequence,
             work_assignment_coverage,
             default_outcome_timings: OnceLock::new(),
+            default_work_effort: OnceLock::new(),
             complete_observations,
             selected_record_count,
         })
