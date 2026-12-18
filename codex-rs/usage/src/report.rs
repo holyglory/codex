@@ -268,7 +268,7 @@ impl UsageReader {
             "providerTotalTokens": measurement, "activeAgentMs": timing["activeMs"],
             "elapsedExecutionMs": timing["elapsedMs"], "recordedWaitMs": timing["waitMs"]});
         let (phase_times, activity_times) = profile.stage("activity_intervals", || {
-            crate::report_facets::timing_facets(query, range)
+            crate::report_facets::timing_facets(&outcome_timings)
         })?;
         let mut report = json!({
             "schemaVersion":1,"kind":"performanceReview", "window":{"fromAtMs":(start != i64::MIN).then_some(start),"toAtMs":(end != i64::MAX).then_some(end)},

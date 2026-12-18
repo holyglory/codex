@@ -16,10 +16,9 @@ pub(crate) use sql::context_rows_query;
 
 #[path = "report_intervals.rs"]
 mod intervals;
-pub(crate) use intervals::background_grouped_interval_metrics;
-pub(crate) use intervals::finite_interval_metrics;
+pub(crate) use intervals::interval_metrics;
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 pub(crate) struct IntervalMetrics {
     pub active_ms: u64,
     pub elapsed_ms: u64,
@@ -58,7 +57,8 @@ impl IntervalMetrics {
     }
 }
 
-/// Aggregate independent operation sets without materializing their intervals.
+/// Independent SQL reference for the streamed unions.
+#[cfg(test)]
 pub(crate) fn grouped_interval_metrics(
     connection: &Connection,
     operations: &str,

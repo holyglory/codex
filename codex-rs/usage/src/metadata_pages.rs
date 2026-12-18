@@ -20,6 +20,7 @@ use crate::MANIFEST_FORMAT_VERSION;
 use crate::Result;
 use crate::UsageManifest;
 use crate::projection_storage::check_reserve;
+use crate::review_projection::ReviewContributionFragment;
 use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_state::invalid;
 use crate::storage_file;
@@ -245,6 +246,43 @@ pub(crate) fn decode_review(
     Ok((review, size))
 }
 
+/// Check the pinned header and operation references first. An accelerator
+/// can prove coverage against the page digests without expanding every
+/// individual contribution filename in a long-lived store.
+pub(crate) fn review_header(
+    root: &Path,
+    file: &str,
+) -> Result<(ReviewProjectionDescriptor, Vec<String>)> {
+    let path = crate::review_storage::segment_path(root, file)?;
+    storage_file::protect_existing(&path)?;
+    let bytes = fs::read(&path)?;
+    let mut descriptor: ReviewProjectionDescriptor = serde_json::from_slice(&bytes)?;
+    let mut pages = Vec::new();
+    if descriptor.version == PAGED_REVIEW {
+        let index: Index = serde_json::from_slice(&bytes)?;
+        let [contributions, partitions] = index.metadata_pages.as_slice() else {
+            return Err(invalid("invalid review page index"));
+        };
+        let mut size = bytes.len();
+        descriptor.partitions = read(&root.join(REVIEW_PAGES), partitions, &mut size)?;
+        descriptor.version = 1;
+        pages.clone_from(contributions);
+    }
+    crate::review_projection::validate_descriptor(root, &descriptor)?;
+    Ok((descriptor, pages))
+}
+
+pub(crate) fn review_fragments(
+    root: &Path,
+    names: &[String],
+) -> Result<Vec<ReviewContributionFragment>> {
+    let mut size = 0;
+    let fragments: Vec<ReviewContributionFragment> =
+        read(&root.join(REVIEW_PAGES), names, &mut size)?;
+    crate::review_projection::validate_fragments(root, &fragments)?;
+    Ok(fragments)
+}
+
 pub(crate) fn large_manifest(manifest: &UsageManifest) -> bool {
     manifest.format_version == MANIFEST_FORMAT_VERSION
         && (manifest
@@ -319,4 +357,79 @@ pub(crate) fn decode_manifest(path: &Path, bytes: &[u8]) -> Result<(UsageManifes
         manifest.format_version = MANIFEST_FORMAT_VERSION;
     }
     Ok((manifest, size))
+}
+
+/// A report needs neither the raw filenames nor the publisher's map from
+/// raw segments to contribution fragments. Hold the page-sweep guard only
+/// for a paged reader, and decode the two raw lists on first detail access.
+#[derive(Debug)]
+pub(crate) struct RawPages {
+    _guard: fs::File,
+    segments: Vec<String>,
+    memberships: Vec<String>,
+    loaded: std::sync::OnceLock<(Vec<String>, Vec<String>)>,
+}
+
+impl RawPages {
+    pub(crate) fn open(
+        root: &Path,
+    ) -> Result<(
+        crate::reclamation::SnapshotPin,
+        crate::metadata_cache::Parsed<UsageManifest>,
+        Option<Self>,
+    )> {
+        let guard = storage_file::open_read_write(&root.join(".manifest-pages.lock"))?;
+        crate::read_cancel::lock_shared(&guard)?;
+        let mut pages = None;
+        let (pin, parsed) = crate::reclamation::SnapshotPin::load_using(root, |store| {
+            pages = None;
+            // Only the header is read. Cache its complete identity together
+            // with the page list, never a partial manifest in the full cache.
+            static CACHE: crate::metadata_cache::JsonCache<(std::sync::Arc<UsageManifest>, Option<Index>)> =
+                crate::metadata_cache::JsonCache::new();
+            let header = match CACHE.load_with(store.path(), |bytes| {
+                let mut manifest: UsageManifest = serde_json::from_slice(bytes)?;
+                let index = if manifest.format_version == PAGED_MANIFEST {
+                    manifest.format_version = MANIFEST_FORMAT_VERSION;
+                    Some(serde_json::from_slice::<Index>(bytes)?)
+                } else {
+                    None
+                };
+                Ok(((std::sync::Arc::new(manifest), index), bytes.len()))
+            }) {
+                Err(crate::StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound =>
+                    return store.load_shared(),
+                result => result?,
+            };
+            if let Some(index) = &header.value.1 {
+                let [segments, memberships, _] = index.metadata_pages.as_slice() else {
+                    return Err(invalid("invalid manifest page index"));
+                };
+                pages = Some((segments.clone(), memberships.clone()));
+            }
+            Ok(crate::metadata_cache::Parsed {
+                value: std::sync::Arc::clone(&header.value.0),
+                revision: header.revision,
+                identity: header.identity,
+            })
+        })?;
+        Ok((pin, parsed, pages.map(|(segments, memberships)| Self {
+            _guard: guard,
+            segments,
+            memberships,
+            loaded: std::sync::OnceLock::new(),
+        })))
+    }
+
+    pub(crate) fn files(&self, root: &Path) -> Result<(&[String], &[String])> {
+        if self.loaded.get().is_none() {
+            let directory = root.join(MANIFEST_PAGES);
+            let mut size = 0;
+            let segments = read(&directory, &self.segments, &mut size)?;
+            let memberships = read(&directory, &self.memberships, &mut size)?;
+            let _ = self.loaded.set((segments, memberships));
+        }
+        let (segments, memberships) = self.loaded.get().expect("initialized above");
+        Ok((segments, memberships))
+    }
 }

@@ -10,7 +10,7 @@ use crate::TimeRange;
 use crate::reader_query::quoted;
 use crate::reader_query::values_source;
 use crate::report_metrics::IntervalMetrics;
-use crate::report_metrics::grouped_interval_metrics;
+use crate::report_metrics::interval_metrics;
 use crate::report_query::ReportQuery;
 
 #[path = "outcome_breakdown.rs"]
@@ -29,6 +29,7 @@ pub struct OutcomeTimingContext {
 #[derive(Clone)]
 pub struct OutcomeTimings {
     groups: BTreeMap<String, IntervalMetrics>,
+    pub(crate) facets: BTreeMap<String, IntervalMetrics>,
     breakdown: OutcomeBreakdown,
 }
 
@@ -154,11 +155,11 @@ fn prepare_scope(
     };
     let operations = format!(
         "WITH declarations AS ({declarations}), operation_sets AS (
-            SELECT o.kind,o.started_at_ms,o.ended_at_ms,o.agent_id,o.thread_id,o.activity,
+            SELECT o.kind,o.started_at_ms,o.ended_at_ms,o.agent_id,o.thread_id,o.phase,o.activity,
                 1::UBIGINT observation_weight,false retired_interval,{assignments}
             FROM ({operations}) o {join}
             UNION ALL
-            SELECT kind,NULL::BIGINT,NULL::BIGINT,NULL::VARCHAR,thread_id,activity,
+            SELECT kind,NULL::BIGINT,NULL::BIGINT,NULL::VARCHAR,thread_id,phase,activity,
                 operation_count::UBIGINT,true,work_native_project_id,workstream_id,work_outcome_id
             FROM ({retired}) WHERE operation_count>0
         ) SELECT * FROM operation_sets WHERE {scope}",
@@ -183,59 +184,24 @@ pub(crate) fn from_query(
         return Ok(timings.clone());
     }
     let prepared = prepare_scope(query, overrides, workstream)?;
-    let background = matches!(
-        query.materialization,
-        crate::report_query::Materialization::Background
-    );
-    let source = if query.large_selection {
-        format!(
-            "SELECT CASE WHEN {attributed} THEN \
-             'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR \
-             ELSE 'unattributed' END timing_group,* FROM ({operations})",
-            attributed = prepared.attributed,
-            operations = prepared.operations,
-        )
-    } else if background {
-        format!(
-            "SELECT unnest(CASE WHEN {attributed} THEN \
-            ['totals','attributed','group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR] \
-            ELSE ['totals','unattributed'] END) timing_group,* FROM ({operations})",
-            attributed = prepared.attributed,
-            operations = prepared.operations,
-        )
-    } else {
-        format!(
-        "WITH scoped AS ({operations})
-        SELECT 'totals' timing_group,* FROM scoped
-        UNION ALL SELECT 'attributed',* FROM scoped WHERE {attributed}
-        UNION ALL SELECT 'unattributed',* FROM scoped WHERE NOT ({attributed})
-        UNION ALL SELECT 'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR,*
-            FROM scoped WHERE {attributed}",
+    let operations = format!(
+        "SELECT * REPLACE (CASE WHEN {attributed} THEN outcome_id END AS outcome_id)
+         FROM ({operations})",
         attributed = prepared.attributed,
         operations = prepared.operations,
-    )
-    };
-    let breakdown = OutcomeBreakdown::from_query(query, &prepared)?;
+    );
+    let intervals = crate::report::ReportProfile::preparation().stage("timing_intervals", || {
+        interval_metrics(
+            &query.connection,
+            &operations,
+            range,
+            query.background_cancellation.as_deref(),
+        )
+    })?;
     let timings = OutcomeTimings {
-        groups: if query.large_selection {
-            crate::report_metrics::finite_interval_metrics(
-                &query.connection,
-                &source,
-                range.start_ms(),
-                range.end_ms(),
-            )?
-        } else if background {
-            crate::report_metrics::background_grouped_interval_metrics(
-                &query.connection,
-                &source,
-                range.start_ms(),
-                range.end_ms(),
-                query.background_cancellation.as_deref(),
-            )?
-        } else {
-            grouped_interval_metrics(&query.connection, &source, range.start_ms(), range.end_ms())?
-        },
-        breakdown,
+        groups: intervals.outcomes,
+        facets: intervals.facets,
+        breakdown: OutcomeBreakdown::from_query(query, &prepared, intervals.activities)?,
     };
     // Keep one small successful result. Scoped or exceptional requests never
     // read or replace it, and a new prepared query always starts empty.

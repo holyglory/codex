@@ -303,6 +303,14 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     publish(&mut manifest, &review)?;
     let first = UsageReader::open_at(root)?;
     assert_eq!(first.manifest(), &manifest);
+    let lazy = UsageReader::open_review_at(root.to_owned())?;
+    assert!(lazy.manifest().segment_files.is_empty());
+    let (mut eager, pages) = metadata_pages::review_header(
+        root,
+        manifest.review_projection_file.as_deref().unwrap(),
+    )?;
+    eager.contribution_fragments = metadata_pages::review_fragments(root, &pages)?;
+    assert_eq!(eager, review);
     let initial = metadata_files(root)?;
     let prior = review.clone();
     extend(&mut manifest, &mut review, 16_384);
@@ -329,6 +337,13 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     );
     assert!(added < initial.len() / 2);
     assert_eq!(load_review_projection(root, first.manifest())?, Some(prior));
+    // The full listing is first requested *after* another publication and
+    // page sweep, and must still describe the original snapshot.
+    assert_eq!(
+        lazy.raw_files()?,
+        (first.manifest().segment_files.as_slice(), first.manifest().membership_files.as_slice()),
+    );
+    drop(lazy);
     drop(first);
     publish(&mut manifest, &review)?;
     assert_eq!(load_review_projection(root, &store.load()?)?, Some(review));

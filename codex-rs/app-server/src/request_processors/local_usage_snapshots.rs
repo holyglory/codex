@@ -19,7 +19,7 @@ use super::local_usage_leases::Lease;
 use super::local_usage_leases::LeaseCache;
 pub(super) use super::local_usage_leases::LeaseError as ViewError;
 
-const RETENTION: Duration = Duration::from_secs(5);
+const RETENTION: Duration = codex_usage::review_worker::ReviewWorker::Local.retention();
 const MAX_VIEWS: usize = 4;
 const MAX_RESPONSES: usize = 8;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -41,7 +41,7 @@ pub(super) fn open(home: &Path, expected: Option<&str>) -> Result<Lease<ReadView
     }
     let reservation = CACHE.reserve()?;
     let sidecar = Bindings::read(home).map_err(|_| ViewError::Unavailable)?;
-    let reader = UsageReader::open(home).map_err(|_| ViewError::Unavailable)?;
+    let reader = UsageReader::open_for_review(home).map_err(|_| ViewError::Unavailable)?;
     let captured_at_ms =
         super::local_usage_processor::now_ms().map_err(|_| ViewError::Unavailable)?;
     static SERIAL: AtomicU64 = AtomicU64::new(1);

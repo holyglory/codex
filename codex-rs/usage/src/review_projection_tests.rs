@@ -1202,8 +1202,8 @@ fn check_retained_costs(
     assert_eq!(reader.pending_entries(), 0);
     assert!(reader.manifest().watermark > REVIEW_PARTITION_SIZE);
     let range = TimeRange::from_millis(start, start + 3)?;
-    let mut query = crate::report_query::ReportQuery::new(&reader, range, filter)?;
-    assert!(query.large_selection && query.compressed_metrics);
+    let query = crate::report_query::ReportQuery::new(&reader, range, filter)?;
+    assert!(query.compressed_metrics);
     let cache_enabled: bool = query
         .connection
         .query_row(
@@ -1299,25 +1299,35 @@ fn check_retained_costs(
         )
     })
     .collect();
-    let timings = |query: &crate::report_query::ReportQuery| -> Result<_> {
-        let mut value = serde_json::json!({"totals":{},"attributed":{},"unattributed":{},"rows":[
-            {"nativeProjectId":"fixture","workstreamId":"stream","outcomeId":"a","effort":{}},
-            {"nativeProjectId":"fixture","workstreamId":"stream","outcomeId":"b","effort":{}}
-        ]});
-        crate::outcome_timing::from_query(query, range, &overrides, Some("stream"))?
-            .apply(&mut value);
-        Ok(value)
-    };
-    let streamed = timings(&query)?;
+    let mut streamed = serde_json::json!({"totals":{},"attributed":{},"unattributed":{},"rows":[
+        {"nativeProjectId":"fixture","workstreamId":"stream","outcomeId":"a","effort":{}},
+        {"nativeProjectId":"fixture","workstreamId":"stream","outcomeId":"b","effort":{}}
+    ]});
+    crate::outcome_timing::from_query(&query, range, &overrides, Some("stream"))?
+        .apply(&mut streamed);
     assert_eq!(streamed["attributed"]["activeAgentMs"], exact(4));
     assert_eq!(
         streamed["rows"][0]["effort"]["elapsedExecutionMs"],
         exact(2)
     );
-    // Compare the same pinned operations and declarations with the SQL
-    // interval union used by small windows, without rebuilding the fixture.
-    query.large_selection = false;
-    assert_eq!(streamed, timings(&query)?);
+    // Apply the fixture's exceptional bindings independently in the SQL
+    // reference, using the same pinned operation slice.
+    let reference = crate::report_metrics::grouped_interval_metrics(
+        &query.connection,
+        "SELECT CASE WHEN operation_id='concurrent' THEN 'b' ELSE 'a' END timing_group,
+            1::UBIGINT observation_weight,false retired_interval,*
+         FROM selected_operations WHERE operation_id IN ('priced','same','concurrent','delay')",
+        range.start_ms(),
+        range.end_ms(),
+    )?;
+    for (index, outcome) in ["a", "b"].into_iter().enumerate() {
+        let effort = &streamed["rows"][index]["effort"];
+        let timing = reference[outcome].value();
+        assert_eq!(
+            (&effort["activeAgentMs"], &effort["elapsedExecutionMs"], &effort["recordedWaitMs"]),
+            (&timing["activeMs"], &timing["elapsedMs"], &timing["waitMs"])
+        );
+    }
     assert_eq!(
         report["contextSize"]["contextTokens"],
         exact(observations * 3)

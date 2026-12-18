@@ -1046,6 +1046,7 @@ fn stage_str(stage: Stage) -> &'static str {
 }
 
 fn main() -> anyhow::Result<()> {
+    codex_app_server::dispatch_usage_worker();
     codex_build_info::initialize!();
     // arg0_dispatch strips the credential before any helpers or threads start.
     let resume_token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV).ok();

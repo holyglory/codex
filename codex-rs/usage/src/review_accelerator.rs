@@ -1,0 +1,247 @@
+//! Regenerable, thread-ordered copies of immutable review facts. The only
+//! authority is the reader's pinned projection. A run substitutes for *all*
+//! of its original inputs or none, even across a concurrent compaction.
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::Path;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::TimeRange;
+use crate::UsageFilter;
+use crate::metadata_pages::review_fragments;
+use crate::review_projection::ReviewContributionFragment as Fragment;
+use crate::review_projection::ReviewProjectionDescriptor as Descriptor;
+use crate::review_storage::MAX_PARQUET_FILES;
+
+#[path = "review_accelerator_maintenance.rs"]
+mod maintenance;
+#[path = "review_accelerator_storage.rs"]
+mod storage;
+
+pub(crate) use maintenance::maintain;
+use storage::Run;
+
+#[derive(Default, Deserialize, Serialize)]
+struct Index {
+    operations: Vec<Run>,
+    contributions: Vec<Run>,
+    prefix: Option<Prefix>,
+}
+
+/// The exact canonical page commitments at the last completed pass. The
+/// unclustered tail is small. A partial build omits this shortcut completely.
+#[derive(Deserialize, Serialize)]
+struct Prefix {
+    pages: Vec<String>,
+    last_rows: usize,
+    tail: Vec<Fragment>,
+}
+
+impl Prefix {
+    /// An append can extend the last content-defined page but cannot change
+    /// any preceding bytes. Re-hash that page's old prefix using the very
+    /// same encoding as metadata_pages::Writer before accepting new rows.
+    fn remaining(&self, root: &Path, pages: &[String]) -> Option<Vec<Fragment>> {
+        let (last, stable) = self.pages.split_last()?;
+        let mut tail = self.tail.clone();
+        let appended = pages.strip_prefix(stable)?;
+        let (first, rest) = appended.split_first()?;
+        if first == last {
+            tail.extend(review_fragments(root, rest).ok()?);
+        } else {
+            let extended = review_fragments(root, appended).ok()?;
+            let old = extended.get(..self.last_rows)?;
+            if storage::digest(&old).ok()? != *last {
+                return None;
+            }
+            tail.extend(extended.into_iter().skip(self.last_rows));
+        }
+        Some(tail)
+    }
+}
+
+/// Keep this object alive through the last statement that can reopen a
+/// derived file. Canonical files are protected by the existing snapshot pin.
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub(crate) operations: Vec<String>,
+    pub(crate) contributions: Vec<String>,
+    pins: Vec<File>,
+}
+
+/// A replacement or retirement invalidates only runs using that input. The
+/// compactor can combine disjoint intervals, so subtract exact identities.
+fn reconcile<'a>(
+    root: &Path,
+    runs: &mut Vec<Run>,
+    available: impl Iterator<Item = &'a str>,
+    pins: &mut Vec<File>,
+) -> HashSet<&'a str> {
+    let mut remaining = available.collect::<HashSet<_>>();
+    runs.retain(|run| {
+        let Some(pin) = run.pin(root) else {
+            return false;
+        };
+        let Ok(names) = run.sources(root) else {
+            return false;
+        };
+        if !names.iter().all(|name| remaining.contains(name.as_str())) {
+            return false;
+        }
+        for name in names {
+            remaining.remove(name.as_str());
+        }
+        pins.push(pin);
+        true
+    });
+    remaining
+}
+
+impl Index {
+    fn uncovered_operations<'a>(
+        &mut self,
+        root: &Path,
+        descriptor: &'a Descriptor,
+        pins: &mut Vec<File>,
+    ) -> HashSet<&'a str> {
+        reconcile(
+            root,
+            &mut self.operations,
+            descriptor.partitions.iter().map(|p| p.file.as_str()),
+            pins,
+        )
+    }
+
+    fn uncovered_contributions(
+        &mut self,
+        root: &Path,
+        fragments: &[Fragment],
+        pins: &mut Vec<File>,
+    ) -> Vec<Fragment> {
+        let remaining = reconcile(
+            root,
+            &mut self.contributions,
+            fragments.iter().map(|f| f.file.as_str()),
+            pins,
+        );
+        fragments
+            .iter()
+            .filter(|f| remaining.contains(f.file.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    fn paged_tail(
+        &self,
+        root: &Path,
+        pages: &[String],
+        pins: &mut Vec<File>,
+    ) -> Option<Vec<Fragment>> {
+        let tail = self.prefix.as_ref()?.remaining(root, pages)?;
+        for run in &self.contributions {
+            pins.push(run.pin(root)?);
+        }
+        Some(tail)
+    }
+}
+
+/// Use exact page commitments to avoid loading all source names on every
+/// publication. None instructs the caller to reopen the complete descriptor.
+pub(crate) fn select_paged(
+    root: &Path,
+    descriptor: &Descriptor,
+    pages: &[String],
+    range: TimeRange,
+    filter: &UsageFilter,
+) -> Option<Selection> {
+    if pages.is_empty() {
+        return selection(root, descriptor, range, filter);
+    }
+    let index = storage::load(root)?;
+    let mut selected = Selection::default();
+    let tail = index.paged_tail(root, pages, &mut selected.pins)?;
+    selected.finish(root, index, descriptor, &tail, range, filter)
+}
+
+pub(crate) fn selection(
+    root: &Path,
+    descriptor: &Descriptor,
+    range: TimeRange,
+    filter: &UsageFilter,
+) -> Option<Selection> {
+    let mut index = storage::load(root)?;
+    let mut selected = Selection::default();
+    let tail =
+        index.uncovered_contributions(root, &descriptor.contribution_fragments, &mut selected.pins);
+    selected.finish(root, index, descriptor, &tail, range, filter)
+}
+
+impl Selection {
+    fn finish(
+        mut self,
+        root: &Path,
+        mut index: Index,
+        descriptor: &Descriptor,
+        tail: &[Fragment],
+        range: TimeRange,
+        filter: &UsageFilter,
+    ) -> Option<Self> {
+        if range.start_ms() >= range.end_ms()
+            || filter
+                .thread_ids
+                .as_ref()
+                .is_some_and(std::collections::BTreeSet::is_empty)
+        {
+            return Some(Self::default());
+        }
+        let remaining = index.uncovered_operations(root, descriptor, &mut self.pins);
+        if self.pins.is_empty() {
+            return None;
+        }
+        // Exact dimension and interval predicates are still applied by
+        // ReportQuery, including journal replacements and late corrections.
+        self.operations = index
+            .operations
+            .into_iter()
+            .filter(|run| run.overlaps(range))
+            .map(|run| run.file)
+            .collect();
+        self.operations.extend(
+            descriptor
+                .partitions
+                .iter()
+                .filter(|p| remaining.contains(p.file.as_str()) && p.bounds.overlaps(range))
+                .map(|p| p.file.clone()),
+        );
+        self.contributions = index
+            .contributions
+            .into_iter()
+            .filter(|run| run.overlaps(range))
+            .map(|run| run.file)
+            .collect();
+        if tail.len() > MAX_PARQUET_FILES {
+            // Recover existing validated compactions for the unbuilt suffix.
+            // Never reopen hundreds of thousands of fragments unnecessarily.
+            if let Some(files) = crate::review_compaction::select_fragments(root, tail, range) {
+                self.contributions
+                    .extend(files.into_iter().map(|(file, _)| file));
+                return Some(self);
+            }
+        }
+        self.contributions.extend(
+            tail.iter()
+                .filter(|f| {
+                    f.min_observed_at_ms < range.end_ms()
+                        && f.max_observed_at_ms >= range.start_ms()
+                })
+                .map(|f| f.file.clone()),
+        );
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+#[path = "review_accelerator_tests.rs"]
+mod tests;

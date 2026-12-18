@@ -1,0 +1,313 @@
+//! A source list is also a per-run reader pin and a durable cleanup marker.
+//! Write it *before* opening the output. A killed writer leaves at most one
+//! partial output, discoverable without scanning the canonical segments.
+use std::collections::HashSet;
+use std::fs;
+use std::fs::File;
+use std::fs::TryLockError;
+use std::io;
+use std::io::Write;
+use std::path::Path;
+use std::time::SystemTime;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use super::Index;
+use crate::Result;
+use crate::TimeRange;
+use crate::projection_storage::check_reserve;
+use crate::review_state::invalid;
+use crate::storage_file;
+
+const INDEX: &str = "clustered-review.json";
+const PENDING: &str = ".clustered-review.tmp";
+const MARKERS: &str = "clustered-review";
+const PREFIX: &str = "clustered-review-";
+const MAX_METADATA: u64 = 8 << 20;
+const MAX_OUTPUT: u64 = 128 << 20;
+const DISK_BUDGET: u64 = 4 << 30;
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct Stamp {
+    bytes: u64,
+    modified_ns: u128,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl Stamp {
+    fn read(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = regular(path)?;
+        Ok(Self {
+            bytes: metadata.len(),
+            modified_ns: metadata
+                .modified()?
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|_| invalid("invalid clustered review timestamp"))?
+                .as_nanos(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Run {
+    pub(super) file: String,
+    pub(super) rows: u64,
+    pub(super) first: i64,
+    pub(super) last: i64,
+    pub(super) source_count: usize,
+    data: Stamp,
+    proof: Stamp,
+    sources_hash: String,
+}
+
+impl Run {
+    pub(super) fn data_bytes(&self) -> u64 {
+        self.data.bytes
+    }
+
+    pub(super) fn overlaps(&self, range: TimeRange) -> bool {
+        self.first < range.end_ms() && self.last >= range.start_ms()
+    }
+
+    pub(super) fn pin(&self, root: &Path) -> Option<File> {
+        let marker = root.join(MARKERS).join(&self.file);
+        if Stamp::read(&marker).ok()? != self.proof {
+            return None;
+        }
+        let pin = File::open(marker).ok()?;
+        pin.try_lock_shared().ok()?;
+        (Stamp::read(&root.join("segments").join(&self.file)).ok()? == self.data).then_some(pin)
+    }
+
+    pub(super) fn sources(&self, root: &Path) -> Result<Vec<String>> {
+        let bytes = fs::read(root.join(MARKERS).join(&self.file))?;
+        if blake3::hash(&bytes).to_hex().as_str() != self.sources_hash {
+            return Err(invalid("invalid clustered review source list"));
+        }
+        let sources: Vec<String> = serde_json::from_slice(&bytes)?;
+        if sources.len() != self.source_count || sources.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(invalid("unordered clustered review sources"));
+        }
+        Ok(sources)
+    }
+}
+
+pub(super) fn regular(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected regular review file"));
+    }
+    Ok(metadata)
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match regular(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    name.strip_prefix(PREFIX)
+        .and_then(|id| id.strip_suffix(".parquet"))
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub(super) fn digest(value: &impl Serialize) -> Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(value)?)
+        .to_hex()
+        .to_string())
+}
+
+pub(super) fn load(root: &Path) -> Option<Index> {
+    for directory in [root.to_owned(), root.join(MARKERS), root.join("segments")] {
+        if !fs::symlink_metadata(directory).ok()?.is_dir() {
+            return None;
+        }
+    }
+    let path = root.join(INDEX);
+    if regular(&path).ok()?.len() > MAX_METADATA {
+        return None;
+    }
+    let (checksum, index): (String, Index) = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let mut files = HashSet::new();
+    if digest(&index).ok()? != checksum
+        || !index
+            .operations
+            .iter()
+            .chain(&index.contributions)
+            .all(|run| {
+                valid_name(&run.file)
+                    && files.insert(&run.file)
+                    && (1..=MAX_OUTPUT).contains(&run.data.bytes)
+                    && (1..=MAX_METADATA).contains(&run.proof.bytes)
+                    && run.rows > 0
+                    && run.source_count > 0
+                    && run.first <= run.last
+            })
+    {
+        return None;
+    }
+    Some(index)
+}
+
+pub(super) struct Writer<'a> {
+    pub(super) root: &'a Path,
+    _lock: File,
+    used: u64,
+}
+
+impl<'a> Writer<'a> {
+    pub(super) fn acquire(root: &'a Path) -> Result<Option<Self>> {
+        for directory in [root.to_owned(), root.join("segments"), root.join(MARKERS)] {
+            match fs::symlink_metadata(&directory) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(invalid("invalid clustered review directory"));
+                }
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+        }
+        storage_file::ensure_usage_directory(root)?;
+        let path = root.join(MARKERS).join(".writer.lock");
+        exists(&path)?;
+        let lock = storage_file::open_read_write(&path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        if exists(&root.join(PENDING))? {
+            fs::remove_file(root.join(PENDING))?;
+        }
+        exists(&root.join(INDEX))?;
+        Ok(Some(Self {
+            root,
+            _lock: lock,
+            used: 0,
+        }))
+    }
+
+    pub(super) fn sweep(&mut self, index: &Index) -> Result<()> {
+        let live = index
+            .operations
+            .iter()
+            .chain(&index.contributions)
+            .map(|run| run.file.as_str())
+            .collect::<HashSet<_>>();
+        let mut used = 0u64;
+        for entry in fs::read_dir(self.root.join(MARKERS))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| valid_name(name)) else {
+                continue;
+            };
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let marker = entry.path();
+            let size = entry.metadata()?.len();
+            let data = self.root.join("segments").join(name);
+            let bytes = match fs::symlink_metadata(&data) {
+                Ok(metadata) if metadata.is_file() => Some(metadata.len()),
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if !live.contains(name)
+                && let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&marker)
+                && file.try_lock().is_ok()
+            {
+                if bytes.is_some() {
+                    fs::remove_file(data)?;
+                }
+                drop(file);
+                fs::remove_file(marker)?;
+                continue;
+            }
+            used = used
+                .saturating_add(size)
+                .saturating_add(bytes.unwrap_or_default());
+        }
+        self.used = used;
+        Ok(())
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.used > DISK_BUDGET - MAX_OUTPUT - MAX_METADATA
+    }
+
+    pub(super) fn write_run(
+        &mut self,
+        sources: &mut [String],
+        rows: u64,
+        first: i64,
+        last: i64,
+        generate: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Run> {
+        sources.sort_unstable();
+        let bytes = serde_json::to_vec(sources)?;
+        if bytes.len() as u64 > MAX_METADATA || self.full() {
+            return Err(invalid("clustered review exceeds disk budget"));
+        }
+        check_reserve(self.root, MAX_OUTPUT + MAX_METADATA)?;
+        let sources_hash = blake3::hash(&bytes).to_hex().to_string();
+        let id = digest(&(&sources_hash, std::process::id(), SystemTime::now()))?;
+        let file = format!("{PREFIX}{id}.parquet");
+        let marker = self.root.join(MARKERS).join(&file);
+        let path = self.root.join("segments").join(&file);
+        if exists(&path)? {
+            return Err(invalid("clustered review output already exists"));
+        }
+        let mut output = storage_file::create_new(&marker)?;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        drop(output);
+        #[cfg(unix)]
+        File::open(self.root.join(MARKERS))?.sync_all()?;
+        generate(&path)?;
+        storage_file::finish_generated(&path)?;
+        let data = Stamp::read(&path)?;
+        if !(1..=MAX_OUTPUT).contains(&data.bytes) {
+            return Err(invalid("invalid clustered review output size"));
+        }
+        let proof = Stamp::read(&marker)?;
+        self.used += data.bytes + proof.bytes;
+        Ok(Run {
+            file,
+            rows,
+            first,
+            last,
+            source_count: sources.len(),
+            data,
+            proof,
+            sources_hash,
+        })
+    }
+
+    pub(super) fn publish(&self, index: &Index) -> Result<()> {
+        let bytes = serde_json::to_vec(&(digest(index)?, index))?;
+        if bytes.len() as u64 > MAX_METADATA {
+            return Err(invalid("oversized clustered review metadata"));
+        }
+        check_reserve(self.root, bytes.len() as u64)?;
+        let path = self.root.join(PENDING);
+        let mut output = storage_file::create_new(&path)?;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        drop(output);
+        #[cfg(unix)]
+        File::open(self.root.join("segments"))?.sync_all()?;
+        fs::rename(path, self.root.join(INDEX))?;
+        #[cfg(unix)]
+        File::open(self.root)?.sync_all()?;
+        Ok(())
+    }
+}

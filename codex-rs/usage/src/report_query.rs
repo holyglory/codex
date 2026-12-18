@@ -20,7 +20,6 @@ use crate::report_batches::Inputs;
 use crate::review_index::select_review_contribution_files;
 use crate::review_index::select_review_files;
 use crate::review_projection::load_review_operations_checked;
-use crate::review_projection::load_review_projection_shared as load_review_projection;
 use crate::review_state::ReviewClassification;
 use crate::review_state::ReviewContribution;
 use crate::review_state::ReviewOperation;
@@ -76,8 +75,8 @@ pub(crate) struct ReportQuery {
     // Drop the interrupt registration under its lock before disconnecting.
     _registration: crate::read_cancel::Registration,
     pub(crate) connection: Connection,
-    pub(crate) large_selection: bool,
-    pub(crate) materialization: Materialization,
+    // Lazy operation pages may reopen a run after selection and preparation.
+    _inputs: Option<crate::review_accelerator::Selection>,
     pub(crate) background_cancellation:
         Option<std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>>,
     pub(crate) operations: String,
@@ -156,8 +155,8 @@ impl ReportQuery {
         let finite_report =
             range != TimeRange::all() && matches!(materialization, Materialization::Foreground);
         let profile = crate::report::ReportProfile::preparation();
-        let descriptor = profile.stage("review_projection", || {
-            load_review_projection(&reader.root, &reader.manifest)
+        let crate::report_sources::Sources { descriptor, mut clustered } = profile.stage("review_projection", || {
+            crate::report_sources::Sources::for_window(reader, range, filter)
         })?;
         let directory = reader.root.join("segments");
         let operation_columns = sql_columns(OPERATION_COLUMNS);
@@ -168,7 +167,7 @@ impl ReportQuery {
         let mut classification_files = Vec::new();
         let uncorrected =
             reader.manifest.correction_files.is_empty() && reader.corrections.is_empty();
-        let hourly_contribution_source = if uncorrected
+        let hourly_contribution_source = if clustered.is_none() && uncorrected
             && reader.manifest.review_retention_cutoff_at_ms.is_none()
             && !crate::review_compaction::has_index(&reader.root)
         {
@@ -181,20 +180,27 @@ impl ReportQuery {
         if let Some(descriptor) = &descriptor {
             complete_from_sequence = descriptor.complete_from_sequence;
             check()?;
-            operation_files = profile.stage("operation_selection", || {
-                select_review_files(&reader.root, descriptor, range, filter)
-            })?;
-            if hourly_contribution_source.is_none() {
-                check()?;
-                contribution_files = profile.stage("review_contribution_selection", || {
-                    select_review_contribution_files(&reader.root, descriptor, range, filter)
+            if let Some(selected) = &mut clustered {
+                operation_files = std::mem::take(&mut selected.operations);
+                contribution_files = std::mem::take(&mut selected.contributions);
+            } else {
+                operation_files = profile.stage("operation_selection", || {
+                    select_review_files(&reader.root, descriptor, range, filter)
                 })?;
+                if hourly_contribution_source.is_none() {
+                    check()?;
+                    contribution_files = profile.stage("review_contribution_selection", || {
+                        select_review_contribution_files(&reader.root, descriptor, range, filter)
+                    })?;
+                }
+            }
+            if hourly_contribution_source.is_none() {
                 contribution_files.extend(descriptor.contribution_rollup_files.iter().cloned());
             }
             classification_files.clone_from(&descriptor.classification_files);
         }
         let large_selection = !background
-            && (finite_report
+            && (clustered.is_some() || finite_report
                 && reader.manifest.retired_observations != 0
                 && reader.manifest.watermark > crate::review_state::REVIEW_PARTITION_SIZE
                 || contribution_files.len() > crate::review_storage::MAX_PARQUET_FILES
@@ -249,7 +255,7 @@ impl ReportQuery {
             .filter(|row| lifecycle(row).is_some())
             .filter_map(|row| row.operation_id.clone())
             .collect::<BTreeSet<_>>();
-        let mut states = if let Some(descriptor) = &descriptor {
+        let mut states = if !operation_ids.is_empty() && let Some(descriptor) = &descriptor {
             check()?;
             load_review_operations_checked(
                 &reader.root,
@@ -382,12 +388,15 @@ impl ReportQuery {
                     range.end_ms(),
                     range.start_ms()
                 );
-                let excluded = files
-                    .iter()
-                    .filter_map(|file| replacements.get(file.as_str()))
-                    .flatten()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>();
+                // A clustered file can contain many original partitions.
+                // Its first sequences are still globally unique, including
+                // under ID reuse. Exclude all journal replacements there.
+                let excluded = if clustered.is_some() {
+                    replacements.values().flatten().map(u64::to_string).collect::<Vec<_>>()
+                } else {
+                    files.iter().filter_map(|file| replacements.get(file.as_str()))
+                        .flatten().map(u64::to_string).collect()
+                };
                 if !excluded.is_empty() {
                     selected.push_str(&format!(
                         " AND first_sequence NOT IN ({})",
@@ -474,7 +483,9 @@ impl ReportQuery {
             }
             Ok(rows)
         };
-        let batches = if background
+        let batches = if clustered.is_some() && contribution_files.len() <= crate::review_storage::MAX_PARQUET_FILES {
+            vec![contribution_files.as_slice()]
+        } else if background
             || large_selection && (complete_contributions || weighted_contributions)
         {
             parquet_batches(&reader.root, &contribution_files, check)?
@@ -592,7 +603,17 @@ impl ReportQuery {
         }
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
-        let operation_details = if background && batched_operations {
+        let operation_details = if clustered.is_some() && batched_operations
+            && operation_files.len() <= crate::review_storage::MAX_PARQUET_FILES {
+            let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
+            profile.stage("selected_operations", || {
+                execute(&format!(
+                    "CREATE {table} selected_operations AS SELECT {} FROM ({operations})",
+                    selection::OPERATION_FACTS,
+                ))
+            })?;
+            vec![operations]
+        } else if background && batched_operations {
             profile.stage("selected_operations", || {
                 // Compressed partitions can be small on disk but contain
                 // many operations. Bound both rows and metadata per scan.
@@ -762,8 +783,7 @@ impl ReportQuery {
         Ok(Self {
             _registration: registration,
             connection,
-            large_selection,
-            materialization,
+            _inputs: clustered,
             background_cancellation,
             operations: "SELECT * FROM selected_operations".into(),
             activity_operations: links.operations,

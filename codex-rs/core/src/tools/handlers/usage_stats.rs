@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -153,6 +154,7 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
     }
 
     fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a> {
+        let until = std::time::Instant::now() + codex_usage::review_worker::TIME_LIMIT;
         Box::pin(async move {
             let ToolPayload::Function { arguments } = &invocation.payload else {
                 return Err(tool_error("usage_stats requires a function payload"));
@@ -161,6 +163,38 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
                 .map_err(|_| tool_error("usage_stats arguments are invalid"))?;
             let context = UsageStatsContext::from_invocation(&invocation)?;
             let page_bytes = context.page_bytes;
+            if matches!(args.action, UsageStatsAction::PerformanceReview)
+                && codex_usage::review_worker::enabled()
+            {
+                // Admission to the isolated process is independent of long raw
+                // scans in this chat. Dropping this future interrupts the owner.
+                let review = async move {
+                    static ACTIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+                    let permit = ACTIVE.acquire().await.map_err(|_| storage_error())?;
+                    let (_cancel, read) = codex_usage::cancellable_read(move || {
+                        let _permit = permit;
+                        let request = (
+                            context.codex_home.into_os_string(),
+                            context.cwd.into_os_string(),
+                            context.thread_id,
+                            page_bytes,
+                            args,
+                        );
+                        codex_usage::review_worker::ReviewWorker::Tool
+                            .request::<Result<Value, String>>(&request, until)
+                    });
+                    tokio::task::spawn_blocking(read)
+                        .await
+                        .map_err(|_| storage_error())?
+                        .ok_or_else(storage_error)?
+                        .map_err(|_| tool_error("performance review worker stopped or reached its resource limit"))?
+                        .map_err(FunctionCallError::RespondToModel)
+                };
+                let value = tokio::time::timeout_at(until.into(), review)
+                    .await
+                    .map_err(|_| tool_error("performance review exceeded its 60-second deadline"))??;
+                return Ok(boxed_tool_output(bounded_output(value, page_bytes)?));
+            }
             // Review continuations only read a frozen result. Serialize storage
             // queries with each other, independently of unrelated tool calls.
             let guard = if args.outcome_cursor.is_some() {
@@ -193,6 +227,24 @@ impl ToolExecutor<ToolInvocation> for UsageStatsHandler {
             Ok(boxed_tool_output(bounded_output(value, page_bytes)?))
         })
     }
+}
+
+/// Handle one private pipe request in a resource-limited worker. Keep the
+/// frozen report and cursor validation in the same process on every page.
+pub fn run_usage_review(request: &[u8]) -> std::io::Result<Vec<u8>> {
+    let (home, cwd, thread_id, page_bytes, args): (OsString, OsString, String, usize, UsageStatsArgs) =
+        serde_json::from_slice(request)?;
+    if page_bytes > MAX_OUTPUT_BYTES || !matches!(args.action, UsageStatsAction::PerformanceReview) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let context = UsageStatsContext {
+        codex_home: home.into(),
+        cwd: cwd.into(),
+        thread_id,
+        page_bytes,
+    };
+    let result = snapshots::execute_request(&context, args).map_err(|error| error.to_string());
+    Ok(serde_json::to_vec(&result)?)
 }
 
 fn bounded_output(value: Value, page_bytes: usize) -> Result<UsageStatsOutput, FunctionCallError> {

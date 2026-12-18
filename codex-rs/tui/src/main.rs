@@ -22,6 +22,7 @@ struct TopCli {
 }
 
 fn main() -> anyhow::Result<()> {
+    codex_app_server_client::dispatch_usage_worker();
     codex_build_info::initialize!();
     arg0_dispatch_or_else(|arg0_paths: Arg0DispatchPaths| async move {
         let top_cli = TopCli::parse();

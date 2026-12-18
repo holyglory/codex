@@ -37,6 +37,9 @@ use tokio::time::timeout;
 mod contract;
 #[path = "local_usage_headline.rs"]
 mod headline;
+#[cfg(target_os = "linux")]
+#[path = "local_usage_worker.rs"]
+mod worker;
 
 fn fixture_repository() -> Result<TempDir> {
     let directory = TempDir::new()?;
@@ -794,8 +797,18 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
             assert!(renewed.generated_at >= renewed.snapshot.generated_at);
         }
     }
+    #[cfg(target_os = "linux")]
+    let active_worker = worker::local_process(&mut server).await?;
     drop(correction_guard);
     tokio::time::sleep(Duration::from_millis(5_100)).await;
+    #[cfg(target_os = "linux")]
+    timeout(Duration::from_secs(5), async {
+        while active_worker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("idle review worker was not reaped after its lease expired")?;
     let reopened_review = UsageReader::open(home.path())?.performance_review(
         codex_usage::TimeRange::from_millis(base, base + 5_000)?,
         &codex_usage::UsageFilter {
@@ -827,6 +840,19 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
         .await??;
         assert_eq!(error.error.code, INVALID_PARAMS_ERROR_CODE);
     }
+    let restarted: LocalUsageSummaryResponse = server
+        .request(|request_id| ClientRequest::LocalUsageSummary {
+            request_id,
+            params: LocalUsageSummaryParams {
+                expected_snapshot: None,
+                ..params
+            },
+        })
+        .await?;
+    assert_eq!(restarted.summary["inputTokens"], finite.summary["inputTokens"]);
+    assert_ne!(restarted.snapshot.source_watermark, finite.snapshot.source_watermark);
+    #[cfg(target_os = "linux")]
+    assert_ne!(worker::local_process(&mut server).await?, active_worker);
     Ok(())
 }
 

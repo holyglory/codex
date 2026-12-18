@@ -1,0 +1,237 @@
+use std::fs;
+
+use pretty_assertions::assert_eq;
+
+use super::*;
+use crate::Result;
+use crate::UsageJournal;
+use crate::UsagePublisher;
+use crate::UsageReader;
+use crate::review_compaction::tests::publish;
+use crate::review_projection::load_review_projection;
+
+#[test]
+fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("usage-v2");
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(&root)?;
+    for index in 0..8 {
+        publish(&journal, &mut publisher, index)?;
+    }
+    let thread = UsageFilter {
+        thread_id: Some("thread-1".into()),
+        ..Default::default()
+    };
+    let window = TimeRange::from_millis(/*start_ms*/ 1_110, /*end_ms*/ 1_160)?;
+    let all = TimeRange::all();
+    let pinned = UsageReader::open_at(&root)?;
+    let descriptor = load_review_projection(&root, pinned.manifest())?.unwrap();
+    let canonical = fs::read(root.join("manifest.json"))?;
+    let before = pinned.performance_review(window, &thread)?;
+    let total = pinned.performance_review(all, &UsageFilter::default())?;
+    assert!(!maintain(&root)?);
+    let first = selection(&root, &descriptor, all, &thread).unwrap();
+    assert_eq!(first.contributions.len(), 1);
+    let old = root.join("segments").join(&first.contributions[0]);
+    assert_eq!(fs::read(root.join("manifest.json"))?, canonical);
+    assert_eq!(
+        UsageReader::open_at(&root)?.performance_review(window, &thread)?,
+        before
+    );
+    assert_eq!(
+        pinned.performance_review(all, &UsageFilter::default())?,
+        total
+    );
+
+    for index in 8..16 {
+        publish(&journal, &mut publisher, index)?;
+    }
+    let reader = UsageReader::open_at(&root)?;
+    let mut current = load_review_projection(&root, reader.manifest())?.unwrap();
+    let expected = reader.performance_review(all, &thread)?;
+    assert_eq!(
+        selection(&root, &current, all, &thread)
+            .unwrap()
+            .contributions
+            .len(),
+        9
+    );
+    assert!(!maintain(&root)?);
+    assert_eq!(
+        UsageReader::open_at(&root)?.performance_review(all, &thread)?,
+        expected
+    );
+    assert_eq!(pinned.performance_review(window, &thread)?, before);
+    let both = selection(&root, &current, all, &thread).unwrap();
+    assert_eq!(both.contributions.len(), 2);
+    assert_eq!(both.contributions[0], first.contributions[0]);
+    // Removing only one immutable input disqualifies exactly its whole run.
+    current.contribution_fragments.remove(0);
+    let mut remaining = vec![both.contributions[1].clone()];
+    remaining.extend(
+        current.contribution_fragments[..7]
+            .iter()
+            .map(|f| f.file.clone()),
+    );
+    assert_eq!(
+        selection(&root, &current, all, &thread)
+            .unwrap()
+            .contributions,
+        remaining
+    );
+    let other = root.join("segments").join(&both.contributions[1]);
+    drop(both);
+
+    // Interrupt output while its marker is durable, before publication.
+    let mut abandoned = None;
+    let mut writer = storage::Writer::acquire(&root)?.unwrap();
+    let result = writer.write_run(
+        &mut [descriptor.contribution_fragments[0].file.clone()],
+        /*rows*/ 1,
+        /*first*/ 1_100,
+        /*last*/ 1_100,
+        |path| {
+            fs::write(path, b"incomplete parquet")?;
+            abandoned = Some(path.to_owned());
+            Err(crate::review_state::invalid("interrupted writer"))
+        },
+    );
+    assert!(result.is_err());
+    drop(writer);
+
+    // Interrupted metadata publication cannot authorize any substitution.
+    // The pinned old run survives a rebuild while the other is reclaimed.
+    // Rebuild using the existing compactor's merged input this time.
+    assert!(crate::review_compaction::compact_one(&root)?);
+    fs::write(root.join("clustered-review.json"), b"broken index")?;
+    fs::write(root.join(".clustered-review.tmp"), b"incomplete")?;
+    assert!(selection(&root, &descriptor, all, &thread).is_none());
+    assert!(!maintain(&root)?);
+    assert!(old.is_file());
+    assert!(!other.exists());
+    assert!(!abandoned.unwrap().exists());
+    assert!(!root.join(".clustered-review.tmp").exists());
+    drop(first);
+    assert!(!maintain(&root)?);
+    assert!(!old.exists());
+    assert_eq!(
+        UsageReader::open_at(&root)?.performance_review(all, &thread)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("usage-v2");
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(&root)?;
+    for index in 0..8 {
+        publish(&journal, &mut publisher, index)?;
+    }
+    // Split only the operation fixture across real Parquet partitions so the
+    // normal page writer and maintenance path can run without capturing over
+    // a hundred thousand unrelated entries to advance the sequence.
+    let store = crate::ManifestStore::new(root.join("manifest.json"));
+    let mut manifest = store.load()?;
+    let mut projection = load_review_projection(&root, &manifest)?.unwrap();
+    let template = projection.partitions.remove(0);
+    let db =
+        crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
+            .map_err(crate::review_storage::query_error)?;
+    let operations = |files: &[String]| -> Result<Vec<crate::review_state::ReviewOperation>> {
+        let source = crate::review_storage::parquet_source(&root, files)?;
+        crate::review_storage::query_rows_with_provenance(
+            &db,
+            &format!("SELECT * FROM {source} ORDER BY operation_id"),
+            /*max_rows*/ 8,
+        )
+    };
+    let mut expected = operations(std::slice::from_ref(&template.file))?;
+    for (number, row) in expected.iter_mut().enumerate() {
+        let mut partition = template.clone();
+        partition.file = format!("fixture-{number}.parquet");
+        partition.partition = number as u64;
+        partition.operation_count = 1;
+        row.first_sequence = partition.partition * crate::review_state::REVIEW_PARTITION_SIZE + 1;
+        row.source_sequence = row.first_sequence;
+        crate::review_operation_storage::write_operation_rows(
+            &root,
+            &partition.file,
+            std::slice::from_ref(row),
+        )?;
+        projection.partitions.push(partition);
+    }
+    manifest.watermark = 9 * crate::review_state::REVIEW_PARTITION_SIZE;
+    projection.watermark.sequence = manifest.watermark;
+    let file = "fixture-projection.json";
+    manifest.review_projection_file = Some(file.into());
+    fs::write(
+        root.join("segments").join(file),
+        crate::metadata_pages::encode_review(&root, projection)?,
+    )?;
+    store.save(&manifest)?;
+    assert!(!maintain(&root)?);
+    let (header, mut pages) = crate::metadata_pages::review_header(&root, file)?;
+    let select = |names: &[String]| {
+        select_paged(
+            &root,
+            &header,
+            names,
+            TimeRange::all(),
+            &UsageFilter::default(),
+        )
+    };
+    let selected = select(&pages).unwrap();
+    assert_eq!(selected.operations.len(), 1);
+    assert_eq!(operations(&selected.operations)?, expected);
+    assert_eq!(selected.contributions.len(), 1);
+    let derived = selected.contributions[0].clone();
+    drop(selected);
+
+    let page = |rows: &[Fragment]| -> Result<String> {
+        let name = storage::digest(&rows)?;
+        fs::write(
+            root.join(crate::metadata_pages::REVIEW_PAGES).join(&name),
+            serde_json::to_vec(rows)?,
+        )?;
+        Ok(name)
+    };
+    let last = pages.pop().unwrap();
+    let mut fragments = review_fragments(&root, &[last])?;
+    fragments.push(Fragment {
+        file: "review-contribution-new.parquet".into(),
+        membership_file: "membership-new.parquet".into(),
+        min_observed_at_ms: 2_000,
+        max_observed_at_ms: 2_000,
+    });
+    pages.push(page(&fragments)?);
+    assert_eq!(
+        select(&pages).unwrap().contributions,
+        [
+            derived.clone(),
+            "review-contribution-new.parquet".to_string()
+        ]
+    );
+    fragments[0].file = "review-contribution-replaced.parquet".into();
+    let mut changed = pages.clone();
+    *changed.last_mut().unwrap() = page(&fragments)?;
+    assert!(select(&changed).is_none());
+    let data = root.join("segments").join(derived);
+    fs::write(&data, b"partial")?;
+    assert!(select(&pages).is_none());
+    #[cfg(unix)]
+    {
+        let canonical = root.join("segments").join(&header.partitions[0].file);
+        let original = fs::read(&canonical)?;
+        fs::remove_file(&data)?;
+        std::os::unix::fs::symlink(&canonical, &data)?;
+        assert!(select(&pages).is_none());
+        assert!(!maintain(&root)?);
+        assert_eq!(fs::read(&canonical)?, original);
+        assert!(fs::symlink_metadata(data)?.is_symlink());
+    }
+    Ok(())
+}

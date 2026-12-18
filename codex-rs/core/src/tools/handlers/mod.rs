@@ -98,6 +98,7 @@ pub(crate) use unified_exec::ExecCommandHandlerOptions;
 pub use unified_exec::WriteStdinHandler;
 pub use usage_activity::UsageActivityHandler;
 pub use usage_stats::UsageStatsHandler;
+pub use usage_stats::run_usage_review;
 pub use usage_work::UsageWorkHandler;
 pub use usage_work_boundary::UsageWorkBoundaryHandler;
 pub use view_image::ViewImageHandler;

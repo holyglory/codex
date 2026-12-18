@@ -9,7 +9,6 @@ use crate::report::ReportProfile;
 use crate::report_query::ReportQuery;
 use crate::review_state::invalid;
 use crate::review_storage::query_error;
-use crate::review_storage::query_rows;
 
 use super::PreparedOutcomeScope;
 
@@ -33,7 +32,11 @@ pub(super) struct ActivityTokens {
 }
 
 impl OutcomeBreakdown {
-    pub(super) fn from_query(query: &ReportQuery, prepared: &PreparedOutcomeScope) -> Result<Self> {
+    pub(super) fn from_query(
+        query: &ReportQuery,
+        prepared: &PreparedOutcomeScope,
+        operation_activities: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self> {
         let attributed = &prepared.attributed;
         let assignment = format!(
             "CASE WHEN {attributed} THEN 'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR ELSE 'unattributed' END"
@@ -93,25 +96,12 @@ impl OutcomeBreakdown {
         }
         // A tool or wait may have no token record. Use all captured operations,
         // including retained memberships, independently of response links.
-        #[derive(serde::Deserialize)]
-        struct Membership {
-            bucket: String,
-            activity: String,
-        }
-        let operations = &prepared.operations;
-        let sql = format!(
-            "SELECT DISTINCT {assignment} bucket, COALESCE(activity,'unknown') activity
-               FROM ({operations})"
-        );
-        for row in query_rows::<Membership>(&query.connection, &sql, /*max_rows*/ 262_144)? {
-            for key in memberships(&row.bucket) {
-                breakdown
-                    .groups
-                    .entry(key.to_owned())
-                    .or_default()
-                    .activities
-                    .entry(row.activity.clone())
-                    .or_default();
+        for (bucket, activities) in operation_activities {
+            for key in memberships(&bucket) {
+                let group = breakdown.groups.entry(key.to_owned()).or_default();
+                for activity in &activities {
+                    group.activities.entry(activity.clone()).or_default();
+                }
             }
         }
         Ok(breakdown)

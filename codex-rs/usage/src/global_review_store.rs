@@ -237,7 +237,7 @@ impl GlobalReviewPublisher {
 /// Publication may replace the path during admission; the older complete reader
 /// remains valid and the next candidate observes the replacement's identity.
 fn source_reader(root: &Path) -> Result<(UsageReader, String)> {
-    let reader = UsageReader::open_at(root)?;
+    let reader = UsageReader::open_review_at(root.to_owned())?;
     let identity = format!("{:?}", reader.metadata_identity);
     Ok((reader, identity))
 }
@@ -359,11 +359,12 @@ pub(crate) fn run(
     cancellation: Arc<GlobalReviewCancellation>,
 ) {
     let mut next = Instant::now();
+    let mut interval = COALESCE;
     loop {
         if cancellation.check().is_err() {
             return;
         }
-        match receiver.recv_timeout(COALESCE) {
+        match receiver.recv_timeout(interval) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
@@ -375,20 +376,24 @@ pub(crate) fn run(
                 return;
             }
         }
-        if GlobalReviewPublisher::open_cancellable(root.clone(), Arc::clone(&cancellation))
-            .and_then(|value| {
-                if let Some(mut publisher) = value {
-                    publisher.publish()?;
-                }
-                Ok(())
-            })
-            .is_err()
-        {
+        // Store maintenance is resumable. Each pass gets an independent
+        // bounded worker, and the foreground reader never waits for a pass.
+        let progress = crate::review_worker::maintain_index(&root, &cancellation);
+        if matches!(progress, Ok(true)) {
+            interval = Duration::from_secs(1);
+            next = Instant::now() + interval;
+            continue;
+        }
+        if progress.is_err() {
+            tracing::debug!("review index update deferred");
+        }
+        if crate::review_worker::publish_global(&root, &cancellation).is_err() {
             tracing::debug!(
                 "global analytics publication deferred; completed snapshot remains available"
             );
         }
-        next = Instant::now() + COALESCE;
+        interval = COALESCE;
+        next = Instant::now() + interval;
     }
 }
 

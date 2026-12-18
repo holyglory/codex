@@ -6,7 +6,13 @@ umask 077
 source_root="$HOME/.codex/usage-v2"
 mode=${2:-projection}
 options=(--success-output immediate)
+suite=projection_storage::tests
 case "$mode" in
+  chats)
+    suite=review_worker::child::tests
+    check=private_replay_large_chat_reviews
+    options=(--release --lib --no-capture)
+    ;;
   projection) check=private_replay_keeps_reports_advancing ;;
   raw)
     check=private_replay_bounds_raw_pages
@@ -37,7 +43,7 @@ flock -s 9
   python3 - "$source_root" "$root" "$mode" <<'PY'
 import fcntl, json, pathlib, re, shutil, sys
 source, dest = map(pathlib.Path, sys.argv[1:3])
-global_review = sys.argv[3] == "global"
+global_review = sys.argv[3] in ("global", "chats")
 raw = sys.argv[3] == "raw"
 # Read before the manifest so the chosen compaction runs cannot refer to
 # newer sources than the pinned generation. The segment reader protects them.
@@ -130,7 +136,13 @@ if global_review:
 if raw:
     for name in manifest["tokenRollupFiles"]:
         copy(name)
-if global_review or raw:
+if sys.argv[3] == "chats":
+    # A fully compacted journal, with the exact published frontier and no tail.
+    base = json.dumps({"journalBase": [manifest["watermark"], manifest["journalByteOffset"]]},
+                      separators=(",", ":")).encode()
+    assert len(base) < 96
+    (dest / "events.jsonl").write_bytes(base.ljust(95, b" ") + b"\n")
+elif global_review or raw:
     # Pin a complete, published prefix so the manifest is an independent
     # oracle for the totals. Later journal entries are tested separately.
     with (source / "events.jsonl").open("rb") as events:
@@ -180,6 +192,6 @@ fi
 flock -u 9
 touch "$root/.private-replay"
 export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1
-if [[ "$mode" == global ]]; then export CODEX_USAGE_PROFILE_REPORT=1; fi
+if [[ "$mode" == global || "$mode" == chats ]]; then export CODEX_USAGE_PROFILE_REPORT=1; fi
 CODEX_USAGE_REPLAY_ROOT="$root" just test --locked "${options[@]}" -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
-  -E "test(=projection_storage::tests::$check)"
+  -E "test(=${suite}::$check)"

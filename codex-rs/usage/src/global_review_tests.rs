@@ -551,11 +551,6 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
         expected
     );
     let connection = crate::duckdb_connection::open_background_report(&database, &spill)
-        .expect("reopen narrow intervals");
-    let narrow: u64 = connection.query_row("SELECT count(*) FROM duckdb_tables() WHERE table_name IN ('background_intervals','background_interval_spans') AND NOT temporary",[],|row|row.get(0)).expect("ordinary background interval storage");
-    assert_eq!(narrow, 2);
-    drop(connection);
-    let connection = crate::duckdb_connection::open_background_report(&database, &spill)
         .expect("reopen private database");
     let tables: u64 = connection.query_row("SELECT count(*) FROM duckdb_tables() WHERE table_name IN ('selected_operations','selected_contributions','selected_operation_statistics','selected_classifications','work_operation_lookup','work_operation_references','work_operation_addresses') AND NOT temporary",[],|row|row.get(0)).expect("spillable ordinary materialization");
     assert_eq!(tables, 7);
@@ -567,31 +562,35 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
     let reference =
         crate::report_metrics::grouped_interval_metrics(&connection, &extreme, i64::MIN, i64::MAX)
             .expect("SQL extreme interval reference");
-    let streamed = crate::report_metrics::background_grouped_interval_metrics(
-        &connection,
-        &extreme,
-        i64::MIN,
-        i64::MAX,
-        Some(&builder.cancellation),
-    )
-    .expect("streamed extreme interval");
-    for group in ["extreme", "retired", "zero"] {
-        assert_eq!(streamed[group].value(), reference[group].value());
-        assert_eq!(
-            streamed[group].lifecycle_value(),
-            reference[group].lifecycle_value()
+    let stream = |rows: &str| {
+        let operations = format!(
+            "SELECT *,timing_group phase,'checking' activity,NULL::VARCHAR native_project_id,
+                NULL::VARCHAR workstream_id,timing_group outcome_id FROM ({rows})"
         );
+        crate::report_metrics::interval_metrics(
+            &connection,
+            &operations,
+            TimeRange::all(),
+            Some(&builder.cancellation),
+        )
+    };
+    let streamed = stream(&extreme).expect("streamed extreme interval");
+    let phase = |name: &str| &streamed.facets[&json!([name]).to_string()];
+    for group in ["extreme", "retired", "zero"] {
+        assert_eq!(phase(group), &reference[group]);
+        let key = format!("group:{}", json!([null, null, group]));
+        assert_eq!(streamed.outcomes[&key], reference[group]);
     }
     assert_eq!(
-        streamed["extreme"].value()["elapsedMs"],
+        phase("extreme").value()["elapsedMs"],
         json!({"measured":u64::MAX,"exact":u64::MAX,"unknown":0})
     );
     assert_eq!(
-        streamed["retired"].value()["elapsedMs"],
+        phase("retired").value()["elapsedMs"],
         json!({"measured":0,"exact":null,"unknown":3})
     );
     assert_eq!(
-        streamed["zero"].value()["waitMs"],
+        phase("zero").value()["waitMs"],
         json!({"measured":0,"exact":0,"unknown":0})
     );
     let overflow = format!("WITH source AS ({extreme})
@@ -601,15 +600,47 @@ fn global_analytics_background_resources_are_bounded_and_ordinary_tables_are_per
         crate::report_metrics::grouped_interval_metrics(&connection, &overflow, i64::MIN, i64::MAX)
             .expect_err("two full-range owners must not become an exact saturated active duration");
     assert!(sql_error.to_string().contains("out of range"));
-    let streamed_error = crate::report_metrics::background_grouped_interval_metrics(
-        &connection,
-        &overflow,
-        i64::MIN,
-        i64::MAX,
-        Some(&builder.cancellation),
-    )
-    .expect_err("streamed active duration must reject the same two-owner overflow");
+    let streamed_error = stream(&overflow)
+        .expect_err("streamed active duration must reject the same two-owner overflow");
     assert!(streamed_error.to_string().contains("duration overflow"));
+
+    // Cross Arrow batches with shuffled starts, repeated and missing owners,
+    // weighted retired rows, and sparse outcome/owner combinations. Every
+    // group must match an independent SQL union over its own observations.
+    let operations = "WITH facts AS (
+        SELECT i,(i * 43) % 59 AS at_ms FROM range(6101) r(i)
+    ) SELECT CASE WHEN i%17<>0 THEN at_ms END started_at_ms,
+        CASE WHEN i%19<>0 THEN at_ms + (i%23) - 1 END ended_at_ms,
+        CASE WHEN i%11=0 THEN 'wait' ELSE 'tool' END kind,
+        CASE WHEN i%3<>0 THEN 'owner-' || (i%5101) END agent_id,
+        CASE WHEN i%7<>0 THEN 'owner-' || (i%5101) END thread_id,
+        CASE WHEN i%13<>0 THEN 'phase-' || (i%3) END phase,
+        CASE WHEN i%5<>0 THEN 'task-' || (i%7) END activity,
+        'project' native_project_id,NULL::VARCHAR workstream_id,
+        CASE WHEN i%7<>0 THEN 'outcome-' || (i%4273) END outcome_id,
+        CASE WHEN i%31=0 THEN 7 ELSE 1 END::UBIGINT observation_weight,
+        i%31=0 retired_interval FROM facts";
+    let expanded = format!(
+        "WITH tagged AS (
+            SELECT *,to_json([COALESCE(phase,'unknown')])::VARCHAR phase_key,
+                to_json([COALESCE(phase,'unknown'),COALESCE(activity,'unknown')])::VARCHAR activity_key
+            FROM ({operations})
+        ) SELECT unnest(CASE WHEN outcome_id IS NULL
+            THEN ['totals','unattributed',phase_key,activity_key]
+            ELSE ['totals','attributed',phase_key,activity_key,
+                'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR] END) timing_group,
+            * FROM tagged"
+    );
+    let range = TimeRange::from_millis(/*start_ms*/ 4, /*end_ms*/ 56).expect("clipped interval");
+    let expected = crate::report_metrics::grouped_interval_metrics(
+        &connection, &expanded, range.start_ms(), range.end_ms(),
+    ).expect("independent SQL timing groups");
+    let actual = crate::report_metrics::interval_metrics(
+        &connection, operations, range, Some(&builder.cancellation),
+    ).expect("all timing groups");
+    let combined = actual.outcomes.into_iter().chain(actual.facets)
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(combined, expected);
 }
 
 #[test]

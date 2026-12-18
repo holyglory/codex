@@ -5,10 +5,6 @@ use serde_json::json;
 
 use crate::Result;
 use crate::TimeRange;
-use crate::report_metrics::background_grouped_interval_metrics;
-use crate::report_metrics::finite_interval_metrics;
-use crate::report_metrics::grouped_interval_metrics;
-use crate::report_query::Materialization;
 use crate::report_query::ReportQuery;
 use crate::review_aggregate::TOKEN_PREDICATE;
 use crate::review_state::invalid;
@@ -155,46 +151,14 @@ pub(crate) fn operation_facet(connection: &Connection, groups: &str) -> Result<V
     )
 }
 
-/// Classify one operation into both its phase and activity. A phase's elapsed
-/// time is a union of its own spans, never a sum of overlapping activities.
+/// The interval pass measured each phase independently of its activities.
 pub(crate) fn timing_facets(
-    query: &ReportQuery,
-    range: TimeRange,
+    timings: &crate::OutcomeTimings,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    let source = format!(
-        "WITH spans AS (
-            SELECT kind,started_at_ms,ended_at_ms,agent_id,thread_id,phase,activity,
-                1::UBIGINT observation_weight,false retired_interval FROM ({operations})
-            UNION ALL
-            SELECT kind,NULL::BIGINT,NULL::BIGINT,NULL::VARCHAR,thread_id,phase,activity,
-                operation_count::UBIGINT,true FROM ({retired}) WHERE operation_count>0
-        ) SELECT unnest([to_json([COALESCE(phase,'unknown')])::VARCHAR,
-                    to_json([COALESCE(phase,'unknown'),COALESCE(activity,'unknown')])::VARCHAR]) timing_group,
-                 * EXCLUDE(phase,activity) FROM spans",
-        operations=query.operations,
-        retired=query.lifetime_retained_operation_statistics);
-    let start = range.start_ms();
-    let end = range.end_ms();
-    let groups = if query.large_selection {
-        finite_interval_metrics(&query.connection, &source, start, end)?
-    } else if matches!(query.materialization, Materialization::Background) {
-        background_grouped_interval_metrics(
-            &query.connection,
-            &source,
-            start,
-            end,
-            query.background_cancellation.as_deref(),
-        )?
-    } else {
-        grouped_interval_metrics(&query.connection, &source, start, end)?
-    };
     let mut phases = Vec::new();
     let mut activities = Vec::new();
-    for (key, metrics) in groups {
-        if matches!(key.as_str(), "totals" | "attributed") {
-            continue;
-        }
-        let dimensions: Vec<String> = serde_json::from_str(&key)?;
+    for (key, metrics) in &timings.facets {
+        let dimensions: Vec<String> = serde_json::from_str(key)?;
         match dimensions.as_slice() {
             [phase] => phases.push(json!({"phase":phase,"timing":metrics.value()})),
             [phase, activity] => {

@@ -13,6 +13,7 @@ impl MessageProcessor {
     pub(super) fn handle_local_client_request(
         &self,
         request: ClientRequest,
+        received_at: std::time::Instant,
     ) -> BoxFuture<'_, Result<Option<ClientResponsePayload>, JSONRPCErrorError>> {
         Box::pin(async move {
             match request {
@@ -20,6 +21,7 @@ impl MessageProcessor {
                     crate::request_processors::local_usage_processor::summary(
                         self.local_usage_home.clone(),
                         params,
+                        received_at,
                     )
                     .await
                     .map(|response| Some(response.into()))

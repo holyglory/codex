@@ -12,7 +12,7 @@ use std::time::Instant;
 const PREFIX: &str = "usage-v1:";
 const MAX_SNAPSHOTS: usize = 8;
 const MAX_REVIEW_CACHE_BYTES: usize = 2 * outcomes::MAX_RETAINED_BYTES;
-const LIFETIME: Duration = Duration::from_secs(10 * 60);
+const LIFETIME: Duration = codex_usage::review_worker::ReviewWorker::Tool.retention();
 
 struct Pinned {
     id: String,
@@ -147,13 +147,13 @@ impl SnapshotCache {
             if global_review::selects(&args, &filter) {
                 (None, filter, None)
             } else {
-                (
-                    Some(Arc::new(
-                        UsageReader::open(&context.codex_home).map_err(|_| storage_error())?,
-                    )),
-                    filter,
-                    None,
-                )
+                let reader = if is_review {
+                    UsageReader::open_for_review(&context.codex_home)
+                } else {
+                    UsageReader::open(&context.codex_home)
+                }
+                .map_err(|_| storage_error())?;
+                (Some(Arc::new(reader)), filter, None)
             }
         };
         let mut value = if let Some(reader) = reader.as_deref() {

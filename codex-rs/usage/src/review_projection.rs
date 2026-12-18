@@ -818,6 +818,11 @@ fn load_descriptor(root: &Path, file: &str) -> Result<std::sync::Arc<ReviewProje
             crate::metadata_pages::decode_review(root, bytes)
         })?
         .value;
+    validate_descriptor(root, &descriptor)?;
+    Ok(descriptor)
+}
+
+pub(crate) fn validate_descriptor(root: &Path, descriptor: &ReviewProjectionDescriptor) -> Result<()> {
     if descriptor.version != 1 || descriptor.complete_from_sequence == 0 {
         return Err(invalid("unsupported review projection descriptor"));
     }
@@ -843,13 +848,7 @@ fn load_descriptor(root: &Path, file: &str) -> Result<std::sync::Arc<ReviewProje
         }
         previous = Some(partition.partition);
     }
-    for fragment in &descriptor.contribution_fragments {
-        segment_path(root, &fragment.file)?;
-        segment_path(root, &fragment.membership_file)?;
-        if fragment.min_observed_at_ms > fragment.max_observed_at_ms {
-            return Err(invalid("inverted review contribution bounds"));
-        }
-    }
+    validate_fragments(root, &descriptor.contribution_fragments)?;
     for file in &descriptor.classification_files {
         segment_path(root, file)?;
     }
@@ -866,7 +865,18 @@ fn load_descriptor(root: &Path, file: &str) -> Result<std::sync::Arc<ReviewProje
     {
         segment_path(root, file)?;
     }
-    Ok(descriptor)
+    Ok(())
+}
+
+pub(crate) fn validate_fragments(root: &Path, fragments: &[ReviewContributionFragment]) -> Result<()> {
+    for fragment in fragments {
+        segment_path(root, &fragment.file)?;
+        segment_path(root, &fragment.membership_file)?;
+        if fragment.min_observed_at_ms > fragment.max_observed_at_ms {
+            return Err(invalid("inverted review contribution bounds"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

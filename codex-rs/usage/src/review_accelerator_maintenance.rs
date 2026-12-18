@@ -1,0 +1,354 @@
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
+
+use duckdb::Connection;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+use super::Fragment;
+use super::Index;
+use super::Prefix;
+use super::Run;
+use super::storage;
+use super::storage::Writer;
+use crate::Result;
+use crate::StorageError;
+use crate::duckdb_connection::ReadBudget;
+use crate::metadata_pages;
+use crate::review_state::REVIEW_PARTITION_SIZE;
+use crate::review_state::invalid;
+use crate::review_storage::MAX_PARQUET_FILES;
+use crate::review_storage::parquet_source;
+use crate::review_storage::query_error;
+use crate::review_storage::quoted;
+use crate::review_storage::segment_path;
+
+// Leave room for the final bounded sort and checkpoint before worker expiry.
+const PASS: Duration = Duration::from_secs(30);
+const MAX_ROWS: u64 = 1 << 20;
+const MAX_BYTES: u64 = 64 << 20;
+const MAX_SOURCES: usize = 1 << 16;
+const FAN_IN: usize = 8;
+
+impl Run {
+    fn small(&self) -> bool {
+        self.rows <= MAX_ROWS / FAN_IN as u64
+            && self.data_bytes() <= MAX_BYTES / FAN_IN as u64
+            && self.source_count <= MAX_SOURCES / FAN_IN
+    }
+}
+
+struct Input {
+    file: String,
+    sources: Vec<String>,
+    rows: Option<u64>,
+    first: i64,
+    last: i64,
+}
+
+fn contributions(root: &Path, tail: &[Fragment]) -> Vec<Input> {
+    let mut inputs = Vec::new();
+    let raw = if tail.len() >= crate::review_compaction::MIN_FRAGMENTS {
+        crate::review_compaction::visit_inputs(root, tail, |file, sources, rows, first, last| {
+            inputs.push(Input {
+                file: file.into(),
+                sources: sources.to_vec(),
+                rows: Some(rows),
+                first,
+                last,
+            });
+        })
+    } else {
+        tail.iter().collect()
+    };
+    inputs.sort_by_key(|input| input.first);
+    inputs.extend(raw.into_iter().map(|fragment| Input {
+        file: fragment.file.clone(),
+        sources: vec![fragment.file.clone()],
+        rows: None,
+        first: fragment.min_observed_at_ms,
+        last: fragment.max_observed_at_ms,
+    }));
+    inputs
+}
+
+fn rows(path: &Path) -> Result<u64> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)
+        .map_err(|error| StorageError::Columnar(error.to_string()))?;
+    u64::try_from(reader.metadata().file_metadata().num_rows())
+        .map_err(|_| invalid("negative clustered review row count"))
+}
+
+#[derive(Clone, Copy)]
+enum Family {
+    Operations,
+    Contributions,
+}
+
+impl Family {
+    fn runs(self, index: &mut Index) -> &mut Vec<Run> {
+        match self {
+            Self::Operations => &mut index.operations,
+            Self::Contributions => &mut index.contributions,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    files: Vec<String>,
+    sources: Vec<String>,
+    rows: u64,
+    bytes: u64,
+    first: i64,
+    last: i64,
+}
+
+struct Builder<'a> {
+    writer: Writer<'a>,
+    index: Index,
+    connection: Option<Connection>,
+    started: Instant,
+    covered: HashSet<String>,
+}
+
+impl Builder<'_> {
+    fn flush(&mut self, family: Family, mut batch: Batch) -> Result<()> {
+        if self.connection.is_none() {
+            let connection = crate::duckdb_connection::open_read_in_memory(ReadBudget::Report)
+                .map_err(query_error)?;
+            connection
+                .execute_batch("SET memory_limit='3GiB'")
+                .map_err(query_error)?;
+            self.connection = Some(connection);
+        }
+        let connection = self.connection.as_ref().expect("opened above");
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
+        let source = parquet_source(self.writer.root, &batch.files)?;
+        let time = match family {
+            Family::Operations => "started_at_ms",
+            Family::Contributions => "observed_at_ms",
+        };
+        let run = self.writer.write_run(
+            &mut batch.sources,
+            batch.rows,
+            batch.first,
+            batch.last,
+            |path| {
+                let dest = quoted(&path.to_string_lossy());
+                let sql = format!(
+                    "COPY (SELECT * FROM {source} ORDER BY thread_id, {time}) \
+                     TO {dest} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)"
+                );
+                connection.execute_batch(&sql).map_err(query_error)?;
+                if rows(path)? != batch.rows {
+                    return Err(invalid("clustered review input count mismatch"));
+                }
+                Ok(())
+            },
+        )?;
+        let runs = family.runs(&mut self.index);
+        runs.retain(|old| !batch.files.contains(&old.file));
+        runs.push(run);
+        if matches!(family, Family::Contributions) {
+            self.covered.extend(batch.sources);
+            self.index.prefix = None;
+        }
+        // Each run is independently usable even if the worker dies while
+        // sorting the next one. Never contend with the journal publisher.
+        self.writer.publish(&self.index)
+    }
+
+    fn coalesce(&mut self, family: Family) -> Result<bool> {
+        // Combine completed small appends only at a fan-in boundary. Never
+        // rewrite a large historical run just because a new row arrived.
+        loop {
+            let mut small = family
+                .runs(&mut self.index)
+                .iter()
+                .filter(|run| run.small())
+                .collect::<Vec<_>>();
+            if small.len() < FAN_IN || self.writer.full() {
+                return Ok(false);
+            }
+            if self.started.elapsed() >= PASS {
+                return Ok(true);
+            }
+            small.sort_unstable_by_key(|run| (run.rows, run.data_bytes()));
+            let mut merged = Batch {
+                first: i64::MAX,
+                last: i64::MIN,
+                ..Default::default()
+            };
+            for run in small.into_iter().take(FAN_IN) {
+                merged.files.push(run.file.clone());
+                merged.sources.extend(run.sources(self.writer.root)?);
+                merged.rows += run.rows;
+                merged.first = merged.first.min(run.first);
+                merged.last = merged.last.max(run.last);
+            }
+            self.flush(family, merged)?;
+        }
+    }
+
+    fn build(&mut self, family: Family, inputs: Vec<Input>) -> Result<bool> {
+        if self.coalesce(family)? {
+            return Ok(true);
+        }
+        if inputs.len() < FAN_IN && inputs.iter().all(|input| input.sources.len() == 1) {
+            return Ok(false);
+        }
+        let mut batch = Batch::default();
+        for input in inputs {
+            if self.started.elapsed() >= PASS || self.writer.full() {
+                return Ok(!self.writer.full());
+            }
+            let path = segment_path(self.writer.root, &input.file)?;
+            let bytes = storage::regular(&path)?.len();
+            if bytes > MAX_BYTES || input.sources.len() > MAX_SOURCES {
+                continue;
+            }
+            let count = match input.rows {
+                Some(count) => count,
+                None => rows(&path)?,
+            };
+            if count == 0 || count > MAX_ROWS {
+                continue;
+            }
+            if batch.files.len() >= MAX_PARQUET_FILES
+                || batch.rows + count > MAX_ROWS
+                || batch.bytes + bytes > MAX_BYTES
+                || batch.sources.len() + input.sources.len() > MAX_SOURCES
+            {
+                if batch.sources.len() > 1 {
+                    self.flush(family, batch)?;
+                    if self.coalesce(family)? {
+                        return Ok(true);
+                    }
+                }
+                batch = Batch::default();
+            }
+            if batch.files.is_empty() {
+                batch.first = input.first;
+                batch.last = input.last;
+            }
+            batch.first = batch.first.min(input.first);
+            batch.last = batch.last.max(input.last);
+            batch.files.push(input.file);
+            batch.sources.extend(input.sources);
+            batch.rows += count;
+            batch.bytes += bytes;
+        }
+        if batch.sources.len() >= FAN_IN && !self.writer.full() {
+            self.flush(family, batch)?;
+        }
+        self.coalesce(family)
+    }
+}
+
+/// One bounded pass. Pages can advance while sorting: readers validate the
+/// resulting prefix against their own pinned generation before substitution.
+pub(crate) fn maintain(root: &Path) -> Result<bool> {
+    let started = Instant::now();
+    let Some(mut writer) = Writer::acquire(root)? else {
+        return Ok(false);
+    };
+    let mut index = storage::load(root).unwrap_or_default();
+    writer.sweep(&index)?;
+    let (mut pin, manifest, raw_pages) = metadata_pages::RawPages::open(root)?;
+    drop(raw_pages);
+    let Some(file) = manifest.value.review_projection_file.as_deref() else {
+        if !index.operations.is_empty() || !index.contributions.is_empty() {
+            writer.publish(&Index::default())?;
+            writer.sweep(&Index::default())?;
+        }
+        return Ok(false);
+    };
+    let (descriptor, pages) = metadata_pages::review_header(root, file)?;
+    if descriptor.watermark.sequence != manifest.value.watermark
+        || descriptor.watermark.byte_offset != manifest.value.journal_byte_offset
+    {
+        return Err(invalid("clustered review frontier mismatch"));
+    }
+    let previous = storage::digest(&index)?;
+    let mut pins = Vec::new();
+    let remaining = index.uncovered_operations(root, &descriptor, &mut pins);
+    let current = descriptor.watermark.sequence.saturating_sub(1) / REVIEW_PARTITION_SIZE;
+    let operations = descriptor
+        .partitions
+        .iter()
+        .filter(|p| p.partition != current && remaining.contains(p.file.as_str()))
+        .map(|p| Input {
+            file: p.file.clone(),
+            sources: vec![p.file.clone()],
+            rows: Some(u64::from(p.operation_count)),
+            first: if p.bounds.unknown_start {
+                i64::MIN
+            } else {
+                p.bounds.min_started_at_ms.unwrap_or(i64::MIN)
+            },
+            last: if p.bounds.unknown_end {
+                i64::MAX
+            } else {
+                p.bounds.max_ended_at_ms.unwrap_or(i64::MAX)
+            },
+        })
+        .collect();
+    let mut tail = if let Some(tail) = index.paged_tail(root, &pages, &mut pins) {
+        tail
+    } else {
+        index.prefix = None;
+        let fragments = if pages.is_empty() {
+            descriptor.contribution_fragments
+        } else {
+            metadata_pages::review_fragments(root, &pages)?
+        };
+        index.uncovered_contributions(root, &fragments, &mut pins)
+    };
+    let last_rows = if let Some(prefix) = &index.prefix
+        && prefix.pages.last() == pages.last()
+    {
+        prefix.last_rows
+    } else if let Some(last) = pages.last() {
+        metadata_pages::review_fragments(root, std::slice::from_ref(last))?.len()
+    } else {
+        0
+    };
+    // Only the writer can reclaim these runs. Keep canonical segment pins,
+    // release all other pins before doing the expensive work.
+    pin.release_projection();
+    drop(pins);
+    let mut builder = Builder {
+        writer,
+        index,
+        started,
+        connection: None,
+        covered: HashSet::new(),
+    };
+    if builder.build(Family::Operations, operations)?
+        || builder.build(Family::Contributions, contributions(root, &tail))?
+    {
+        return Ok(true);
+    }
+    tail.retain(|fragment| !builder.covered.contains(&fragment.file));
+    if !pages.is_empty()
+        && tail.len() <= MAX_PARQUET_FILES
+        && (!builder.index.operations.is_empty() || !builder.index.contributions.is_empty())
+    {
+        builder.index.prefix = Some(Prefix {
+            pages,
+            last_rows,
+            tail,
+        });
+    }
+    if storage::digest(&builder.index)? != previous {
+        builder.writer.publish(&builder.index)?;
+        builder.writer.sweep(&builder.index)?;
+    }
+    let more = [&builder.index.operations, &builder.index.contributions]
+        .iter()
+        .any(|runs| runs.iter().filter(|run| run.small()).take(FAN_IN).count() == FAN_IN);
+    Ok(more && !builder.writer.full())
+}

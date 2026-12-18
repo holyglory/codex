@@ -26,7 +26,8 @@ pub(crate) fn matching_files<'a>(
         return Ok(Vec::new());
     }
     let mut candidates = Vec::new();
-    for (index, file) in reader.manifest.segment_files.iter().enumerate() {
+    let (segments, membership_files) = reader.raw_files()?;
+    for (index, file) in segments.iter().enumerate() {
         if index % 1024 == 0 {
             crate::read_cancel::check()?;
         }
@@ -38,11 +39,6 @@ pub(crate) fn matching_files<'a>(
             candidates.push(file.as_str());
         }
     }
-    let membership_files = if reader.manifest.membership_files.is_empty() {
-        reader.manifest.membership_file.as_slice()
-    } else {
-        &reader.manifest.membership_files
-    };
     if !membership_files.is_empty()
         && (filter.repository_id.is_some()
             || filter.thread_id.is_some()
