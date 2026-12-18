@@ -23,6 +23,9 @@ pub(crate) use sql::typed_context_rows_query;
 
 #[path = "report_intervals.rs"]
 mod intervals;
+pub(crate) use intervals::IntervalAccumulator;
+pub(crate) use intervals::IntervalObservation;
+pub(crate) use intervals::IntervalReport;
 pub(crate) use intervals::interval_metrics;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]

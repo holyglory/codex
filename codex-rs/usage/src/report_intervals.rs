@@ -24,7 +24,8 @@ use crate::review_storage::query_error;
 mod groups;
 use groups::Dictionary;
 use groups::Groups;
-use groups::IntervalReport;
+pub(crate) use groups::IntervalReport;
+use groups::Label;
 use groups::Membership;
 
 // One numeric span per positive-length operation, independent of how many
@@ -47,21 +48,215 @@ struct Span {
     membership: Membership,
 }
 
+/// One operation or weighted retired observation. All labels can be borrowed
+/// directly from a decoder. The owner is the agent ID, falling back to thread ID.
+pub(crate) struct IntervalObservation<'a> {
+    pub(crate) work: [Option<&'a str>; 3],
+    pub(crate) phase: Option<&'a str>,
+    pub(crate) activity: Option<&'a str>,
+    pub(crate) kind: Option<&'a str>,
+    pub(crate) owner: Option<&'a str>,
+    pub(crate) start: Option<i64>,
+    pub(crate) end: Option<i64>,
+    pub(crate) weight: u64,
+    pub(crate) retired: bool,
+}
+
+/// One bounded set of interval unions, independent of the source of the rows.
+/// Only the cancellation handle must outlive a call to `observe`.
+pub(crate) struct IntervalAccumulator<'a> {
+    range: TimeRange,
+    cancellation: Option<&'a GlobalReviewCancellation>,
+    groups: Groups,
+    owners: Dictionary,
+    previous_owner: Option<Label>,
+    spans: Vec<Span>,
+    consumed: usize,
+    unknown_key: String,
+    remaining_reason_bytes: usize,
+}
+
+impl<'a> IntervalAccumulator<'a> {
+    pub(crate) fn new(
+        range: TimeRange,
+        cancellation: Option<&'a GlobalReviewCancellation>,
+    ) -> Self {
+        Self {
+            range,
+            cancellation,
+            groups: Groups::new(),
+            owners: Dictionary::default(),
+            previous_owner: None,
+            spans: Vec::new(),
+            consumed: 0,
+            unknown_key: String::new(),
+            remaining_reason_bytes: groups::MAX_LABEL_BYTES,
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) -> Result<()> {
+        self.spans
+            .try_reserve_exact(additional.min(MAX_SPANS - self.spans.len()))
+            .map_err(|_| invalid("cannot allocate review interval spans"))
+    }
+
+    pub(crate) fn observe(&mut self, row: IntervalObservation<'_>) -> Result<()> {
+        // Callback inputs need not have batch boundaries. Also sample on rows
+        // without a span, including long runs of retired observations.
+        if self.consumed.is_multiple_of(4096) {
+            check(self.cancellation)?;
+        }
+        self.consumed = self
+            .consumed
+            .checked_add(1)
+            .ok_or_else(|| invalid("review interval count overflow"))?;
+        let membership = self.groups.resolve(
+            row.work,
+            row.phase.unwrap_or("unknown"),
+            row.activity.unwrap_or("unknown"),
+        )?;
+        let kind = row.kind.unwrap_or("unknown");
+        let wait = kind == "wait";
+        let weight = row.weight;
+        let (endpoints, mut reason) = match (row.retired, row.start, row.end) {
+            (true, _, _) => (None, Some("retired_interval")),
+            (false, None, _) => (None, Some("missing_start")),
+            (false, _, None) => (None, Some("missing_end")),
+            (false, Some(start), Some(end)) if end < start => (None, Some("invalid_interval")),
+            (false, Some(start), Some(end)) => (Some((start, end)), None),
+        };
+        if let Some((start, end)) = endpoints {
+            let start = start.max(self.range.start_ms());
+            let end = end.min(self.range.end_ms());
+            if start < end {
+                let owner = if wait {
+                    Owner::Wait
+                } else if let Some(agent) = row.owner {
+                    if let Some(previous) = &self.previous_owner
+                        && previous.name.as_ref() == agent
+                    {
+                        Owner::Agent(previous.id)
+                    } else {
+                        let label = self.owners.intern(agent)?;
+                        let owner = Owner::Agent(label.id);
+                        self.previous_owner = Some(label);
+                        owner
+                    }
+                } else {
+                    // Its elapsed contribution is known, but a missing owner
+                    // leaves both execution measurements without exact coverage.
+                    reason = Some("missing_active_owner");
+                    Owner::Missing
+                };
+                if self.spans.len() == MAX_SPANS {
+                    return Err(invalid("review interval spans exceed their capacity"));
+                }
+                if self.spans.len() == self.spans.capacity() {
+                    self.reserve(self.spans.len().max(1024))?;
+                }
+                self.spans.push(Span {
+                    start,
+                    end,
+                    owner,
+                    membership,
+                });
+            }
+        }
+        if let Some(reason) = reason {
+            // Kind comes from the reader. Bound both the reusable scratch
+            // buffer and the copies retained across all groups.
+            let bytes = kind.len().saturating_add(1 + reason.len());
+            if bytes > groups::MAX_LABEL_BYTES {
+                return Err(invalid("review interval reason exceeds its capacity"));
+            }
+            self.unknown_key.clear();
+            self.unknown_key
+                .try_reserve_exact(bytes)
+                .map_err(|_| invalid("cannot allocate review interval reason"))?;
+            self.unknown_key.push_str(kind);
+            self.unknown_key.push(':');
+            self.unknown_key.push_str(reason);
+        }
+        for group in membership.indices() {
+            let metrics = &mut self.groups.metrics[group];
+            metrics.operations = metrics
+                .operations
+                .checked_add(weight)
+                .ok_or_else(|| invalid("review interval count overflow"))?;
+            // All other counters are nonnegative subsets of operations.
+            if wait {
+                metrics.wait_observations += weight;
+            } else {
+                metrics.execution_observations += weight;
+            }
+            if let Some((start, end)) = endpoints {
+                metrics.first_started_at_ms =
+                    Some(metrics.first_started_at_ms.unwrap_or(start).min(start));
+                metrics.last_ended_at_ms = Some(metrics.last_ended_at_ms.unwrap_or(end).max(end));
+            }
+            if reason.is_some() {
+                if let Some(count) = metrics.unknown_reasons.get_mut(&self.unknown_key) {
+                    *count += weight;
+                } else {
+                    self.remaining_reason_bytes = self
+                        .remaining_reason_bytes
+                        .checked_sub(self.unknown_key.len())
+                        .ok_or_else(|| invalid("review interval reasons exceed their capacity"))?;
+                    metrics
+                        .unknown_reasons
+                        .insert(self.unknown_key.clone(), weight);
+                }
+                if wait {
+                    metrics.wait_unknown += weight;
+                } else {
+                    metrics.active_unknown += weight;
+                    metrics.elapsed_unknown += weight;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<IntervalReport> {
+        let Self {
+            cancellation,
+            mut groups,
+            mut spans,
+            owners,
+            ..
+        } = self;
+        check_stage(cancellation)?;
+        let owner_count = owners.len();
+        drop(owners);
+        // One start order suffices for every subset, including each agent's
+        // subset. Equal starts contribute the same union in any end order.
+        spans.sort_unstable_by_key(|span| span.start);
+        merge(&mut groups.metrics, &spans, owner_count, || {
+            check(cancellation)
+        })?;
+        drop(spans);
+        check_stage(cancellation)?;
+        groups.finish()
+    }
+}
+
+fn check_stage(cancellation: Option<&GlobalReviewCancellation>) -> Result<()> {
+    crate::read_cancel::check()?;
+    cancellation.map_or(Ok(()), GlobalReviewCancellation::check_stage)
+}
+
+fn check(cancellation: Option<&GlobalReviewCancellation>) -> Result<()> {
+    crate::read_cancel::check()?;
+    cancellation.map_or(Ok(()), GlobalReviewCancellation::check)
+}
+
 pub(crate) fn interval_metrics(
     connection: &Connection,
     operations: &str,
     range: TimeRange,
     cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<IntervalReport> {
-    let check_stage = || {
-        crate::read_cancel::check()?;
-        cancellation.map_or(Ok(()), GlobalReviewCancellation::check_stage)
-    };
-    let check = || {
-        crate::read_cancel::check()?;
-        cancellation.map_or(Ok(()), GlobalReviewCancellation::check)
-    };
-    check_stage()?;
+    check_stage(cancellation)?;
     // Arrow cannot distinguish a failed fetch from EOF. Count input rows,
     // including unknown and retired intervals, on the same immutable slice.
     let expected: usize = connection
@@ -69,14 +264,9 @@ pub(crate) fn interval_metrics(
             row.get(0)
         })
         .map_err(query_error)?;
-    check_stage()?;
-    let mut groups = Groups::new();
-    let mut owners = Dictionary::default();
-    let mut spans = Vec::new();
-    spans
-        .try_reserve_exact(expected.min(MAX_SPANS))
-        .map_err(|_| invalid("cannot allocate review interval spans"))?;
-    let mut consumed = 0_usize;
+    check_stage(cancellation)?;
+    let mut accumulator = IntervalAccumulator::new(range, cancellation);
+    accumulator.reserve(expected)?;
     {
         let schema = Arc::new(Schema::new(vec![
             Field::new("started_at_ms", DataType::Int64, /*nullable*/ true),
@@ -108,27 +298,18 @@ pub(crate) fn interval_metrics(
             .map_err(query_error)?;
         let stream = statement.stream_arrow([], schema).map_err(query_error)?;
         for batch in stream {
-            check()?;
-            consumed += batch.num_rows();
-            if consumed > expected {
+            check(cancellation)?;
+            if batch.num_rows() > expected - accumulator.consumed {
                 return Err(invalid("unexpected review interval rows"));
             }
-            observe(&batch, range, &mut groups, &mut owners, &mut spans)?;
+            observe_batch(&batch, &mut accumulator)?;
         }
     }
-    check_stage()?;
-    if consumed != expected {
+    if accumulator.consumed != expected {
+        check_stage(cancellation)?;
         return Err(invalid("incomplete review interval stream"));
     }
-    let owner_count = owners.len();
-    drop(owners);
-    // One start order suffices for every subset, including each agent's
-    // subset. Equal starts contribute the same union in any end order.
-    spans.sort_unstable_by_key(|span| span.start);
-    merge(&mut groups.metrics, &spans, owner_count, check)?;
-    drop(spans);
-    check_stage()?;
-    groups.finish()
+    accumulator.finish()
 }
 
 fn column<T: 'static>(batch: &RecordBatch, index: usize) -> Result<&T> {
@@ -143,13 +324,7 @@ fn text(values: &StringArray, index: usize) -> Option<&str> {
     values.is_valid(index).then(|| values.value(index))
 }
 
-fn observe(
-    batch: &RecordBatch,
-    range: TimeRange,
-    groups: &mut Groups,
-    owners: &mut Dictionary,
-    spans: &mut Vec<Span>,
-) -> Result<()> {
+fn observe_batch(batch: &RecordBatch, accumulator: &mut IntervalAccumulator<'_>) -> Result<()> {
     let starts = column::<Int64Array>(batch, /*index*/ 0)?;
     let ends = column::<Int64Array>(batch, /*index*/ 1)?;
     let kinds = column::<StringArray>(batch, /*index*/ 2)?;
@@ -161,100 +336,18 @@ fn observe(
     let outcomes = column::<StringArray>(batch, /*index*/ 8)?;
     let weights = column::<UInt64Array>(batch, /*index*/ 9)?;
     let retired = column::<BooleanArray>(batch, /*index*/ 10)?;
-    // Neighboring operations often have identical dimensions. Compare the
-    // actual borrowed values; never use a hash alone as an identity.
-    let mut previous = None;
-    let mut previous_owner = None;
     for i in 0..batch.num_rows() {
-        let work = [text(projects, i), text(streams, i), text(outcomes, i)];
-        let phase = text(phases, i).unwrap_or("unknown");
-        let activity = text(activities, i).unwrap_or("unknown");
-        let key = (work, phase, activity);
-        let membership = if let Some((prior, membership)) = previous
-            && prior == key
-        {
-            membership
-        } else {
-            let membership = groups.resolve(work, phase, activity)?;
-            previous = Some((key, membership));
-            membership
-        };
-        let kind = text(kinds, i).unwrap_or("unknown");
-        let wait = kind == "wait";
-        let weight = weights.value(i);
-        let mut reason = if retired.value(i) {
-            Some("retired_interval")
-        } else if starts.is_null(i) {
-            Some("missing_start")
-        } else if ends.is_null(i) {
-            Some("missing_end")
-        } else if ends.value(i) < starts.value(i) {
-            Some("invalid_interval")
-        } else {
-            None
-        };
-        let endpoints = reason.is_none().then(|| (starts.value(i), ends.value(i)));
-        if let Some((start, end)) = endpoints {
-            let start = start.max(range.start_ms());
-            let end = end.min(range.end_ms());
-            if start < end {
-                let owner = if wait {
-                    Owner::Wait
-                } else if let Some(agent) = text(agents, i) {
-                    if let Some((prior, owner)) = previous_owner
-                        && prior == agent
-                    {
-                        owner
-                    } else {
-                        let owner = Owner::Agent(owners.id(agent)?);
-                        previous_owner = Some((agent, owner));
-                        owner
-                    }
-                } else {
-                    // Its elapsed contribution is known, but a missing owner
-                    // leaves both execution measurements without exact coverage.
-                    reason = Some("missing_active_owner");
-                    Owner::Missing
-                };
-                if spans.len() == MAX_SPANS {
-                    return Err(invalid("review interval spans exceed their capacity"));
-                }
-                spans.push(Span {
-                    start,
-                    end,
-                    owner,
-                    membership,
-                });
-            }
-        }
-        let unknown = reason.map(|reason| format!("{kind}:{reason}"));
-        for group in membership.indices() {
-            let metrics = &mut groups.metrics[group];
-            metrics.operations = metrics
-                .operations
-                .checked_add(weight)
-                .ok_or_else(|| invalid("review interval count overflow"))?;
-            // All other counters are nonnegative subsets of operations.
-            if wait {
-                metrics.wait_observations += weight;
-            } else {
-                metrics.execution_observations += weight;
-            }
-            if let Some((start, end)) = endpoints {
-                metrics.first_started_at_ms =
-                    Some(metrics.first_started_at_ms.unwrap_or(start).min(start));
-                metrics.last_ended_at_ms = Some(metrics.last_ended_at_ms.unwrap_or(end).max(end));
-            }
-            if let Some(reason) = &unknown {
-                *metrics.unknown_reasons.entry(reason.clone()).or_default() += weight;
-                if wait {
-                    metrics.wait_unknown += weight;
-                } else {
-                    metrics.active_unknown += weight;
-                    metrics.elapsed_unknown += weight;
-                }
-            }
-        }
+        accumulator.observe(IntervalObservation {
+            work: [text(projects, i), text(streams, i), text(outcomes, i)],
+            phase: text(phases, i),
+            activity: text(activities, i),
+            kind: text(kinds, i),
+            owner: text(agents, i),
+            start: starts.is_valid(i).then(|| starts.value(i)),
+            end: ends.is_valid(i).then(|| ends.value(i)),
+            weight: weights.value(i),
+            retired: retired.value(i),
+        })?;
     }
     Ok(())
 }

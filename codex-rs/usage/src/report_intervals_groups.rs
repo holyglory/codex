@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::mem;
+use std::sync::Arc;
 
 use super::IntervalMetrics;
 use crate::Result;
@@ -12,7 +13,7 @@ use crate::review_state::invalid;
 // Preserve the independent result bounds of the outcome and facet queries.
 const MAX_GROUPS: usize = 16_643;
 const MAX_MEMBERSHIPS: usize = 262_144;
-const MAX_LABEL_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_LABEL_BYTES: usize = 64 * 1024 * 1024;
 const _: () = assert!(2 * MAX_GROUPS + 3 <= u16::MAX as usize);
 const TOTALS: u16 = 0;
 const ATTRIBUTED: u16 = 1;
@@ -20,22 +21,33 @@ const UNATTRIBUTED: u16 = 2;
 
 #[derive(Default)]
 pub(super) struct Dictionary {
-    ids: HashMap<String, u32>,
+    ids: HashMap<Arc<str>, u32>,
     bytes: usize,
 }
 
+// Keep only shared references to the last row's interned labels. Rows can
+// come from different batches, or from a callback reusing a decode buffer.
+pub(super) struct Label {
+    pub(super) name: Arc<str>,
+    pub(super) id: u32,
+}
+
 impl Dictionary {
-    pub(super) fn id(&mut self, value: &str) -> Result<u32> {
-        if let Some(&id) = self.ids.get(value) {
-            return Ok(id);
+    pub(super) fn intern(&mut self, value: &str) -> Result<Label> {
+        if let Some((name, &id)) = self.ids.get_key_value(value) {
+            return Ok(Label {
+                name: Arc::clone(name),
+                id,
+            });
         }
         self.bytes = self.bytes.saturating_add(value.len());
         if self.ids.len() >= 1_048_576 || self.bytes > MAX_LABEL_BYTES {
             return Err(invalid("review interval dictionary exceeds its capacity"));
         }
         let id = self.ids.len() as u32;
-        self.ids.insert(value.to_owned(), id);
-        Ok(id)
+        let name = Arc::<str>::from(value);
+        self.ids.insert(Arc::clone(&name), id);
+        Ok(Label { name, id })
     }
 
     pub(super) fn len(&self) -> usize {
@@ -64,10 +76,18 @@ pub(super) struct Groups {
     outcomes: HashMap<[Option<u32>; 3], u16>,
     facets: HashMap<(u32, Option<u32>), u16>,
     activities: HashSet<(u16, u32)>,
+    previous: Option<Previous>,
     pub(super) metrics: Vec<IntervalMetrics>,
 }
 
-#[derive(Debug, Default)]
+struct Previous {
+    work: [Option<Label>; 3],
+    phase: Label,
+    activity: Label,
+    membership: Membership,
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct IntervalReport {
     pub(crate) outcomes: BTreeMap<String, IntervalMetrics>,
     pub(crate) facets: BTreeMap<String, IntervalMetrics>,
@@ -81,6 +101,7 @@ impl Groups {
             outcomes: HashMap::new(),
             facets: HashMap::new(),
             activities: HashSet::new(),
+            previous: None,
             metrics: vec![IntervalMetrics::default(); 3],
         }
     }
@@ -91,34 +112,56 @@ impl Groups {
         phase: &str,
         activity: &str,
     ) -> Result<Membership> {
-        let outcome = if work[2].is_some() {
+        // All rows without an outcome contribute to the same unattributed
+        // bucket. Never retain their otherwise unused project/stream labels.
+        let work = if work[2].is_some() { work } else { [None; 3] };
+        if let Some(previous) = &self.previous
+            && previous.phase.name.as_ref() == phase
+            && previous.activity.name.as_ref() == activity
+            && previous
+                .work
+                .each_ref()
+                .map(|field| field.as_ref().map(|label| label.name.as_ref()))
+                == work
+        {
+            return Ok(previous.membership);
+        }
+        let (work, outcome) = if work[2].is_some() {
             let [project, stream, outcome] =
-                work.map(|field| field.map(|value| self.names.id(value)).transpose());
-            index(
+                work.map(|field| field.map(|value| self.names.intern(value)).transpose());
+            let work = [project?, stream?, outcome?];
+            let id = index(
                 &mut self.metrics,
                 &mut self.outcomes,
-                [project?, stream?, outcome?],
-            )?
+                work.each_ref()
+                    .map(|field| field.as_ref().map(|label| label.id)),
+            )?;
+            (work, id)
         } else {
-            UNATTRIBUTED
+            ([None, None, None], UNATTRIBUTED)
         };
-        let phase_name = self.names.id(phase)?;
-        let activity_name = self.names.id(activity)?;
-        self.activities.insert((outcome, activity_name));
+        let phase = self.names.intern(phase)?;
+        let activity = self.names.intern(activity)?;
+        self.activities.insert((outcome, activity.id));
         if self.activities.len() > MAX_MEMBERSHIPS {
             return Err(invalid("review row selection exceeds its bounded capacity"));
         }
-        let phase = index(&mut self.metrics, &mut self.facets, (phase_name, None))?;
-        let activity = index(
-            &mut self.metrics,
-            &mut self.facets,
-            (phase_name, Some(activity_name)),
-        )?;
-        Ok(Membership {
+        let membership = Membership {
             outcome,
+            phase: index(&mut self.metrics, &mut self.facets, (phase.id, None))?,
+            activity: index(
+                &mut self.metrics,
+                &mut self.facets,
+                (phase.id, Some(activity.id)),
+            )?,
+        };
+        self.previous = Some(Previous {
+            work,
             phase,
             activity,
-        })
+            membership,
+        });
+        Ok(membership)
     }
 
     // Encode only final labels, not one JSON array per operation. Keep the
