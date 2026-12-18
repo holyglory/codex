@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use pretty_assertions::assert_eq;
@@ -13,8 +12,7 @@ use crate::review_worker::TIME_LIMIT;
 #[test]
 #[ignore = "requires a private replay in a dedicated nextest process"]
 fn private_replay_large_chat_reviews() -> Result<()> {
-    let root = PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
-    assert!(root.join(".private-replay").is_file());
+    let root = crate::projection_storage::tests::private_replay_root();
     super::limits::enforce()?;
     let mut passes = 0;
     loop {

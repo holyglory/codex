@@ -29,11 +29,23 @@ fn metadata_files(root: &Path) -> Result<std::collections::BTreeMap<std::path::P
     Ok(files)
 }
 
+pub(crate) fn private_replay_root() -> std::path::PathBuf {
+    // option_env! registers the replay tree as a compile-time dependency
+    // even when a normal test build leaves it unset.
+    let tree = std::env::var("CODEX_USAGE_REPLAY_TREE").expect("private replay source tree");
+    assert_eq!(option_env!("CODEX_USAGE_REPLAY_TREE"), Some(tree.as_str()));
+    eprintln!("Verified usage replay binary for {tree}");
+    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
+    assert!(root.join(".private-replay").is_file());
+    // An older cached binary may not know about the compile-time check.
+    std::fs::write(root.join(".verified-replay-tree"), tree).expect("record replay identity");
+    root
+}
+
 #[test]
 #[ignore = "requires isolated copies of the complete global review inputs"]
 fn private_replay_rebuilds_global_review() -> Result<()> {
-    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
-    assert!(root.join(".private-replay").is_file());
+    let root = private_replay_root();
     verify_private_global_review(&root)
 }
 
@@ -190,8 +202,7 @@ fn private_replay_keeps_reports_advancing() -> Result<()> {
     use crate::review_projection::load_review_projection_shared;
     use std::time::Instant;
 
-    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
-    assert!(root.join(".private-replay").is_file());
+    let root = private_replay_root();
     let oldest = UsageReader::open_at(&root)?;
     let journal = UsageJournal::new(root.join("events.jsonl"));
     let target = journal.checkpoint()?;
@@ -393,8 +404,7 @@ fn private_replay_bounds_raw_pages() -> Result<()> {
     use std::time::Duration;
     use std::time::Instant;
 
-    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
-    assert!(root.join(".private-replay").is_file());
+    let root = private_replay_root();
     let private = || {
         fs::read_to_string("/proc/self/smaps_rollup")
             .unwrap()

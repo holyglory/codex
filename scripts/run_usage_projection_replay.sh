@@ -5,6 +5,11 @@ set -euo pipefail
 umask 077
 source_root="$HOME/.codex/usage-v2"
 mode=${2:-projection}
+# Cargo can otherwise reuse a newer binary from an older checkout sharing
+# the same target directory. The private tests also check this at runtime.
+usage_tree=$(git rev-parse --verify HEAD:codex-rs/usage)
+export CODEX_USAGE_REPLAY_TREE="$usage_tree"
+printf 'Usage replay source tree %s\n' "$usage_tree"
 options=(--success-output immediate)
 suite=projection_storage::tests
 case "$mode" in
@@ -21,11 +26,6 @@ case "$mode" in
     ;;
   global)
     check=private_replay_rebuilds_global_review
-    # Control and candidate checkouts can have identically named cargo
-    # artifacts and older source mtimes. Never run one tree's binary on the other.
-    usage_tree=$(git rev-parse --verify HEAD:codex-rs/usage)
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?}/$usage_tree"
-    printf 'Global review source tree %s\n' "$usage_tree"
     ;;
   *) exit 2 ;;
 esac
@@ -195,3 +195,7 @@ if [[ "$mode" != chats ]]; then export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1; fi
 if [[ "$mode" == global || "$mode" == chats ]]; then export CODEX_USAGE_PROFILE_REPORT=1; fi
 CODEX_USAGE_REPLAY_ROOT="$root" just test --locked "${options[@]}" -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
   -E "test(=${suite}::$check)"
+if [[ ! -f "$root/.verified-replay-tree" || $(<"$root/.verified-replay-tree") != "$usage_tree" ]]; then
+  echo "Usage replay did not verify the requested source tree" >&2
+  exit 1
+fi
