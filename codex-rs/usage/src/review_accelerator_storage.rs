@@ -118,6 +118,7 @@ fn exists(path: &Path) -> io::Result<bool> {
 pub(super) enum Contents {
     Parquet,
     IdFilter,
+    Blocks,
 }
 
 impl Contents {
@@ -125,6 +126,7 @@ impl Contents {
         match self {
             Self::Parquet => ".parquet",
             Self::IdFilter => ".ids",
+            Self::Blocks => ".blocks",
         }
     }
 
@@ -209,7 +211,11 @@ pub(super) fn load(root: &Path) -> Option<Index> {
     index
         .timelines
         .retain(|_, run| valid(Contents::Parquet, run) && run.source_count == 1 && run.rows > 0);
+    index
+        .blocks
+        .retain(|_, run| valid(Contents::Blocks, run) && run.source_count == 1);
     if used > DISK_BUDGET {
+        index.blocks.clear();
         index.timelines.clear();
         index.measurements.clear();
     }
@@ -260,6 +266,7 @@ impl<'a> Writer<'a> {
             .chain(&index.contributions)
             .chain(index.measurements.values())
             .chain(index.timelines.values())
+            .chain(index.blocks.values())
             .chain(
                 index
                     .proof
@@ -273,10 +280,11 @@ impl<'a> Writer<'a> {
         for entry in fs::read_dir(self.root.join(MARKERS))? {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(name) = name
-                .to_str()
-                .filter(|name| valid_name(name) || Contents::IdFilter.accepts(name))
-            else {
+            let Some(name) = name.to_str().filter(|name| {
+                valid_name(name)
+                    || Contents::IdFilter.accepts(name)
+                    || Contents::Blocks.accepts(name)
+            }) else {
                 continue;
             };
             if !entry.file_type()?.is_file() {

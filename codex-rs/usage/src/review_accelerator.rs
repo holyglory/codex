@@ -16,6 +16,10 @@ use crate::review_projection::ReviewContributionFragment as Fragment;
 use crate::review_projection::ReviewProjectionDescriptor as Descriptor;
 use crate::review_storage::MAX_PARQUET_FILES;
 
+#[path = "review_accelerator_blocks.rs"]
+mod blocks;
+pub(crate) use blocks::MAX_BLOCK_BYTES;
+pub(crate) use blocks::ThreadWriter;
 #[path = "review_accelerator_maintenance.rs"]
 mod maintenance;
 #[path = "review_accelerator_measurements.rs"]
@@ -47,6 +51,8 @@ struct Index {
     measurements: BTreeMap<String, Run>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     timelines: BTreeMap<String, Run>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    blocks: BTreeMap<String, Run>,
 }
 
 /// The exact canonical page commitments at the last completed pass. The
@@ -92,6 +98,7 @@ pub(crate) struct Selection {
     operation_proofs: Vec<proof::Proof>,
     measurements: measurements::Inputs,
     timelines: timeline::Inputs,
+    blocks: blocks::Inputs,
     full_contribution_window: bool,
 }
 
@@ -241,6 +248,7 @@ impl Selection {
             });
         // Explicit token links can name an operation in another thread or
         // time range. Their exclusion filters must never be window-pruned.
+        self.blocks = blocks::Inputs::new(&mut index);
         self.operation_proofs = index.operation_proofs;
         // Exact dimension and interval predicates are still applied by
         // ReportQuery, including journal replacements and late corrections.

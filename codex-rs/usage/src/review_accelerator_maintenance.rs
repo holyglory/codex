@@ -353,6 +353,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             || !index.operation_proofs.is_empty()
             || !index.measurements.is_empty()
             || !index.timelines.is_empty()
+            || !index.blocks.is_empty()
         {
             writer.publish(&mut Index::default())?;
             writer.sweep(&Index::default())?;
@@ -457,14 +458,23 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             .index
             .refresh_measurements(&mut builder.writer, started, PASS);
     // On failure sweep the unfinished copy before permitting another write.
-    let pending_supplements = pending_measurements.and_then(|more| {
-        if more {
-            return Ok(true);
-        }
-        builder
-            .index
-            .refresh_timelines(&mut builder.writer, started, PASS)
-    });
+    let pending_supplements = pending_measurements
+        .and_then(|more| {
+            if more {
+                return Ok(true);
+            }
+            builder
+                .index
+                .refresh_timelines(&mut builder.writer, started, PASS)
+        })
+        .and_then(|more| {
+            if more {
+                return Ok(true);
+            }
+            builder
+                .index
+                .refresh_blocks(&mut builder.writer, started, PASS)
+        });
     tail.retain(|fragment| !builder.covered.contains(&fragment.file));
     if !pages.is_empty()
         && tail.len() <= MAX_PARQUET_FILES
