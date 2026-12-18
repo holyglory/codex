@@ -32,7 +32,7 @@ use crate::review_storage::segment_path;
 
 const BATCH_ROWS: usize = 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BorrowedOperation<'a> {
     pub(crate) kind: &'a str,
     pub(crate) thread_id: Option<&'a str>,
@@ -173,7 +173,12 @@ impl Window<'_> {
             .map_err(columnar)?;
         for batch in reader {
             check()?;
-            self.expand(&StructArray::from(batch.map_err(columnar)?), source, visit)?;
+            Self::expand(
+                &StructArray::from(batch.map_err(columnar)?),
+                source,
+                Some(self),
+                &mut |_, row| visit(row),
+            )?;
         }
         Ok(())
     }
@@ -256,13 +261,68 @@ impl<'a> Lists<'a> {
     }
 }
 
+/// Maintenance reads the entire pinned timeline, including open operations
+/// and extreme timestamps. Limit the number of nested lists held at once.
+pub(super) fn visit_timeline(
+    source: &Path,
+    mut visit: impl FnMut(u64, BorrowedOperation<'_>) -> Result<()>,
+) -> Result<()> {
+    check()?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(File::open(source)?).map_err(columnar)?;
+    let projected = OPERATION_FACTS.split(',').map(str::trim).chain([
+        "first_sequence",
+        "intervals",
+        "operation_ids",
+    ]);
+    let mask = ProjectionMask::columns(builder.parquet_schema(), projected);
+    let mut remaining = usize::try_from(builder.metadata().file_metadata().num_rows())
+        .map_err(|_| invalid("invalid timeline row count"))?;
+    let reader = builder
+        .with_projection(mask)
+        .with_batch_size(32)
+        .build()
+        .map_err(columnar)?;
+    for batch in reader {
+        check()?;
+        let rows = StructArray::from(batch.map_err(columnar)?);
+        remaining = remaining
+            .checked_sub(rows.len())
+            .ok_or_else(|| invalid("extra timeline rows"))?;
+        Window::expand(&rows, Source::Timeline, /*window*/ None, &mut visit)?;
+    }
+    if remaining != 0 {
+        return Err(invalid("incomplete operation timeline"));
+    }
+    check()
+}
+
+pub(super) fn includes(
+    excluded: &HashSet<u64>,
+    range: TimeRange,
+    first_sequence: u64,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> bool {
+    (excluded.is_empty() || !excluded.contains(&first_sequence))
+        && start.is_none_or(|value| value < range.end_ms())
+        && end.is_none_or(|value| {
+            value > range.start_ms() || (value == range.start_ms() && start == Some(value))
+        })
+}
+
 impl Window<'_> {
     fn expand(
-        &self,
         rows: &StructArray,
         source: Source,
-        visit: &mut impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+        window: Option<&Self>,
+        visit: &mut impl FnMut(u64, BorrowedOperation<'_>) -> Result<()>,
     ) -> Result<()> {
+        let threads = if window.is_none() {
+            Some(column::<StringArray>(rows, "thread_id")?)
+        } else {
+            None
+        };
         let flat = Times::new(rows, source)?;
         let lists = match source {
             Source::Timeline => Some(Lists::new(rows)?),
@@ -284,6 +344,12 @@ impl Window<'_> {
         let retries = optional::<StringArray>(rows, source, "retry_of_operation_id")?;
         let rework = optional::<StringArray>(rows, source, "rework_of_operation_id")?;
         for row in 0..rows.len() {
+            let Some(thread) = window
+                .map(|w| w.thread)
+                .or_else(|| threads.and_then(|values| value(values, row)))
+            else {
+                continue;
+            };
             let kind = value(kinds, row).ok_or_else(|| invalid("missing operation kind"))?;
             let response_id = value(responses, row);
             let retry_of_operation_id = retries.and_then(|values| value(values, row));
@@ -343,43 +409,46 @@ impl Window<'_> {
                 let first_sequence = value(times.sequence, index)
                     .filter(|sequence| *sequence != 0)
                     .ok_or_else(|| invalid("missing operation address"))?;
-                if self.excluded.contains(&first_sequence) {
-                    continue;
-                }
                 let started_at_ms = times.start.and_then(|values| value(values, index));
                 let ended_at_ms = times.end.and_then(|values| value(values, index));
-                if started_at_ms.is_some_and(|start| start >= self.range.end_ms())
-                    || ended_at_ms.is_some_and(|end| {
-                        end < self.range.start_ms()
-                            || (end == self.range.start_ms() && started_at_ms != Some(end))
-                    })
+                if let Some(window) = window
+                    && !includes(
+                        window.excluded,
+                        window.range,
+                        first_sequence,
+                        started_at_ms,
+                        ended_at_ms,
+                    )
                 {
                     continue;
                 }
-                visit(BorrowedOperation {
-                    kind,
-                    thread_id: Some(self.thread),
-                    repository_id,
-                    tool,
-                    phase,
-                    activity,
-                    classification,
-                    outcome,
-                    agent_id,
-                    work_native_project_id,
-                    workstream_id,
-                    work_outcome_id,
-                    operation_id: value(operation_ids, address)
-                        .ok_or_else(|| invalid("missing operation ID"))?,
-                    response_id,
-                    started_at_ms,
-                    ended_at_ms,
-                    terminal_observed: value(times.terminal, index)
-                        .ok_or_else(|| invalid("missing operation terminal observation"))?,
-                    attempt_number: value(times.attempt, index),
-                    retry_of_operation_id,
-                    rework_of_operation_id,
-                })?;
+                visit(
+                    first_sequence,
+                    BorrowedOperation {
+                        kind,
+                        thread_id: Some(thread),
+                        repository_id,
+                        tool,
+                        phase,
+                        activity,
+                        classification,
+                        outcome,
+                        agent_id,
+                        work_native_project_id,
+                        workstream_id,
+                        work_outcome_id,
+                        operation_id: value(operation_ids, address)
+                            .ok_or_else(|| invalid("missing operation ID"))?,
+                        response_id,
+                        started_at_ms,
+                        ended_at_ms,
+                        terminal_observed: value(times.terminal, index)
+                            .ok_or_else(|| invalid("missing operation terminal observation"))?,
+                        attempt_number: value(times.attempt, index),
+                        retry_of_operation_id,
+                        rework_of_operation_id,
+                    },
+                )?;
             }
         }
         Ok(())
