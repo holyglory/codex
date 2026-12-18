@@ -409,5 +409,93 @@ fn raw_pages_merge_entity_states_corrections_and_late_tail_across_batches() -> R
             ..Default::default()
         }
     );
+
+    // An unindexed snapshot can repeat an ID in a later shard. A narrower
+    // schema must not change its winner or count its tokens a second time.
+    let mut unindexed = reader;
+    let connection = crate::duckdb_connection::open_in_memory().map_err(query_error)?;
+    let first_file = &published.segment_files[0];
+    let source = parquet_source(
+        &unindexed.root.join("segments"),
+        std::slice::from_ref(first_file),
+        RECORD_COLUMNS,
+    )?;
+    let legacy = "duplicate.parquet";
+    crate::review_storage::write_query(
+        &connection,
+        &unindexed.root,
+        legacy,
+        &format!(
+            "SELECT * EXCLUDE(context_size,cost_provenance,actual_billing_micros) REPLACE (999::UBIGINT AS input_tokens) FROM ({source})"
+        ),
+    )?;
+    let manifest = std::sync::Arc::make_mut(&mut unindexed.manifest);
+    manifest.id_index_file = None;
+    manifest.segment_files.push(legacy.into());
+    let digest = |page: Vec<crate::RepositoryUsage>| {
+        page.into_iter()
+            .map(|r| {
+                (
+                    r.id,
+                    r.first_observed_at_ms,
+                    r.last_observed_at_ms,
+                    r.totals,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        digest(unindexed.repositories(all, &filter, /*after*/ None, /*limit*/ 1)?),
+        digest(rows)
+    );
+    let state_page = unindexed.page(all, &filter, states, /*after*/ None, /*limit*/ 1)?;
+    assert_eq!(
+        (state_page.records, state_page.next),
+        (first.records, first.next)
+    );
+    assert_eq!(
+        unindexed
+            .page(
+                all,
+                &filter,
+                RecordKind::All,
+                /*after*/ None,
+                /*limit*/ 2
+            )?
+            .records[1],
+        expected[0]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_evicted_entity_is_replayed_with_its_earliest_and_latest_states() -> Result<()> {
+    // Model a few large keys without allocating a multi-megabyte fixture.
+    let mut pages = Vec::new();
+    key_windows(
+        |window| {
+            for (id, value) in [("c", 2), ("a", 3), ("b", 9), ("c", 5), ("b", 7), ("a", 4)] {
+                window.insert(id.to_owned(), value, 5 * 1024 * 1024, |old, new| old < new);
+            }
+            Ok(())
+        },
+        |winners| {
+            pages.push(
+                winners
+                    .into_iter()
+                    .map(|(key, (value, _))| (key, value))
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        },
+    )?;
+    assert_eq!(
+        pages,
+        vec![
+            vec![("a".to_string(), 4)],
+            vec![("b".to_string(), 9)],
+            vec![("c".to_string(), 5)]
+        ]
+    );
     Ok(())
 }

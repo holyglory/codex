@@ -182,7 +182,11 @@ fn published_ids(
         && candidates.len().saturating_mul(index.runs.len()) <= 256
     {
         let ids = candidates.iter().copied().map(str::to_string).collect();
-        if let Ok(lookup) = crate::lookup_ids(root, &index, &ids) {
+        // Below the retention frontier a missing ID is inconclusive. Keep
+        // checking the pinned raw files for those older first writes.
+        if let Ok(lookup) = crate::lookup_ids(root, &index, &ids)
+            && (index.retained_from_at_ms.is_none() || lookup.found.len() == ids.len())
+        {
             return Ok(lookup.found.into_keys().collect());
         }
     }
