@@ -1,6 +1,7 @@
 use super::*;
 use codex_core::TurnInputRequest;
 use codex_core::UsageWorkAction;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::user_input::UserInput;
 use codex_usage::TimeRange;
@@ -297,9 +298,12 @@ fn compaction_success(backend: &str) -> ResponseTemplate {
     ]))
 }
 
+#[test_case::test_case(usage_rejection(); "usage_limit")]
+#[test_case::test_case(model_access::rejection("gpt-5.5"); "model_access")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn required_compaction_and_following_sampling_can_switch_accounts_in_the_same_turn()
--> Result<()> {
+async fn required_compaction_and_following_sampling_can_switch_accounts_in_the_same_turn(
+    rejection: ResponseTemplate,
+) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     for backend in ["local", "remote"] {
         let server = responses::start_mock_server().await;
@@ -311,9 +315,9 @@ async fn required_compaction_and_following_sampling_can_switch_accounts_in_the_s
                     responses::ev_assistant_message("seed", "Before compaction"),
                     responses::ev_completed_with_tokens("seed", /*total_tokens*/ 200_000),
                 ])),
-                usage_rejection(),
+                rejection.clone(),
                 compaction_success(backend),
-                usage_rejection(),
+                rejection.clone(),
                 responses::sse_response(responses::sse(vec![
                     responses::ev_function_call(
                         "list",
@@ -771,8 +775,10 @@ async fn required_compaction_refuses_started_responses_pins_and_unavailable_back
     Ok(())
 }
 
+#[test_case::test_case(usage_rejection(); "usage_limit")]
+#[test_case::test_case(model_access::rejection("gpt-5.5"); "model_access")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn usage_limit_failover_keeps_completed_tools_and_usage_lineage() -> Result<()> {
+async fn account_failover_keeps_completed_tools_and_usage_lineage(rejection: ResponseTemplate) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
@@ -786,7 +792,7 @@ async fn usage_limit_failover_keeps_completed_tools_and_usage_lineage() -> Resul
             }).to_string()),
             responses::ev_completed_with_tokens("tool", /*total_tokens*/ 11),
         ])),
-            usage_rejection(),
+            rejection,
             responses::sse_response(responses::sse(vec![
                 responses::ev_response_created("backup-tool"),
                 responses::ev_function_call("list", "account_management", "{\"action\":\"list\"}"),
@@ -902,9 +908,13 @@ async fn usage_limit_failover_keeps_completed_tools_and_usage_lineage() -> Resul
     Ok(())
 }
 
+#[test_case::test_case(usage_rejection(), CodexErrorInfo::UsageLimitExceeded; "usage_limit")]
+#[test_case::test_case(model_access::rejection("gpt-5.5"), CodexErrorInfo::ModelNotFound; "model_access")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn usage_limit_failover_respects_pins_manual_external_unknown_and_exhausted_profiles()
--> Result<()> {
+async fn account_failover_respects_pins_manual_external_unknown_and_exhausted_profiles(
+    rejection: ResponseTemplate,
+    expected_error: CodexErrorInfo,
+) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     for case in [
         "pinned",
@@ -943,9 +953,9 @@ async fn usage_limit_failover_respects_pins_manual_external_unknown_and_exhauste
             }
             script.push(responses::sse_response(responses::sse(events)));
         }
-        script.push(usage_rejection());
+        script.push(rejection.clone());
         if case == "exhausted" {
-            script.push(usage_rejection());
+            script.push(rejection.clone());
         }
         let mock = responses::mount_response_sequence(&server, script).await;
         let test = failover_builder(home, &server)
@@ -968,8 +978,8 @@ async fn usage_limit_failover_respects_pins_manual_external_unknown_and_exhauste
         )
         .await?;
         assert!(events.iter().any(|event| matches!(event, EventMsg::Error(error)
-            if error.codex_error_info == Some(codex_protocol::protocol::CodexErrorInfo::UsageLimitExceeded))),
-            "{case}: expected a usage-limit error; observed errors: {:?}", error_summaries(&events));
+            if error.codex_error_info.as_ref() == Some(&expected_error))),
+            "{case}: expected {expected_error:?}; observed errors: {:?}", error_summaries(&events));
         let expected = match case {
             "external" => vec![Some("Bearer external".to_string())],
             "exhausted" => vec![
@@ -993,11 +1003,13 @@ async fn usage_limit_failover_respects_pins_manual_external_unknown_and_exhauste
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<()> {
+async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     for (case, expect_failover) in [
         ("codex", true),
         ("codex-partial", false),
+        ("model-access", true),
+        ("model-access-partial", false),
         ("premium", true),
         ("premium-prior-account", true),
         ("premium-partial", false),
@@ -1052,8 +1064,14 @@ async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<(
             rejection.push(responses::ev_message_item_added("partial", ""));
             rejection.push(responses::ev_output_text_delta("Already visible"));
         }
-        let rejection_error =
-            json!({"type": "error", "status": 429, "error": error, "headers": headers});
+        let rejection_error = if case.starts_with("model-access") {
+            json!({"type": "response.failed", "response": {"error": {
+                "code": "model_not_found",
+                "message": "The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account."
+            }}})
+        } else {
+            json!({"type": "error", "status": 429, "error": error, "headers": headers})
+        };
         rejection.push(rejection_error.clone());
         let mut connections = vec![vec![
             vec![
@@ -1076,7 +1094,7 @@ async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<(
         let test = failover_builder(home, &probes)
             .build_with_websocket_server(&server)
             .await?;
-        let events = turn_events(&test, "Finish this same turn after a weekly rejection").await?;
+        let events = turn_events(&test, "Finish this same turn after an account rejection").await?;
         assert_eq!(
             events
                 .iter()
@@ -1115,3 +1133,5 @@ async fn websocket_usage_limit_failover_requires_no_response_items() -> Result<(
 
 #[path = "account_capacity_failover_tests.rs"]
 mod capacity;
+#[path = "account_model_access_tests.rs"]
+mod model_access;

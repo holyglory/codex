@@ -749,14 +749,26 @@ pub(crate) async fn run_turn(
                 continue;
             }
         }
+        let model = &step_context.settings.model_info.slug;
+        let switch_account = if let Err(error) = &sampling_request_result {
+            if let CodexErrorDetails::UsageLimitReached(limit) = error.details() {
+                sess.record_usage_limit_rejection(&turn_context, limit).await
+                    && !response_progress.blocks_account_switch(error)
+            } else {
+                !response_progress.blocks_account_switch(error)
+                    && sess.record_model_access_rejection(
+                        &turn_context,
+                        client_session.local_profile_id(),
+                        model,
+                        error,
+                    )
+            }
+        } else {
+            false
+        };
         // Keep profile probing out of the common turn future's inline storage.
-        if let Err(error) = &sampling_request_result
-            && let CodexErrorDetails::UsageLimitReached(limit) = error.details()
-            && sess
-                .record_usage_limit_rejection(&turn_context, limit)
-                .await
-            && !response_progress.blocks_account_switch(error)
-            && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context))
+        if switch_account
+            && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context, model))
                 .or_cancel(&cancellation_token)
                 .await?
         {
@@ -2465,7 +2477,11 @@ async fn run_sampling_request(
                 CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::Fatal(_) => {
                     return Err(err);
                 }
-                _ if is_terminal_sampling_outcome(&err) => return Err(err),
+                _ if is_terminal_sampling_outcome(&err)
+                    || super::account_routing::is_model_access_rejection(
+                        &err,
+                        &step_context.settings.model_info.slug,
+                    ) => return Err(err),
                 _ => err,
             },
         };
@@ -2511,7 +2527,10 @@ async fn run_sampling_request(
         }
         if retry_state.capacity_failover_requested(&err)
             && !response_progress.blocks_account_switch(&err)
-            && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context))
+            && let Some(next_turn) = Box::pin(sess.failover_turn_auth(
+                &turn_context,
+                &step_context.settings.model_info.slug,
+            ))
                 .or_cancel(&cancellation_token)
                 .await?
         {

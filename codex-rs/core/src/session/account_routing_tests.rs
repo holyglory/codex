@@ -108,11 +108,12 @@ async fn rejected_profiles_survive_same_turn_reentry_and_authentication_forks() 
             RegistryStoreError::NotFound
         ))
     ));
-    assert!(session.failover_turn_auth(&initial).await.is_none());
+    let model = &initial.model_info().slug;
+    assert!(session.failover_turn_auth(&initial, model).await.is_none());
     std::fs::rename(unavailable, store.registry_path())?;
 
     let backup = session
-        .failover_turn_auth(&initial)
+        .failover_turn_auth(&initial, model)
         .await
         .expect("eligible backup");
     assert_eq!(backup.local_profile_id(), Some(accounts[1].id.to_string()));
@@ -128,7 +129,7 @@ async fn rejected_profiles_survive_same_turn_reentry_and_authentication_forks() 
     );
     // Both profiles still have available cached capacity. Only this logical turn's rejection
     // history prevents returning to A when B rejects after the sampling loop is entered again.
-    assert!(session.failover_turn_auth(&backup).await.is_none());
-    assert!(session.failover_turn_auth(&initial).await.is_none());
+    assert!(session.failover_turn_auth(&backup, model).await.is_none());
+    assert!(session.failover_turn_auth(&initial, model).await.is_none());
     Ok(())
 }

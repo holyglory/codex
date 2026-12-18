@@ -1446,9 +1446,16 @@ impl Session {
                     namespaces,
                 )
             });
+        let model_info = session_configuration
+            .step_settings
+            .resolve_model_info(
+                self.services.models_manager.as_ref(),
+                &session_configuration.model_info_overrides,
+            )
+            .await;
         // Profile selection can probe credentials while this context is built during startup.
         // Keep that request state off the session initialization poll stack.
-        let turn_auth = Box::pin(self.select_turn_auth(&per_turn_config, build_mode)).await;
+        let turn_auth = Box::pin(self.select_turn_auth(&per_turn_config, &model_info.slug, build_mode)).await;
         let turn_auth_manager = turn_auth
             .lease
             .as_ref()
@@ -1472,13 +1479,6 @@ impl Session {
         } else {
             None
         };
-        let model_info = session_configuration
-            .step_settings
-            .resolve_model_info(
-                self.services.models_manager.as_ref(),
-                &session_configuration.model_info_overrides,
-            )
-            .await;
         let multi_agent_version = match build_mode {
             TurnContextBuildMode::Full
             | TurnContextBuildMode::ContextOnly

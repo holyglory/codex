@@ -376,7 +376,8 @@ async fn run_remote_compaction_request_v2(
     retry_state
         .request_store
         .insert(crate::client::ForegroundCompactionCapacity);
-    let mut step_context = Arc::clone(step_context);
+    // A previous-model request or audio retry may already have changed the turn owner.
+    let mut step_context = sess.reconcile_compaction_step_auth(step_context).await;
     if let Some(lease) = step_context
         .turn
         .extension_data
@@ -450,7 +451,8 @@ async fn run_remote_compaction_request_v2(
             Err(err) => {
                 if let Some(next) = sess
                     .try_compaction_auth_failover(
-                        turn_context,
+                        &step_context,
+                        client_session.local_profile_id(),
                         compaction_metadata,
                         response_progress.blocks_account_switch(&err),
                         &err,

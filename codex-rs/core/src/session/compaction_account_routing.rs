@@ -4,7 +4,10 @@ use super::session::Session;
 use super::step_context::StepContext;
 use super::turn_context::TurnContext;
 use crate::client::LongCapacityRejections;
+use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::responses_metadata::CompactionTurnMetadata;
+use codex_account_registry::AccountId;
+use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionTrigger;
 use codex_login::AuthManagerLease;
@@ -16,12 +19,27 @@ use std::sync::Arc;
 impl Session {
     pub(crate) async fn try_compaction_auth_failover(
         &self,
-        turn: &Arc<TurnContext>,
+        step: &StepContext,
+        sending_account: Option<&AccountId>,
         metadata: CompactionTurnMetadata,
         response_started: bool,
         error: &CodexErr,
         request_store: &codex_extension_api::ExtensionData,
     ) -> Result<Option<Arc<TurnContext>>> {
+        let turn = &step.turn;
+        // Local compaction sends initial turn settings, remote sends the captured step.
+        let model = match metadata.implementation() {
+            CompactionImplementation::Responses => &turn.model_info().slug,
+            CompactionImplementation::ResponsesCompactionV2 => &step.settings.model_info.slug,
+        };
+        let can_switch = !response_started
+            && matches!(metadata.trigger(), CompactionTrigger::Auto)
+            && matches!(
+                metadata.phase(),
+                CompactionPhase::PreTurn | CompactionPhase::MidTurn | CompactionPhase::PostTurn
+            );
+        let model_rejected = can_switch
+            && self.record_model_access_rejection(turn, sending_account, model, error);
         let streak = request_store.get_or_init(LongCapacityRejections::default);
         let rejected = match error.details() {
             CodexErrorDetails::UsageLimitReached(limit) => {
@@ -31,24 +49,25 @@ impl Session {
             CodexErrorDetails::ServerOverloaded => streak.reached_threshold(),
             _ => {
                 streak.reset();
-                false
+                model_rejected
             }
         };
-        if !rejected
-            || response_started
-            || !matches!(metadata.trigger(), CompactionTrigger::Auto)
-            || !matches!(
-                metadata.phase(),
-                CompactionPhase::PreTurn | CompactionPhase::MidTurn | CompactionPhase::PostTurn
-            )
-        {
+        if !rejected || !can_switch {
             return Ok(None);
         }
         let previous = self
             .turn_context_for_sub_id(&turn.sub_id)
             .await
             .ok_or(CodexErr::TurnAborted)?;
-        let Some(next) = Box::pin(self.failover_turn_auth(turn)).await else {
+        // A retired previous model should not force an otherwise healthy chat off
+        // its account. The remote compactor tries the current model first.
+        if model_rejected
+            && matches!(metadata.implementation(), CompactionImplementation::ResponsesCompactionV2)
+            && should_retry_with_current_model(error, turn, &previous)
+        {
+            return Ok(None);
+        }
+        let Some(next) = Box::pin(self.failover_turn_auth(turn, model)).await else {
             return Ok(None);
         };
         let next = Arc::new(next);

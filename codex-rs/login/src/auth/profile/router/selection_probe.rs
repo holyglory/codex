@@ -21,6 +21,7 @@ use super::AuthManagerLease;
 use super::MAX_LIMIT_AGE_SECONDS;
 use super::ProfileAuthRouter;
 use super::ProfileAuthRouterError;
+use super::ProfileSelection;
 use super::RouterExternalAuthState;
 use super::SharedProfileAuthRouter;
 use super::router_state_error;
@@ -47,6 +48,26 @@ struct AccountRoutingConstraints<'a> {
 }
 
 impl SharedProfileAuthRouter {
+    /// Rank automatic candidates for the exact model about to be requested.
+    pub fn for_model(&self, model: &str) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            model: Some(Arc::from(model)),
+        }
+    }
+
+    /// Deprioritize this account for one model without changing its quota or priority.
+    pub fn record_model_access_rejection(
+        &self,
+        account_id: &AccountId,
+        model: &str,
+        observed_at: i64,
+    ) -> Result<i64, ProfileAuthRouterError> {
+        self.inner.capacity_penalties
+            .record_model_access_rejection(account_id, model, observed_at)
+            .map_err(ProfileAuthRouterError::Authentication)
+    }
+
     /// Atomically replaces stale availability with an explicit provider usage rejection.
     /// A same-second preflight or concurrent observation cannot occupy a clear/write gap.
     pub fn record_usage_limit_rejection(
@@ -431,7 +452,7 @@ impl SharedProfileAuthRouter {
         let penalty_counts = self
             .inner
             .capacity_penalties
-            .active_penalty_counts(Utc::now().timestamp())
+            .active_penalty_counts(self.model.as_deref(), Utc::now().timestamp())
             .map_err(ProfileAuthRouterError::Authentication)?;
         let cache = self
             .inner
@@ -543,7 +564,8 @@ impl SharedProfileAuthRouter {
                 || cache.automatic_capacity(account, None, now, MAX_LIMIT_AGE_SECONDS)
                     == AutomaticCapacity::Included)
         {
-            let lease = register(router.lease(&registry, account_id)?)?;
+            let mut lease = register(router.lease(&registry, account_id)?)?;
+            lease.selection = ProfileSelection::Automatic { switched: false };
             return Ok(SelectionAttempt::Lease(Some(lease)));
         }
 
@@ -564,7 +586,10 @@ impl SharedProfileAuthRouter {
                 penalty_counts: Some(&penalty_counts),
                 ..SelectionConstraints::default()
             },
-            None => SelectionConstraints::default(),
+            None => SelectionConstraints {
+                penalty_counts: self.model.as_ref().map(|_| &penalty_counts),
+                ..SelectionConstraints::default()
+            },
         };
         if let Some(attempted) = attempted_probes
             && let Some(account_id) =

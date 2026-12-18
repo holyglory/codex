@@ -20,7 +20,10 @@ use codex_protocol::protocol::RateLimitWindow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+mod model_access;
 mod thread_assignment;
+
+pub(crate) use model_access::is_model_access_rejection;
 
 const WEEKLY_WINDOW_MINUTES: u16 = 7 * 24 * 60;
 
@@ -45,7 +48,7 @@ enum ProfileUsageLimit<'a> {
     ObservedWeekly(&'a RateLimitSnapshot),
 }
 
-/// Account switching is limited to the main Codex quota. Specific model limits,
+/// Quota-based switching is limited to the main Codex quota. Specific model limits,
 /// workspace spend caps and credit depletion retain their normal recovery path.
 fn profile_usage_limit<'a>(
     error: &UsageLimitReachedError,
@@ -299,7 +302,7 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "only one caller may transfer the turn's admission slot, and competing callers use try_lock"
     )]
-    pub(super) async fn failover_turn_auth(&self, turn: &TurnContext) -> Option<TurnContext> {
+    pub(super) async fn failover_turn_auth(&self, turn: &TurnContext, model: &str) -> Option<TurnContext> {
         let lease = turn.extension_data.get::<AuthManagerLease>()?;
         let account_id = managed_chatgpt_profile_id(lease.as_ref())?;
         let rejected = turn.extension_data.get_or_init(RejectedProfiles::default);
@@ -320,6 +323,7 @@ impl Session {
         let base_url = turn.config.chatgpt_base_url.clone();
         let factory = turn.config.http_client_factory();
         let lease = router
+            .for_model(model)
             .replace_rejected_turn_with_external_auth_and_probe(
                 external,
                 lease.as_ref(),
@@ -381,6 +385,7 @@ impl Session {
     pub(super) async fn select_turn_auth(
         &self,
         config: &Config,
+        model: &str,
         mode: TurnContextBuildMode,
     ) -> TurnAuth {
         let Some(router) = self
@@ -420,6 +425,7 @@ impl Session {
                 }
             }
         };
+        let router = router.for_model(model);
         let result = match mode {
             TurnContextBuildMode::StartupPrewarm
             | TurnContextBuildMode::ContextOnly

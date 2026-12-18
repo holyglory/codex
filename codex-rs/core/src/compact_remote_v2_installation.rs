@@ -184,6 +184,10 @@ async fn build_and_install_compaction(
                         if crate::tasks::ends_turn_as_interrupted(&fallback_error)
                             || crate::responses_retry::is_terminal_sampling_outcome(
                                 &fallback_error,
+                            )
+                            || crate::session::account_routing::is_model_access_rejection(
+                                &fallback_error,
+                                &replacement_step_context.settings.model_info.slug,
                             ) =>
                     {
                         return Err(fallback_error);

@@ -229,6 +229,8 @@ const MAX_LIMIT_AGE_SECONDS: i64 = 300;
 #[derive(Clone)]
 pub struct SharedProfileAuthRouter {
     inner: Arc<SharedRouterInner>,
+    // Per-call selection hint. Never change the model used by another concurrent turn.
+    model: Option<Arc<str>>,
 }
 
 impl fmt::Debug for SharedProfileAuthRouter {
@@ -240,6 +242,7 @@ impl fmt::Debug for SharedProfileAuthRouter {
 impl SharedProfileAuthRouter {
     pub fn new(auth_config: AuthConfig) -> Self {
         Self {
+            model: None,
             inner: Arc::new(SharedRouterInner {
                 capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
                 auth_config,
@@ -260,6 +263,7 @@ impl SharedProfileAuthRouter {
         upstream_auth_manager: Arc<AuthManager>,
     ) -> Self {
         Self {
+            model: None,
             inner: Arc::new(SharedRouterInner {
                 capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
                 auth_config,
@@ -281,6 +285,7 @@ impl SharedProfileAuthRouter {
         upstream_auth_manager: Arc<AuthManager>,
     ) -> Self {
         Self {
+            model: None,
             inner: Arc::new(SharedRouterInner {
                 capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
                 auth_config,
@@ -623,7 +628,13 @@ pub struct AccountLease {
     auth_manager: Arc<AuthManager>,
     _registration: Arc<LeaseRegistration>,
     turn_registration: Option<Arc<TurnRegistration>>,
-    automatic_switch: bool,
+    selection: ProfileSelection,
+}
+
+#[derive(Clone, Copy)]
+enum ProfileSelection {
+    Fixed,
+    Automatic { switched: bool },
 }
 
 #[derive(Clone)]
@@ -668,6 +679,13 @@ impl AuthManagerLease {
         self._account_lease.as_ref().map(AccountLease::account_id)
     }
 
+    /// Whether this request used automatic routing, including a retained chat assignment.
+    pub fn automatically_selected(&self) -> bool {
+        self._account_lease.as_ref().is_some_and(|lease| {
+            matches!(lease.selection, ProfileSelection::Automatic { .. })
+        })
+    }
+
     /// Releases the running-turn slot once execution ends, even if a tool retains credentials.
     pub fn release_turn(&self) {
         if let Some(registration) = self
@@ -695,7 +713,7 @@ impl Clone for AccountLease {
             auth_manager: Arc::clone(&self.auth_manager),
             _registration: Arc::clone(&self._registration),
             turn_registration: self.turn_registration.clone(),
-            automatic_switch: self.automatic_switch,
+            selection: self.selection,
         }
     }
 }
@@ -724,7 +742,7 @@ impl AccountLease {
     }
 
     pub fn automatic_switched(&self) -> bool {
-        self.automatic_switch
+        matches!(self.selection, ProfileSelection::Automatic { switched: true })
     }
 }
 
@@ -1096,7 +1114,11 @@ impl ProfileAuthRouter {
         let decision = select_account_with_constraints(&registry, cache, request, constraints)
             .map_err(ProfileAuthRouterError::Selection)?;
         let mut lease = self.lease(&registry, &decision.account_id)?;
-        lease.automatic_switch = decision.switched;
+        if registry.auto_selection.enabled && self.inner.process_pin.is_none() {
+            lease.selection = ProfileSelection::Automatic {
+                switched: decision.switched,
+            };
+        }
         Ok(lease)
     }
 
@@ -1309,7 +1331,7 @@ impl ProfileAuthRouter {
                 _use_guard: use_guard,
             }),
             turn_registration: None,
-            automatic_switch: false,
+            selection: ProfileSelection::Fixed,
         })
     }
 

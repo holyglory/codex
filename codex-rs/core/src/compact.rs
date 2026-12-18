@@ -376,7 +376,8 @@ async fn run_compact_task_inner_impl(
             if let Err(error) = &result
                 && let Some(next) = sess
                     .try_compaction_auth_failover(
-                        &turn_context,
+                        &step_context,
+                        client_session.local_profile_id(),
                         compaction_metadata,
                         response_progress.blocks_account_switch(error),
                         error,
