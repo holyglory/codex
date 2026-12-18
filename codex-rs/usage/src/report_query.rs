@@ -820,7 +820,7 @@ impl ReportQuery {
                     crate::report::ReportProfile::preparation().stage("selected_operations", || {
                         worker
                             .execute_batch(&format!(
-                                "CREATE TABLE report_slice.scoped_operations AS SELECT {} FROM ({operations})",
+                                "CREATE TABLE report_slice.scoped_operations AS SELECT first_sequence,{} FROM ({operations})",
                                 selection::OPERATION_FACTS,
                             ))
                             .map_err(query_error)
@@ -1023,6 +1023,11 @@ impl ReportQuery {
                             || (batched_operations && links::overlay_in_window(&states, range)))
                         .then_some(&connection),
                         &work_source("SELECT * FROM token_operations"),
+                        if parallel_preparation {
+                            links::OperationKeys::FirstSequence
+                        } else {
+                            links::OperationKeys::Identifiers
+                        },
                     )?)?;
                     check()?;
                     links::check_cardinality(&connection)

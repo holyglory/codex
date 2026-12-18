@@ -577,7 +577,11 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let mut provider = observation.clone();
     provider.id = "provider-unique".into();
     provider.response_id = Some("unique-response".into());
-    journal.append_record(provider)?;
+    journal.append_record(provider.clone())?;
+    // The provider link uniquely points elsewhere. The direct operation
+    // still supplies the corrected activity, but neither can claim the work.
+    provider.id = "conflicting-reference".into();
+    journal.append_record(provider.with_operation("direct"))?;
     observation.id = "explicit".into();
     observation.input_tokens = 11;
     observation.provider_total_tokens = Some(11);
@@ -592,7 +596,19 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     correction.classification = Some("agent_corrected".into());
     journal.append_record(correction)?;
     let slice = TimeRange::from_millis(/*start_ms*/ 2_000, /*end_ms*/ 2_100)?;
-    let report = UsageReader::open_at(&root)?.performance_review(slice, &thread)?;
+    let reader = UsageReader::open_at(&root)?;
+    let query = crate::report_query::ReportQuery::new(&reader, slice, &thread)?;
+    let link: (Option<String>, String) = query
+        .connection
+        .query_row(
+            "SELECT work_operation_id,activity FROM report_slice.token_links
+         WHERE operation_id='direct' AND response_id='unique-response'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(crate::review_storage::query_error)?;
+    assert_eq!(link, (None, "integration_testing".into()));
+    let report = reader.review_from_query(slice, &thread, &query)?;
     assert_eq!(
         report["tokensByActivity"],
         serde_json::json!([
@@ -601,7 +617,7 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
             {"phase":"planning","activity":"research","provenance":"agent_declared",
                 "measuredTokens":7,"unknownObservations":0},
             {"phase":"testing","activity":"integration_testing","provenance":"agent_corrected",
-                "measuredTokens":11,"unknownObservations":0}
+                "measuredTokens":18,"unknownObservations":0}
         ])
     );
     Ok(())

@@ -12,6 +12,12 @@ use crate::review_state::invalid;
 
 const TOKEN_LINKS: &str = "SELECT * FROM report_slice.token_links";
 
+pub(super) enum OperationKeys {
+    Identifiers,
+    /// Canonical operations expose one globally unique sequence per ID.
+    FirstSequence,
+}
+
 /// Batched canonical states have already been filtered by dimension.
 /// Match the final interval predicate in ReportQuery, including point events
 /// exactly at the lower bound. An excluded state may still supply late work.
@@ -36,6 +42,7 @@ pub(super) fn projection(
     work_columns: &str,
     in_window_overlay: Option<&Connection>,
     work_operations: &str,
+    operation_keys: OperationKeys,
 ) -> Result<String> {
     let keys = "SELECT rowid metric_id,operation_id,response_id,thread_id,observed_at_ms,
                        review_rollup,provider_total_tokens,observation_count,provider_total_unknowns,
@@ -52,7 +59,7 @@ pub(super) fn projection(
             )
             .map_err(query_error)?;
         if shared {
-            return Ok(shared_projection(keys, responses));
+            return Ok(shared_projection(keys, responses, operation_keys));
         }
     }
     let work = work_contribution_source(keys, work_operations);
@@ -69,8 +76,23 @@ pub(super) fn projection(
 /// keys to the measurements. Count every operation sharing each response,
 /// including those without a direct token reference. Conflicting links
 /// suppress work, but the direct operation still owns the activity.
-fn shared_projection(keys: &str, responses: bool) -> String {
-    let (sources, response_join, work_id, override_id) = if responses {
+fn shared_projection(keys: &str, responses: bool, operation_keys: OperationKeys) -> String {
+    let by_sequence = responses && matches!(operation_keys, OperationKeys::FirstSequence);
+    let (sources, joins, work_id, override_id) = if by_sequence {
+        // Resolve both references on narrow columns first. Only the chosen
+        // sequence needs the work and activity fields, even on a conflict.
+        (
+            "WITH response_links AS NOT MATERIALIZED (
+                SELECT response_id,min(first_sequence) first_sequence
+                FROM selected_operations WHERE response_id IS NOT NULL
+                GROUP BY response_id HAVING count(*)=1)",
+            "LEFT JOIN selected_operations k ON f.operation_id=k.operation_id
+             LEFT JOIN response_links l ON f.response_id=l.response_id
+             LEFT JOIN selected_operations d ON d.first_sequence=COALESCE(k.first_sequence,l.first_sequence)",
+            "CASE WHEN k.first_sequence <> l.first_sequence THEN NULL ELSE d.operation_id END",
+            "COALESCE(d.operation_id,f.operation_id)",
+        )
+    } else if responses {
         (
             // Establish uniqueness on the key alone. The sole matching
             // operation already contains the complete tuple, including NULLs.
@@ -81,7 +103,8 @@ fn shared_projection(keys: &str, responses: bool) -> String {
                         SELECT response_id FROM selected_operations WHERE response_id IS NOT NULL
                         GROUP BY response_id HAVING count(*)=1
                     ) USING (response_id))",
-            "LEFT JOIN response_links l ON f.response_id=l.response_id",
+            "LEFT JOIN selected_operations d ON f.operation_id=d.operation_id
+             LEFT JOIN response_links l ON f.response_id=l.response_id",
             "CASE WHEN d.operation_id <> l.operation_id THEN NULL
                   ELSE COALESCE(d.operation_id,l.operation_id) END",
             "COALESCE(d.operation_id,l.operation_id,f.operation_id)",
@@ -89,14 +112,18 @@ fn shared_projection(keys: &str, responses: bool) -> String {
     } else {
         (
             "",
-            "",
+            "LEFT JOIN selected_operations d ON f.operation_id=d.operation_id",
             "d.operation_id",
             "COALESCE(d.operation_id,f.operation_id)",
         )
     };
     let work = ["work_native_project_id", "workstream_id", "work_outcome_id"]
         .map(|column| {
-            let resolved = if responses {
+            let resolved = if by_sequence {
+                format!(
+                    "CASE WHEN k.first_sequence <> l.first_sequence THEN NULL ELSE d.{column} END"
+                )
+            } else if responses {
                 format!(
                     "CASE WHEN d.operation_id <> l.operation_id THEN NULL
                               WHEN d.operation_id IS NULL THEN l.{column} ELSE d.{column} END"
@@ -109,7 +136,7 @@ fn shared_projection(keys: &str, responses: bool) -> String {
         .join(",");
     let activity = ["phase", "activity", "classification"]
         .map(|column| {
-            let resolved = if responses {
+            let resolved = if responses && !by_sequence {
                 format!("IF(d.operation_id IS NULL,l.{column},d.{column})")
             } else {
                 format!("d.{column}")
@@ -122,8 +149,7 @@ fn shared_projection(keys: &str, responses: bool) -> String {
          SELECT f.* EXCLUDE (phase,activity,classification,work_native_project_id,workstream_id,work_outcome_id),
                 {work},{work_id} work_operation_id,{activity}
          FROM ({keys}) f
-         LEFT JOIN selected_operations d ON f.operation_id=d.operation_id
-         {response_join}
+         {joins}
          LEFT JOIN selected_classifications c ON {override_id}=c.operation_id"
     )
 }
