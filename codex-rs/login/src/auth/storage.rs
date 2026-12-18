@@ -316,6 +316,12 @@ impl AuthStorage {
         self.backend.load()
     }
 
+    #[cfg(test)]
+    pub(super) fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+        let guard = self.acquire_lock()?;
+        self.save_with_guard(&guard, auth)
+    }
+
     pub(super) fn load_with_guard(
         &self,
         guard: &CredentialLockGuard,
