@@ -158,9 +158,11 @@ pub(super) fn write(
         writer.flush().map_err(query_error)?;
     }
     check()?;
-    connection.execute_batch(
-        "CREATE TABLE selected_operation_statistics AS SELECT * EXCLUDE(group_id) FROM chat_groups"
-    ).map_err(query_error)?;
+    // Only the explicit link path has to drop its source after the join.
+    let relation = if links.is_some() { "TABLE" } else { "VIEW" };
+    connection.execute_batch(&format!(
+        "CREATE {relation} selected_operation_statistics AS SELECT * EXCLUDE(group_id) FROM chat_groups"
+    )).map_err(query_error)?;
     let written: usize = connection
         .query_row(
             "SELECT count(*) FROM selected_operation_statistics",
@@ -172,9 +174,6 @@ pub(super) fn write(
         return Err(invalid("incomplete chat operation statistics"));
     }
     let Some(links) = links else {
-        connection
-            .execute_batch("DROP TABLE chat_groups")
-            .map_err(query_error)?;
         return check();
     };
     connection

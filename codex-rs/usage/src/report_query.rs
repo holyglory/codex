@@ -873,6 +873,9 @@ impl ReportQuery {
                 && let Some((timeline, selected, descriptor)) = &timeline
                 && !crate::report_facets::hourly(range, complete_from_sequence)
             {
+                // The indexed path queries only small group dictionaries and
+                // the fresh tail. Reserve parallel SQL scans for raw details.
+                execute("SET threads=1")?;
                 execute("BEGIN TRANSACTION")?;
                 let attempt = timeline.reduce(
                     reader,
@@ -902,6 +905,7 @@ impl ReportQuery {
                     other => {
                         check()?;
                         connection.execute_batch("ROLLBACK").map_err(query_error)?;
+                        execute("SET threads=12")?;
                         if let Err(error) = other {
                             // Database errors can contain row contents and local paths.
                             tracing::debug!(kind = ?std::mem::discriminant(&error), "using canonical chat measurements");
@@ -1234,6 +1238,7 @@ impl ReportQuery {
         };
         crate::read_cancel::check()?;
         let db = &self.connection;
+        db.execute_batch("SET threads=12").map_err(query_error)?;
         selection::materialize_measurements(
             db,
             &[&[]],

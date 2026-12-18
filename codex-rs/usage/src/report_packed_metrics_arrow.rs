@@ -77,7 +77,29 @@ pub(crate) fn fresh(
     rows: &str,
     visit: &mut impl FnMut(BorrowedMetric<'_>) -> Result<()>,
 ) -> Result<()> {
-    stream(connection, rows, |_, row| visit(row.metric()))
+    // A UNION of fresh and immutable batches can restart DuckDB's batch
+    // indices. An order-preserving Arrow collector assumes monotonic indices.
+    // These measurements are added by identity, in any arrival order. Only
+    // the separate block writer below needs the input's thread ordering.
+    let ordered: bool = connection
+        .query_row(
+            "SELECT current_setting('preserve_insertion_order')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(query_error)?;
+    if ordered {
+        connection
+            .execute_batch("SET preserve_insertion_order=false")
+            .map_err(query_error)?;
+    }
+    let result = stream(connection, rows, |_, row| visit(row.metric()));
+    if ordered {
+        connection
+            .execute_batch("SET preserve_insertion_order=true")
+            .map_err(query_error)?;
+    }
+    result
 }
 
 pub(super) fn stream(

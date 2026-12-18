@@ -2,6 +2,8 @@
 //! Per-observation identities are resolved before aggregation. Explicit
 //! overrides still use the original pinned operation and token detail.
 use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 use duckdb::Connection;
 use serde_json::Value;
@@ -27,9 +29,54 @@ pub(super) struct Totals {
     windows: BTreeMap<String, u64>,
     missing_window: u64,
     gaps: BTreeMap<String, [u64; 2]>,
-    activities: BTreeMap<[String; 3], [u64; 2]>,
-    work: BTreeMap<[Option<String>; 3], [u64; 3]>,
+    activities: FacetIndex<2>,
+    work: FacetIndex<3>,
     costs: Costs,
+}
+
+type Labels = [Option<String>; 3];
+
+/// Adjacent measurements often share an activity or assignment. Keep the
+/// original strings once per key and compare every hash hit for equality.
+#[derive(Default)]
+struct FacetIndex<const N: usize> {
+    buckets: HashMap<u64, Vec<usize>>,
+    rows: Vec<(Labels, [u64; N])>,
+    recent: usize,
+    bytes: usize,
+}
+
+impl<const N: usize> FacetIndex<N> {
+    fn lookup(&mut self, labels: [Option<&str>; 3]) -> Result<&mut [u64; N]> {
+        let matches =
+            |(names, _): &(Labels, [u64; N])| names.each_ref().map(Option::as_deref) == labels;
+        if !self.rows.get(self.recent).is_some_and(matches) {
+            let hash = self.buckets.hasher().hash_one(labels);
+            let bucket = self.buckets.entry(hash).or_default();
+            if let Some(&id) = bucket.iter().find(|&&id| matches(&self.rows[id])) {
+                self.recent = id;
+            } else {
+                self.bytes += labels
+                    .iter()
+                    .flatten()
+                    .map(|name| name.len())
+                    .sum::<usize>();
+                if self.rows.len() >= 16_384 || self.bytes > 64 << 20 {
+                    return Err(invalid("chat facet capacity exceeded"));
+                }
+                self.recent = self.rows.len();
+                self.rows
+                    .push((labels.map(|name| name.map(str::to_owned)), [0; N]));
+                bucket.push(self.recent);
+            }
+        }
+        Ok(&mut self.rows[self.recent].1)
+    }
+
+    fn sorted(mut self) -> impl Iterator<Item = (Labels, [u64; N])> {
+        self.rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.rows.into_iter()
+    }
 }
 
 pub(crate) struct Facets {
@@ -154,20 +201,18 @@ impl Totals {
                 0
             }
         });
-        let key = [d.phase, d.activity, d.classification].map(str::to_owned);
-        let activity = self.activities.entry(key).or_default();
+        let activity = self
+            .activities
+            .lookup([d.phase, d.activity, d.classification].map(Some))?;
         add(&mut activity[0], measured)?;
         add(&mut activity[1], unknown)?;
         if d.work_native_project_id.is_some() {
-            let key = [d.work_native_project_id, d.workstream_id, d.work_outcome_id]
-                .map(|s| s.map(str::to_owned));
-            let work = self.work.entry(key).or_default();
+            let work =
+                self.work
+                    .lookup([d.work_native_project_id, d.workstream_id, d.work_outcome_id])?;
             add(&mut work[0], measured)?;
             add(&mut work[1], unknown)?;
             add(&mut work[2], n)?;
-        }
-        if self.work.len() > 16_384 || self.activities.len() > 16_384 {
-            return Err(invalid("chat facet capacity exceeded"));
         }
         Ok(())
     }
@@ -220,7 +265,7 @@ impl Totals {
             context[unknown] = json!(self.context_unknown[index]);
         }
         let gaps=self.gaps.into_iter().map(|(state,[n,missing])|json!({"state":state,"count":n,"missingObservations":missing})).collect();
-        let activities=self.activities.into_iter().map(|([phase,activity,provenance],[measured,unknown])|json!({
+        let activities=self.activities.sorted().map(|([phase,activity,provenance],[measured,unknown])|json!({
             "phase":phase,"activity":activity,"provenance":provenance,"measuredTokens":measured,"unknownObservations":unknown
         })).collect();
         db.execute_batch("CREATE TABLE chat_work (
@@ -228,7 +273,7 @@ impl Totals {
             thread_id VARCHAR,provider_total_tokens UBIGINT,provider_total_unknowns UBIGINT,observation_count UBIGINT)")
             .map_err(query_error)?;
         let mut writer = db.appender("chat_work").map_err(query_error)?;
-        for ([project, stream, outcome], [measured, unknown, count]) in self.work {
+        for ([project, stream, outcome], [measured, unknown, count]) in self.work.sorted() {
             crate::read_cancel::check()?;
             writer
                 .append_row(duckdb::params![

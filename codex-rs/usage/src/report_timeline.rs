@@ -39,7 +39,7 @@ pub(super) struct Timeline<'a> {
 
 pub(super) struct Scan {
     operations: Operations,
-    intervals: IntervalReport,
+    intervals: IntervalAccumulator<'static>,
     retry_links: Vec<Value>,
     detail_count: u64,
 }
@@ -190,7 +190,7 @@ impl<'a> Timeline<'a> {
         }
         Ok(Scan {
             operations,
-            intervals: intervals.finish()?,
+            intervals,
             retry_links: retries.into_values().collect(),
             detail_count,
         })
@@ -219,35 +219,50 @@ impl Timeline<'_> {
             .review_counts
             .get(&format!("thread:{}", self.thread))
             .map_or(0, |c| c.operations);
-        let mut scan = profile.stage("packed_operations", || {
+        let scan = profile.stage("packed_operations", || {
             self.scan(root, db, Some(selected), expected)
         })?;
-        let mut totals = Totals::default();
-        profile.stage("packed_measurements", || {
-            let mut visit = |row: packed_metrics::BorrowedMetric<'_>| {
-                if self.range.contains_millis(row.observed_at_ms) {
-                    totals.observe(&mut scan.operations, row)?;
-                }
-                Ok(())
-            };
-            blocks.visit(|block| packed_metrics::decode(block, &mut visit))?;
-            if let Some(rows) = fresh(tail)? {
-                packed_metrics::fresh(db, &rows, &mut visit)?;
-            }
-            Ok(())
-        })?;
+        // The interval union no longer needs the operation dictionary. Sort
+        // and merge it while the primary thread uses that index to resolve
+        // measurements, without reading any input twice.
+        let Scan {
+            mut operations,
+            intervals,
+            retry_links,
+            detail_count,
+        } = scan;
+        let (totals, intervals) = crate::read_cancel::parallel(
+            db,
+            || {
+                let mut totals = Totals::default();
+                profile.stage("packed_measurements", || {
+                    let mut visit = |row: packed_metrics::BorrowedMetric<'_>| {
+                        if self.range.contains_millis(row.observed_at_ms) {
+                            totals.observe(&mut operations, row)?;
+                        }
+                        Ok(())
+                    };
+                    blocks.visit(|block| packed_metrics::decode(block, &mut visit))?;
+                    if let Some(rows) = fresh(tail)? {
+                        packed_metrics::fresh(db, &rows, &mut visit)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(totals)
+            },
+            |_| intervals.finish(),
+        )?;
         let Some(model_without_total) = profile.stage("packed_statistics", || {
-            scan.operations
-                .finish_tokens(db, |ids| needs_lookup(root, selected, descriptor, ids))
+            operations.finish_tokens(db, |ids| needs_lookup(root, selected, descriptor, ids))
         })?
         else {
             return Ok(None);
         };
         let facets = profile.stage("packed_costs", || totals.finish(db, self.thread))?;
         Ok(Some(Evidence {
-            intervals: scan.intervals,
-            retry_links: scan.retry_links,
-            detail_count: scan.detail_count,
+            intervals,
+            retry_links,
+            detail_count,
             model_without_total,
             facets: Some(facets),
         }))
@@ -279,10 +294,11 @@ impl Scan {
         let model_without_total = self.operations.finish(connection, |ids| {
             needs_lookup(root, selected, descriptor, ids)
         })?;
+        let intervals = self.intervals.finish()?;
         Ok(model_without_total.map(|model_without_total| Evidence {
             model_without_total,
             facets: None,
-            intervals: self.intervals,
+            intervals,
             retry_links: self.retry_links,
             detail_count: self.detail_count,
         }))
