@@ -637,7 +637,39 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         )?;
         projection.partitions.push(partition);
     }
-    manifest.watermark = 9 * crate::review_state::REVIEW_PARTITION_SIZE;
+    // A single canonical file the size of four complete compactions must
+    // stay intact beside the eight small sources. The old 1M-row sort would
+    // have pulled all nine into the same wide run.
+    let template = &projection.contribution_fragments[0];
+    let whole = "review-contribution-whole.parquet";
+    let membership = "membership-whole.parquet";
+    let source =
+        crate::review_storage::parquet_source(&root, std::slice::from_ref(&template.file))?;
+    let members = crate::review_storage::parquet_source(
+        &root,
+        std::slice::from_ref(&template.membership_file),
+    )?;
+    crate::review_storage::write_query(
+        &db,
+        &root,
+        whole,
+        &format!(
+            "SELECT s.* REPLACE ('whole-' || i::VARCHAR AS record_id, (i+9)::UBIGINT AS source_sequence) \
+             FROM {source} s CROSS JOIN range(262144) r(i)"
+        ),
+    )?;
+    crate::review_storage::write_query(
+        &db,
+        &root,
+        membership,
+        &format!("SELECT * REPLACE ('{whole}' AS segment_file) FROM {members}"),
+    )?;
+    projection.contribution_fragments.push(Fragment {
+        file: whole.to_string(),
+        membership_file: membership.to_string(),
+        ..template.clone()
+    });
+    manifest.watermark = 17 * crate::review_state::REVIEW_PARTITION_SIZE;
     projection.watermark.sequence = manifest.watermark;
     let file = "fixture-projection.json";
     manifest.review_projection_file = Some(file.into());
@@ -723,7 +755,8 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     assert_eq!(ids, requested);
     drop(filter);
     drop(narrow);
-    assert_eq!(selected.contributions.len(), 1);
+    assert_eq!(selected.contributions.len(), 2);
+    assert_eq!(selected.contributions[1], whole);
     let derived = selected.contributions[0].clone();
     drop(selected);
 
@@ -753,8 +786,8 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     )
     .unwrap();
     assert_eq!(
-        before_append.contributions.as_slice(),
-        std::slice::from_ref(&derived)
+        before_append.contributions,
+        [derived.clone(), whole.to_string()]
     );
     assert!(!before_append.full_contribution_window());
     drop(before_append);
@@ -762,6 +795,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         select(&pages).unwrap().contributions,
         [
             derived.clone(),
+            whole.to_string(),
             "review-contribution-new.parquet".to_string()
         ]
     );

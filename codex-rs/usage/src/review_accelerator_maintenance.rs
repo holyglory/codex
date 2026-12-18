@@ -28,15 +28,14 @@ use crate::review_storage::segment_path;
 
 // Leave room for the final bounded sort and checkpoint before worker expiry.
 const PASS: Duration = Duration::from_secs(30);
-const MAX_ROWS: u64 = 1 << 20;
-const MAX_BYTES: u64 = 64 << 20;
+const MAX_INPUT_BYTES: u64 = 64 << 20;
 const MAX_SOURCES: usize = 1 << 16;
 const FAN_IN: usize = 8;
 
 impl Run {
-    fn small(&self) -> bool {
-        self.rows <= MAX_ROWS / FAN_IN as u64
-            && self.data_bytes() <= MAX_BYTES / FAN_IN as u64
+    fn small(&self, family: Family) -> bool {
+        self.rows <= family.max_rows() / FAN_IN as u64
+            && self.data_bytes() <= family.batch_bytes() / FAN_IN as u64
             && self.source_count <= MAX_SOURCES / FAN_IN
     }
 }
@@ -82,13 +81,30 @@ pub(super) fn rows(path: &Path) -> Result<u64> {
         .map_err(|_| invalid("negative clustered review row count"))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Family {
     Operations,
     Contributions,
 }
 
 impl Family {
+    // Wide contribution sorts can exhaust the 3 GiB pool well before the
+    // compressed file limit. Four full 65,536-row compactions fit in a run
+    // when bytes allow. An indivisible larger file is read alone.
+    fn max_rows(self) -> u64 {
+        match self {
+            Self::Operations => 1 << 20,
+            Self::Contributions => 1 << 18,
+        }
+    }
+
+    fn batch_bytes(self) -> u64 {
+        match self {
+            Self::Operations => MAX_INPUT_BYTES,
+            Self::Contributions => 32 << 20,
+        }
+    }
+
     fn runs(self, index: &mut Index) -> &mut Vec<Run> {
         match self {
             Self::Operations => &mut index.operations,
@@ -129,11 +145,11 @@ impl Builder<'_> {
             }
         };
         crate::duckdb_connection::reset_external_file_cache(connection)?;
-        let coalescing = matches!(family, Family::Contributions)
-            && batch
-                .files
-                .iter()
-                .all(|file| self.index.contributions.iter().any(|old| &old.file == file));
+        let runs = family.runs(&mut self.index);
+        let coalescing = batch
+            .files
+            .iter()
+            .all(|file| runs.iter().any(|old| &old.file == file));
         let root = self.writer.root;
         let ordered = match family {
             Family::Operations => {
@@ -165,6 +181,19 @@ impl Builder<'_> {
                 crate::report_metrics::clustered_measurements(&source)
             }
         };
+        let files = batch.files.len();
+        let sources = batch.sources.len();
+        let count = batch.rows;
+        let bytes = batch.bytes;
+        tracing::debug!(
+            ?family,
+            coalescing,
+            files,
+            sources,
+            rows = count,
+            bytes,
+            "sorting review batch"
+        );
         let run = self.writer.write_run(
             storage::Contents::Parquet,
             &mut batch.sources,
@@ -177,7 +206,12 @@ impl Builder<'_> {
                     "COPY ({ordered}) \
                      TO {dest} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)"
                 );
-                connection.execute_batch(&sql).map_err(query_error)?;
+                connection.execute_batch(&sql).map_err(|error| {
+                    StorageError::Columnar(format!(
+                        "clustered review {family:?} sort failed (coalescing={coalescing}, \
+                         files={files}, sources={sources}, rows={count}, bytes={bytes}): {error}"
+                    ))
+                })?;
                 if rows(path)? != batch.rows {
                     return Err(invalid("clustered review input count mismatch"));
                 }
@@ -221,7 +255,7 @@ impl Builder<'_> {
             let mut small = family
                 .runs(&mut self.index)
                 .iter()
-                .filter(|run| run.small())
+                .filter(|run| run.small(family))
                 .collect::<Vec<_>>();
             if small.len() < FAN_IN || self.writer.full() {
                 return Ok(false);
@@ -239,6 +273,7 @@ impl Builder<'_> {
                 merged.files.push(run.file.clone());
                 merged.sources.extend(run.sources(self.writer.root)?);
                 merged.rows += run.rows;
+                merged.bytes += run.data_bytes();
                 merged.first = merged.first.min(run.first);
                 merged.last = merged.last.max(run.last);
             }
@@ -260,19 +295,19 @@ impl Builder<'_> {
             }
             let path = segment_path(self.writer.root, &input.file)?;
             let bytes = storage::regular(&path)?.len();
-            if bytes > MAX_BYTES || input.sources.len() > MAX_SOURCES {
+            if bytes > MAX_INPUT_BYTES || input.sources.len() > MAX_SOURCES {
                 continue;
             }
             let count = match input.rows {
                 Some(count) => count,
                 None => rows(&path)?,
             };
-            if count == 0 || count > MAX_ROWS {
+            if count == 0 || count > family.max_rows() {
                 continue;
             }
             if batch.files.len() >= MAX_PARQUET_FILES
-                || batch.rows + count > MAX_ROWS
-                || batch.bytes + bytes > MAX_BYTES
+                || batch.rows + count > family.max_rows()
+                || batch.bytes + bytes > family.batch_bytes()
                 || batch.sources.len() + input.sources.len() > MAX_SOURCES
             {
                 if batch.sources.len() > 1 {
@@ -440,9 +475,17 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     if changed || pending_measurements.is_err() {
         builder.writer.sweep(&builder.index)?;
     }
-    let more = [&builder.index.operations, &builder.index.contributions]
-        .iter()
-        .any(|runs| runs.iter().filter(|run| run.small()).take(FAN_IN).count() == FAN_IN);
+    let more = [Family::Operations, Family::Contributions]
+        .into_iter()
+        .any(|family| {
+            family
+                .runs(&mut builder.index)
+                .iter()
+                .filter(|run| run.small(family))
+                .take(FAN_IN)
+                .count()
+                == FAN_IN
+        });
     Ok(
         (more || pending_filters || pending_measurements.unwrap_or_default())
             && !builder.writer.full(),
