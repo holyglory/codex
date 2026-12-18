@@ -1,0 +1,387 @@
+//! Stream one pinned chat's immutable operations without materializing the
+//! expanded timeline. Journal replacements suppress their original address
+//! even when the merged state falls outside this window.
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::Path;
+
+use arrow_array::Array;
+use arrow_array::ArrayAccessor;
+use arrow_array::BooleanArray;
+use arrow_array::Int64Array;
+use arrow_array::ListArray;
+use arrow_array::StringArray;
+use arrow_array::StructArray;
+use arrow_array::UInt64Array;
+use arrow_schema::ArrowError;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ArrowPredicateFn;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::RowFilter;
+use parquet::file::statistics::Statistics;
+
+use super::selection::OPERATION_FACTS;
+use crate::Result;
+use crate::StorageError;
+use crate::TimeRange;
+use crate::read_cancel::check;
+use crate::review_accelerator::is_clustered_file;
+use crate::review_state::REVIEW_PARTITION_SIZE;
+use crate::review_state::invalid;
+use crate::review_storage::segment_path;
+
+const BATCH_ROWS: usize = 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct BorrowedOperation<'a> {
+    pub(crate) kind: &'a str,
+    pub(crate) thread_id: Option<&'a str>,
+    pub(crate) repository_id: Option<&'a str>,
+    pub(crate) tool: Option<&'a str>,
+    pub(crate) phase: Option<&'a str>,
+    pub(crate) activity: Option<&'a str>,
+    pub(crate) classification: Option<&'a str>,
+    pub(crate) outcome: Option<&'a str>,
+    pub(crate) agent_id: Option<&'a str>,
+    pub(crate) work_native_project_id: Option<&'a str>,
+    pub(crate) workstream_id: Option<&'a str>,
+    pub(crate) work_outcome_id: Option<&'a str>,
+    pub(crate) operation_id: &'a str,
+    pub(crate) response_id: Option<&'a str>,
+    pub(crate) started_at_ms: Option<i64>,
+    pub(crate) ended_at_ms: Option<i64>,
+    pub(crate) terminal_observed: bool,
+    pub(crate) attempt_number: Option<u64>,
+    pub(crate) retry_of_operation_id: Option<&'a str>,
+    pub(crate) rework_of_operation_id: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Timeline,
+    Partition,
+}
+
+struct Window<'a> {
+    thread: &'a str,
+    excluded: &'a HashSet<u64>,
+    range: TimeRange,
+}
+
+/// The caller retains the selection pins and applies classifications by
+/// operation ID. Each timeline replaces exactly one clustered source.
+pub(crate) fn scan(
+    root: &Path,
+    files: &[String],
+    timeline_files: &[String],
+    thread: &str,
+    excluded: &HashSet<u64>,
+    range: TimeRange,
+    mut visit: impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+) -> Result<()> {
+    check()?;
+    let prefix = files
+        .iter()
+        .take_while(|file| is_clustered_file(file))
+        .count();
+    let fresh = &files[prefix..];
+    if prefix != timeline_files.len() || fresh.iter().any(|file| is_clustered_file(file)) {
+        return Err(invalid("incomplete operation timeline selection"));
+    }
+    if range.start_ms() >= range.end_ms() {
+        return Ok(());
+    }
+    let window = Window {
+        thread,
+        excluded,
+        range,
+    };
+    for (source, paths) in [
+        (Source::Timeline, timeline_files),
+        (Source::Partition, fresh),
+    ] {
+        for file in paths {
+            check()?;
+            let path = segment_path(root, file)?;
+            window.read(File::open(path)?, source, &mut visit)?;
+        }
+    }
+    check()
+}
+
+fn columnar(error: impl std::fmt::Display) -> StorageError {
+    StorageError::Columnar(error.to_string())
+}
+
+impl Window<'_> {
+    fn read(
+        &self,
+        file: File,
+        source: Source,
+        visit: &mut impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(columnar)?;
+        let schema = builder.parquet_schema();
+        let thread_column = schema
+            .columns()
+            .iter()
+            .position(|field| field.path().parts() == ["thread_id"])
+            .ok_or_else(|| invalid("missing operation thread column"))?;
+        let mut groups = Vec::new();
+        for (index, group) in builder.metadata().row_groups().iter().enumerate() {
+            // Modern UTF-8 bounds use unsigned byte order. A truncated
+            // bound is conservative. Old signed or missing stats cannot
+            // establish absence, so let the exact predicate decide.
+            if let Some(stats @ Statistics::ByteArray(_)) = group.column(thread_column).statistics()
+                && !stats.is_min_max_deprecated()
+                && let (Some(min), Some(max)) = (stats.min_bytes_opt(), stats.max_bytes_opt())
+                && min <= max
+                && (self.thread.as_bytes() < min || self.thread.as_bytes() > max)
+            {
+                continue;
+            }
+            groups.push(index);
+        }
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let projected = OPERATION_FACTS
+            .split(',')
+            .map(str::trim)
+            .filter(|field| *field != "thread_id")
+            .chain(["first_sequence", "intervals", "operation_ids"]);
+        let mask = ProjectionMask::columns(schema, projected);
+        let thread_mask = ProjectionMask::leaves(schema, [thread_column]);
+        let thread = self.thread.to_owned();
+        let predicate = ArrowPredicateFn::new(thread_mask, move |batch| {
+            check().map_err(|error| ArrowError::ExternalError(Box::new(error)))?;
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| ArrowError::CastError("invalid operation thread column".into()))?;
+            Ok(BooleanArray::from_unary(values, |value| {
+                value == thread.as_str()
+            }))
+        });
+        let reader = builder
+            .with_row_groups(groups)
+            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
+            .with_projection(mask)
+            .with_batch_size(BATCH_ROWS)
+            .build()
+            .map_err(columnar)?;
+        for batch in reader {
+            check()?;
+            self.expand(&StructArray::from(batch.map_err(columnar)?), source, visit)?;
+        }
+        Ok(())
+    }
+}
+
+fn column<'a, T: 'static>(row: &'a StructArray, name: &str) -> Result<&'a T> {
+    row.column_by_name(name)
+        .and_then(|values| values.as_any().downcast_ref())
+        .ok_or_else(|| {
+            StorageError::InvalidData(format!("missing or invalid operation column {name}"))
+        })
+}
+
+// Match the optional fields normalized by reader_query::parquet_source
+// for a fresh partition. A generated timeline has a fixed, complete schema.
+fn optional<'a, T: 'static>(
+    row: &'a StructArray,
+    source: Source,
+    name: &str,
+) -> Result<Option<&'a T>> {
+    if matches!(source, Source::Partition) && row.column_by_name(name).is_none() {
+        return Ok(None);
+    }
+    column(row, name).map(Some)
+}
+
+fn value<A: ArrayAccessor>(values: A, row: usize) -> Option<A::Item> {
+    values.is_valid(row).then(|| values.value(row))
+}
+
+struct Times<'a> {
+    rows: &'a StructArray,
+    sequence: &'a UInt64Array,
+    start: Option<&'a Int64Array>,
+    end: Option<&'a Int64Array>,
+    terminal: &'a BooleanArray,
+    attempt: &'a UInt64Array,
+}
+
+impl<'a> Times<'a> {
+    fn new(rows: &'a StructArray, source: Source) -> Result<Self> {
+        Ok(Self {
+            rows,
+            sequence: column(rows, "first_sequence")?,
+            start: optional(rows, source, "started_at_ms")?,
+            end: optional(rows, source, "ended_at_ms")?,
+            terminal: column(rows, "terminal_observed")?,
+            attempt: column(rows, "attempt_number")?,
+        })
+    }
+}
+
+struct Lists<'a> {
+    intervals: &'a ListArray,
+    operation_ids: &'a ListArray,
+    times: Times<'a>,
+    ids: &'a StringArray,
+}
+
+impl<'a> Lists<'a> {
+    fn new(rows: &'a StructArray) -> Result<Self> {
+        let intervals: &ListArray = column(rows, "intervals")?;
+        let operation_ids: &ListArray = column(rows, "operation_ids")?;
+        let spans = intervals
+            .values()
+            .as_any()
+            .downcast_ref()
+            .ok_or_else(|| invalid("invalid operation timeline intervals"))?;
+        let ids = operation_ids
+            .values()
+            .as_any()
+            .downcast_ref()
+            .ok_or_else(|| invalid("invalid operation timeline IDs"))?;
+        Ok(Self {
+            intervals,
+            operation_ids,
+            times: Times::new(spans, Source::Timeline)?,
+            ids,
+        })
+    }
+}
+
+impl Window<'_> {
+    fn expand(
+        &self,
+        rows: &StructArray,
+        source: Source,
+        visit: &mut impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let flat = Times::new(rows, source)?;
+        let lists = match source {
+            Source::Timeline => Some(Lists::new(rows)?),
+            Source::Partition => None,
+        };
+        let ids: &StringArray = column(rows, "operation_id")?;
+        let kinds: &StringArray = column(rows, "kind")?;
+        let repositories: &StringArray = column(rows, "repository_id")?;
+        let tools: &StringArray = column(rows, "tool")?;
+        let phases: &StringArray = column(rows, "phase")?;
+        let activities: &StringArray = column(rows, "activity")?;
+        let classes: &StringArray = column(rows, "classification")?;
+        let outcomes: &StringArray = column(rows, "outcome")?;
+        let responses: &StringArray = column(rows, "response_id")?;
+        let agents = optional::<StringArray>(rows, source, "agent_id")?;
+        let projects = optional::<StringArray>(rows, source, "work_native_project_id")?;
+        let streams = optional::<StringArray>(rows, source, "workstream_id")?;
+        let work_outcomes = optional::<StringArray>(rows, source, "work_outcome_id")?;
+        let retries = optional::<StringArray>(rows, source, "retry_of_operation_id")?;
+        let rework = optional::<StringArray>(rows, source, "rework_of_operation_id")?;
+        for row in 0..rows.len() {
+            let kind = value(kinds, row).ok_or_else(|| invalid("missing operation kind"))?;
+            let response_id = value(responses, row);
+            let retry_of_operation_id = retries.and_then(|values| value(values, row));
+            let rework_of_operation_id = rework.and_then(|values| value(values, row));
+            let mut times = &flat;
+            let mut operation_ids = ids;
+            let mut spans = row..row + 1;
+            let mut names = spans.clone();
+            if let Some(lists) = &lists {
+                let grouped = lists.intervals.is_valid(row);
+                if grouped != lists.operation_ids.is_valid(row)
+                    || grouped != flat.sequence.is_null(row)
+                    || grouped != ids.is_null(row)
+                {
+                    return Err(invalid("inconsistent operation timeline row"));
+                }
+                if grouped {
+                    // Slice offsets of the two arrays are independent. Read
+                    // their child buffers directly, without copying a list.
+                    let offsets = lists.intervals.value_offsets();
+                    spans = offsets[row] as usize..offsets[row + 1] as usize;
+                    let offsets = lists.operation_ids.value_offsets();
+                    names = offsets[row] as usize..offsets[row + 1] as usize;
+                    if spans.is_empty()
+                        || spans.len() != names.len()
+                        || spans.len() > REVIEW_PARTITION_SIZE as usize
+                        || kind == "model_request"
+                        || response_id.is_some()
+                        || retry_of_operation_id.is_some()
+                        || rework_of_operation_id.is_some()
+                    {
+                        return Err(invalid("invalid grouped operation timeline"));
+                    }
+                    times = &lists.times;
+                    operation_ids = lists.ids;
+                }
+            }
+            // These dimensions can describe thousands of spans. Resolve
+            // the text and its validity bitmap only once for this group.
+            let repository_id = value(repositories, row);
+            let tool = value(tools, row);
+            let phase = value(phases, row);
+            let activity = value(activities, row);
+            let classification = value(classes, row);
+            let outcome = value(outcomes, row);
+            let agent_id = agents.and_then(|values| value(values, row));
+            let work_native_project_id = projects.and_then(|values| value(values, row));
+            let workstream_id = streams.and_then(|values| value(values, row));
+            let work_outcome_id = work_outcomes.and_then(|values| value(values, row));
+            for (index, address) in spans.zip(names) {
+                if index.is_multiple_of(BATCH_ROWS) {
+                    check()?;
+                }
+                if times.rows.is_null(index) {
+                    return Err(invalid("missing operation timeline entry"));
+                }
+                let first_sequence = value(times.sequence, index)
+                    .filter(|sequence| *sequence != 0)
+                    .ok_or_else(|| invalid("missing operation address"))?;
+                if self.excluded.contains(&first_sequence) {
+                    continue;
+                }
+                let started_at_ms = times.start.and_then(|values| value(values, index));
+                let ended_at_ms = times.end.and_then(|values| value(values, index));
+                if started_at_ms.is_some_and(|start| start >= self.range.end_ms())
+                    || ended_at_ms.is_some_and(|end| {
+                        end < self.range.start_ms()
+                            || (end == self.range.start_ms() && started_at_ms != Some(end))
+                    })
+                {
+                    continue;
+                }
+                visit(BorrowedOperation {
+                    kind,
+                    thread_id: Some(self.thread),
+                    repository_id,
+                    tool,
+                    phase,
+                    activity,
+                    classification,
+                    outcome,
+                    agent_id,
+                    work_native_project_id,
+                    workstream_id,
+                    work_outcome_id,
+                    operation_id: value(operation_ids, address)
+                        .ok_or_else(|| invalid("missing operation ID"))?,
+                    response_id,
+                    started_at_ms,
+                    ended_at_ms,
+                    terminal_observed: value(times.terminal, index)
+                        .ok_or_else(|| invalid("missing operation terminal observation"))?,
+                    attempt_number: value(times.attempt, index),
+                    retry_of_operation_id,
+                    rework_of_operation_id,
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
