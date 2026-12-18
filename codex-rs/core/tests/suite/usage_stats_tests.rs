@@ -1,6 +1,8 @@
 //! Exercise the real model-facing output and nested calls against a published usage report.
 
 use super::code_mode::custom_tool_output_last_non_empty_text;
+use super::code_mode::extract_running_cell_id;
+use super::code_mode::function_tool_output_items;
 use anyhow::Context;
 use anyhow::Result;
 use codex_core::config::Config;
@@ -22,6 +24,7 @@ use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_custom_tool_call;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
+use core_test_support::responses::mount_function_call_agent_response;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
@@ -30,6 +33,11 @@ use core_test_support::test_codex::test_codex;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
+use std::fs::File;
+use std::fs::TryLockError;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
 
 fn publish_large_review(config: &mut Config) {
     let root = config.codex_home.as_path().join(USAGE_DIRECTORY_NAME);
@@ -251,6 +259,114 @@ text(JSON.stringify([await waiting, released, second.sourceSnapshotId === first.
             .with_context(|| format!("unexpected nested tool response {result:.512}"))?,
         json!(["ok", "ok", true, true])
     );
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminating_usage_stats_cell_releases_its_blocked_reader() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let root = home.path().join(USAGE_DIRECTORY_NAME);
+    UsageJournal::new(root.join("events.jsonl")).append_record(UsageRecord::new_millis(
+        "seed", /*observed_at_ms*/ 1_000, /*input_tokens*/ 3, /*output_tokens*/ 1,
+    ))?;
+    let manifest = UsagePublisher::open_at(&root)?.publish_batch(JournalReadLimits {
+        max_entries: 1,
+        max_bytes: 1024 * 1024,
+    })?;
+    let slot = manifest.review_projection_file.context("published slot")?;
+    let name = slot.strip_suffix(".json").context("slot file")?;
+    let lock = |name: &str| {
+        File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(name))
+    };
+    // Keep the fixture generation fixed and block the foreground worker at
+    // its second lock. Capture and the second model turn remain independent.
+    // Drop the locks before shutting down the publisher, including on unwind.
+    let test;
+    let publisher = lock(".snapshot.lock")?;
+    publisher.try_lock()?;
+    let projection = lock(&format!(".{name}.pin"))?;
+    projection.try_lock()?;
+    let readers = lock(".readers.lock")?;
+    test = test_codex()
+        .with_home(home)
+        .with_model("test-gpt-5.1-codex")
+        .with_code_mode_host_program(codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?)
+        .with_config(|config| config.features.enable(Feature::CodeMode).unwrap())
+        .build_with_auto_env(&server)
+        .await?;
+    let pinned = || match readers.try_lock() {
+        Ok(()) => readers.unlock().map(|()| false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    };
+    assert!(!pinned()?);
+    let code = r#"// @exec: {"yield_time_ms": 100}
+const details = ["threads","processes","agents","activity_spans","classifications"];
+await Promise.all(details.map(detail => tools.usage_stats({
+    action: "details", scope: "all", detail, limit: 50
+})));
+"#;
+    let start = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("start"),
+                ev_custom_tool_call("read-history", "exec", code),
+                ev_completed("start"),
+            ]),
+            sse(vec![
+                ev_response_created("running"),
+                ev_assistant_message("started", "Reading usage."),
+                ev_completed("running"),
+            ]),
+        ],
+    )
+    .await;
+    test.submit_turn("Read five usage pages.").await?;
+    let header = custom_tool_output_last_non_empty_text(&start.requests()[1], "read-history")
+        .context("running cell")?;
+    let cell_id = extract_running_cell_id(&header);
+    // The first worker must own the snapshot before we terminate the cell.
+    let timeout = Duration::from_secs(10);
+    tokio::time::timeout(timeout, async {
+        while !pinned().expect("check initial reader pin") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("worker did not pin the snapshot")?;
+    let stop = mount_function_call_agent_response(
+        &server,
+        "stop-cell",
+        &json!({"cell_id": cell_id, "terminate": true}).to_string(),
+        "wait",
+    )
+    .await;
+    test.submit_turn("Terminate the running cell.").await?;
+    let result = function_tool_output_items(&stop.completion.single_request(), "stop-cell");
+    assert!(
+        result[0]["text"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Script terminated"))
+    );
+    // A detached worker would wait forever for the slot we're still holding.
+    tokio::time::timeout(timeout, async {
+        while pinned().expect("check released reader pin") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("terminated script kept its snapshot pinned")?;
+    projection.unlock()?;
+    publisher.unlock()?;
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }
