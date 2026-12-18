@@ -220,6 +220,42 @@ async fn account_remove_from_current_turn_finishes_on_last_release() -> Result<(
 }
 
 #[tokio::test]
+async fn closing_the_removing_terminal_does_not_cancel_confirmed_removal() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (store, profile) = setup(home.path(), &["alpha", "beta"])?;
+    let config = ConfigBuilder::default()
+        .codex_home(home.path().to_path_buf())
+        .build()
+        .await?;
+    let router = ProfileAuthRouter::open_for_management(config.auth_config()).await?;
+    let first = router.lease_for_account(profile.account_id()).await?;
+    let second = router.lease_for_account(profile.account_id()).await?;
+    let mut cli = remove(home.path())?.spawn()?;
+    let mut stderr = BufReader::new(cli.stderr.take().context("removal progress")?);
+    let mut line = String::new();
+    timeout(DEADLINE, stderr.read_line(&mut line)).await??;
+    assert!(profile.removal_pending()?);
+    assert!(!store.read()?.accounts[0].enabled);
+    // Simulate closing the requesting terminal. No second CLI or restart
+    // should be needed to finish a request acknowledged before disconnect.
+    cli.kill().await?;
+    drop(first);
+    assert!(profile.load()?.is_some());
+    assert!(profile.removal_pending()?);
+    drop(second);
+    assert_eq!(profile.load()?, None);
+    assert!(!profile.removal_pending()?);
+    let registry = store.read()?;
+    assert_eq!(registry.accounts.len(), 1);
+    assert_eq!(registry.accounts[0].alias.as_str(), "beta");
+    assert_eq!(
+        registry.default_account_id.as_ref(),
+        Some(&registry.accounts[0].id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn cli_drains_a_real_app_server_turn_and_the_same_chat_continues() -> Result<()> {
     let server = responses::start_mock_server().await;
     let home = tempfile::tempdir()?;
