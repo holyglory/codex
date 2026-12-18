@@ -327,7 +327,9 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
         // Compare both the journal overlay and the indexed late lookup with
         // the independent small-window report. Conflicting identities still
         // cover model requests, but cannot supply a captured work assignment.
-        let late = TimeRange::from_millis(/*start_ms*/ 2400, /*end_ms*/ 2600)?;
+        // The operation ends exactly at the lower bound. It can supply
+        // late work, but must not supply in-window activity.
+        let late = TimeRange::from_millis(/*start_ms*/ 2000, /*end_ms*/ 2600)?;
         for (window, expected, links) in [
             (range, report, (2, 1, 0)),
             (late, reader.performance_review(late, &filter)?, (0, 0, 1)),
@@ -344,7 +346,11 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
                 Some(crate::global_review_cancel::GlobalReviewCancellation::for_store(&root)),
             )?;
             assert!(query.compressed_metrics);
-            assert_eq!(reader.review_from_query(window, &filter, &query)?, expected, "{phase}");
+            assert_eq!(
+                reader.review_from_query(window, &filter, &query)?,
+                expected,
+                "{phase}"
+            );
             let actual: (u64, u64, u64) = query.connection.query_row(
                 &format!(
                     "SELECT count(*) FILTER (WHERE work_operation_id IS NULL),
@@ -358,6 +364,21 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).map_err(query_error)?;
             assert_eq!(actual, links, "{phase}");
+            if phase == "published" {
+                // Every operation is in the first window. Even the unknown
+                // provider alias needs no probe. The narrow window still
+                // needs its one out-of-window operation.
+                let counts: (u64, u64) = query
+                    .connection
+                    .query_row(
+                        "SELECT (SELECT count(*) FROM work_operation_references),
+                            (SELECT count(*) FROM work_operation_lookup)",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(query_error)?;
+                assert_eq!(counts, if window == range { (0, 0) } else { (1, 1) });
+            }
         }
     }
     let reader = crate::UsageReader::open_at(&root).expect("reader");
@@ -380,6 +401,55 @@ fn provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns() 
     );
     assert!(report(0, limit + 1).get("providerTokenHours").is_none());
     assert!(report(1, limit).get("providerTokenHours").is_none());
+    // The other thread has a token explicitly referring to an operation
+    // owned by thread-a. Probe it alongside more than 256 unmatched aliases,
+    // then make one of those aliases a real operation on the next frontier.
+    let aliases = (0..300)
+        .map(|index| {
+            let mut token = scoped(&format!("alias-record-{index}"), 1_500, /*input*/ 1)
+                .with_thread("thread-b")
+                .with_operation(format!("alias-{index}"));
+            token.event = Some("token_observation".into());
+            JournalPayload::Record(token)
+        })
+        .collect();
+    journal.append_batch(aliases)?;
+    let other = UsageFilter::default().for_thread("thread-b");
+    for (publish, expected) in [(false, (1, 0, 300)), (true, (1, 1, 299))] {
+        if publish {
+            journal.append_record(
+                started("alias-299", "tool", /*at_ms*/ 1_000).with_thread("thread-b"),
+            )?;
+        }
+        UsagePublisher::open_at(&root)?.publish_batch(limits())?;
+        let reader = crate::UsageReader::open_at(&root)?;
+        let query = crate::report_query::ReportQuery::with_connection(
+            &reader,
+            range,
+            &other,
+            crate::duckdb_connection::open_read_in_memory(
+                crate::duckdb_connection::ReadBudget::Report,
+            )
+            .map_err(query_error)?,
+            crate::report_query::Materialization::Background,
+            Some(crate::global_review_cancel::GlobalReviewCancellation::for_store(&root)),
+        )?;
+        assert_eq!(
+            reader.review_from_query(range, &other, &query)?,
+            reader.performance_review(range, &other)?
+        );
+        let actual: (u64, u64, u64) = query.connection.query_row(
+            &format!(
+                "SELECT count(*) FILTER (WHERE work_operation_id='other-thread' AND activity='unknown'),
+                        count(*) FILTER (WHERE work_operation_id='alias-299' AND activity='coding'),
+                        count(*) FILTER (WHERE work_operation_id IS NULL) FROM ({})",
+                query.work_measurements()
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(query_error)?;
+        assert_eq!(actual, expected);
+    }
     Ok(())
 }
 
@@ -1367,7 +1437,11 @@ fn check_retained_costs(
         let effort = &streamed["rows"][index]["effort"];
         let timing = reference[outcome].value();
         assert_eq!(
-            (&effort["activeAgentMs"], &effort["elapsedExecutionMs"], &effort["recordedWaitMs"]),
+            (
+                &effort["activeAgentMs"],
+                &effort["elapsedExecutionMs"],
+                &effort["recordedWaitMs"]
+            ),
             (&timing["activeMs"], &timing["elapsedMs"], &timing["waitMs"])
         );
     }

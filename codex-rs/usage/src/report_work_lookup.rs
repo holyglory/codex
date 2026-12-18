@@ -20,13 +20,23 @@ use crate::review_state::invalid;
 use crate::review_storage::OPERATION_COLUMNS;
 use crate::review_storage::parquet_batches;
 
+// Exact runs are opened once per batch. Bound both the number of hash keys
+// and their total text, even for unusually long IDs. The legacy fallback
+// embeds the keys in SQL, so keep its smaller statement limit.
+const MAX_INDEX_KEYS: u64 = 16_384;
+const MAX_KEY_BYTES: u64 = 8 << 20;
+const MAX_SQL_KEYS: u64 = 256;
+
+/// Return true only if the selected operation rows already cover every
+/// live address and the full scoped journal overlay.
 pub(super) fn populate(
     root: &Path,
     descriptor: &ReviewProjectionDescriptor,
     connection: &Connection,
     materialization: Materialization,
+    new_canonical_states: Option<usize>,
     cancellation: Option<&GlobalReviewCancellation>,
-) -> Result<()> {
+) -> Result<bool> {
     let check =
         || cancellation.map_or_else(crate::read_cancel::check, GlobalReviewCancellation::check);
     let check_stage = || {
@@ -37,15 +47,40 @@ pub(super) fn populate(
     };
     let table = materialization.table();
     check_stage()?;
+    // On the canonical path every journal replacement removes its old
+    // address before the filter is applied. Only new IDs raise the upper
+    // bound. Equality proves that neither scope nor interval clipped a row.
+    let covered = if let Some(new_states) = new_canonical_states {
+        let expected = descriptor
+            .partitions
+            .iter()
+            .try_fold(new_states as u64, |n, p| {
+                n.checked_add(u64::from(p.operation_count))
+                    .ok_or_else(|| invalid("operation count overflow"))
+            })?;
+        let actual: u64 = connection
+            .query_row("SELECT count(*) FROM selected_operations", [], |row| {
+                row.get(0)
+            })
+            .map_err(query_error)?;
+        actual == expected
+    } else {
+        false
+    };
+    let references = if covered {
+        "SELECT NULL::VARCHAR AS operation_id WHERE false".to_owned()
+    } else {
+        format!(
+            "SELECT operation_id FROM (SELECT DISTINCT operation_id FROM selected_contributions \
+             WHERE operation_id IS NOT NULL AND work_native_project_id IS NULL AND ({})) \
+             ANTI JOIN selected_operations USING (operation_id)",
+            crate::review_aggregate::TOKEN_PREDICATE,
+        )
+    };
     connection
         .execute_batch(&format!(
             "CREATE {table} work_operation_references AS \
-         SELECT operation_id, row_number() OVER ()::UBIGINT reference_position \
-         FROM (SELECT DISTINCT c.operation_id FROM selected_contributions c \
-         WHERE c.operation_id IS NOT NULL AND c.work_native_project_id IS NULL \
-         AND ({}) AND NOT EXISTS \
-         (SELECT 1 FROM selected_operations o WHERE o.operation_id=c.operation_id));",
-            crate::review_aggregate::TOKEN_PREDICATE,
+             SELECT operation_id, row_number() OVER ()::UBIGINT reference_position FROM ({references})"
         ))
         .map_err(query_error)?;
     check()?;
@@ -55,11 +90,19 @@ pub(super) fn populate(
         (operation_id VARCHAR PRIMARY KEY, first_sequence UBIGINT NOT NULL)"
         ))
         .map_err(query_error)?;
-    let empty: bool = connection
-        .query_row("SELECT NOT EXISTS (SELECT 1 FROM work_operation_references)", [], |row| row.get(0))
+    if covered {
+        return Ok(true);
+    }
+    let (count, longest): (u64, u64) = connection
+        .query_row(
+            "SELECT count(*), COALESCE(max(octet_length(encode(operation_id))), 0) \
+             FROM work_operation_references",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .map_err(query_error)?;
-    if empty {
-        return Ok(());
+    if count == 0 {
+        return Ok(false);
     }
     let partitions = descriptor
         .partitions
@@ -68,13 +111,18 @@ pub(super) fn populate(
         .map(|partition| (partition.partition, partition))
         .collect::<BTreeMap<_, _>>();
     let index = operation_id_index::load(root, descriptor)?;
+    let limit = if index.is_some() {
+        MAX_INDEX_KEYS
+    } else {
+        MAX_SQL_KEYS
+    };
+    let batch_size = (MAX_KEY_BYTES / longest.max(1)).clamp(1, limit);
     let mut files = BTreeSet::new();
     let mut after = 0_u64;
-    loop {
+    let mut matched = 0;
+    while after < count {
         check()?;
-        let end = after
-            .checked_add(256)
-            .ok_or_else(|| invalid("operation reference range overflow"))?;
+        let end = after.saturating_add(batch_size).min(count);
         let mut statement = connection
             .prepare(&format!(
                 "SELECT operation_id FROM work_operation_references \
@@ -86,12 +134,12 @@ pub(super) fn populate(
             .map_err(query_error)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(query_error)?;
-        if ids.is_empty() {
-            break;
+        if ids.len() as u64 != end - after {
+            return Err(invalid("incomplete operation reference batch"));
         }
-        let last_batch = ids.len() < 256;
         check()?;
         let addresses = find_addresses(root, &partitions, ids, index.as_ref(), connection, check)?;
+        matched += addresses.len();
         if !addresses.is_empty() {
             check()?;
             let mut appender = connection
@@ -109,13 +157,17 @@ pub(super) fn populate(
             }
             appender.flush().map_err(query_error)?;
         }
-        if last_batch {
-            break;
-        }
         after = end;
     }
+    if std::env::var_os("CODEX_USAGE_PROFILE_REPORT").is_some_and(|value| value == "1") {
+        eprintln!(
+            "usage-report-stage {}",
+            serde_json::json!({"stage":"operation_reference_counts","references":count,
+                "matched":matched,"batches":count.div_ceil(batch_size),"partitions":files.len()})
+        );
+    }
     if files.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let files = files.into_iter().collect::<Vec<_>>();
     for batch in parquet_batches(root, &files, check)? {
@@ -152,5 +204,5 @@ pub(super) fn populate(
     if rows != expected {
         return Err(invalid("operation lookup is missing indexed state"));
     }
-    Ok(())
+    Ok(false)
 }
