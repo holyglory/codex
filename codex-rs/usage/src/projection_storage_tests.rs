@@ -442,8 +442,14 @@ fn private_replay_bounds_raw_pages() -> Result<()> {
             let stop = Instant::now();
             drop(guard);
             assert!(pending.join().unwrap().is_some_and(|r| r.is_err()));
-            eprintln!("Cancelled in {}ms", stop.elapsed().as_millis());
-            assert!(stop.elapsed() < Duration::from_secs(5));
+            let cancellation = stop.elapsed();
+            eprintln!(
+                "Cancelled in {}ms privateKiB={} peakKiB={}",
+                cancellation.as_millis(),
+                private(),
+                peak.load(Ordering::Relaxed)
+            );
+            assert!(cancellation < Duration::from_secs(5));
             for kind in [
                 RecordKind::Threads,
                 RecordKind::Processes,
@@ -479,9 +485,11 @@ fn private_replay_bounds_raw_pages() -> Result<()> {
                 assert_eq!(&row.totals, totals);
             }
             eprintln!(
-                "Repositories rows={} ms={}",
+                "Repositories rows={} ms={} privateKiB={} peakKiB={}",
                 page.len(),
-                at.elapsed().as_millis()
+                at.elapsed().as_millis(),
+                private(),
+                peak.load(Ordering::Relaxed)
             );
             Ok(())
         })();

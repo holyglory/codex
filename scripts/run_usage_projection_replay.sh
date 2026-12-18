@@ -5,12 +5,13 @@ set -euo pipefail
 umask 077
 source_root="$HOME/.codex/usage-v2"
 mode=${2:-projection}
-profile=()
+options=(--success-output immediate)
 case "$mode" in
   projection) check=private_replay_keeps_reports_advancing ;;
   raw)
     check=private_replay_bounds_raw_pages
-    profile=(--release --lib)
+    # Stream each page measurement even if a later scan times out.
+    options=(--release --lib --no-capture)
     ;;
   global)
     check=private_replay_rebuilds_global_review
@@ -180,5 +181,5 @@ flock -u 9
 touch "$root/.private-replay"
 export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1
 if [[ "$mode" == global ]]; then export CODEX_USAGE_PROFILE_REPORT=1; fi
-CODEX_USAGE_REPLAY_ROOT="$root" just test --locked "${profile[@]}" -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
-  --success-output immediate -E "test(=projection_storage::tests::$check)"
+CODEX_USAGE_REPLAY_ROOT="$root" just test --locked "${options[@]}" -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \
+  -E "test(=projection_storage::tests::$check)"
