@@ -763,3 +763,56 @@ async fn turn_start_jsonrpc_span_parents_core_turn_spans() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+#[serial(app_server_tracing)]
+fn local_usage_dispatch_observes_dropped_callers_and_disconnected_sessions() -> Result<()> {
+    run_current_thread_test_with_stack(
+        "local_usage_dispatch_observes_dropped_callers_and_disconnected_sessions",
+        async {
+            let mut harness = TracingHarness::new().await?;
+            for id in [2, 3] {
+                let cancellation = tokio_util::sync::CancellationToken::new();
+                if id == 2 {
+                    cancellation.cancel();
+                } else {
+                    harness.session.disconnect.cancel();
+                }
+                // Invalid input would fail validation if a queued request
+                // reached storage after its owner had already gone away.
+                harness
+                    .processor
+                    .process_client_request(
+                        TEST_CONNECTION_ID,
+                        ClientRequest::LocalUsageSummary {
+                            request_id: RequestId::Integer(id),
+                            params: codex_app_server_protocol::LocalUsageSummaryParams {
+                                record_limit: 51,
+                                ..Default::default()
+                            },
+                        },
+                        Arc::clone(&harness.session),
+                        cancellation,
+                    )
+                    .await;
+                let message = tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(envelope) = harness.outgoing_rx.recv().await {
+                        if let crate::outgoing_message::OutgoingEnvelope::ToConnection {
+                            message: OutgoingMessage::Error(error),
+                            ..
+                        } = envelope
+                            && error.id == RequestId::Integer(id)
+                        {
+                            return error.error.message;
+                        }
+                    }
+                    panic!("response channel closed")
+                })
+                .await?;
+                assert_eq!(message, "usage read cancelled");
+            }
+            harness.shutdown().await;
+            Ok(())
+        },
+    )
+}

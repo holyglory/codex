@@ -1359,8 +1359,18 @@ impl MessageProcessor {
                 .await;
             }
             ClientRequest::ServerDiagnostics { .. } => Ok(Some(read_server_diagnostics().into())),
-            request @ (ClientRequest::LocalUsageSummary { .. }
-            | ClientRequest::LocalUsageBindingTransition { .. }
+            request @ ClientRequest::LocalUsageSummary { .. } => {
+                // A disconnected connection can still have a running RPC.
+                // Drop just this caller's share of the read. Mutating local
+                // requests retain their existing completion semantics.
+                tokio::select! {
+                    biased;
+                    _ = session.disconnect.cancelled() => Err(invalid_request("usage read cancelled")),
+                    _ = request_context.cancellation.cancelled() => Err(invalid_request("usage read cancelled")),
+                    result = self.handle_local_client_request(request) => result,
+                }
+            }
+            request @ (ClientRequest::LocalUsageBindingTransition { .. }
             | ClientRequest::LocalUsageBindingStatus { .. }
             | ClientRequest::LocalUsageRepositoryIdentity { .. }
             | ClientRequest::AccountProfileList { .. }
