@@ -1,6 +1,7 @@
 //! Aggregate complete metric sources before returning bounded report detail.
 
-pub(super) fn interval_rows_query(operations: &str, start_ms: i64, end_ms: i64) -> String {
+#[cfg(test)]
+fn interval_rows_query(operations: &str, start_ms: i64, end_ms: i64) -> String {
     format!(
         "SELECT timing_group, observation_weight, COALESCE(kind, 'unknown') kind, started_at_ms, ended_at_ms,
                 COALESCE(agent_id, thread_id) AS interval_owner,
@@ -14,6 +15,7 @@ pub(super) fn interval_rows_query(operations: &str, start_ms: i64, end_ms: i64) 
     )
 }
 
+#[cfg(test)]
 pub(super) fn grouped_interval_query(operations: &str, start_ms: i64, end_ms: i64) -> String {
     let intervals = interval_rows_query(operations, start_ms, end_ms);
     format!(
@@ -80,6 +82,7 @@ pub(crate) fn context_rows_query(contributions: &str) -> String {
     ));
     format!(
         "SELECT observed_at_ms,operation_id,response_id,phase,activity,classification,
+                thread_id,starts_with(record_id,'review-rollup:') AS review_rollup,
                 work_native_project_id,workstream_id,work_outcome_id,event,
                 provider_total_unknowns,cache_write_unknowns,observation_count,
                 observations,input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,

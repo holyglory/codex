@@ -55,6 +55,12 @@ pub(super) fn populate(
         (operation_id VARCHAR PRIMARY KEY, first_sequence UBIGINT NOT NULL)"
         ))
         .map_err(query_error)?;
+    let empty: bool = connection
+        .query_row("SELECT NOT EXISTS (SELECT 1 FROM work_operation_references)", [], |row| row.get(0))
+        .map_err(query_error)?;
+    if empty {
+        return Ok(());
+    }
     let partitions = descriptor
         .partitions
         .iter()
