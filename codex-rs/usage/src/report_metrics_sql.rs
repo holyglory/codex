@@ -134,6 +134,18 @@ pub(crate) fn decode_metrics(contributions: &str) -> String {
     )
 }
 
+/// Price the scoped, decoded append before combining it by name with
+/// already priced clusters. Coverage gaps remain part of the evidence.
+pub(crate) fn resolve_fresh_measurements(rows: &str) -> String {
+    let prices = crate::cost_rollup::typed_rollup(&format!(
+        "(SELECT * FROM ({rows}) WHERE has_measurement)"
+    ));
+    format!(
+        "SELECT * EXCLUDE(observations,provenance,price_ready),
+                provenance AS cost_provenance,true AS price_ready FROM ({prices})"
+    )
+}
+
 pub(crate) fn context_rows_query(contributions: &str) -> String {
     typed_context_rows_query(&decode_metrics(contributions), MetricPrices::Captured)
 }
@@ -145,15 +157,29 @@ pub(crate) enum MetricPrices {
 }
 
 pub(crate) fn typed_context_rows_query(contributions: &str, prices: MetricPrices) -> String {
+    metric_projection_query(contributions, prices, "")
+}
+
+/// A view has no implicit row ID. Carry the immutable evidence table's ID
+/// through token filtering so attribution and pricing join the same row.
+pub(crate) fn resolved_metric_view() -> String {
+    metric_projection_query(
+        "SELECT rowid AS rowid,* FROM report_slice.evidence",
+        MetricPrices::Resolved,
+        "rowid AS rowid,",
+    )
+}
+
+fn metric_projection_query(contributions: &str, prices: MetricPrices, identity: &str) -> String {
     let predicate = crate::review_aggregate::TOKEN_PREDICATE;
     let tokens = format!("FROM ({contributions}) WHERE ({predicate})");
     let captured =
         |scope: &str| crate::cost_rollup::typed_rollup(&format!("(SELECT * {tokens} {scope})"));
     let resolved = |scope: &str| {
         format!(
-        "SELECT * EXCLUDE(cost_provenance), COALESCE(observation_count,1)::UBIGINT observations,
-                cost_provenance AS provenance {tokens} {scope}"
-    )
+            "SELECT * EXCLUDE(cost_provenance), COALESCE(observation_count,1)::UBIGINT observations,
+                    cost_provenance AS provenance {tokens} {scope}"
+        )
     };
     let source = match prices {
         MetricPrices::Captured => captured(""),
@@ -165,7 +191,7 @@ pub(crate) fn typed_context_rows_query(contributions: &str, prices: MetricPrices
         ),
     };
     format!(
-        "SELECT observed_at_ms,operation_id,response_id,phase,activity,classification,
+        "SELECT {identity}observed_at_ms,operation_id,response_id,phase,activity,classification,
                 thread_id,starts_with(record_id,'review-rollup:') AS review_rollup,
                 work_native_project_id,workstream_id,work_outcome_id,event,
                 provider_total_unknowns,cache_write_unknowns,observation_count,

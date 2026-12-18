@@ -52,6 +52,13 @@ fn checkpoint(connection: &Connection) -> Result<()> {
         .map_err(query_error)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClusterInput {
+    Captured,
+    Uncorrected,
+    Measurements,
+}
+
 pub(super) enum MetricStorage {
     Compressed,
     Direct,
@@ -173,8 +180,10 @@ pub(super) fn clustered_batch(
     files: &[String],
     columns: &[(&str, &str)],
     tail: Option<&str>,
-    uncorrected: bool,
+    input: ClusterInput,
+    scope: impl Fn(&str) -> String,
 ) -> Result<String> {
+    let uncorrected = input != ClusterInput::Captured;
     let prefix = files.partition_point(|file| crate::review_accelerator::is_clustered_file(file));
     let (runs, fresh) = files.split_at(prefix);
     let mut parts = Vec::new();
@@ -194,20 +203,76 @@ pub(super) fn clustered_batch(
         }
         stored.push(("has_measurement", "BOOLEAN"));
         let rows = crate::reader_query::parquet_source(directory, runs, &stored)?;
-        parts.push(format!(
+        parts.push(scope(&format!(
             "SELECT * RENAME (metric_context AS context_size,{price} AS cost_provenance), \
                     {uncorrected} AS price_ready FROM ({rows})"
-        ));
+        )));
     }
     if !fresh.is_empty() || runs.is_empty() || tail.is_some() {
         let mut rows = crate::reader_query::parquet_source(directory, fresh, columns)?;
         if let Some(tail) = tail {
             rows.push_str(" UNION ALL ");
-            rows.push_str(tail);
+            // The journal always has the complete canonical schema. Keep
+            // the same projection order as the published columns even when
+            // the query can skip non-measurement details.
+            let names = columns
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(",");
+            rows.push_str(&format!("SELECT {names} FROM ({tail})"));
         }
-        parts.push(crate::report_metrics::decode_metrics(&rows));
+        let decoded = crate::report_metrics::decode_metrics(&scope(&rows));
+        parts.push(if input == ClusterInput::Measurements {
+            crate::report_metrics::resolve_fresh_measurements(&decoded)
+        } else {
+            decoded
+        });
     }
-    Ok(parts.join(" UNION ALL "))
+    Ok(parts.join(" UNION ALL BY NAME "))
+}
+
+/// The reduced runs contain only measurements and coverage events.
+/// The two public query views must share exactly one immutable set of rows.
+/// In particular, row IDs used for attribution must not be re-numbered
+/// after removing gaps or splitting an append across batches.
+pub(super) fn materialize_measurements(
+    connection: &Connection,
+    batches: &[&[String]],
+    batch_source: impl Fn(&[String], bool) -> Result<String>,
+    cancellation: Option<&GlobalReviewCancellation>,
+) -> Result<()> {
+    let columns = measurement_columns(/*has_response*/ true);
+    for (index, group) in batches.iter().enumerate() {
+        if batches.len() > 1 {
+            crate::duckdb_connection::reset_external_file_cache(connection)?;
+        }
+        let source = batch_source(group, index == 0)?;
+        let write = if index == 0 {
+            "CREATE TABLE report_slice.evidence AS"
+        } else {
+            "INSERT INTO report_slice.evidence BY NAME"
+        };
+        connection
+            .execute_batch(&format!(
+                "{write} SELECT {columns} FROM ({source}) WHERE has_measurement"
+            ))
+            .map_err(query_error)?;
+        if let Some(cancellation) = cancellation {
+            cancellation.check_stage()?;
+        }
+    }
+    crate::read_cancel::check()?;
+    let facts = wide_tokens(
+        "SELECT * EXCLUDE(context_size,cost_provenance,actual_billing_micros) FROM report_slice.evidence",
+    );
+    let metrics = crate::report_metrics::resolved_metric_view();
+    connection
+        .execute_batch(&format!(
+            "CREATE TEMP VIEW selected_contributions AS {facts}; \
+             CREATE VIEW report_slice.token_metrics AS {metrics}"
+        ))
+        .map_err(query_error)
 }
 
 /// Only corrected token observations and coverage evidence need wide rows.

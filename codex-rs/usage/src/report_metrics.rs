@@ -17,6 +17,8 @@ pub(crate) use sql::clustered_measurements;
 pub(crate) use sql::context_rows_query;
 pub(crate) use sql::decode_metrics;
 pub(crate) use sql::evidence_predicate;
+pub(crate) use sql::resolve_fresh_measurements;
+pub(crate) use sql::resolved_metric_view;
 pub(crate) use sql::typed_context_rows_query;
 
 #[path = "report_intervals.rs"]

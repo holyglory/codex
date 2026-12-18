@@ -75,7 +75,7 @@ fn contributions(root: &Path, tail: &[Fragment]) -> Vec<Input> {
     inputs
 }
 
-fn rows(path: &Path) -> Result<u64> {
+pub(super) fn rows(path: &Path) -> Result<u64> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)
         .map_err(|error| StorageError::Columnar(error.to_string()))?;
     u64::try_from(reader.metadata().file_metadata().num_rows())
@@ -211,7 +211,7 @@ impl Builder<'_> {
         runs.push(run);
         // Each run is independently usable even if the worker dies while
         // sorting the next one. Never contend with the journal publisher.
-        self.writer.publish(&self.index)
+        self.writer.publish(&mut self.index)
     }
 
     fn coalesce(&mut self, family: Family) -> Result<bool> {
@@ -316,8 +316,9 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         if !index.operations.is_empty()
             || !index.contributions.is_empty()
             || !index.operation_proofs.is_empty()
+            || !index.measurements.is_empty()
         {
-            writer.publish(&Index::default())?;
+            writer.publish(&mut Index::default())?;
             writer.sweep(&Index::default())?;
         }
         return Ok(false);
@@ -415,6 +416,10 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         started,
         PASS,
     );
+    let pending_measurements =
+        builder
+            .index
+            .refresh_measurements(&mut builder.writer, started, PASS);
     tail.retain(|fragment| !builder.covered.contains(&fragment.file));
     if !pages.is_empty()
         && tail.len() <= MAX_PARQUET_FILES
@@ -426,12 +431,20 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             tail,
         });
     }
-    if storage::digest(&builder.index)? != previous {
-        builder.writer.publish(&builder.index)?;
+    let changed = storage::digest(&builder.index)? != previous;
+    if changed {
+        builder.writer.publish(&mut builder.index)?;
+    }
+    // A failed optional copy must never prevent publication or leave its
+    // partial output charged outside the shared budget.
+    if changed || pending_measurements.is_err() {
         builder.writer.sweep(&builder.index)?;
     }
     let more = [&builder.index.operations, &builder.index.contributions]
         .iter()
         .any(|runs| runs.iter().filter(|run| run.small()).take(FAN_IN).count() == FAN_IN);
-    Ok((more || pending_filters) && !builder.writer.full())
+    Ok(
+        (more || pending_filters || pending_measurements.unwrap_or_default())
+            && !builder.writer.full(),
+    )
 }

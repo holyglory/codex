@@ -561,20 +561,63 @@ impl ReportQuery {
         };
         let typed_batches =
             clustered.is_some() && (complete_contributions || weighted_contributions);
+        // A complete, immutable selection can reuse the published count
+        // (including lifecycle rows) plus the pinned journal. Only then may
+        // a measurement-only file substitute for a full contribution run.
+        let mut selected_record_count = None;
+        let mut compact_columns = contribution_columns.clone();
+        let mut cluster_input = if uncorrected {
+            selection::ClusterInput::Uncorrected
+        } else {
+            selection::ClusterInput::Captured
+        };
+        if let Some(selected) = &clustered
+            && uncorrected
+            && exact_record_ids
+            && complete_contributions
+            && reader.can_read_metadata_summary(filter)
+            && (background || filter.thread_id.is_some())
+            && selected.full_contribution_window()
+        {
+            let all = reader.totals(TimeRange::all(), filter)?.records;
+            // Captures can arrive just after the caller selected an end
+            // time. The pinned journal still participates in ID selection.
+            let excluded = reader
+                .records
+                .iter()
+                .filter(|row| {
+                    filter.matches(row) && !range.contains_millis(row.effective_observed_at_ms())
+                })
+                .count() as u64;
+            selected_record_count = all.checked_sub(excluded);
+            if selected_record_count.is_some()
+                && let Some(files) = selected.measurement_files(&contribution_files)
+            {
+                contribution_files = files;
+                cluster_input = selection::ClusterInput::Measurements;
+                compact_columns.retain(|(field, _)| {
+                    !matches!(
+                        *field,
+                        "source_sequence" | "tool" | "attempt_number" | "rework_of_operation_id"
+                    )
+                });
+            }
+        }
         let batch_source = |files: &[String], first_batch: bool| -> Result<String> {
             if let Some(cancellation) = inputs.cancellation {
                 cancellation.check_stage()?;
             }
             check()?;
             if typed_batches {
-                return Ok(scope(&selection::clustered_batch(
+                return selection::clustered_batch(
                     &directory,
                     files,
-                    &contribution_columns,
+                    &compact_columns,
                     (first_batch && !contributions.is_empty())
                         .then_some(contribution_tail.as_str()),
-                    uncorrected,
-                )?));
+                    cluster_input,
+                    scope,
+                );
             }
             let mut rows = if let Some(hourly) = &hourly_contribution_source {
                 scope(hourly)
@@ -611,7 +654,6 @@ impl ReportQuery {
             &reader.corrections,
         )?;
         let eligible = crate::reader_query::eligible_corrections(&reader.manifest);
-        let mut selected_record_count = None;
         let mut complete_selection = complete_contributions && exact_record_ids;
         let mut repeated = false;
         // With exact IDs a narrow scope count suffices. Only older windows
@@ -729,6 +771,20 @@ impl ReportQuery {
         }
         let prepare_contributions = || {
             profile.stage("selected_contributions", || {
+                if cluster_input == selection::ClusterInput::Measurements {
+                    // This path is restricted to complete, exact, uncorrected
+                    // selections. The narrow sources and journal evidence are
+                    // already valued against the same rate inputs.
+                    selection::materialize_measurements(
+                        &connection,
+                        &batches,
+                        batch_source,
+                        inputs.cancellation,
+                    )?;
+                    return selected_record_count.ok_or_else(|| {
+                        crate::review_state::invalid("missing complete measurement count")
+                    });
+                }
                 selection::materialize_contributions(
                     if direct_metrics {
                         selection::MetricStorage::Direct

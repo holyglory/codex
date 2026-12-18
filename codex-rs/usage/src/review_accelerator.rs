@@ -1,6 +1,7 @@
 //! Regenerable, thread-ordered copies of immutable review facts. The only
 //! authority is the reader's pinned projection. A run substitutes for *all*
 //! of its original inputs or none, even across a concurrent compaction.
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
@@ -17,6 +18,8 @@ use crate::review_storage::MAX_PARQUET_FILES;
 
 #[path = "review_accelerator_maintenance.rs"]
 mod maintenance;
+#[path = "review_accelerator_measurements.rs"]
+mod measurements;
 #[path = "review_accelerator_operations.rs"]
 mod operations;
 #[path = "review_accelerator_proof.rs"]
@@ -38,6 +41,8 @@ struct Index {
     proof: Option<proof::Proof>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     operation_proofs: Vec<proof::Proof>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    measurements: BTreeMap<String, Run>,
 }
 
 /// The exact canonical page commitments at the last completed pass. The
@@ -81,6 +86,8 @@ pub(crate) struct Selection {
     pins: Vec<File>,
     proof: Option<proof::Selected>,
     operation_proofs: Vec<proof::Proof>,
+    measurements: measurements::Inputs,
+    full_contribution_window: bool,
 }
 
 /// A replacement or retirement invalidates only runs using that input. The
@@ -191,6 +198,12 @@ pub(crate) fn selection(
 }
 
 impl Selection {
+    /// Bounds of all canonical contribution sources, before pruning. The
+    /// caller checks completeness, deduplication and the journal separately.
+    pub(crate) fn full_contribution_window(&self) -> bool {
+        self.full_contribution_window
+    }
+
     fn finish(
         mut self,
         root: &Path,
@@ -212,6 +225,15 @@ impl Selection {
         if self.pins.is_empty() {
             return None;
         }
+        self.full_contribution_window = !(index.contributions.is_empty() && tail.is_empty())
+            && index.contributions.iter().all(|run| {
+                range.start_ms() <= run.first && run.first <= run.last && run.last < range.end_ms()
+            })
+            && tail.iter().all(|fragment| {
+                range.start_ms() <= fragment.min_observed_at_ms
+                    && fragment.min_observed_at_ms <= fragment.max_observed_at_ms
+                    && fragment.max_observed_at_ms < range.end_ms()
+            });
         // Explicit token links can name an operation in another thread or
         // time range. Their exclusion filters must never be window-pruned.
         self.operation_proofs = index.operation_proofs;
@@ -230,10 +252,12 @@ impl Selection {
                 .filter(|p| remaining.contains(p.file.as_str()) && p.bounds.overlaps(range))
                 .map(|p| p.file.clone()),
         );
+        index.contributions.retain(|run| run.overlaps(range));
+        self.measurements =
+            measurements::Inputs::new(root, &index.contributions, index.measurements);
         self.contributions = index
             .contributions
             .into_iter()
-            .filter(|run| run.overlaps(range))
             .map(|run| run.file)
             .collect();
         if tail.len() <= MAX_PARQUET_FILES {

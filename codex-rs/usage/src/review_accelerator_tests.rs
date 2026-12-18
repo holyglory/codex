@@ -134,6 +134,20 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
             expected["cost"]["estimatedUsdMicros"].as_u64().unwrap()
         )
     );
+    let supplement = index.measurements.values().next().unwrap();
+    let projected =
+        crate::review_storage::parquet_source(root, std::slice::from_ref(&supplement.file))?;
+    let measurements: (u64, bool, u64, u64) = db
+        .query_row(
+            &format!(
+                "SELECT count(*), bool_and(has_measurement), count(metric_context.contextTokens), \
+                    sum(metric_price.estimatedApiEquivalentCostMicros)::UBIGINT FROM {projected}"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(crate::review_storage::query_error)?;
+    assert_eq!(measurements, (stored.0, true, stored.1, stored.4));
     assert_eq!(report()?, expected);
     // Mix a prepriced run, an unpriced append and a priceable journal row.
     // Compare the entire report against ordinary first-write selection.
@@ -142,6 +156,30 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
     journal.append_record(append)?;
     publisher.publish_batch(limits)?;
     journal.append_record(token("tail"))?;
+    // The historical endpoint includes every published contribution.
+    // The journal can also include later, non-token lifecycle records.
+    journal.append_record(
+        crate::UsageRecord::new_millis(
+            "outside",
+            at + 2,
+            /*input_tokens*/ 0,
+            /*output_tokens*/ 0,
+        )
+        .with_thread("priced"),
+    )?;
+    {
+        let reader = UsageReader::open_at(root)?;
+        let historical = TimeRange::from_millis(/*start_ms*/ 0, at + 2)?;
+        let slice = reader.prepare_window(historical, &thread)?;
+        let summary = slice.summary()?;
+        let totals = reader.totals(range, &thread)?;
+        assert_eq!(summary["records"], totals.records - 1);
+        assert_eq!(summary["inputTokens"], totals.input_tokens);
+        assert_eq!(slice.performance_review()?["cost"]["pricedObservations"], 9);
+        let empty = TimeRange::from_millis(/*start_ms*/ 0, at)?;
+        let earlier = reader.prepare_window(empty, &thread)?;
+        assert_eq!(earlier.summary()?["records"], 0);
+    }
     let combined = report()?;
     assert_eq!(combined["cost"]["pricedObservations"], 9);
     assert_eq!(combined["cost"]["unknownObservations"], 1);
@@ -364,6 +402,15 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert!(!maintain(&root)?);
     let first = selection(&root, &descriptor, all, &thread).unwrap();
     assert_eq!(first.contributions.len(), 1);
+    assert!(first.full_contribution_window());
+    assert!(
+        !selection(&root, &descriptor, window, &thread)
+            .unwrap()
+            .full_contribution_window()
+    );
+    let projected = first.measurement_files(&first.contributions).unwrap();
+    assert_ne!(projected, first.contributions);
+    let old_measurements = root.join("segments").join(&projected[0]);
     let old = root.join("segments").join(&first.contributions[0]);
     assert_eq!(fs::read(root.join("manifest.json"))?, canonical);
     assert_eq!(
@@ -389,13 +436,19 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let reader = UsageReader::open_at(&root)?;
     let mut current = load_review_projection(&root, reader.manifest())?.unwrap();
     let expected = reader.performance_review(all, &thread)?;
+    let appended = selection(&root, &current, all, &thread).unwrap();
+    assert_eq!(appended.contributions.len(), 9);
+    let mut mixed = projected;
+    mixed.extend_from_slice(&appended.contributions[1..]);
     assert_eq!(
-        selection(&root, &current, all, &thread)
-            .unwrap()
-            .contributions
-            .len(),
-        9
+        appended.measurement_files(&appended.contributions),
+        Some(mixed)
     );
+    assert_eq!(
+        appended.measurement_files(&appended.contributions[1..]),
+        None
+    );
+    drop(appended);
     assert!(!maintain(&root)?);
     assert_eq!(
         UsageReader::open_at(&root)?.performance_review(all, &thread)?,
@@ -405,6 +458,19 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let both = selection(&root, &current, all, &thread).unwrap();
     assert_eq!(both.contributions.len(), 2);
     assert_eq!(both.contributions[0], first.contributions[0]);
+    // One damaged supplement disqualifies the shortcut, without affecting
+    // either full cluster or the published report.
+    let supplements = both.measurement_files(&both.contributions).unwrap();
+    let damaged = root.join("segments").join(&supplements[1]);
+    fs::write(&damaged, b"truncated")?;
+    let fallback = selection(&root, &current, all, &thread).unwrap();
+    assert_eq!(fallback.contributions, both.contributions);
+    assert_eq!(fallback.measurement_files(&fallback.contributions), None);
+    assert_eq!(
+        UsageReader::open_at(&root)?.performance_review(all, &thread)?,
+        expected
+    );
+    drop(fallback);
     // Removing only one immutable input disqualifies exactly its whole run.
     current.contribution_fragments.remove(0);
     let mut remaining = vec![both.contributions[1].clone()];
@@ -449,12 +515,15 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert!(selection(&root, &descriptor, all, &thread).is_none());
     assert!(!maintain(&root)?);
     assert!(old.is_file());
+    assert!(old_measurements.is_file());
     assert!(!other.exists());
+    assert!(!damaged.exists());
     assert!(!abandoned.unwrap().exists());
     assert!(!root.join(".clustered-review.tmp").exists());
     drop(first);
     assert!(!maintain(&root)?);
     assert!(!old.exists());
+    assert!(!old_measurements.exists());
     assert_eq!(
         UsageReader::open_at(&root)?.performance_review(all, &thread)?,
         expected
@@ -675,6 +744,20 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         max_observed_at_ms: 2_000,
     });
     pages.push(page(&fragments)?);
+    let before_append = select_paged(
+        &root,
+        &header,
+        &pages,
+        TimeRange::from_millis(/*start_ms*/ 0, /*end_ms*/ 2_000)?,
+        &UsageFilter::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        before_append.contributions.as_slice(),
+        std::slice::from_ref(&derived)
+    );
+    assert!(!before_append.full_contribution_window());
+    drop(before_append);
     assert_eq!(
         select(&pages).unwrap().contributions,
         [

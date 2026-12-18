@@ -33,9 +33,12 @@ fn private_replay_large_chat_reviews() -> Result<()> {
     let runs = &index[1];
     let entries = |rows: &serde_json::Value| rows.as_array().map_or(0, Vec::len);
     eprintln!(
-        "Index ready operations={} contributions={} admittedIds={} remaining={}",
+        "Index ready operations={} contributions={} measurements={} admittedIds={} remaining={}",
         entries(&runs["operations"]),
         entries(&runs["contributions"]),
+        runs["measurements"]
+            .as_object()
+            .map_or(0, serde_json::Map::len),
         runs["proof"]["filter"]["rows"].as_u64().unwrap_or_default(),
         entries(&runs["prefix"]["tail"])
     );
@@ -99,11 +102,17 @@ fn private_replay_large_chat_reviews() -> Result<()> {
         }
         let start = Instant::now();
         let reader = UsageReader::open_review_at(root.clone())?;
-        let end = manifest.watermark_at_ms.saturating_add(1);
+        // The publication timestamp is rounded down to seconds. The
+        // historical request must also include the rest of that second.
+        let end = manifest.watermark_at_ms.saturating_add(1_000);
         let range = TimeRange::from_millis(/*start_ms*/ 0, end)?;
         let view = reader.prepare_window(range, &filter)?;
         let summary = view.summary()?;
         let report = view.performance_review()?;
+        assert_eq!(summary["records"], totals.records);
+        assert_eq!(summary["inputTokens"], totals.input_tokens);
+        assert_eq!(summary["outputTokens"], totals.output_tokens);
+        assert_eq!(report["cost"], previous.as_ref().unwrap()["cost"]);
         eprintln!("Historical summary and review in {:?}", start.elapsed());
         assert!(start.elapsed() < TIME_LIMIT);
         assert_eq!(

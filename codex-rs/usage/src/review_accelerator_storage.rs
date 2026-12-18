@@ -168,8 +168,22 @@ pub(super) fn load(root: &Path) -> Option<Index> {
     if regular(&path).ok()?.len() > MAX_METADATA {
         return None;
     }
-    let (checksum, index): (String, Index) = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let (checksum, mut index): (String, Index) =
+        serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let mut files = HashSet::new();
+    let mut used = 0;
+    let mut valid = |contents: Contents, run: &Run| {
+        if !contents.accepts(&run.file)
+            || !files.insert(run.file.clone())
+            || !(1..=MAX_OUTPUT).contains(&run.data.bytes)
+            || !(1..=MAX_METADATA).contains(&run.proof.bytes)
+            || run.first > run.last
+        {
+            return false;
+        }
+        used += run.data.bytes + run.proof.bytes;
+        true
+    };
     if index_digest(&index).ok()? != checksum
         || !index
             .operations
@@ -183,17 +197,17 @@ pub(super) fn load(root: &Path) -> Option<Index> {
                     .chain(&index.operation_proofs)
                     .map(|proof| (Contents::IdFilter, &proof.filter)),
             )
-            .all(|(contents, run)| {
-                contents.accepts(&run.file)
-                    && files.insert(&run.file)
-                    && (1..=MAX_OUTPUT).contains(&run.data.bytes)
-                    && (1..=MAX_METADATA).contains(&run.proof.bytes)
-                    && run.rows > 0
-                    && run.source_count > 0
-                    && run.first <= run.last
-            })
+            .all(|(contents, run)| valid(contents, run) && run.rows > 0 && run.source_count > 0)
     {
         return None;
+    }
+    // A run containing only lifecycle facts has a valid empty supplement.
+    // Reject malformed optional metadata independently of the original runs.
+    index
+        .measurements
+        .retain(|_, run| valid(Contents::Parquet, run) && run.source_count == 1);
+    if used > DISK_BUDGET {
+        index.measurements.clear();
     }
     Some(index)
 }
@@ -240,6 +254,7 @@ impl<'a> Writer<'a> {
             .operations
             .iter()
             .chain(&index.contributions)
+            .chain(index.measurements.values())
             .chain(
                 index
                     .proof
@@ -343,8 +358,12 @@ impl<'a> Writer<'a> {
         })
     }
 
-    pub(super) fn publish(&self, index: &Index) -> Result<()> {
-        let bytes = serde_json::to_vec(&(index_digest(index)?, index))?;
+    pub(super) fn publish(&self, index: &mut Index) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        if bytes.len() as u64 > MAX_METADATA && !index.measurements.is_empty() {
+            index.measurements.clear();
+            bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        }
         if bytes.len() as u64 > MAX_METADATA {
             return Err(invalid("oversized clustered review metadata"));
         }
