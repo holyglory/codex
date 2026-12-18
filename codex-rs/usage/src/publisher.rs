@@ -592,6 +592,7 @@ fn find_by_id<T>(
     files.sort_unstable();
     let mut winners = BTreeMap::new();
     for batch in parquet_batches(root, &files, crate::read_cancel::check)? {
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
         let paths = paths(&directory, batch)?;
         let query = format!(
             "SELECT id, {columns} FROM read_parquet([{paths}], filename=true) \

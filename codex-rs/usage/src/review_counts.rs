@@ -350,6 +350,7 @@ impl<'a> ReviewCountsUpdate<'a> {
             &self.previous.classification_files,
             crate::read_cancel::check,
         )? {
+            crate::duckdb_connection::reset_external_file_cache(self.connection)?;
             let source = parquet_source(self.root, batch)?;
             let rows = query_rows::<ReviewClassification>(
                 self.connection,

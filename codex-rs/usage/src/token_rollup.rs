@@ -113,6 +113,7 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
             ids.flush().map_err(query_error)?;
         }
         for files in parquet_batches(root, &manifest.correction_files, crate::read_cancel::check)? {
+            crate::duckdb_connection::reset_external_file_cache(&connection)?;
             let source = parquet_source(&directory, files, CORRECTION_COLUMNS)?;
             connection.execute_batch(&format!(
                 "INSERT INTO pending_targets SELECT DISTINCT record_id FROM ({source}) WHERE id IN (SELECT id FROM pending_ids)"

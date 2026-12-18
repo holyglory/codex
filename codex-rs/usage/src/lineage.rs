@@ -205,7 +205,7 @@ fn published_ids(
         &manifest.segment_files,
         crate::read_cancel::check,
     )? {
-        crate::read_cancel::check()?;
+        crate::duckdb_connection::reset_external_file_cache(&connection)?;
         let source = crate::review_storage::parquet_source(root, batch)?;
         let mut statement = connection
             .prepare(&format!(

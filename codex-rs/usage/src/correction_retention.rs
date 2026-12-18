@@ -122,6 +122,7 @@ impl Maintenance {
                 continue;
             }
             for batch in parquet_batches(root, files, crate::read_cancel::check)? {
+                crate::duckdb_connection::reset_external_file_cache(&connection)?;
                 let paths = batch
                     .iter()
                     .map(|file| Ok(quoted(&segment_path(root, file)?.to_string_lossy())))

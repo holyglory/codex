@@ -345,6 +345,7 @@ fn retire(
                 ))
                 .map_err(query_error)?;
             for batch in parquet_batches(root, raw_files, crate::read_cancel::check)? {
+                crate::duckdb_connection::reset_external_file_cache(&connection)?;
                 if !connection
                     .query_row(
                         "SELECT EXISTS (SELECT 1 FROM retirement_candidates)",

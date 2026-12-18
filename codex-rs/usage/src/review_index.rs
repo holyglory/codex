@@ -253,7 +253,7 @@ fn select_memberships<'a>(
     let _registration = crate::read_cancel::register(&connection)?;
     let mut matches = std::collections::BTreeSet::new();
     for batch in crate::review_storage::parquet_batches(root, &files, crate::read_cancel::check)? {
-        crate::read_cancel::check()?;
+        crate::duckdb_connection::reset_external_file_cache(&connection)?;
         let source = parquet_source(root, batch)?;
         let query = format!(
             "SELECT segment_file FROM {source} WHERE \

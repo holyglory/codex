@@ -122,6 +122,7 @@ fn retain_matches(
         return Ok(());
     }
     for batch in parquet_batches(root, files, crate::read_cancel::check)? {
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
         let rows = typed_source(&root.join("segments"), batch, columns)?;
         connection
             .execute_batch(&format!(
@@ -187,6 +188,7 @@ pub(crate) fn referenced_operations(
     )?;
     let mut referenced = BTreeSet::new();
     for batch in parquet_batches(root, &files, crate::read_cancel::check)? {
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
         let source = parquet_source(root, batch)?;
         let mut statement = connection.prepare(&format!(
             "WITH links AS (SELECT operation_id, response_id FROM {source} WHERE {TOKEN_PREDICATE}) \

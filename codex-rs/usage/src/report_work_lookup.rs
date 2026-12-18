@@ -113,6 +113,7 @@ pub(super) fn populate(
     }
     let files = files.into_iter().collect::<Vec<_>>();
     for batch in parquet_batches(root, &files, check)? {
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
         check_stage()?;
         let source = parquet_source(
             &root.join("segments"),

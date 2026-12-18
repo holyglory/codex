@@ -706,6 +706,7 @@ pub(crate) fn find_addresses(
         .join(", ");
     let mut rows = Vec::new();
     for batch in parquet_batches(root, &files, &check)? {
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
         check()?;
         let source = parquet_source(root, batch)?;
         rows.extend(query_rows::<OperationAddress>(
@@ -783,6 +784,7 @@ pub(crate) fn load_review_operations_checked(
         .join(", ");
     let mut rows = Vec::new();
     for batch in parquet_batches(root, &files, &check)? {
+        crate::duckdb_connection::reset_external_file_cache(connection)?;
         check()?;
         let source = parquet_source(root, batch)?;
         rows.extend(query_rows_with_provenance::<ReviewOperation>(

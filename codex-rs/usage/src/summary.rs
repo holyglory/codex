@@ -210,6 +210,7 @@ impl UsageReader {
                 &descriptor.classification_files,
                 crate::read_cancel::check,
             )? {
+                crate::duckdb_connection::reset_external_file_cache(&connection)?;
                 let source = parquet_source(&self.root, batch)?;
                 for row in query_rows::<ReviewClassification>(
                     &connection,
