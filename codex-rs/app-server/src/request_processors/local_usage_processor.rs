@@ -30,15 +30,20 @@ use crate::error_code::invalid_params;
 
 #[path = "local_usage_review_metrics.rs"]
 mod review_metrics;
+#[path = "local_usage_worker.rs"]
+mod worker;
+pub use worker::dispatch_usage_worker;
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) async fn summary(
     codex_home: PathBuf,
     params: LocalUsageSummaryParams,
+    received_at: std::time::Instant,
 ) -> Result<LocalUsageSummaryResponse, JSONRPCErrorError> {
+    let until = received_at + codex_usage::review_worker::TIME_LIMIT;
     validate(&params)?;
-    super::local_usage_admission::summary(codex_home, params).await
+    super::local_usage_admission::summary(codex_home, params, until).await
 }
 
 pub(crate) async fn repository_identity(

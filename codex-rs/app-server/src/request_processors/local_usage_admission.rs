@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::LocalUsageSummaryParams;
@@ -40,23 +41,36 @@ impl Default for Admission {
 static HEADLINES: LazyLock<Arc<Admission>> = LazyLock::new(Arc::default);
 static RICH: LazyLock<Arc<Admission>> = LazyLock::new(Arc::default);
 
-pub(super) async fn summary(home: PathBuf, params: LocalUsageSummaryParams) -> ReadResult {
+pub(super) async fn summary(home: PathBuf, params: LocalUsageSummaryParams, until: Instant) -> ReadResult {
     let headline =
         !params.include_review && params.record_limit == 0 && params.operation_limit == 0;
+    if !headline && Instant::now() >= until {
+        return Err(unavailable("review_deadline_exceeded"));
+    }
     let admission = Arc::clone(if headline { &HEADLINES } else { &RICH });
     let key = (
         home.clone(),
         serde_json::to_vec(&params).map_err(|_| unavailable("request_unavailable"))?,
     );
-    admission
-        .read(key, move || {
-            if headline {
-                super::local_usage_headline::read(home, params)
-            } else {
-                super::local_usage_processor::read(home, params)
-            }
-        })
+    let request = admission.read(key, move || {
+        if headline {
+            super::local_usage_headline::read(home, params)
+        } else if codex_usage::review_worker::enabled() {
+            // Every rich request prepares performance facts, including detail
+            // pages. Keep the immutable reader and result cache in the child.
+            codex_usage::review_worker::ReviewWorker::Local
+                .request(&(home.into_os_string(), params), until)
+                .map_err(|_| unavailable("review_worker_unavailable"))?
+        } else {
+            super::local_usage_processor::read(home, params)
+        }
+    });
+    if headline {
+        return request.await;
+    }
+    tokio::time::timeout_at(until.into(), request)
         .await
+        .map_err(|_| unavailable("review_deadline_exceeded"))?
 }
 
 impl Admission {

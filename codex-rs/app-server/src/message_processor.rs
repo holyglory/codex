@@ -1367,7 +1367,7 @@ impl MessageProcessor {
                     biased;
                     _ = session.disconnect.cancelled() => Err(invalid_request("usage read cancelled")),
                     _ = request_context.cancellation.cancelled() => Err(invalid_request("usage read cancelled")),
-                    result = self.handle_local_client_request(request) => result,
+                    result = self.handle_local_client_request(request, request_context.received_at) => result,
                 }
             }
             request @ (ClientRequest::LocalUsageBindingTransition { .. }
@@ -1383,7 +1383,7 @@ impl MessageProcessor {
             | ClientRequest::AccountProfileRateLimitRead { .. }
             | ClientRequest::AccountAutoSelectionRead { .. }
             | ClientRequest::AccountAutoSelectionWrite { .. }) => {
-                self.handle_local_client_request(request).await
+                self.handle_local_client_request(request, request_context.received_at).await
             }
             ClientRequest::EventSubscriptionWakePolicy { params, .. } => {
                 // Only protected operator connections may manage background wake grants.
