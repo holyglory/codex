@@ -845,6 +845,64 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
         .expect("dimension intersection"),
         Vec::<String>::new()
     );
+
+    // A retention-invalidated index can span many more files than one
+    // publication. Add matching fragments on both sides of the statement
+    // boundary and select them through the rebuilt combined file.
+    let mut previous = ManifestStore::new(root.join("manifest.json"))
+        .load()
+        .expect("published manifest");
+    let mut rebuilding = second.clone();
+    rebuilding.membership_index_file = None;
+    let mut expected = vec![second.partitions[0].file.clone()];
+    for index in 2..=crate::review_storage::MAX_PARQUET_FILES {
+        let mut partition = second.partitions[0].clone();
+        partition.partition = index as u64;
+        partition.file = format!("prior-{index:04}.parquet");
+        partition.membership_file = format!("membership-{index:04}.parquet");
+        partition.bounds = write_membership(
+            root,
+            &partition.membership_file,
+            &partition.file,
+            [IndexedInterval {
+                account_id: None,
+                thread_id: Some("thread-a"),
+                repository_id: Some("repository-a"),
+                model: None,
+                start: Some(5_000),
+                end: None,
+            }],
+        )
+        .expect("extra published membership");
+        expected.push(partition.file.clone());
+        rebuilding.partitions.push(partition);
+    }
+    rebuilding.dimension_partitions.clear();
+    let slot = ProjectionSlot::reserve(root, &previous).expect("replacement slot");
+    previous.review_projection_file =
+        Some(slot.write(root, rebuilding).expect("invalidated index"));
+    let connection = crate::duckdb_connection::open_maintenance().expect("publication connection");
+    let rebuilt = publish_review_projection(
+        root,
+        &previous,
+        second.watermark,
+        "membership-rebuilt",
+        &[],
+        &connection,
+    )
+    .expect("rebuild every membership");
+    previous.review_projection_file = Some(rebuilt.file);
+    let renewed = descriptor(root, &previous);
+    // The rebuilt combined file must answer the lookup independently.
+    for partition in renewed.partitions.iter().skip(2) {
+        fs::remove_file(root.join("segments").join(&partition.membership_file))
+            .expect("remove original membership");
+    }
+    expected.sort_unstable();
+    assert_eq!(
+        select_review_files(root, &renewed, range, &filter).expect("all membership batches"),
+        expected
+    );
 }
 
 #[test]

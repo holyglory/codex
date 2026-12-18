@@ -16,6 +16,7 @@ use crate::reader_query::empty_source;
 use crate::reader_query::parquet_source;
 use crate::reader_query::query_error;
 use crate::reader_query::quoted;
+use crate::report_batches::Inputs;
 use crate::review_index::select_review_contribution_files;
 use crate::review_index::select_review_files;
 use crate::review_projection::load_review_operations_checked;
@@ -29,8 +30,6 @@ use crate::review_storage::CONTRIBUTION_COLUMNS;
 use crate::review_storage::OPERATION_COLUMNS;
 use crate::review_storage::parquet_batches;
 
-#[path = "report_batches.rs"]
-mod batches;
 #[path = "report_hourly.rs"]
 mod hourly;
 #[path = "report_selection.rs"]
@@ -148,7 +147,7 @@ impl ReportQuery {
         };
         check()?;
         let table = materialization.table();
-        let inputs = batches::Inputs {
+        let inputs = Inputs {
             connection: &connection,
             root: &reader.root,
             cancellation: background_cancellation.as_deref(),

@@ -42,7 +42,6 @@ use crate::review_storage::query_rows_with_provenance;
 use crate::review_storage::quoted;
 use crate::review_storage::segment_path;
 use crate::review_storage::write_rows;
-use crate::storage_file;
 
 /// One current bounded operation partition; replaced files remain pinned by
 /// previous descriptors. Bounds cover every row, including unknown endpoints.
@@ -523,46 +522,42 @@ pub(crate) fn publish_review_projection(
         && (!changed_membership_files.is_empty() || descriptor.membership_index_file.is_none())
     {
         let membership_index_file = format!("review-membership-index-{stamp}.parquet");
-        let membership_source = if let Some(previous) = &descriptor.membership_index_file {
-            // Replace only the changed partitions in the already consolidated
-            // index. Opening every historical membership fragment makes even
-            // a small startup batch pay for the entire operation history.
+        // A retention pass invalidates the combined index. Use the same
+        // statement budget for the complete rebuild and for late changes
+        // touching many older partitions. Small updates stay lazy.
+        if descriptor.membership_index_file.is_none() {
+            changed_membership_files = descriptor
+                .partitions
+                .iter()
+                .map(|partition| partition.membership_file.clone())
+                .collect();
+        }
+        let inputs = crate::report_batches::Inputs {
+            connection,
+            root,
+            cancellation: None,
+        };
+        let additions = inputs.source(
+            "membership_changes",
+            &changed_membership_files,
+            &crate::report_query::sql_columns(crate::review_storage::MEMBERSHIP_COLUMNS),
+        )?;
+        let source = if let Some(previous) = &descriptor.membership_index_file {
             let previous = parquet_source(root, std::slice::from_ref(previous))?;
-            let additions = parquet_source(root, &changed_membership_files)?;
-            let retained = if replaced_operation_files.is_empty() {
-                format!("SELECT * FROM {previous}")
-            } else {
+            let mut retained = format!("SELECT * FROM {previous}");
+            if !replaced_operation_files.is_empty() {
                 let replaced = replaced_operation_files
                     .iter()
                     .map(|file| quoted(file))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("SELECT * FROM {previous} WHERE segment_file NOT IN ({replaced})")
-            };
-            format!("{retained} UNION ALL SELECT * FROM {additions}")
+                retained.push_str(&format!(" WHERE segment_file NOT IN ({replaced})"));
+            }
+            format!("{retained} UNION ALL BY NAME {additions}")
         } else {
-            // Older snapshots and retention-invalidated indexes are rebuilt
-            // from the complete set of current partition memberships once.
-            format!(
-                "SELECT * FROM {}",
-                parquet_source(
-                    root,
-                    &descriptor
-                        .partitions
-                        .iter()
-                        .map(|partition| partition.membership_file.clone())
-                        .collect::<Vec<_>>(),
-                )?
-            )
+            additions
         };
-        let membership_path = segment_path(root, &membership_index_file)?;
-        connection
-            .execute_batch(&format!(
-                "COPY ({membership_source}) TO {} (FORMAT PARQUET, COMPRESSION ZSTD)",
-                quoted(&membership_path.to_string_lossy())
-            ))
-            .map_err(crate::review_storage::query_error)?;
-        storage_file::finish_generated(&membership_path)?;
+        crate::review_storage::write_query(connection, root, &membership_index_file, &source)?;
         descriptor.membership_index_file = Some(membership_index_file);
     }
     #[cfg(test)]

@@ -44,6 +44,7 @@ mod reader;
 mod reader_query;
 mod reclamation;
 mod report;
+mod report_batches;
 mod report_facets;
 mod report_metrics;
 mod report_page;

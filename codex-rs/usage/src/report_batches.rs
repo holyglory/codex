@@ -1,4 +1,4 @@
-//! Keep Parquet readers local to one statement on the private report database.
+//! Keep Parquet readers local to one statement on a private query or publication database.
 use std::path::Path;
 
 use duckdb::Connection;
