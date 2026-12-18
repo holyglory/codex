@@ -192,16 +192,16 @@ pub(crate) fn from_query(
             "SELECT CASE WHEN {attributed} THEN \
              'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR \
              ELSE 'unattributed' END timing_group,* FROM ({operations})",
-            attributed = &prepared.attributed,
-            operations = &prepared.operations,
+            attributed = prepared.attributed,
+            operations = prepared.operations,
         )
     } else if background {
         format!(
             "SELECT unnest(CASE WHEN {attributed} THEN \
             ['totals','attributed','group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR] \
             ELSE ['totals','unattributed'] END) timing_group,* FROM ({operations})",
-            attributed = &prepared.attributed,
-            operations = &prepared.operations,
+            attributed = prepared.attributed,
+            operations = prepared.operations,
         )
     } else {
         format!(
@@ -211,8 +211,8 @@ pub(crate) fn from_query(
         UNION ALL SELECT 'unattributed',* FROM scoped WHERE NOT ({attributed})
         UNION ALL SELECT 'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR,*
             FROM scoped WHERE {attributed}",
-        attributed = &prepared.attributed,
-        operations = &prepared.operations,
+        attributed = prepared.attributed,
+        operations = prepared.operations,
     )
     };
     let breakdown = OutcomeBreakdown::from_query(query, &prepared)?;

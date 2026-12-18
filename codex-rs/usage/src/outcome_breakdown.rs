@@ -199,8 +199,8 @@ fn resolved_facts(
              LEFT JOIN selected_classifications c ON COALESCE(op.operation_id,links.operation_id,f.operation_id) = c.operation_id
          )
          SELECT *,{assignment} bucket FROM resolved",
-        declarations = &prepared.declarations,
-        activity_operations = &query.activity_operations,
+        declarations = prepared.declarations,
+        activity_operations = query.activity_operations,
     );
     let scope = &prepared.scope;
     let Some(cancellation) = &query.background_cancellation else {
