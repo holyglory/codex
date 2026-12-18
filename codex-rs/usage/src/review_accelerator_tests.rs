@@ -547,6 +547,7 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         ("direct", "shared"),
         ("collision", "shared"),
         ("unrelated", "unused"),
+        ("sole", "unique-response"),
     ] {
         let mut row = crate::UsageRecord::new_millis(
             id, /*observed_at_ms*/ 2_000, /*input_tokens*/ 0, /*output_tokens*/ 0,
@@ -557,6 +558,7 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         row.event = Some("model_request_started".into());
         row.started_at_ms = Some(2_000);
         row.response_id = Some(response.into());
+        row.classification = Some("agent_declared".into());
         journal.append_record(row)?;
     }
     let mut observation = crate::UsageRecord::new_millis(
@@ -572,6 +574,10 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     observation.provider_total_tokens = Some(7);
     observation.classification = Some("agent_declared".into());
     journal.append_record(observation.clone())?;
+    let mut provider = observation.clone();
+    provider.id = "provider-unique".into();
+    provider.response_id = Some("unique-response".into());
+    journal.append_record(provider)?;
     observation.id = "explicit".into();
     observation.input_tokens = 11;
     observation.provider_total_tokens = Some(11);
@@ -590,6 +596,8 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert_eq!(
         report["tokensByActivity"],
         serde_json::json!([
+            {"phase":"implementation","activity":"coding","provenance":"agent_declared",
+                "measuredTokens":7,"unknownObservations":0},
             {"phase":"planning","activity":"research","provenance":"agent_declared",
                 "measuredTokens":7,"unknownObservations":0},
             {"phase":"testing","activity":"integration_testing","provenance":"agent_corrected",

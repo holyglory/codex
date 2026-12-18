@@ -72,13 +72,15 @@ pub(super) fn projection(
 fn shared_projection(keys: &str, responses: bool) -> String {
     let (sources, response_join, work_id, override_id) = if responses {
         (
+            // Establish uniqueness on the key alone. The sole matching
+            // operation already contains the complete tuple, including NULLs.
             "WITH response_links AS NOT MATERIALIZED (
-                    SELECT response_id,min(operation_id) operation_id,
-                        min(work_native_project_id) work_native_project_id,
-                        min(workstream_id) workstream_id,min(work_outcome_id) work_outcome_id,
-                        min(phase) phase,min(activity) activity,min(classification) classification
-                    FROM selected_operations WHERE response_id IS NOT NULL
-                    GROUP BY response_id HAVING count(*)=1)",
+                    SELECT response_id,operation_id,work_native_project_id,workstream_id,
+                           work_outcome_id,phase,activity,classification
+                    FROM selected_operations SEMI JOIN (
+                        SELECT response_id FROM selected_operations WHERE response_id IS NOT NULL
+                        GROUP BY response_id HAVING count(*)=1
+                    ) USING (response_id))",
             "LEFT JOIN response_links l ON f.response_id=l.response_id",
             "CASE WHEN d.operation_id <> l.operation_id THEN NULL
                   ELSE COALESCE(d.operation_id,l.operation_id) END",

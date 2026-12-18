@@ -268,7 +268,15 @@ impl ReportQuery {
         // broader, unbounded foreground scopes.
         let direct_metrics = background || (clustered.is_some() && filter.thread_id.is_some());
         if direct_metrics {
-            execute("CREATE SCHEMA report_slice")?;
+            if background {
+                execute("CREATE SCHEMA report_slice")?;
+            } else {
+                // In DuckDB a parallel writer that fills less than one row
+                // group copies every row again under a global lock. A chat's
+                // pruned slice often has only a few thousand rows per writer.
+                // Keep those batches directly mergeable in this private DB.
+                execute("ATTACH ':memory:' AS report_slice (ROW_GROUP_SIZE 8192)")?;
+            }
         } else if large_selection {
             execute("ATTACH ':memory:' AS report_slice (COMPRESS)")?;
         }
@@ -805,17 +813,23 @@ impl ReportQuery {
         let mut prepared_records = None;
         let operation_details = if parallel_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
-            let (records, ()) =
-                crate::read_cancel::parallel(&connection, prepare_contributions, |worker| {
+            let (records, ()) = crate::read_cancel::parallel(
+                &connection,
+                prepare_contributions,
+                |worker| {
                     crate::report::ReportProfile::preparation().stage("selected_operations", || {
                         worker
                             .execute_batch(&format!(
-                                "CREATE TABLE selected_operations AS SELECT {} FROM ({operations})",
+                                "CREATE TABLE report_slice.scoped_operations AS SELECT {} FROM ({operations})",
                                 selection::OPERATION_FACTS,
                             ))
                             .map_err(query_error)
                     })
-                })?;
+                },
+            )?;
+            execute(
+                "CREATE VIEW selected_operations AS SELECT * FROM report_slice.scoped_operations",
+            )?;
             prepared_records = Some(records);
             vec![operations]
         } else if clustered.is_some() && batched_operations {
