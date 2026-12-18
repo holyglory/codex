@@ -377,6 +377,18 @@ impl ReportQuery {
         let work_assignment_coverage =
             crate::assign_work_dimensions(&reader.root, &mut states, &[]);
         let batched_operations = (large_selection || background) && canonical_operations;
+        let fold_statistics =
+            clustered.is_some() && filter.thread_id.is_some() && batched_operations;
+        // Only single-batch scans can overlap: a batch boundary resets the
+        // shared file cache. Require proven winners before either scan starts.
+        let parallel_preparation = fold_statistics
+            && !background
+            && matches!(materialization, Materialization::Foreground)
+            && uncorrected
+            && complete_contributions
+            && exact_record_ids
+            && operation_files.len() <= crate::review_storage::MAX_PARQUET_FILES
+            && contribution_files.len() <= crate::review_storage::MAX_PARQUET_FILES;
         // The large canonical path already scoped the merged states. Retain
         // the complete tail for the other paths' latest-state selection.
         let replacements = if batched_operations && let Some(descriptor) = &descriptor {
@@ -390,8 +402,18 @@ impl ReportQuery {
             materialization,
             cancellation: background_cancellation.as_deref(),
         };
+        // The worker has its own temporary schema. Use the ordinary-table
+        // storage mode for its inputs within this private in-memory database.
+        let operation_tables = tail::TailTables {
+            materialization: if parallel_preparation {
+                Materialization::Background
+            } else {
+                materialization
+            },
+            ..tail_tables
+        };
         let operation_tail =
-            tail_tables.write("journal_tail_operations", &operation_columns, &states)?;
+            operation_tables.write("journal_tail_operations", &operation_columns, &states)?;
         let classification_source = inputs.source(
             "classification_versions",
             &classification_files,
@@ -408,6 +430,7 @@ impl ReportQuery {
              QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
         );
         profile.stage("selected_classifications", || {
+            let table = operation_tables.materialization.table();
             execute(&format!(
                 "CREATE {table} selected_classifications AS {classifications}"
             ))
@@ -673,8 +696,6 @@ impl ReportQuery {
         // Every report facet uses the same additive operation counters.
         // Fold the pruned thread slice only. A global group-by on arbitrary
         // work dimensions could exceed the background memory allowance.
-        let fold_statistics =
-            clustered.is_some() && filter.thread_id.is_some() && batched_operations;
         let operation_statistics = crate::review_aggregate::statistics_source(
             "SELECT * FROM selected_operations",
             &retained_operation_statistics,
@@ -693,9 +714,42 @@ impl ReportQuery {
         if stream_inserts {
             execute("SET preserve_insertion_order = false")?;
         }
+        let prepare_contributions = || {
+            profile.stage("selected_contributions", || {
+                selection::materialize_contributions(
+                    if direct_metrics {
+                        selection::MetricStorage::Direct
+                    } else {
+                        selection::MetricStorage::Compressed
+                    },
+                    &connection,
+                    &batches,
+                    selected_record_count,
+                    &batch_source,
+                    &measurements,
+                    inputs.cancellation,
+                )
+            })
+        };
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
-        let operation_details = if clustered.is_some() && batched_operations {
+        let mut prepared_records = None;
+        let operation_details = if parallel_preparation {
+            let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
+            let (records, ()) =
+                crate::read_cancel::parallel(&connection, &prepare_contributions, |worker| {
+                    crate::report::ReportProfile::preparation().stage("selected_operations", || {
+                        worker
+                            .execute_batch(&format!(
+                                "CREATE TABLE selected_operations AS SELECT {} FROM ({operations})",
+                                selection::OPERATION_FACTS,
+                            ))
+                            .map_err(query_error)
+                    })
+                })?;
+            prepared_records = Some(records);
+            vec![operations]
+        } else if clustered.is_some() && batched_operations {
             let groups = crate::report_sources::cluster_batches(&operation_files, filter);
             profile.stage("selected_operations", || {
                 let mut details = Vec::with_capacity(groups.len());
@@ -781,21 +835,10 @@ impl ReportQuery {
             ))
         })?;
         if compressed_metrics {
-            selected_record_count = Some(profile.stage("selected_contributions", || {
-                selection::materialize_contributions(
-                    if direct_metrics {
-                        selection::MetricStorage::Direct
-                    } else {
-                        selection::MetricStorage::Compressed
-                    },
-                    &connection,
-                    &batches,
-                    selected_record_count,
-                    batch_source,
-                    measurements,
-                    inputs.cancellation,
-                )
-            })?);
+            selected_record_count = Some(match prepared_records {
+                Some(records) => records,
+                None => prepare_contributions()?,
+            });
         } else {
             let source = batch_source(&contribution_files, /*first_batch*/ true)?;
             let mut rows = measurements(source, /*first_batch*/ true);

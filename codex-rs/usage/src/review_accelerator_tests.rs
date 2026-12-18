@@ -57,15 +57,48 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
     gap.missing_observations = Some(3);
     journal.append_record(gap)?;
     for index in 0..8 {
-        journal.append_record(token(&format!("published-{index}")))?;
+        let mut row = token(&format!("published-{index}"));
+        if index == 7 {
+            row = row.with_operation("live-request");
+        }
+        journal.append_record(row)?;
         publisher.publish_batch(limits)?;
     }
+    // The operation scan needs the live journal and its latest activity,
+    // even when a sibling connection is reading the published measurement.
+    let mut request = crate::UsageRecord::new_millis(
+        "request-start",
+        at,
+        /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_thread("priced")
+    .with_operation("live-request")
+    .with_activity("coding", "implementation");
+    request.event = Some("model_request_started".into());
+    request.started_at_ms = Some(at);
+    journal.append_record(request)?;
+    let mut correction = crate::UsageRecord::new_millis(
+        "request-correction",
+        at + 1,
+        /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_operation("live-request")
+    .with_activity("integration_testing", "testing");
+    correction.event = Some("classification_correction".into());
+    correction.classification = Some("agent_corrected".into());
+    journal.append_record(correction)?;
     let range = TimeRange::all();
     let thread = UsageFilter::default().for_thread("priced");
     let report = || UsageReader::open_at(root)?.performance_review(range, &thread);
     let expected = report()?;
     assert_eq!(expected["cost"]["pricedObservations"], 8);
     assert_eq!(expected["contextSize"]["contextTokens"]["measured"], 40);
+    assert_eq!(
+        expected["operationsByActivity"][0]["activity"],
+        "integration_testing"
+    );
     assert!(!maintain(root)?);
     let index = storage::load(root).unwrap();
     let file = &index.contributions[0].file;
