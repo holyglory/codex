@@ -229,6 +229,12 @@ filter = 'package(codex-usage) & test(=review_retention::tests::work_tests::job_
 slow-timeout = { period = "1m", terminate-after = 3 }
 
 [[profile.local.overrides]]
+# Private all-history checks read hundreds of thousands of files.
+filter = 'package(codex-usage) & test(=projection_storage::tests::private_replay_bounds_raw_pages)'
+slow-timeout = { period = "1m", terminate-after = 150 }
+retries = 0
+
+[[profile.local.overrides]]
 # Only the explicitly selected, ignored replays read a private production
 # snapshot and drain an entire backlog or compute the all-history review.
 filter = 'package(codex-usage) & test(projection_storage::tests::private_replay_)'

@@ -359,3 +359,147 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     assert!(reopened.load().is_err());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated raw snapshot with at least 100,000 files"]
+fn private_replay_bounds_raw_pages() -> Result<()> {
+    use crate::RecordKind;
+    use crate::TimeRange;
+    use crate::UsageFilter;
+    use crate::UsageReader;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    let root = std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_REPLAY_ROOT").unwrap());
+    assert!(root.join(".private-replay").is_file());
+    let private = || {
+        fs::read_to_string("/proc/self/smaps_rollup")
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("Private_"))
+            .map(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum::<u64>()
+    };
+    let cold = private();
+    let reader = UsageReader::open_at(&root)?;
+    let manifest = reader.manifest();
+    assert!(manifest.segment_files.len() >= 100_000);
+    assert_eq!(manifest.watermark, reader.journal_watermark());
+    let initial = private();
+    let peak = AtomicU64::new(initial);
+    let all = TimeRange::all();
+    let filter = UsageFilter::default();
+    let start = Instant::now();
+    eprintln!(
+        "Raw replay files={} coldKiB={cold} openedKiB={initial}",
+        manifest.segment_files.len()
+    );
+    std::thread::scope(|scope| {
+        let (done, check) = std::sync::mpsc::channel::<()>();
+        let high = &peak;
+        scope.spawn(move || {
+            while matches!(
+                check.recv_timeout(Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                high.fetch_max(private(), Ordering::Relaxed);
+            }
+        });
+        let result = (|| -> Result<()> {
+            // An abandoned reader must not pin the generation or block capture.
+            let (started, ready) = std::sync::mpsc::channel();
+            let pending_reader = &reader;
+            let pending_filter = &filter;
+            let (guard, work) = crate::cancellable_read(move || {
+                started.send(()).unwrap();
+                pending_reader.repositories(
+                    all,
+                    pending_filter,
+                    /*after*/ None,
+                    /*limit*/ 8,
+                )
+            });
+            let pending = scope.spawn(work);
+            ready.recv().unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            let journal = crate::UsageJournal::new(root.join("events.jsonl"));
+            let position = journal.append_record(crate::UsageRecord::new_millis(
+                "isolated-capture",
+                manifest.watermark_at_ms.saturating_add(1),
+                /*input_tokens*/ 1,
+                /*output_tokens*/ 0,
+            ))?;
+            assert_eq!(position.sequence, manifest.watermark + 1);
+            let stop = Instant::now();
+            drop(guard);
+            assert!(pending.join().unwrap().is_some_and(|r| r.is_err()));
+            eprintln!("Cancelled in {}ms", stop.elapsed().as_millis());
+            assert!(stop.elapsed() < Duration::from_secs(5));
+            for kind in [
+                RecordKind::Threads,
+                RecordKind::Processes,
+                RecordKind::Agents,
+                RecordKind::ActivitySpans,
+                RecordKind::Classifications,
+            ] {
+                let at = Instant::now();
+                let page =
+                    reader.page(all, &filter, kind, /*after*/ None, /*limit*/ 50)?;
+                assert!(!page.records.is_empty() && page.records.len() <= 50);
+                assert!(page.records.windows(2).all(|rows| (
+                    rows[0].effective_observed_at_ms(),
+                    &rows[0].id
+                ) < (
+                    rows[1].effective_observed_at_ms(),
+                    &rows[1].id
+                )));
+                eprintln!(
+                    "Page {kind:?} rows={} ms={} privateKiB={} peakKiB={}",
+                    page.records.len(),
+                    at.elapsed().as_millis(),
+                    private(),
+                    peak.load(Ordering::Relaxed)
+                );
+            }
+            let at = Instant::now();
+            let page = reader.repositories(all, &filter, /*after*/ None, /*limit*/ 8)?;
+            let expected = manifest.repository_totals.iter().take(9);
+            assert_eq!(page.len(), expected.len());
+            for (row, (id, totals)) in page.iter().zip(expected) {
+                assert!(row.id == *id, "different repository order");
+                assert_eq!(&row.totals, totals);
+            }
+            eprintln!(
+                "Repositories rows={} ms={}",
+                page.len(),
+                at.elapsed().as_millis()
+            );
+            Ok(())
+        })();
+        drop(done);
+        result
+    })?;
+    let peak = peak.into_inner();
+    let additional = peak.saturating_sub(initial);
+    let hwm = fs::read_to_string("/proc/self/status")?;
+    let hwm = hwm.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+    eprintln!(
+        "Raw replay ms={} peakKiB={peak} additionalKiB={additional} finalKiB={} {hwm}",
+        start.elapsed().as_millis(),
+        private()
+    );
+    assert!(
+        additional <= 128 * 1024,
+        "raw scan working memory exceeded 128 MiB"
+    );
+    Ok(())
+}

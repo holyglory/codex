@@ -254,3 +254,114 @@ text(JSON.stringify([await waiting, released, second.sourceSnapshotId === first.
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_history_usage_stats_reads_parallel_details_and_repository_pages() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = test_codex()
+        .with_model("test-gpt-5.1-codex")
+        .with_code_mode_host_program(codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?)
+        .with_config(|config| {
+            config.features.enable(Feature::CodeMode).unwrap();
+            let root = config.codex_home.as_path().join(USAGE_DIRECTORY_NAME);
+            let observations = [
+                "thread_started",
+                "process_started",
+                "agent_started",
+                "activity_span_started",
+                "activity_changed",
+                "thread_stopped",
+                "agent_stopped",
+                "activity_span_finished",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| {
+                let mut row = UsageRecord::new_millis(
+                    format!("fact-{i}"),
+                    1000 + i as i64,
+                    /*input_tokens*/ 3,
+                    /*output_tokens*/ 1,
+                )
+                .with_repository(if i < 6 { "000-a" } else { "000-b" })
+                .with_thread("fixture-thread");
+                row.event = Some(event.into());
+                row.agent_id = Some("fixture-agent".into());
+                row.process_id = Some("fixture-process".into());
+                if event.starts_with("activity_span_") {
+                    row.operation_id = Some("fixture-span".into());
+                    row.heartbeat_count = Some(i as u64);
+                }
+                JournalPayload::Record(row)
+            })
+            .collect();
+            UsageJournal::new(root.join("events.jsonl"))
+                .append_batch(observations)
+                .unwrap();
+            UsagePublisher::open_at(&root)
+                .unwrap()
+                .publish_batch(JournalReadLimits {
+                    max_entries: 8,
+                    max_bytes: 1024 * 1024,
+                })
+                .unwrap();
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    // Exercise the same concurrent all-history calls as the affected client.
+    let code = r#"
+const details = ["threads","processes","agents","activity_spans","classifications"];
+const pages = await Promise.all(details.map(detail => tools.usage_stats({
+    action: "details", scope: "all", detail, limit: 50
+})));
+const opts = {action:"repositories", scope:"all", limit:1};
+const first = await tools.usage_stats(opts);
+const next = await tools.usage_stats({...opts, cursor_id:first.nextCursor.id,
+    cursor_sort_value:first.nextCursor.sortValue});
+text(JSON.stringify([pages.map(p => p.data[0].id), pages[2].data[0].event,
+    pages[3].data[0].heartbeatCount, first.data[0].repositoryId,
+    first.data[0].inputTokens, next.data[0].repositoryId, next.data[0].outputTokens]));
+"#;
+    let mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("details-start"),
+                ev_custom_tool_call("read-history", "exec", code),
+                ev_completed("details-start"),
+            ]),
+            sse(vec![
+                ev_response_created("details-result"),
+                ev_assistant_message("result-message", "Read the usage pages."),
+                ev_completed("details-result"),
+            ]),
+        ],
+    )
+    .await;
+    test.submit_turn("Inspect the usage history and list the first two repositories.")
+        .await?;
+    let result = custom_tool_output_last_non_empty_text(&mock.requests()[1], "read-history")
+        .context("usage detail response")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&result)
+            .with_context(|| format!("unexpected detail response {result:.512}"))?,
+        json!([
+            [
+                "fact-0",
+                "fixture-process",
+                "fixture-agent",
+                "fixture-span",
+                "fact-4"
+            ],
+            "agent_stopped",
+            7,
+            "000-a",
+            18,
+            "000-b",
+            2
+        ])
+    );
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}

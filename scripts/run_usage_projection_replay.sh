@@ -7,6 +7,7 @@ source_root="$HOME/.codex/usage-v2"
 mode=${2:-projection}
 case "$mode" in
   projection) check=private_replay_keeps_reports_advancing ;;
+  raw) check=private_replay_bounds_raw_pages ;;
   global)
     check=private_replay_rebuilds_global_review
     # Control and candidate checkouts can have identically named cargo
@@ -31,6 +32,7 @@ flock -s 9
 import fcntl, json, pathlib, re, shutil, sys
 source, dest = map(pathlib.Path, sys.argv[1:3])
 global_review = sys.argv[3] == "global"
+raw = sys.argv[3] == "raw"
 # Read before the manifest so the chosen compaction runs cannot refer to
 # newer sources than the pinned generation. The segment reader protects them.
 if global_review:
@@ -75,7 +77,7 @@ if pages:
     pages.close()
 # The publisher probes immutable address runs and the indexed operation
 # partitions. Never copy or follow a million unrelated raw history files.
-for name in (manifest["idIndexFile"], review["operationIdIndexFile"]):
+for name in [manifest["idIndexFile"]] + ([] if raw else [review["operationIdIndexFile"]]):
     data = json.loads(copy(name).read_bytes())
     for item in data["runs"]:
         run = item.get("run", item)
@@ -92,7 +94,7 @@ for name in manifest.get("correctionFiles", []) + review.get("classificationFile
 partitions = review["partitions"]
 for page in review.get("metadataPages", [[], []])[1]:
     partitions.extend(json.loads((dest / "review-pages" / page).read_bytes()))
-for item in partitions:
+for item in ([] if raw else partitions):
     for key in ("file", "operationIndexFile", "membershipFile"):
         copy(item[key])
 if global_review:
@@ -117,6 +119,12 @@ if global_review:
         if item["file"] not in covered:
             copy(item["file"])
             copy(item["membershipFile"])
+    print("Copied global review inputs", manifest["watermark"], len(partitions),
+          len(compacted["runs"]), len(fragments), flush=True)
+if raw:
+    for name in manifest["tokenRollupFiles"]:
+        copy(name)
+if global_review or raw:
     # Pin a complete, published prefix so the manifest is an independent
     # oracle for the totals. Later journal entries are tested separately.
     with (source / "events.jsonl").open("rb") as events:
@@ -134,8 +142,6 @@ if global_review:
                     raise SystemExit("Journal truncated during copy")
                 target.write(block)
                 end -= len(block)
-    print("Copied global review inputs", manifest["watermark"], len(partitions),
-          len(compacted["runs"]), len(fragments), flush=True)
 PY
   # Retain binding history until the copy covers the captured journal.
   if [[ "$mode" == projection ]]; then cp "$source_root/events.jsonl" "$root"; fi
@@ -143,6 +149,28 @@ PY
     if [[ -e "$source_root/$data" ]]; then cp -R "$source_root/$data" "$root/"; fi
   done
 )
+
+# Copy the raw inputs only after releasing the mutable descriptor and journal.
+# The shared segment pin keeps immutable inputs alive during this short copy.
+if [[ "$mode" == raw ]]; then
+  python3 - "$source_root" "$root" <<'PYRAW'
+import json, pathlib, shutil, sys
+source, dest = map(pathlib.Path, sys.argv[1:3])
+manifest = json.loads((dest / "manifest.json").read_bytes())
+files = manifest["segmentFiles"]
+for page in manifest.get("metadataPages", [[]])[0]:
+    files.extend(json.loads((dest / "manifest-pages" / page).read_bytes()))
+total = 0
+for name in files:
+    if not name or pathlib.Path(name).name != name or name in (".", ".."):
+        raise SystemExit("Invalid raw segment name")
+    src = source / "segments" / name
+    if src.is_symlink():
+        raise SystemExit("Unexpected link")
+    total += shutil.copyfile(src, dest / "segments" / name).stat().st_size
+print("Copied raw snapshot", manifest["watermark"], len(files), total, flush=True)
+PYRAW
+fi
 flock -u 9
 touch "$root/.private-replay"
 export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1
