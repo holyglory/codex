@@ -260,11 +260,13 @@ async fn cli_drains_a_real_app_server_turn_and_the_same_chat_continues() -> Resu
     let server = responses::start_mock_server().await;
     let home = tempfile::tempdir()?;
     write_managed_chatgpt_profiles(home.path(), &[("alpha", 3), ("beta", 2)])?;
+    // The draining turn keeps its slot until it finishes. This journey requires
+    // a second slot for the other chat to start on beta in the meantime.
     MockResponsesConfig::new(&server.uri())
         .with_provider_name("OpenAI")
         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
         .with_root_config(&format!(
-            "cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"",
+            "cli_auth_credentials_store = \"file\"\naccount_routing.max_accounts = 2\nchatgpt_base_url = \"{}/backend-api\"",
             server.uri()
         ))
         .disable_feature(Feature::UseAgentIdentity)
@@ -356,7 +358,10 @@ async fn cli_drains_a_real_app_server_turn_and_the_same_chat_continues() -> Resu
         .thread
         .id;
     let next = app.start_turn_and_wait_for_completion(turn(&other)).await?;
-    assert_eq!(next.turn.status, TurnStatus::Completed);
+    assert_eq!(
+        (&next.thread_id, &next.turn.status, &next.turn.error),
+        (&other, &TurnStatus::Completed, &None)
+    );
     assert!(cli.try_wait()?.is_none());
     app.send_response(request_id, json!({"success":true,"contentItems":[]}))
         .await?;
@@ -370,7 +375,14 @@ async fn cli_drains_a_real_app_server_turn_and_the_same_chat_continues() -> Resu
     assert!(removed.status.success(), "{removed:?}");
     assert_eq!(store.read()?.accounts, vec![initial.accounts[1].clone()]);
     let continued = app.start_turn_and_wait_for_completion(turn(&chat)).await?;
-    assert_eq!(continued.turn.status, TurnStatus::Completed);
+    assert_eq!(
+        (
+            &continued.thread_id,
+            &continued.turn.status,
+            &continued.turn.error
+        ),
+        (&chat, &TurnStatus::Completed, &None)
+    );
     let requests = server.received_requests().await.context("model requests")?;
     let owners = requests
         .iter()

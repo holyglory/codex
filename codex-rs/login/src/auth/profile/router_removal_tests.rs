@@ -36,9 +36,16 @@ async fn persistent_removal_rejects_reactivation_and_routes_assigned_threads_to_
             .expect("record capacity");
     }
     let turn = shared
-        .lease_for_account(&a.id)
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&a.id),
+            /*max_accounts*/ 1,
+            /*usage_threshold_percent*/ 90,
+        )
         .await
+        .expect("route first turn")
         .expect("lease first account");
+    assert_eq!(turn.account_id(), &a.id);
     assert_eq!(
         ProfileAuthRouter::remove_persistent_account_when_idle(&config, &a, Some(1), || {
             ControlFlow::Break(())
@@ -59,6 +66,20 @@ async fn persistent_removal_rejects_reactivation_and_routes_assigned_threads_to_
     assert!(matches!(
         ProfileAuthRouter::open_persistent(config, Some(a.id.clone())).await,
         Err(ProfileAuthRouterError::DisabledAccount)
+    ));
+    // Disabling alpha for new turns must not free its running slot early.
+    assert!(matches!(
+        shared
+            .lease_for_turn_with_external_auth_and_assignment(
+                RouterExternalAuthState::default(),
+                Some(&a.id),
+                /*max_accounts*/ 1,
+                /*usage_threshold_percent*/ 90,
+            )
+            .await,
+        Err(ProfileAuthRouterError::Selection(
+            SelectionError::TurnCapacityInUse
+        ))
     ));
     let next = shared
         .lease_for_turn_with_external_auth_and_assignment(
