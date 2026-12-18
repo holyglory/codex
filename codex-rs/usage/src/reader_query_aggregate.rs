@@ -1,17 +1,15 @@
 //! Merge exact signed subtotals while retaining at most one repository page.
 use std::collections::BTreeMap;
 
-use super::CORRECTION_COLUMNS;
+use super::Contribution;
 use super::SnapshotQuery;
-use super::key_windows;
+use super::for_each_correction_batch;
 use super::parquet_batches;
-use super::parquet_source;
 use super::query_error;
 use super::quoted;
 use crate::RepositoryUsage;
 use crate::Result;
 use crate::StorageError;
-use crate::UsageCorrection;
 use crate::UsageTotals;
 
 enum Group<'a> {
@@ -20,12 +18,6 @@ enum Group<'a> {
         after: Option<&'a str>,
         limit: usize,
     },
-}
-
-enum Contribution {
-    Raw,
-    Corrected,
-    AdditionalDeltas,
 }
 
 struct Amounts {
@@ -115,42 +107,48 @@ impl SnapshotQuery<'_> {
 
         // A correction belongs to its target record's time, scope and
         // repository. Later key windows contribute only additional deltas.
-        self.corrections(|contribution| {
-            let join = match contribution {
-                Contribution::Raw => "",
-                Contribution::Corrected => "LEFT JOIN deltas c ON r.id = c.record_id",
-                Contribution::AdditionalDeltas => "JOIN deltas c ON r.id = c.record_id",
-            };
-            let first = !matches!(contribution, Contribution::AdditionalDeltas);
-            let tokens = [
-                "input_tokens",
-                "cached_input_tokens",
-                "output_tokens",
-                "reasoning_output_tokens",
-            ]
-            .map(|column| {
-                let base = if first {
-                    format!("r.{column}::HUGEINT")
-                } else {
-                    "0".into()
+        let reader = self.reader;
+        for_each_correction_batch(
+            &reader.root,
+            &self.connection,
+            &reader.manifest,
+            &reader.corrections,
+            |contribution| {
+                let join = match contribution {
+                    Contribution::Raw => "",
+                    Contribution::Corrected => "LEFT JOIN deltas c ON r.id = c.record_id",
+                    Contribution::AdditionalDeltas => "JOIN deltas c ON r.id = c.record_id",
                 };
-                if !matches!(contribution, Contribution::Raw) {
-                    format!("{base} + coalesce(c.{column}, 0) AS {column}")
-                } else {
-                    format!("{base} AS {column}")
-                }
-            })
-            .join(", ");
-            self.scan(|_, source| {
-                merge(&format!(
-                    "SELECT repository_id, effective_observed_at_ms AS first_at_ms, \
+                let first = !matches!(contribution, Contribution::AdditionalDeltas);
+                let tokens = [
+                    "input_tokens",
+                    "cached_input_tokens",
+                    "output_tokens",
+                    "reasoning_output_tokens",
+                ]
+                .map(|column| {
+                    let base = if first {
+                        format!("r.{column}::HUGEINT")
+                    } else {
+                        "0".into()
+                    };
+                    if !matches!(contribution, Contribution::Raw) {
+                        format!("{base} + coalesce(c.{column}, 0) AS {column}")
+                    } else {
+                        format!("{base} AS {column}")
+                    }
+                })
+                .join(", ");
+                self.scan(|_, source| {
+                    merge(&format!(
+                        "SELECT repository_id, effective_observed_at_ms AS first_at_ms, \
                      effective_observed_at_ms AS last_at_ms, {tokens}, {} AS records \
                      FROM ({source}) r {join}",
-                    u8::from(first)
-                ))
-            })
-        })?;
-        let reader = self.reader;
+                        u8::from(first)
+                    ))
+                })
+            },
+        )?;
         if !reader.manifest.token_rollup_files.is_empty() {
             for files in parquet_batches(
                 &reader.root,
@@ -186,95 +184,6 @@ impl SnapshotQuery<'_> {
                 })
             })
             .collect()
-    }
-
-    fn corrections(&self, mut visit: impl FnMut(Contribution) -> Result<()>) -> Result<()> {
-        let reader = self.reader;
-        let files = &reader.manifest.correction_files;
-        if files.is_empty() && reader.corrections.is_empty() {
-            return visit(Contribution::Raw);
-        }
-        let batches = parquet_batches(&reader.root, files, crate::read_cancel::check)?;
-        let mut contribution = Contribution::Corrected;
-        key_windows(
-            |window| {
-                let mut add = |correction: UsageCorrection| {
-                    if !reader
-                        .manifest
-                        .expired_correction_ids
-                        .contains(&correction.id)
-                    {
-                        let bytes = correction.id.capacity()
-                            + correction.record_id.capacity()
-                            + correction.reason.capacity();
-                        window.insert(correction.id.clone(), correction, bytes, |old, new| {
-                            new.observed_at < old.observed_at
-                        });
-                    }
-                };
-                for files in &batches {
-                    crate::read_cancel::check()?;
-                    let sql =
-                        parquet_source(&reader.root.join("segments"), files, CORRECTION_COLUMNS)?;
-                    let mut statement = self.connection.prepare(&sql).map_err(query_error)?;
-                    let rows = statement
-                        .query_map([], |row| {
-                            Ok(UsageCorrection {
-                                id: row.get(0)?,
-                                record_id: row.get(1)?,
-                                observed_at: row.get(2)?,
-                                input_tokens_delta: row.get(3)?,
-                                cached_input_tokens_delta: row.get(4)?,
-                                output_tokens_delta: row.get(5)?,
-                                reasoning_output_tokens_delta: row.get(6)?,
-                                reason: String::new(),
-                            })
-                        })
-                        .map_err(query_error)?;
-                    for (index, row) in rows.enumerate() {
-                        if index % 1024 == 0 {
-                            crate::read_cancel::check()?;
-                        }
-                        add(row.map_err(query_error)?);
-                    }
-                }
-                for correction in &reader.corrections {
-                    add(correction.clone());
-                }
-                Ok(())
-            },
-            |winners| {
-                if winners.is_empty() {
-                    return visit(Contribution::Raw);
-                }
-                let rows = winners
-                    .into_values()
-                    .map(|(row, _)| row)
-                    .collect::<Vec<_>>();
-                let source = crate::report_query::foreground_tail(
-                    &self.connection,
-                    "raw_corrections",
-                    CORRECTION_COLUMNS,
-                    &rows,
-                )?;
-                drop(rows);
-                crate::read_cancel::check()?;
-                self.connection.execute_batch(&format!(
-                    "CREATE TEMP TABLE deltas AS SELECT record_id, sum(input_tokens_delta) input_tokens, \
-                     sum(cached_input_tokens_delta) cached_input_tokens, sum(output_tokens_delta) output_tokens, \
-                     sum(reasoning_output_tokens_delta) reasoning_output_tokens FROM ({source}) \
-                     GROUP BY record_id; DROP TABLE raw_corrections"
-                )).map_err(query_error)?;
-                visit(std::mem::replace(
-                    &mut contribution,
-                    Contribution::AdditionalDeltas,
-                ))?;
-                self.connection
-                    .execute_batch("DROP TABLE deltas")
-                    .map_err(query_error)?;
-                Ok(())
-            },
-        )
     }
 }
 
