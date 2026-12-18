@@ -12,10 +12,11 @@ use crate::review_storage::query_rows;
 
 #[path = "report_metrics_sql.rs"]
 mod sql;
+pub(crate) use sql::MetricPrices;
+pub(crate) use sql::clustered_measurements;
 pub(crate) use sql::context_rows_query;
 pub(crate) use sql::decode_metrics;
 pub(crate) use sql::evidence_predicate;
-pub(crate) use sql::metric_projection;
 pub(crate) use sql::typed_context_rows_query;
 
 #[path = "report_intervals.rs"]

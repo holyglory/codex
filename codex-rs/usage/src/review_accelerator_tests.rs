@@ -106,20 +106,68 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
         crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
             .map_err(crate::review_storage::query_error)?;
     let rows = crate::review_storage::parquet_source(root, std::slice::from_ref(file))?;
-    let stored: (u64, u64, u64) = db.query_row(
+    let stored: (u64, u64, u64, u64, u64) = db.query_row(
         &format!(
             "SELECT count(*) FILTER (WHERE has_measurement), count(metric_context.contextTokens), \
                     count(*) FILTER (WHERE metric_provenance.unavailableReason = 'rate_card_missing' \
-                      AND metric_provenance.rateCard IS NULL) FROM {rows}"
+                      AND metric_provenance.rateCard IS NULL), \
+                    count(*) FILTER (WHERE metric_price.pricingBasis='api_equivalent_rate_card_reconstructed' \
+                      AND metric_price.rateCard || '@' || metric_price.rateCardVersion = ? \
+                      AND metric_price.rateSourceSha256 = ?), \
+                    sum(metric_price.estimatedApiEquivalentCostMicros)::UBIGINT \
+             FROM (SELECT *,row_number() OVER () position_in_run FROM {rows}) \
+             WHERE has_measurement = (position_in_run <= 9)"
         ),
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        [
+            expected["cost"]["rateCardRefs"][0].as_str().unwrap(),
+            expected["cost"]["provenance"][0]["rateSourceSha256"].as_str().unwrap(),
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     ).map_err(crate::review_storage::query_error)?;
-    assert_eq!(stored, (9, 8, 8));
+    assert_eq!(
+        stored,
+        (
+            9,
+            8,
+            8,
+            8,
+            expected["cost"]["estimatedUsdMicros"].as_u64().unwrap()
+        )
+    );
     assert_eq!(report()?, expected);
-    // Mix clustered data, one unclustered append and the live journal.
+    // Mix a prepriced run, an unpriced append and a priceable journal row.
+    // Compare the entire report against ordinary first-write selection.
+    let mut append = token("append");
+    append.cache_write_input_tokens = Some(1);
+    journal.append_record(append)?;
+    publisher.publish_batch(limits)?;
+    journal.append_record(token("tail"))?;
+    let combined = report()?;
+    assert_eq!(combined["cost"]["pricedObservations"], 9);
+    assert_eq!(combined["cost"]["unknownObservations"], 1);
+    {
+        let reader = UsageReader::open_at(root)?;
+        let canonical = crate::report_query::ReportQuery::from_sources(
+            &reader,
+            range,
+            &thread,
+            db,
+            crate::report_query::Materialization::Foreground,
+            /*background_cancellation*/ None,
+            crate::report_sources::Sources {
+                descriptor: crate::review_projection::load_review_projection_shared(
+                    root,
+                    reader.manifest(),
+                )?,
+                clustered: None,
+            },
+        )?;
+        assert_eq!(
+            combined,
+            reader.review_from_query(range, &thread, &canonical)?
+        );
+    }
     // Corrections may create new measurements or leave an estimate intact.
-    journal.append_record(token("append"))?;
     journal.append_correction(crate::UsageCorrection::new(
         "remove",
         "published-0",
@@ -129,7 +177,6 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
         "provider adjustment",
     ))?;
     publisher.publish_batch(limits)?;
-    journal.append_record(token("tail"))?;
     for (id, record, delta) in [
         ("added", "empty", 1),
         ("first", "published-1", 1),
@@ -147,13 +194,12 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
     let mixed = report()?;
     assert_eq!(mixed["cost"]["inputTokens"], 44);
     assert_eq!(mixed["cost"]["outputTokens"], 17);
-    assert_eq!(mixed["cost"]["pricedObservations"], 9);
+    assert_eq!(mixed["cost"]["pricedObservations"], 8);
     assert_eq!(mixed["cost"]["actualBillingMicros"]["measured"], 10);
     assert_eq!(
         mixed["cost"]["unavailableReasons"]["token_components_corrected"],
         2
     );
-    drop(db);
     fs::write(root.join("segments").join(file), b"truncated")?;
     assert_eq!(report()?, mixed);
     Ok(())

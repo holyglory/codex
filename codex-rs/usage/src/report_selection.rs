@@ -9,6 +9,7 @@ use crate::TimeRange;
 use crate::UsageReader;
 use crate::global_review_cancel::GlobalReviewCancellation;
 use crate::reader_query::query_error;
+use crate::report_metrics::MetricPrices;
 use crate::review_aggregate::TOKEN_PREDICATE;
 use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_state::REVIEW_PARTITION_SIZE;
@@ -172,23 +173,30 @@ pub(super) fn clustered_batch(
     files: &[String],
     columns: &[(&str, &str)],
     tail: Option<&str>,
+    uncorrected: bool,
 ) -> Result<String> {
     let prefix = files.partition_point(|file| crate::review_accelerator::is_clustered_file(file));
     let (runs, fresh) = files.split_at(prefix);
     let mut parts = Vec::new();
     if !runs.is_empty() {
+        let price = if uncorrected {
+            "metric_price"
+        } else {
+            "metric_provenance"
+        };
         let mut stored = columns.to_vec();
         for (name, _) in &mut stored {
             match *name {
                 "context_size" => *name = "metric_context",
-                "cost_provenance" => *name = "metric_provenance",
+                "cost_provenance" => *name = price,
                 _ => {}
             }
         }
         stored.push(("has_measurement", "BOOLEAN"));
         let rows = crate::reader_query::parquet_source(directory, runs, &stored)?;
         parts.push(format!(
-            "SELECT * RENAME (metric_context AS context_size,metric_provenance AS cost_provenance) FROM ({rows})"
+            "SELECT * RENAME (metric_context AS context_size,{price} AS cost_provenance), \
+                    {uncorrected} AS price_ready FROM ({rows})"
         ));
     }
     if !fresh.is_empty() || runs.is_empty() || tail.is_some() {
@@ -227,8 +235,6 @@ pub(super) fn materialize_contributions(
     } else {
         "report_slice.token_facts"
     };
-    let metric_rows =
-        crate::report_metrics::typed_context_rows_query("SELECT * FROM selected_batch");
     // A later batch can supply a direct operation ID that makes an earlier
     // response link relevant. Keep all response IDs on the retained rows.
     let columns = measurement_columns(/*has_response*/ true);
@@ -257,19 +263,31 @@ pub(super) fn materialize_contributions(
         check()?;
         connection
             .execute_batch(&format!(
-                "CREATE TEMP TABLE selected_batch AS SELECT {columns} FROM ({rows})"
+                "CREATE TEMP TABLE selected_batch AS SELECT {columns},price_ready FROM ({rows})"
             ))
             .map_err(query_error)?;
         check()?;
-        let (facts, metrics): (u64, u64) = connection
+        let (facts, metrics, ready): (u64, u64, u64) = connection
             .query_row(
                 &format!(
-                    "SELECT count(*), count(*) FILTER (WHERE {TOKEN_PREDICATE}) FROM selected_batch"
+                    "SELECT count(*), count(*) FILTER (WHERE {TOKEN_PREDICATE}), \
+                     count(*) FILTER (WHERE price_ready) FROM selected_batch"
                 ),
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(query_error)?;
+        // A duplicate winner can originate in a different batch. Use the
+        // provenance of the selected rows, never just the input file names.
+        let prices = if ready == facts {
+            MetricPrices::Resolved
+        } else if ready == 0 {
+            MetricPrices::Captured
+        } else {
+            MetricPrices::Mixed
+        };
+        let metric_rows =
+            crate::report_metrics::typed_context_rows_query("SELECT * FROM selected_batch", prices);
         expected_facts = expected_facts
             .checked_add(facts)
             .ok_or_else(|| invalid("selected evidence count overflow"))?;
@@ -290,7 +308,7 @@ pub(super) fn materialize_contributions(
         check()?;
         connection
             .execute_batch(&format!(
-                "{write_facts} SELECT * EXCLUDE (context_size,cost_provenance,actual_billing_micros) \
+                "{write_facts} SELECT * EXCLUDE (context_size,cost_provenance,actual_billing_micros,price_ready) \
                  FROM selected_batch; \
                  {write_metrics} {metric_rows}"
             ))

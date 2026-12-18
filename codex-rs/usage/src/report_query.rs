@@ -571,7 +571,9 @@ impl ReportQuery {
                     &directory,
                     files,
                     &contribution_columns,
-                    first_batch.then_some(contribution_tail.as_str()),
+                    (first_batch && !contributions.is_empty())
+                        .then_some(contribution_tail.as_str()),
+                    uncorrected,
                 )?));
             }
             let mut rows = if let Some(hourly) = &hourly_contribution_source {

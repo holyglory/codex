@@ -155,9 +155,6 @@ impl Builder<'_> {
                 )
             }
             Family::Contributions => {
-                // First separate measurements so Parquet can prune entire
-                // lifecycle-only row groups. Decode after sorting, preserving
-                // the original columns for incomplete projection fallbacks.
                 let columns =
                     crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS);
                 let source = crate::reader_query::parquet_source(
@@ -165,12 +162,7 @@ impl Builder<'_> {
                     &batch.files,
                     &columns,
                 )?;
-                format!(
-                    "SELECT *, {} FROM (SELECT * FROM ({source}) \
-                     ORDER BY COALESCE({}, false) DESC, thread_id, observed_at_ms)",
-                    crate::report_metrics::metric_projection(),
-                    crate::report_metrics::evidence_predicate(),
-                )
+                crate::report_metrics::clustered_measurements(&source)
             }
         };
         let run = self.writer.write_run(

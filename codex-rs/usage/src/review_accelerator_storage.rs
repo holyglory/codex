@@ -145,15 +145,15 @@ pub(super) fn digest(value: &impl Serialize) -> Result<String> {
         .to_string())
 }
 
-/// Bind every run to the decoded field types and evidence predicate. Older
-/// runs must fall back to canonical sources until rebuilt. The page hashes
-/// and marker contents continue to cover exactly the canonical source names.
+/// Bind every run to the typed schema and the actual pricing query, including
+/// rates, validity windows, source hashes and rounding. An old index falls
+/// back to canonical sources until rebuilt. Page commitments are unchanged.
 fn index_digest(index: &Index) -> Result<String> {
     digest(&(
-        "uniform-typed-inputs-v2",
+        "prepriced-measurements-v3",
         crate::report_query::sql_columns(crate::review_storage::OPERATION_COLUMNS),
         crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS),
-        crate::report_metrics::metric_projection(),
+        crate::report_metrics::clustered_measurements("SELECT * FROM captured"),
         index,
     ))
 }

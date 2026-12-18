@@ -90,9 +90,9 @@ pub(crate) fn evidence_predicate() -> String {
     )
 }
 
-/// Only decode provider fields. Pricing and correction eligibility depend
-/// on the reader's snapshot, never on when a clustered file was written.
-pub(crate) fn metric_projection() -> String {
+/// Keep the captured fields separately for corrections, including those
+/// that make a previously empty observation count as a measurement.
+fn metric_projection() -> String {
     format!(
         "TRY_CAST(TRY_CAST(context_size AS JSON) AS {CONTEXT_TYPE}) metric_context, \
          {} metric_provenance, COALESCE({}, false) has_measurement",
@@ -101,24 +101,69 @@ pub(crate) fn metric_projection() -> String {
     )
 }
 
+/// Price only evidence rows. A join can reorder its input, so sort each
+/// branch once, after pricing, then concatenate evidence before lifecycle
+/// rows. The larger lifecycle sort never carries the resolved price struct.
+pub(crate) fn clustered_measurements(source: &str) -> String {
+    let evidence = evidence_predicate();
+    let prices = crate::cost_rollup::typed_rollup(&format!(
+        "(SELECT * RENAME (cost_provenance AS captured_cost), \
+                {} AS cost_provenance FROM cluster_input WHERE {evidence})",
+        crate::cost_rollup::parsed_provenance(),
+    ));
+    format!(
+        "WITH cluster_input AS NOT MATERIALIZED ({source})
+         SELECT *, {} FROM (
+            (SELECT * EXCLUDE(observations) RENAME (captured_cost AS cost_provenance,
+                 provenance AS metric_price) FROM ({prices}) ORDER BY thread_id, observed_at_ms)
+            UNION ALL BY NAME
+            (SELECT * FROM cluster_input WHERE NOT COALESCE({evidence},false)
+                 ORDER BY thread_id, observed_at_ms)
+         )",
+        metric_projection(),
+    )
+}
+
 pub(crate) fn decode_metrics(contributions: &str) -> String {
     format!(
         "SELECT * EXCLUDE(metric_context,metric_provenance) \
-                REPLACE (metric_context AS context_size,metric_provenance AS cost_provenance) \
+                REPLACE (metric_context AS context_size,metric_provenance AS cost_provenance), \
+                false AS price_ready \
          FROM (SELECT *, {} FROM ({contributions}))",
         metric_projection(),
     )
 }
 
 pub(crate) fn context_rows_query(contributions: &str) -> String {
-    typed_context_rows_query(&decode_metrics(contributions))
+    typed_context_rows_query(&decode_metrics(contributions), MetricPrices::Captured)
 }
 
-pub(crate) fn typed_context_rows_query(contributions: &str) -> String {
+pub(crate) enum MetricPrices {
+    Captured,
+    Resolved,
+    Mixed,
+}
+
+pub(crate) fn typed_context_rows_query(contributions: &str, prices: MetricPrices) -> String {
     let predicate = crate::review_aggregate::TOKEN_PREDICATE;
-    let source = crate::cost_rollup::typed_rollup(&format!(
-        "(SELECT * FROM ({contributions}) WHERE {predicate})"
-    ));
+    let tokens = format!("FROM ({contributions}) WHERE ({predicate})");
+    let captured =
+        |scope: &str| crate::cost_rollup::typed_rollup(&format!("(SELECT * {tokens} {scope})"));
+    let resolved = |scope: &str| {
+        format!(
+        "SELECT * EXCLUDE(cost_provenance), COALESCE(observation_count,1)::UBIGINT observations,
+                cost_provenance AS provenance {tokens} {scope}"
+    )
+    };
+    let source = match prices {
+        MetricPrices::Captured => captured(""),
+        MetricPrices::Resolved => resolved(""),
+        MetricPrices::Mixed => format!(
+            "{} UNION ALL ({})",
+            resolved("AND price_ready"),
+            captured("AND NOT price_ready"),
+        ),
+    };
     format!(
         "SELECT observed_at_ms,operation_id,response_id,phase,activity,classification,
                 thread_id,starts_with(record_id,'review-rollup:') AS review_rollup,

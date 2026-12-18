@@ -69,8 +69,8 @@ pub(crate) fn rollup(source: &str) -> String {
     ))
 }
 
-/// A clustered run stores captured pricing inputs only. Look up applicable
-/// rate cards here, after applying any corrections, even on a warm read.
+/// Use one resolver for clustering and live pricing. Corrections always
+/// start from the captured inputs, never a reconstructed estimate.
 pub(crate) fn typed_rollup(source: &str) -> String {
     use crate::reader_query::quoted;
     let rates = crate::rate_card::astra_rates()
