@@ -75,7 +75,17 @@ async fn persistent_removal_rejects_reactivation_and_routes_assigned_threads_to_
 
 #[tokio::test]
 async fn persistent_removal_recovers_after_exit_without_deleting_a_replacement() {
-    for replaced in [false, true] {
+    enum Recovery {
+        Reopen,
+        StaleAdmission,
+        Replacement,
+    }
+    for recovery in [
+        Recovery::Reopen,
+        Recovery::StaleAdmission,
+        Recovery::Replacement,
+    ] {
+        let replaced = matches!(recovery, Recovery::Replacement);
         let home = tempdir().expect("home");
         let (account, _) = seed_account(home.path(), "a", "a");
         seed_registry(home.path(), vec![account.clone()], /*default*/ 0);
@@ -87,12 +97,20 @@ async fn persistent_removal_recovers_after_exit_without_deleting_a_replacement()
             AuthKeyringBackendKind::Direct,
         )
         .expect("profile");
+        let selecting = ProfileAuthRouter::open_persistent(config.clone(), None)
+            .await
+            .expect("capture earlier registry");
+        let before = selecting.registry_snapshot().expect("earlier registry");
         // Simulate process exit: the OS releases this lock without running a lease destructor.
         let holder = acquire_profile_use(profile.profile_home()).expect("hold profile");
-        ProfileAuthRouter::remove_persistent_account_when_idle(&config, &account, Some(0), || {
-            ControlFlow::Break(())
-        })
+        let queued = ProfileAuthRouter::remove_persistent_account_when_idle(
+            &config,
+            &account,
+            Some(0),
+            || ControlFlow::Break(()),
+        )
         .expect("queue removal");
+        assert_eq!(queued, None);
         drop(holder);
         assert!(matches!(
             profile.replace_auth_and_metadata(&auth("replacement")),
@@ -111,9 +129,16 @@ async fn persistent_removal_recovers_after_exit_without_deleting_a_replacement()
                 .save_with_guard(&guard, &auth("replacement"))
                 .expect("new credentials");
         }
-        ProfileAuthRouter::open_for_management(config)
-            .await
-            .expect("recover");
+        if matches!(recovery, Recovery::StaleAdmission) {
+            assert!(matches!(
+                selecting.lease(&before, &account.id),
+                Err(ProfileAuthRouterError::DisabledAccount)
+            ));
+        } else {
+            ProfileAuthRouter::open_for_management(config)
+                .await
+                .expect("recover");
+        }
         if replaced {
             assert_eq!(
                 profile.load().expect("stored auth"),

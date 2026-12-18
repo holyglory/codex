@@ -1247,11 +1247,6 @@ impl ProfileAuthRouter {
         .map_err(ProfileAuthRouterError::Authentication)?;
         let use_guard = acquire_profile_use(profile.profile_home())
             .map_err(ProfileAuthRouterError::Authentication)?;
-        // A stale selection may have raced both the start and the end of removal.
-        // Check under the shared lock before exposing the cached manager.
-        Self::check_profile_enable_allowed(&self.inner.root_home, account_id)?;
-        let current = self.inner.registry_store.read()?;
-        validate_target(&current, &managers, account_id)?;
         let mut leases = self
             .inner
             .active_leases
@@ -1259,7 +1254,7 @@ impl ProfileAuthRouter {
             .map_err(|_| router_state_error())?;
         *leases.entry(account_id.clone()).or_insert(0) += 1;
         drop(leases);
-        Ok(AccountLease {
+        let lease = AccountLease {
             account_id: account_id.clone(),
             registry_generation: registry.generation,
             auth_manager: Arc::clone(manager),
@@ -1270,7 +1265,13 @@ impl ProfileAuthRouter {
             }),
             turn_registration: None,
             selection: ProfileSelection::Fixed,
-        })
+        };
+        // A stale selection can race either end of a removal. Register before
+        // rechecking so even a rejected final reader runs the release hook.
+        Self::check_profile_enable_allowed(&self.inner.root_home, account_id)?;
+        let current = self.inner.registry_store.read()?;
+        validate_target(&current, &managers, account_id)?;
+        Ok(lease)
     }
 
     fn registry_snapshot(&self) -> Result<AccountRegistry, ProfileAuthRouterError> {
@@ -1304,10 +1305,13 @@ fn authenticated_fallback(
             auth_config.keyring_backend_kind,
         )
         .map_err(ProfileAuthRouterError::Authentication)?;
-        if profile
-            .load()
+        if !profile
+            .removal_pending()
             .map_err(ProfileAuthRouterError::Authentication)?
-            .is_some()
+            && profile
+                .load()
+                .map_err(ProfileAuthRouterError::Authentication)?
+                .is_some()
         {
             return Ok(Some(account.id.clone()));
         }
