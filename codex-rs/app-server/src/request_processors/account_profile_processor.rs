@@ -223,6 +223,10 @@ impl AccountProfileRequestProcessor {
                 account.note = None;
             }
             if let Some(enabled) = params.enabled {
+                if enabled {
+                    ProfileAuthRouter::check_profile_enable_allowed(&config.codex_home, &id)
+                        .map_err(router_error)?;
+                }
                 account.enabled = enabled;
                 if !enabled && planned.default_account_id.as_ref() == Some(&id) {
                     planned.default_account_id =

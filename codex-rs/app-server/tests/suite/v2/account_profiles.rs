@@ -18,7 +18,9 @@ use codex_app_server_protocol::JSONRPCResponse;
 use codex_app_server_protocol::MultiAccountCapability;
 use codex_app_server_protocol::RequestId;
 use codex_config::types::AuthCredentialsStoreMode;
+use codex_core::config::ConfigBuilder;
 use codex_login::AuthKeyringBackendKind;
+use codex_login::ProfileAuthRouter;
 use codex_login::ProfileAuthStorage;
 use codex_login::load_auth_dot_json;
 use codex_protocol::auth::AuthMode;
@@ -356,6 +358,33 @@ async fn account_profile_journey_persists_mutations_and_orders_notifications() -
     expected["creditUsageEnabled"] = false.into();
     assert_eq!(revoked, json!({"profile": expected}));
     assert!(!store.read()?.accounts[0].credit_usage_enabled);
+
+    let config = ConfigBuilder::default()
+        .codex_home(home.path().to_path_buf())
+        .build()
+        .await?
+        .auth_config();
+    let router = ProfileAuthRouter::open_for_management(config.clone()).await?;
+    let turn = router.lease_for_turn().await?;
+    let current = store.read()?;
+    assert_eq!(
+        ProfileAuthRouter::remove_persistent_account_when_idle(
+            &config,
+            &current.accounts[0],
+            Some(current.generation),
+            || std::ops::ControlFlow::Break(()),
+        )?,
+        None
+    );
+    let enable = raw_error(
+        &mut restarted,
+        "accountProfile/update",
+        json!({"accountId": beta_id, "enabled": true}),
+    )
+    .await?;
+    assert_eq!(enable.error.message, "account profile is disabled");
+    drop(turn);
+    assert!(store.read()?.accounts.is_empty());
     Ok(())
 }
 

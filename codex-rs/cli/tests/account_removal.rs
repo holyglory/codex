@@ -1,0 +1,198 @@
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::Result;
+use chrono::Utc;
+use codex_account_registry::AccountMetadata;
+use codex_account_registry::AccountRegistry;
+use codex_account_registry::RegistryStore;
+use codex_config::types::AuthCredentialsStoreMode;
+use codex_core::config::ConfigBuilder;
+use codex_login::AuthKeyringBackendKind;
+use codex_login::ProfileAuthRouter;
+use codex_login::ProfileAuthRouterError;
+use codex_login::ProfileAuthStorage;
+use codex_protocol::ThreadId;
+use codex_protocol::auth::AuthMode;
+use codex_protocol::shell_environment::CODEX_THREAD_ID_ENV_VAR;
+use codex_protocol::shell_environment::CODEX_TOOL_CALL_ID_ENV_VAR;
+use pretty_assertions::assert_eq;
+use serde_json::Value;
+use serde_json::json;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::BufReader;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+const DEADLINE: Duration = Duration::from_secs(30);
+
+fn setup(home: &Path, aliases: &[&str]) -> Result<(RegistryStore, ProfileAuthStorage)> {
+    std::fs::write(
+        home.join("config.toml"),
+        "cli_auth_credentials_store = \"file\"\n",
+    )?;
+    let mut registry = AccountRegistry::default();
+    let mut first = None;
+    for alias in aliases {
+        let account = AccountMetadata::new(alias.parse()?, AuthMode::ApiKey, Utc::now());
+        let profile = ProfileAuthStorage::new(
+            home,
+            account.id.clone(),
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+        )?;
+        profile.save(&serde_json::from_value(
+            json!({"OPENAI_API_KEY": format!("{alias}-key")}),
+        )?)?;
+        first.get_or_insert(profile);
+        registry.accounts.push(account);
+    }
+    registry.default_account_id = Some(registry.accounts[0].id.clone());
+    let store = RegistryStore::new(home);
+    store.create(&registry)?;
+    Ok((store, first.expect("at least one account")))
+}
+
+fn remove(home: &Path) -> Result<Command> {
+    let mut command = Command::new(codex_utils_cargo_bin::cargo_bin("codex")?);
+    command
+        .env("CODEX_HOME", home)
+        .env_remove(CODEX_THREAD_ID_ENV_VAR)
+        .env_remove(CODEX_TOOL_CALL_ID_ENV_VAR)
+        .args(["account", "remove", "alpha", "--yes"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(command)
+}
+
+#[tokio::test]
+async fn account_remove_waits_for_current_use_and_preserves_other_changes() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (store, profile) = setup(home.path(), &["alpha", "beta"])?;
+    let initial = store.read()?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(
+            home.path()
+                .join("accounts")
+                .join(profile.account_id().as_str())
+                .join(".profile-use-lock-v1"),
+        )?;
+    std::fs::File::lock_shared(&lock)?;
+    let stale = timeout(
+        DEADLINE,
+        remove(home.path())?
+            .args(["--expected-generation", "1", "--json"])
+            .output(),
+    )
+    .await??;
+    assert_eq!(stale.status.code(), Some(15));
+    assert_eq!(store.read()?, initial);
+    assert!(!profile.removal_pending()?);
+
+    let mut child = remove(home.path())?
+        .args(["--expected-generation", "0", "--json"])
+        .spawn()?;
+    let draining = timeout(DEADLINE, async {
+        loop {
+            let snapshot = store.read()?;
+            if !snapshot.accounts[0].enabled {
+                return Ok::<_, anyhow::Error>(snapshot);
+            }
+            assert!(
+                child.try_wait()?.is_none(),
+                "remove exited before the lease ended"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(
+        draining.default_account_id,
+        Some(initial.accounts[1].id.clone())
+    );
+    assert!(profile.load()?.is_some());
+    // A concurrent human retry joins the same request and reports progress on stderr.
+    let mut retry = remove(home.path())?.spawn()?;
+    let mut progress = String::new();
+    let mut stderr = BufReader::new(retry.stderr.take().expect("piped stderr"));
+    timeout(DEADLINE, stderr.read_line(&mut progress)).await??;
+    insta::assert_snapshot!(progress.trim_end(), @"Waiting for current work on account alpha to finish...");
+    let guard = store.try_acquire_lock()?;
+    let updated = store.compare_and_swap_with_guard(&guard, draining.generation, |registry| {
+        registry.accounts[1].priority = 42;
+    })?;
+    drop(guard);
+    assert!(child.try_wait()?.is_none());
+    drop(lock);
+    let output = timeout(DEADLINE, child.wait_with_output()).await??;
+    let retry = timeout(DEADLINE, retry.wait_with_output()).await??;
+    assert!(retry.status.success(), "{retry:?}");
+    insta::assert_snapshot!(String::from_utf8(retry.stdout)?.trim_end(), @"Removed account alpha and its stored credentials.");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?,
+        json!({
+            "schemaVersion": 1, "generation": updated.generation + 1,
+            "removedAccount": "alpha", "credentialsRemoved": true, "activeAccount": "beta",
+        })
+    );
+    assert_eq!(store.read()?.accounts, vec![updated.accounts[1].clone()]);
+    assert_eq!(profile.load()?, None);
+    assert!(!profile.removal_pending()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_remove_from_current_turn_finishes_on_last_release() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (store, profile) = setup(home.path(), &["alpha"])?;
+    let config = ConfigBuilder::default()
+        .codex_home(home.path().to_path_buf())
+        .build()
+        .await?;
+    let router = ProfileAuthRouter::open_for_management(config.auth_config()).await?;
+    let turn = router.lease_for_turn().await?;
+    let tool = turn.clone();
+    let thread = ThreadId::new().to_string();
+    let assignments = home.path().join("thread-account-assignments");
+    std::fs::create_dir_all(&assignments)?;
+    let reassigned = codex_account_registry::AccountId::generate();
+    for assignment in [profile.account_id(), &reassigned] {
+        std::fs::write(assignments.join(&thread), assignment.as_str())?;
+        let mut command = remove(home.path())?;
+        command.env(CODEX_THREAD_ID_ENV_VAR, &thread);
+        if assignment == &reassigned {
+            command.env(CODEX_TOOL_CALL_ID_ENV_VAR, "nested-command");
+        }
+        let output = timeout(DEADLINE, command.arg("--json").output()).await??;
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout)?,
+            json!({
+                "schemaVersion": 1, "generation": 1, "pendingRemoval": "alpha",
+                "credentialsRemoved": false,
+            })
+        );
+        assert_eq!(store.read()?.default_account_id, None);
+    }
+    assert!(matches!(
+        router.lease_for_account(profile.account_id()).await,
+        Err(ProfileAuthRouterError::DisabledAccount)
+    ));
+    drop(turn);
+    assert!(profile.load()?.is_some());
+    drop(router);
+    drop(tool);
+    assert!(store.read()?.accounts.is_empty());
+    assert_eq!(profile.load()?, None);
+    assert!(!profile.removal_pending()?);
+    Ok(())
+}

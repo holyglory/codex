@@ -1,6 +1,3 @@
-use std::io::IsTerminal;
-use std::io::Write;
-
 use chrono::Utc;
 use clap::Args;
 use clap::Parser;
@@ -28,6 +25,7 @@ mod add;
 mod doctor;
 mod error;
 mod limits;
+mod remove;
 mod reset;
 mod view;
 
@@ -300,6 +298,10 @@ async fn execute(
     json: bool,
 ) -> Result<(), AccountCommandError> {
     let store = RegistryStore::new(&config.codex_home);
+    if !matches!(&action, AccountAction::Remove(_) | AccountAction::Doctor) {
+        ProfileAuthRouter::recover_pending_removals(&config.auth_config())
+            .map_err(map_router_error)?;
+    }
     match action {
         AccountAction::List => view::list_with_limits(config, &store, json).await,
         AccountAction::Current => view::current(config, &store, json),
@@ -325,7 +327,7 @@ async fn execute(
             AccountEnabledState::Disabled,
             json,
         ),
-        AccountAction::Remove(args) => remove(config, &store, args, json),
+        AccountAction::Remove(args) => remove::run(config, &store, args, json),
         AccountAction::Auto(args) => auto(&store, args, json),
         AccountAction::Doctor => doctor::run(config, &store, json),
     }
@@ -513,6 +515,10 @@ fn set_enabled(
         let id = resolve_account(registry, &args.account)?.id.clone();
         let mut planned = registry.clone();
         let account = account_mut(&mut planned, &id)?;
+        if enabled {
+            ProfileAuthRouter::check_profile_enable_allowed(&config.codex_home, &id)
+                .map_err(map_router_error)?;
+        }
         let mut changed = account.enabled != enabled;
         account.enabled = enabled;
         if !enabled && planned.default_account_id.as_ref() == Some(&id) {
@@ -540,89 +546,6 @@ fn set_enabled(
         changed,
         json,
     )
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RemovalJson {
-    schema_version: u32,
-    generation: u64,
-    removed_account: AccountAlias,
-    credentials_removed: bool,
-    active_account: Option<AccountAlias>,
-}
-
-fn remove(
-    config: &Config,
-    store: &RegistryStore,
-    args: RemoveArgs,
-    json: bool,
-) -> Result<(), AccountCommandError> {
-    let initial = read_registry(store)?;
-    let account = resolve_account(&initial, &args.account)?;
-    let alias = account.alias.clone();
-    if !args.yes {
-        if json || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-            return Err(AccountCommandError::new(
-                AccountErrorKind::ConfirmationRequired,
-            ));
-        }
-        eprint!("Remove account {alias} and permanently delete its credentials? [y/N]: ");
-        std::io::stderr()
-            .flush()
-            .map_err(|_| AccountCommandError::new(AccountErrorKind::Output))?;
-        let mut answer = String::new();
-        std::io::stdin()
-            .read_line(&mut answer)
-            .map_err(|_| AccountCommandError::new(AccountErrorKind::Output))?;
-        if !confirmation_accepted(&answer) {
-            println!("Removal cancelled.");
-            return Ok(());
-        }
-    }
-
-    let mut expected = args.expected_generation.unwrap_or(initial.generation);
-    let auth_config = config.auth_config();
-    let mut outcome = None;
-    for _ in 0..MAX_MUTATION_ATTEMPTS {
-        match ProfileAuthRouter::remove_persistent_account(&auth_config, &account.id, expected) {
-            Ok(removed) => {
-                outcome = Some(removed);
-                break;
-            }
-            Err(ProfileAuthRouterError::Registry(RegistryStoreError::GenerationConflict {
-                actual,
-                ..
-            })) if args.expected_generation.is_none() => expected = actual,
-            Err(error) => return Err(map_router_error(error)),
-        }
-    }
-    let outcome =
-        outcome.ok_or_else(|| AccountCommandError::new(AccountErrorKind::GenerationConflict))?;
-    let updated = read_registry(store)?;
-    let active_account = outcome.default_account_id.as_ref().and_then(|id| {
-        updated
-            .accounts
-            .iter()
-            .find(|account| &account.id == id)
-            .map(|account| account.alias.clone())
-    });
-    if json {
-        view::print_json(&RemovalJson {
-            schema_version: JSON_SCHEMA_VERSION,
-            generation: outcome.generation,
-            removed_account: alias,
-            credentials_removed: outcome.credentials_removed,
-            active_account,
-        })
-    } else {
-        if outcome.credentials_removed {
-            println!("Removed account {alias} and its stored credentials.");
-        } else {
-            println!("Removed account {alias}; no stored credentials were present.");
-        }
-        Ok(())
-    }
 }
 
 fn confirmation_accepted(answer: &str) -> bool {
