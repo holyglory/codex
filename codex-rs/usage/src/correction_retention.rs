@@ -11,6 +11,8 @@ use crate::detail_retention::segment_hour;
 use crate::detail_retention::stamp;
 use crate::reader_query::query_error;
 use crate::reader_query::quoted;
+use crate::report_query::foreground_tail;
+use crate::review_storage::parquet_batches;
 use crate::review_storage::segment_path;
 use crate::segment::ParquetCorrectionSegmentCodec;
 use crate::segment::UsageCorrectionSegment;
@@ -68,73 +70,92 @@ impl Maintenance {
             return install_candidate(root, &store, &source, candidate, Change::Cursor);
         };
         let file = &source.correction_files[index];
-        let review_files = crate::review_projection::load_review_projection_shared(root, &source)?
-            .map(|review| {
-                review
-                    .contribution_fragments
-                    .iter()
-                    .map(|fragment| fragment.file.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let review = crate::review_projection::load_review_projection_shared(root, &source)?;
         pin.release_projection();
-        let live_files = source
+        let review_files = review
+            .iter()
+            .flat_map(|projection| &projection.contribution_fragments)
+            .map(|fragment| fragment.file.as_str())
+            .collect::<Vec<_>>();
+        let raw_files = source
             .segment_files
             .iter()
-            .chain(&review_files)
-            .cloned()
-            .collect::<BTreeSet<_>>();
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         self.protected
             .retain(|entry| source.correction_files.contains(&entry.correction));
-        if self
+        if let Some(entry) = self
             .protected
             .iter()
-            .any(|entry| entry.correction == *file && entry.blockers.is_subset(&live_files))
+            .find(|entry| entry.correction == *file)
         {
-            return install_candidate(root, &store, &source, candidate, Change::Cursor);
+            let mut missing = entry.blockers.clone();
+            for name in raw_files.iter().chain(&review_files) {
+                missing.remove(*name);
+            }
+            if missing.is_empty() {
+                return install_candidate(root, &store, &source, candidate, Change::Cursor);
+            }
         }
         let segment = ParquetCorrectionSegmentCodec
             .decode_corrections(&std::fs::read(segment_path(root, file)?)?)?;
-        let ids = segment
+        let target_count = segment
             .corrections()
             .iter()
-            .map(|row| quoted(&row.record_id))
+            .map(|row| &row.record_id)
             .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(", ");
-        let connection = crate::duckdb_connection::open_in_memory().map_err(query_error)?;
+            .len();
+        let connection = crate::duckdb_connection::open_read_in_memory(
+            crate::duckdb_connection::ReadBudget::Raw,
+        )
+        .map_err(query_error)?;
+        let targets = foreground_tail(
+            &connection,
+            "correction_targets",
+            &[("record_id", "VARCHAR")],
+            segment.corrections(),
+        )?;
         let mut retained_targets = BTreeSet::new();
         let mut blockers = BTreeSet::new();
-        for (column, files) in [("id", &source.segment_files), ("record_id", &review_files)] {
-            if files.is_empty() {
+        for (column, files) in [("id", &raw_files), ("record_id", &review_files)] {
+            if files.is_empty() || retained_targets.len() == target_count {
                 continue;
             }
-            let paths = files
-                .iter()
-                .map(|file| Ok(quoted(&segment_path(root, file)?.to_string_lossy())))
-                .collect::<Result<Vec<_>>>()?
-                .join(", ");
-            let mut statement = connection.prepare(&format!(
-                "SELECT DISTINCT {column}, filename FROM read_parquet([{paths}], union_by_name=true, filename=true) WHERE {column} IN ({ids})"
-            )).map_err(query_error)?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(query_error)?;
-            for row in rows {
-                let (id, path) = row.map_err(query_error)?;
-                retained_targets.insert(id);
-                let file = Path::new(&path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| {
-                        crate::StorageError::InvalidData(
-                            "correction target file has no name".into(),
-                        )
-                    })?;
-                blockers.insert(file.to_string());
+            for batch in parquet_batches(root, files, crate::read_cancel::check)? {
+                let paths = batch
+                    .iter()
+                    .map(|file| Ok(quoted(&segment_path(root, file)?.to_string_lossy())))
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                let mut statement = connection.prepare(&format!(
+                    "SELECT {column}, min(filename) FROM read_parquet([{paths}], union_by_name=true, filename=true) \
+                     WHERE {column} IN ({targets}) GROUP BY {column}"
+                )).map_err(query_error)?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(query_error)?;
+                for row in rows {
+                    let (id, path) = row.map_err(query_error)?;
+                    // One live witness per target suffices. If it disappears,
+                    // probe both pinned inputs again before retiring the target.
+                    if !retained_targets.insert(id) || blockers.len() > MAX_BLOCKER_FILES {
+                        continue;
+                    }
+                    let file = Path::new(&path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or_else(|| {
+                            crate::StorageError::InvalidData(
+                                "correction target file has no name".into(),
+                            )
+                        })?;
+                    blockers.insert(file.to_string());
+                }
+                if retained_targets.len() == target_count {
+                    break;
+                }
             }
         }
         let mut retained = Vec::new();

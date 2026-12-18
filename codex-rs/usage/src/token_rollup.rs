@@ -17,6 +17,8 @@ use crate::reader_query::milliseconds_expression;
 use crate::reader_query::parquet_source;
 use crate::reader_query::query_error;
 use crate::reader_query::quoted;
+use crate::reader_query::retirement_deltas;
+use crate::review_storage::parquet_batches;
 use crate::review_storage::segment_path;
 use crate::storage_file;
 
@@ -33,11 +35,11 @@ pub(crate) const DIMENSIONS: &[&str] = &[
     "coverage",
     "outcome",
 ];
-const TOKENS: &[&str] = &[
-    "input_tokens",
-    "cached_input_tokens",
-    "output_tokens",
-    "reasoning_output_tokens",
+const TOKENS: &[(&str, &str)] = &[
+    ("input_tokens", "i"),
+    ("cached_input_tokens", "c"),
+    ("output_tokens", "o"),
+    ("reasoning_output_tokens", "r"),
 ];
 
 pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> Result<bool> {
@@ -75,7 +77,7 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
         }
         return Ok(review_changed);
     }
-    let connection = crate::duckdb_connection::open_in_memory().map_err(query_error)?;
+    let connection = crate::duckdb_connection::open_maintenance().map_err(query_error)?;
     let inactive = manifest
         .thread_last_activity_at_ms
         .iter()
@@ -93,21 +95,30 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
         policy.raw_cutoff(now_ms)
     );
     let directory = root.join("segments");
-    let corrections = parquet_source(&directory, &manifest.correction_files, CORRECTION_COLUMNS)?;
-    let corrections = format!(
-        "SELECT * FROM ({corrections}) WHERE {}",
-        crate::reader_query::eligible_corrections(&manifest)
-    );
     if !manifest.pending_corrections.is_empty() {
-        let pending = manifest
-            .pending_corrections
-            .iter()
-            .map(|id| quoted(id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        retired = format!(
-            "({retired} AND id NOT IN (SELECT record_id FROM ({corrections}) WHERE id IN ({pending})))"
-        );
+        // A pending correction must keep its target live even if the two
+        // live in different shards. Avoid embedding the whole ID queue in SQL.
+        connection.execute_batch(
+            "CREATE TEMP TABLE pending_ids(id VARCHAR); CREATE TEMP TABLE pending_targets(record_id VARCHAR)"
+        ).map_err(query_error)?;
+        {
+            let mut ids = connection
+                .appender_to_catalog_and_db("pending_ids", "temp", "main")
+                .map_err(query_error)?;
+            for id in &manifest.pending_corrections {
+                if !manifest.expired_correction_ids.contains(id) {
+                    ids.append_row(duckdb::params![id]).map_err(query_error)?;
+                }
+            }
+            ids.flush().map_err(query_error)?;
+        }
+        for files in parquet_batches(root, &manifest.correction_files, crate::read_cancel::check)? {
+            let source = parquet_source(&directory, files, CORRECTION_COLUMNS)?;
+            connection.execute_batch(&format!(
+                "INSERT INTO pending_targets SELECT DISTINCT record_id FROM ({source}) WHERE id IN (SELECT id FROM pending_ids)"
+            )).map_err(query_error)?;
+        }
+        retired = format!("({retired} AND id NOT IN (SELECT record_id FROM pending_targets))");
     }
     let mut selected = None;
     // Only metadata and one segment are selected per pass. Parquet row-group
@@ -157,16 +168,17 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
     let retired_count: u64 = connection
         .query_row("SELECT count(*) FROM retention_rows", [], |row| row.get(0))
         .map_err(query_error)?;
+    retirement_deltas(
+        root,
+        &connection,
+        &manifest,
+        "SELECT id AS record_id FROM retention_rows",
+    )?;
     let token_sums = TOKENS
         .iter()
-        .map(|column| {
-            format!("sum(r.{column}::HUGEINT + COALESCE(c.{column}_delta, 0))::BIGINT AS {column}")
+        .map(|(column, delta)| {
+            format!("sum(r.{column}::HUGEINT + COALESCE(c.{delta}, 0))::BIGINT AS {column}")
         })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let deltas = TOKENS
-        .iter()
-        .map(|column| format!("sum({column}_delta)::BIGINT AS {column}_delta"))
         .collect::<Vec<_>>()
         .join(", ");
     let rollup = format!("rollup-{stamp}.parquet");
@@ -179,7 +191,7 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
         "r.event = 'token_observation' OR r.provider_total_tokens IS NOT NULL OR r.cache_write_input_tokens<>0 OR {}",
         TOKENS
             .iter()
-            .map(|column| format!("r.{column}::HUGEINT + COALESCE(c.{column}_delta,0) <> 0"))
+            .map(|(column, delta)| format!("r.{column}::HUGEINT + COALESCE(c.{delta},0) <> 0"))
             .collect::<Vec<_>>()
             .join(" OR ")
     );
@@ -194,9 +206,7 @@ pub(crate) fn compact_one(root: &Path, policy: RetentionPolicy, now_ms: i64) -> 
          sum(r.cache_write_input_tokens::HUGEINT)::BIGINT AS cache_write_input_tokens, \
          count(*) FILTER (WHERE ({token_predicate}) AND r.cache_write_input_tokens IS NULL)::UBIGINT AS cache_write_unknowns, \
          sum(r.missing_observations::HUGEINT)::UBIGINT AS missing_observations \
-         FROM retention_rows r LEFT JOIN \
-         (SELECT record_id, {deltas} FROM ({corrections}) GROUP BY record_id) c \
-         ON r.id = c.record_id GROUP BY ALL"
+         FROM retention_rows r LEFT JOIN retirement_deltas c ON r.id = c.record_id GROUP BY ALL"
     );
     write_query(&connection, root, &rollup, &query)?;
     let retained_count: u64 = connection
