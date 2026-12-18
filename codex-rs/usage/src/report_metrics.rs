@@ -10,6 +10,9 @@ use crate::Result;
 use crate::report_query::ReportQuery;
 use crate::review_storage::query_rows;
 
+#[path = "report_chat_costs.rs"]
+mod chat_costs;
+pub(crate) use chat_costs::Costs;
 #[path = "report_metrics_sql.rs"]
 mod sql;
 pub(crate) use sql::MetricPrices;
@@ -179,20 +182,6 @@ pub(crate) fn grouped_costs(
     connection: &Connection,
     rows: &str,
 ) -> Result<BTreeMap<String, Value>> {
-    cost_groups(connection, sql::CostSource::Measurements(rows))
-}
-
-pub(crate) fn grouped_cost_subtotals(
-    connection: &Connection,
-    rows: &str,
-) -> Result<BTreeMap<String, Value>> {
-    cost_groups(connection, sql::CostSource::Subtotals(rows))
-}
-
-fn cost_groups(
-    connection: &Connection,
-    source: sql::CostSource<'_>,
-) -> Result<BTreeMap<String, Value>> {
     #[derive(Deserialize)]
     struct Group {
         cost_group: String,
@@ -201,7 +190,7 @@ fn cost_groups(
     }
     let groups = query_rows::<Group>(
         connection,
-        &sql::cost_query(source),
+        &sql::cost_query(rows),
         /*max_rows*/ 262_144,
     )?;
     Ok(groups

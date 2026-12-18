@@ -7,12 +7,12 @@ use duckdb::Connection;
 use serde_json::Value;
 use serde_json::json;
 
-use super::chat_costs::Costs;
 use super::chat_operations::Operations;
 use super::chat_operations::TokenDimensions;
 use super::packed_metrics::BorrowedMetric;
 use crate::Result;
 use crate::reader_query::query_error;
+use crate::report_metrics::Costs;
 use crate::review_state::invalid;
 
 #[derive(Default)]
@@ -174,7 +174,7 @@ impl Totals {
 
     pub(super) fn finish(self, db: &Connection, thread: &str) -> Result<Facets> {
         crate::read_cancel::check()?;
-        let costs = self.costs.finish(db)?;
+        let costs = self.costs.finish()?;
         let totals = self.all.map(i64::try_from);
         let [a, b, c, d] = totals;
         let signed = |error: std::num::TryFromIntError| invalid(&error.to_string());

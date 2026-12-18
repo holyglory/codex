@@ -29,12 +29,11 @@ use crate::review_storage::CONTRIBUTION_COLUMNS;
 use crate::review_storage::OPERATION_COLUMNS;
 use crate::review_storage::parquet_batches;
 
-#[path = "report_chat_costs.rs"]
-mod chat_costs;
 #[path = "report_chat_facets.rs"]
 mod chat_facets;
 #[path = "report_chat_operations.rs"]
 mod chat_operations;
+pub(crate) use chat_operations::TokenDimensions;
 #[path = "report_hourly.rs"]
 mod hourly;
 #[path = "report_links.rs"]

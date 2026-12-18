@@ -245,6 +245,36 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
             )
             .map_err(crate::review_storage::query_error)?;
         assert_eq!(key, "VARCHAR");
+        // Compare every cost group, including unknown components and card
+        // identities, against the independently grouped SQL report.
+        let mut costs = crate::report_metrics::Costs::default();
+        let source = format!(
+            "SELECT * FROM report_slice.evidence WHERE ({})",
+            crate::review_aggregate::TOKEN_PREDICATE,
+        );
+        crate::report_query::packed_metrics::fresh(&query.connection, &source, &mut |metric| {
+            costs.observe(
+                &metric,
+                &crate::report_query::TokenDimensions {
+                    phase: "testing",
+                    activity: "integration_testing",
+                    classification: "recorded",
+                    work_native_project_id: Some("project"),
+                    workstream_id: Some("stream"),
+                    work_outcome_id: (metric.cache_write_input_tokens != Some(1))
+                        .then_some("outcome"),
+                },
+            )
+        })?;
+        let sql = r#"SELECT * EXCLUDE(phase,activity), 'testing' AS phase,
+                     'integration_testing' AS activity,
+                     CASE WHEN cache_write_input_tokens=1 THEN 'unattributed'
+                          ELSE 'group:["project","stream","outcome"]' END AS bucket
+                     FROM report_slice.token_metrics"#;
+        assert_eq!(
+            costs.finish()?,
+            crate::report_metrics::grouped_costs(&query.connection, sql)?
+        );
         assert_eq!(reader.review_from_query(range, &filter, &query)?, expected);
     }
     // Corrections may create new measurements or leave an estimate intact.

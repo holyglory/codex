@@ -4,16 +4,16 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use duckdb::Connection;
 use serde_json::Value;
 use serde_json::json;
+use std::collections::BTreeSet;
 
-use super::chat_operations::TokenDimensions;
-use super::packed_metrics::BorrowedMetric;
+use super::CostTotals;
 use crate::Result;
 use crate::cost_rollup::IDENTITY;
 use crate::read_cancel::check;
-use crate::reader_query::query_error;
+use crate::report_query::TokenDimensions;
+use crate::report_query::packed_metrics::BorrowedMetric;
 use crate::review_state::invalid;
 
 const MAX_GROUPS: usize = 65_536;
@@ -21,7 +21,7 @@ const MAX_TEXT: usize = 64 << 20;
 const DIMENSIONS: usize = 5 + IDENTITY.len();
 
 #[derive(Default)]
-pub(super) struct Costs {
+pub(crate) struct Costs {
     buckets: HashMap<u64, Vec<usize>>,
     rows: Vec<Subtotal>,
     recent: usize,
@@ -131,11 +131,32 @@ impl Subtotal {
         add(&mut self.unknowns[6], component_unknown)
     }
 
-    fn provenance(&self) -> Result<Option<String>> {
-        if !self.has_provenance {
-            return Ok(None);
+    fn merge(&mut self, row: &Self) -> Result<()> {
+        self.has_provenance |= row.has_provenance;
+        add(&mut self.observations, row.observations)?;
+        add(
+            &mut self.unknown_token_observations,
+            row.unknown_token_observations,
+        )?;
+        add(&mut self.unknown_writes, row.unknown_writes)?;
+        add(&mut self.unknown_tokens, row.unknown_tokens)?;
+        add(&mut self.actual, row.actual)?;
+        add(&mut self.actual_unknown, row.actual_unknown)?;
+        for (sum, value) in self.tokens.iter_mut().zip(row.tokens) {
+            add_present(sum, value)?;
         }
+        for (sum, value) in self.charges.iter_mut().zip(row.charges) {
+            add_present(sum, value)?;
+        }
+        for (sum, value) in self.unknowns.iter_mut().zip(row.unknowns) {
+            add(sum, value)?;
+        }
+        Ok(())
+    }
+
+    fn provenance(&self, identity: [Option<&str>; IDENTITY.len()]) -> Value {
         let mut provenance = json!({
+            "observations": self.observations,
             "estimatedApiEquivalentCostMicros": self.charges[0],
             "inputCostMicros": self.charges[1],
             "cachedInputCostMicros": self.charges[2],
@@ -152,15 +173,15 @@ impl Subtotal {
                 "componentUnknown": self.unknowns[6]
             }
         });
-        for (&field, value) in IDENTITY.iter().zip(&self.labels[5..]) {
+        for (&field, value) in IDENTITY.iter().zip(identity) {
             provenance[field] = json!(value);
         }
-        Ok(Some(serde_json::to_string(&provenance)?))
+        provenance
     }
 }
 
 impl Costs {
-    pub(super) fn observe(
+    pub(crate) fn observe(
         &mut self,
         token: &BorrowedMetric<'_>,
         dimensions: &TokenDimensions<'_>,
@@ -202,80 +223,148 @@ impl Costs {
         self.rows[self.recent].observe(token)
     }
 
-    pub(super) fn finish(self, connection: &Connection) -> Result<BTreeMap<String, Value>> {
-        check()?;
-        if self.rows.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        connection
-            .execute_batch(
-                "CREATE TEMP TABLE chat_cost_subtotals (
-                    native_project_id VARCHAR,workstream_id VARCHAR,outcome_id VARCHAR,phase VARCHAR,activity VARCHAR,
-                    observations UBIGINT,input_tokens HUGEINT,cached_input_tokens HUGEINT,
-                    cache_write_input_tokens HUGEINT,output_tokens HUGEINT,reasoning_output_tokens HUGEINT,
-                    provider_total_tokens HUGEINT,unknown_token_observations HUGEINT,unknown_writes HUGEINT,
-                    unknown_tokens HUGEINT,actual HUGEINT,actual_unknown HUGEINT,provenance VARCHAR)",
-            )
-            .map_err(query_error)?;
-        {
-            let mut writer = connection
-                .appender_to_catalog_and_db("chat_cost_subtotals", "temp", "main")
-                .map_err(query_error)?;
-            for (index, row) in self.rows.iter().enumerate() {
-                if index.is_multiple_of(256) {
-                    check()?;
-                }
-                let labels = &row.labels;
-                let tokens = row.tokens.map(|value| value.map(i128::from));
-                let provenance = row.provenance()?;
-                writer
-                    .append_row(duckdb::params![
-                        labels[0].as_deref(),
-                        labels[1].as_deref(),
-                        labels[2].as_deref(),
-                        labels[3].as_deref(),
-                        labels[4].as_deref(),
-                        row.observations,
-                        tokens[0],
-                        tokens[1],
-                        tokens[2],
-                        tokens[3],
-                        tokens[4],
-                        tokens[5],
-                        i128::from(row.unknown_token_observations),
-                        i128::from(row.unknown_writes),
-                        i128::from(row.unknown_tokens),
-                        i128::from(row.actual),
-                        i128::from(row.actual_unknown),
-                        provenance
-                    ])
-                    .map_err(query_error)?;
+    // Group already priced rows by immutable rate identity. Prefixes use
+    // DuckDB's struct field order for ORDER BY to_json(provenance); every
+    // identity is unique inside a group so charges never break a tie.
+    pub(crate) fn finish(self) -> Result<BTreeMap<String, Value>> {
+        let mut groups =
+            BTreeMap::<String, BTreeMap<[Option<&str>; IDENTITY.len()], Subtotal>>::new();
+        let mut bytes = MAX_TEXT;
+        for (index, row) in self.rows.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                check()?;
             }
-            writer.flush().map_err(query_error)?;
+            let labels = row.labels.each_ref().map(Option::as_deref);
+            let activity = labels[4];
+            let work = labels[2]
+                .is_some()
+                .then(|| serde_json::to_string(&labels[..3]))
+                .transpose()?
+                .map(|key| format!("group:{key}"));
+            let bucket = work.as_deref().unwrap_or("unattributed");
+            let identity = std::array::from_fn(|i| labels[i + 5]);
+            let keys = [
+                Some(String::from("totals")),
+                Some(String::from(if work.is_some() {
+                    "attributed"
+                } else {
+                    "unattributed"
+                })),
+                Some(format!(
+                    "activity:{}",
+                    serde_json::to_string(&labels[3..5])?
+                )),
+                Some(format!(
+                    "membership:{}",
+                    serde_json::to_string(&[Some(bucket), activity])?
+                )),
+                work,
+            ];
+            for key in keys.into_iter().flatten() {
+                bytes = bytes
+                    .checked_sub(key.len())
+                    .ok_or_else(|| invalid("too many priced chat groups"))?;
+                let subtotal = groups.entry(key).or_default().entry(identity).or_default();
+                subtotal.merge(row)?;
+            }
         }
-        check()?;
-        let written: usize = connection
-            .query_row("SELECT count(*) FROM chat_cost_subtotals", [], |row| {
-                row.get(0)
-            })
-            .map_err(query_error)?;
-        if written != self.rows.len() {
-            return Err(invalid("incomplete chat cost subtotals"));
+        if groups.len() > 262_144 {
+            return Err(invalid("too many priced chat groups"));
         }
-        drop(self);
-        let source = format!(
-            "SELECT CASE WHEN outcome_id IS NOT NULL
-                    THEN 'group:' || to_json([native_project_id,workstream_id,outcome_id])::VARCHAR
-                    ELSE 'unattributed' END bucket,
-                    * EXCLUDE(native_project_id,workstream_id,outcome_id,provenance),
-                    CAST(provenance::JSON AS {}) provenance
-             FROM chat_cost_subtotals",
-            crate::cost_rollup::provenance_type(),
-        );
-        let costs = crate::report_metrics::grouped_cost_subtotals(connection, &source);
-        connection
-            .execute_batch("DROP TABLE chat_cost_subtotals")
-            .map_err(query_error)?;
-        costs
+        let mut costs = BTreeMap::new();
+        for (key, rows) in groups {
+            check()?;
+            let mut sum = Subtotal::default();
+            let mut total = CostTotals::default();
+            let mut tiers = BTreeSet::new();
+            let mut refs = BTreeSet::new();
+            let mut provenance = Vec::new();
+            let mut uncached = 0i128;
+            for (identity, row) in rows {
+                sum.merge(&row)?;
+                if let [Some(input), Some(cached), writes, ..] = row.tokens {
+                    uncached += i128::from(input)
+                        - i128::from(cached)
+                        - i128::from(writes.unwrap_or_default());
+                }
+                let [_, _, tier, _, _, _, card, version, _, _, _, _, _, reason] = identity;
+                tiers.insert(tier);
+                if let Some(card) = card {
+                    refs.insert(match version {
+                        Some(version) => format!("{card}@{version}"),
+                        None => card.to_owned(),
+                    });
+                }
+                if row.unknowns[0] > 0 {
+                    add(
+                        total
+                            .cost_reasons
+                            .entry(reason.unwrap_or("rate_card_missing").to_owned())
+                            .or_default(),
+                        row.unknowns[0],
+                    )?;
+                }
+                if row.has_provenance {
+                    let sort_key = serde_json::to_string(&identity)?;
+                    bytes = bytes
+                        .checked_sub(sort_key.len())
+                        .ok_or_else(|| invalid("chat cost provenance exceeds capacity"))?;
+                    provenance.push((sort_key, row.provenance(identity)));
+                }
+            }
+            total.processing_tier = if tiers.len() > 1 {
+                "mixed".into()
+            } else {
+                tiers
+                    .first()
+                    .copied()
+                    .flatten()
+                    .unwrap_or("unknown")
+                    .to_owned()
+            };
+            provenance.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            total.provenance = provenance.into_iter().map(|(_, item)| item).collect();
+            total.rate_card_refs = refs.into_iter().collect();
+            total.actual = sum.actual;
+            total.actual_unknown = sum.actual_unknown;
+            total.observations = sum.observations;
+            total.unknown_tokens = sum.unknown_tokens;
+            total.unknown_writes = sum.unknown_writes;
+            total.unknown_token_observations = sum.unknown_token_observations;
+            let signed =
+                |n: i128| i64::try_from(n).map_err(|_| invalid("signed chat token count overflow"));
+            let [input, cached, writes, output, reasoning, provider] =
+                sum.tokens.map(Option::unwrap_or_default);
+            total.input_tokens = signed(input.into())?;
+            total.cached_input_tokens = signed(cached.into())?;
+            total.cache_write_tokens = writes;
+            total.uncached_input_tokens = signed(uncached)?;
+            total.output_tokens = signed(output.into())?;
+            total.reasoning_tokens = signed(reasoning.into())?;
+            total.provider_total_tokens = provider;
+            [
+                total.estimated,
+                total.input_cost,
+                total.cached_input_cost,
+                total.cache_write_cost,
+                total.output_cost,
+                total.reasoning_cost,
+            ] = sum.charges.map(Option::unwrap_or_default);
+            [
+                total.estimated_unknown,
+                total.input_cost_unknown,
+                total.cached_input_cost_unknown,
+                total.cache_write_cost_unknown,
+                total.output_cost_unknown,
+                total.reasoning_cost_unknown,
+                total.component_unknown,
+            ] = sum.unknowns;
+            total.priced_observations = sum
+                .observations
+                .checked_sub(total.estimated_unknown)
+                .ok_or_else(|| invalid("invalid priced chat coverage"))?;
+            costs.insert(key, total.value());
+        }
+        Ok(costs)
     }
 }
