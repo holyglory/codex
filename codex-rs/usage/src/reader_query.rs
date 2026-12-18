@@ -398,7 +398,15 @@ pub(crate) fn parquet_source(
             )
         })
         .collect::<Vec<_>>();
-    if optional.is_empty() {
+    // Index validation binds the entire derived run to the current
+    // operation and measurement schemas. Read one schema for a homogeneous
+    // prefix instead of merging every wide Parquet footer at bind time.
+    // Canonical files still need their own optional-column handling.
+    if optional.is_empty()
+        || files
+            .iter()
+            .all(|file| crate::review_accelerator::is_clustered_file(file.as_ref()))
+    {
         return Ok(format!(
             "SELECT {names} FROM read_parquet([{}])",
             paths.join(", ")

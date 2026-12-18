@@ -137,8 +137,16 @@ impl Builder<'_> {
         let root = self.writer.root;
         let ordered = match family {
             Family::Operations => {
-                let source = parquet_source(root, &batch.files)?;
-                format!("SELECT * FROM {source} ORDER BY thread_id, started_at_ms")
+                // Normalize optional fields once. Every run in this index
+                // then has the same typed columns, including older inputs.
+                let columns =
+                    crate::report_query::sql_columns(crate::review_storage::OPERATION_COLUMNS);
+                let source = crate::reader_query::parquet_source(
+                    &root.join("segments"),
+                    &batch.files,
+                    &columns,
+                )?;
+                format!("SELECT * FROM ({source}) ORDER BY thread_id, started_at_ms")
             }
             Family::Contributions if coalescing => {
                 let source = parquet_source(root, &batch.files)?;

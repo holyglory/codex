@@ -443,7 +443,18 @@ impl ReportQuery {
         let operation_batch = |files: &[String], first_batch: bool| -> Result<String> {
             check()?;
             let operation_source = if canonical_operations {
-                parquet_source(&directory, files, &operation_columns)?
+                let prefix = files
+                    .partition_point(|file| crate::review_accelerator::is_clustered_file(file));
+                if prefix == 0 || prefix == files.len() {
+                    parquet_source(&directory, files, &operation_columns)?
+                } else {
+                    let (runs, fresh) = files.split_at(prefix);
+                    format!(
+                        "{} UNION ALL {}",
+                        parquet_source(&directory, runs, &operation_columns)?,
+                        parquet_source(&directory, fresh, &operation_columns)?
+                    )
+                }
             } else {
                 // Only the complete source can pick one latest version per ID.
                 inputs.source("operation_versions", files, &operation_columns)?

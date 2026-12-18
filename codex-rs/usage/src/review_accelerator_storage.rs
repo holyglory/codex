@@ -150,7 +150,9 @@ pub(super) fn digest(value: &impl Serialize) -> Result<String> {
 /// and marker contents continue to cover exactly the canonical source names.
 fn index_digest(index: &Index) -> Result<String> {
     digest(&(
-        "typed-inputs-v1",
+        "uniform-typed-inputs-v2",
+        crate::report_query::sql_columns(crate::review_storage::OPERATION_COLUMNS),
+        crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS),
         crate::report_metrics::metric_projection(),
         index,
     ))
