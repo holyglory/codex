@@ -29,12 +29,20 @@ use crate::review_storage::CONTRIBUTION_COLUMNS;
 use crate::review_storage::OPERATION_COLUMNS;
 use crate::review_storage::parquet_batches;
 
+#[path = "report_chat_costs.rs"]
+mod chat_costs;
+#[path = "report_chat_facets.rs"]
+mod chat_facets;
 #[path = "report_chat_operations.rs"]
 mod chat_operations;
 #[path = "report_hourly.rs"]
 mod hourly;
 #[path = "report_links.rs"]
 mod links;
+#[path = "report_packed_metrics.rs"]
+pub(crate) mod packed_metrics;
+#[path = "report_packed_operations.rs"]
+pub(crate) mod packed_operations;
 #[path = "report_selection.rs"]
 mod selection;
 #[cfg(test)]
@@ -91,6 +99,8 @@ pub(crate) struct ReportQuery {
     pub(crate) activity_operations: String,
     pub(crate) operation_details: Vec<String>,
     pub(crate) timeline: Option<timeline::Evidence>,
+    deferred: Option<String>,
+    loaded: OnceLock<()>,
     pub(crate) operation_statistics: String,
     pub(crate) retained_operation_statistics: String,
     pub(crate) lifetime_retained_operation_statistics: String,
@@ -837,6 +847,7 @@ impl ReportQuery {
         // reads for the small aggregate and detail queries that form one report.
         let mut prepared_records = None;
         let mut evidence = None;
+        let mut deferred = None;
         let operation_details = if parallel_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
             let scoped = format!(
@@ -851,26 +862,83 @@ impl ReportQuery {
                     .map_err(query_error)
             };
             let root = &reader.root;
-            let (records, scanned) =
-                crate::read_cancel::parallel(&connection, prepare_contributions, |worker| {
-                    crate::report::ReportProfile::preparation().stage("selected_operations", || {
-                        if let Some((timeline, _, _)) = &timeline {
-                            return timeline.scan(root, worker).map(Some);
-                        }
-                        materialize(worker)?;
-                        Ok(None)
-                    })
-                })?;
-            if let Some(scan) = scanned
-                && let Some((_, selected, descriptor)) = &timeline
+            if cluster_input == selection::ClusterInput::Measurements
+                && batches.len() == 1
+                && let Some((timeline, selected, descriptor)) = &timeline
+                && !crate::report_facets::hourly(range, complete_from_sequence)
             {
-                evidence = profile.stage("timeline_links", || {
-                    scan.resolve(&connection, root, selected, descriptor)
-                })?;
-                if evidence.is_none() {
-                    profile.stage("timeline_fallback", || materialize(&connection))?;
+                execute("BEGIN TRANSACTION")?;
+                let attempt = timeline.reduce(
+                    reader,
+                    &connection,
+                    selected,
+                    descriptor,
+                    &contribution_files,
+                    |files| {
+                        if files.is_empty() && contributions.is_empty() {
+                            return Ok(None);
+                        }
+                        let source = batch_source(files, /*first_batch*/ true)?;
+                        Ok(Some(format!(
+                            "SELECT * FROM ({source}) WHERE has_measurement"
+                        )))
+                    },
+                );
+                match attempt {
+                    Ok(Some(facts)) => {
+                        execute("COMMIT")?;
+                        evidence = Some(facts);
+                        deferred = Some(batch_source(
+                            &contribution_files,
+                            /*first_batch*/ true,
+                        )?);
+                    }
+                    other => {
+                        check()?;
+                        connection.execute_batch("ROLLBACK").map_err(query_error)?;
+                        if let Err(error) = other {
+                            tracing::debug!(%error,"using canonical chat measurements");
+                            if std::env::var_os("CODEX_USAGE_PROFILE_REPORT").is_some() {
+                                eprintln!("usage-report-stage packed fallback {error}");
+                            }
+                        }
+                    }
                 }
             }
+            let records = if evidence.is_some() {
+                selected_record_count
+                    .ok_or_else(|| crate::review_state::invalid("missing selected record count"))?
+            } else {
+                let (records, scanned) =
+                    crate::read_cancel::parallel(&connection, prepare_contributions, |worker| {
+                        crate::report::ReportProfile::preparation().stage(
+                            "selected_operations",
+                            || {
+                                if let Some((timeline, _, _)) = &timeline {
+                                    return timeline
+                                        .scan(
+                                            root, worker, /*selected*/ None,
+                                            /*expected*/ 0,
+                                        )
+                                        .map(Some);
+                                }
+                                materialize(worker)?;
+                                Ok(None)
+                            },
+                        )
+                    })?;
+                if let Some(scan) = scanned
+                    && let Some((_, selected, descriptor)) = &timeline
+                {
+                    evidence = profile.stage("timeline_links", || {
+                        scan.resolve(&connection, root, selected, descriptor)
+                    })?;
+                    if evidence.is_none() {
+                        profile.stage("timeline_fallback", || materialize(&connection))?;
+                    }
+                }
+                records
+            };
             if evidence.is_some() {
                 // All normal facets use the captured evidence. Exceptional
                 // bindings still see the complete, corrected operation set.
@@ -1126,6 +1194,8 @@ impl ReportQuery {
             activity_operations: links.operations,
             operation_details,
             timeline: evidence,
+            deferred,
+            loaded: OnceLock::new(),
             operation_statistics: "SELECT * FROM selected_operation_statistics".into(),
             retained_operation_statistics,
             lifetime_retained_operation_statistics,
@@ -1142,6 +1212,41 @@ impl ReportQuery {
             complete_observations,
             selected_record_count,
         })
+    }
+
+    pub(crate) fn chat_facets(&self) -> Option<&chat_facets::Facets> {
+        self.timeline.as_ref()?.facets.as_ref()
+    }
+
+    /// The common report has additive token facets. Requests overriding
+    /// individual operations need their original, pinned measurement rows.
+    pub(crate) fn ensure_token_detail(&self) -> Result<()> {
+        let Some(source) = self
+            .deferred
+            .as_ref()
+            .filter(|_| self.loaded.get().is_none())
+        else {
+            return Ok(());
+        };
+        crate::read_cancel::check()?;
+        let db = &self.connection;
+        selection::materialize_measurements(
+            db,
+            &[&[]],
+            |_, _| Ok(source.clone()),
+            /*cancellation*/ None,
+        )?;
+        db.execute_batch(&links::projection(
+            &self.activity_operations,
+            "operation_id,response_id,work_native_project_id,workstream_id,work_outcome_id",
+            Some(db),
+            &self.work_operations,
+            links::OperationKeys::FirstSequence,
+        )?)
+        .map_err(query_error)?;
+        links::check_cardinality(db)?;
+        let _ = self.loaded.set(());
+        Ok(())
     }
 
     /// Corrected live and retained token effort, linked only to captured work.

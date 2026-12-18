@@ -8,8 +8,12 @@ use duckdb::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+use super::chat_facets::Facets;
+use super::chat_facets::Totals;
 use super::chat_operations::Operations;
 use super::links;
+use super::packed_metrics;
+use super::packed_operations;
 use super::timeline_scan;
 use super::timeline_scan::BorrowedOperation;
 use crate::Result;
@@ -45,6 +49,7 @@ pub(crate) struct Evidence {
     pub(crate) retry_links: Vec<Value>,
     pub(crate) detail_count: u64,
     pub(crate) model_without_total: u64,
+    pub(crate) facets: Option<Facets>,
 }
 
 impl<'a> Timeline<'a> {
@@ -87,8 +92,14 @@ impl<'a> Timeline<'a> {
         })
     }
 
-    pub(super) fn scan(&self, root: &Path, worker: &Connection) -> Result<Scan> {
-        let mut operations = Operations::new(worker, self.range)?;
+    pub(super) fn scan(
+        &self,
+        root: &Path,
+        worker: &Connection,
+        selected: Option<&Selection>,
+        expected: u64,
+    ) -> Result<Scan> {
+        let mut operations = Operations::new(worker, self.range, expected)?;
         let mut intervals = IntervalAccumulator::new(self.range, /*cancellation*/ None);
         let mut retries = BTreeMap::new();
         let mut detail_count = 0;
@@ -122,10 +133,26 @@ impl<'a> Timeline<'a> {
                 })
             })
         };
+        let (files, timelines) = if let Some(blocks) =
+            selected.and_then(|selected| selected.blocks(root, self.thread, &self.timelines))
+        {
+            blocks.visit(|block| {
+                packed_operations::decode(
+                    block,
+                    self.thread,
+                    &self.excluded,
+                    self.range,
+                    &mut visit,
+                )
+            })?;
+            (&self.files[self.timelines.len()..], &[][..])
+        } else {
+            (self.files, &self.timelines[..])
+        };
         timeline_scan::scan(
             root,
-            self.files,
-            &self.timelines,
+            files,
+            timelines,
             self.thread,
             &self.excluded,
             self.range,
@@ -170,6 +197,77 @@ impl<'a> Timeline<'a> {
     }
 }
 
+impl Timeline<'_> {
+    pub(super) fn reduce(
+        &self,
+        reader: &crate::UsageReader,
+        db: &Connection,
+        selected: &Selection,
+        descriptor: &ReviewProjectionDescriptor,
+        files: &[String],
+        fresh: impl FnOnce(&[String]) -> Result<Option<String>>,
+    ) -> Result<Option<Evidence>> {
+        let root = &reader.root;
+        let prefix = files.partition_point(|file| is_clustered_file(file));
+        let (clusters, tail) = files.split_at(prefix);
+        let Some(blocks) = selected.blocks(root, self.thread, clusters) else {
+            return Ok(None);
+        };
+        let profile = crate::report::ReportProfile::preparation();
+        let expected = reader
+            .manifest
+            .review_counts
+            .get(&format!("thread:{}", self.thread))
+            .map_or(0, |c| c.operations);
+        let mut scan = profile.stage("packed_operations", || {
+            self.scan(root, db, Some(selected), expected)
+        })?;
+        let mut totals = Totals::default();
+        profile.stage("packed_measurements", || {
+            let mut visit = |row: packed_metrics::BorrowedMetric<'_>| {
+                if self.range.contains_millis(row.observed_at_ms) {
+                    totals.observe(&mut scan.operations, row)?;
+                }
+                Ok(())
+            };
+            blocks.visit(|block| packed_metrics::decode(block, &mut visit))?;
+            if let Some(rows) = fresh(tail)? {
+                packed_metrics::fresh(db, &rows, &mut visit)?;
+            }
+            Ok(())
+        })?;
+        let Some(model_without_total) = profile.stage("packed_statistics", || {
+            scan.operations
+                .finish_tokens(db, |ids| needs_lookup(root, selected, descriptor, ids))
+        })?
+        else {
+            return Ok(None);
+        };
+        let facets = profile.stage("packed_costs", || totals.finish(db, self.thread))?;
+        Ok(Some(Evidence {
+            intervals: scan.intervals,
+            retry_links: scan.retry_links,
+            detail_count: scan.detail_count,
+            model_without_total,
+            facets: Some(facets),
+        }))
+    }
+}
+
+fn needs_lookup(
+    root: &Path,
+    selected: &Selection,
+    descriptor: &ReviewProjectionDescriptor,
+    ids: &mut Vec<String>,
+) -> Result<bool> {
+    crate::read_cancel::check()?;
+    if let Some(filter) = selected.operation_filter(root, descriptor) {
+        filter.retain_candidates(ids);
+    }
+    // A positive probe, even a collision, must use the exact work lookup.
+    Ok(!ids.is_empty())
+}
+
 impl Scan {
     pub(super) fn resolve(
         self,
@@ -179,16 +277,11 @@ impl Scan {
         descriptor: &ReviewProjectionDescriptor,
     ) -> Result<Option<Evidence>> {
         let model_without_total = self.operations.finish(connection, |ids| {
-            crate::read_cancel::check()?;
-            if let Some(filter) = selected.operation_filter(root, descriptor) {
-                filter.retain_candidates(ids);
-            }
-            // A positive probe, even a hash collision, must use the exact
-            // work lookup. A negative probe proves no out-of-scope work.
-            Ok(!ids.is_empty())
+            needs_lookup(root, selected, descriptor, ids)
         })?;
         Ok(model_without_total.map(|model_without_total| Evidence {
             model_without_total,
+            facets: None,
             intervals: self.intervals,
             retry_links: self.retry_links,
             detail_count: self.detail_count,
