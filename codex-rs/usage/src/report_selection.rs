@@ -5,7 +5,6 @@ use std::path::Path;
 use duckdb::Connection;
 
 use super::Materialization;
-use super::links::OperationKeys;
 use crate::Result;
 use crate::TimeRange;
 use crate::UsageReader;
@@ -74,6 +73,11 @@ pub(super) const OPERATION_FACTS: &str = "kind,thread_id,repository_id,tool,phas
      started_at_ms,ended_at_ms,terminal_observed,attempt_number,retry_of_operation_id, \
      rework_of_operation_id";
 
+pub(super) enum OperationWrites {
+    Individual,
+    Batched,
+}
+
 /// Keep every scan bounded separately. DuckDB writes full row groups of
 /// ordinary disk-backed tables before commit, so several inserts can share
 /// one checkpoint without keeping the whole history in a transaction.
@@ -81,21 +85,13 @@ pub(super) fn materialize_clustered_operations(
     connection: &Connection,
     groups: &[&[String]],
     materialization: Materialization,
-    keys: &OperationKeys,
+    writes: OperationWrites,
     source: impl Fn(&[String], bool) -> Result<String>,
     execute: impl Fn(&str) -> Result<()>,
 ) -> Result<Vec<String>> {
-    const MAX_INSERTS_PER_TRANSACTION: usize = 4;
-    let columns = match keys {
-        OperationKeys::FirstSequence => format!("first_sequence,{OPERATION_FACTS}"),
-        OperationKeys::Identifiers => OPERATION_FACTS.to_owned(),
-    };
-    let statements = if matches!(keys, OperationKeys::FirstSequence)
-        && matches!(materialization, Materialization::Background)
-    {
-        MAX_INSERTS_PER_TRANSACTION
-    } else {
-        1
+    let statements = match writes {
+        OperationWrites::Individual => 1,
+        OperationWrites::Batched => 4,
     };
     let mut details = Vec::with_capacity(groups.len());
     for batch in groups.chunks(statements) {
@@ -113,7 +109,7 @@ pub(super) fn materialize_clustered_operations(
             } else {
                 "INSERT INTO selected_operations BY NAME".into()
             };
-            execute(&format!("{write} SELECT {columns} FROM ({rows})"))?;
+            execute(&format!("{write} SELECT {OPERATION_FACTS} FROM ({rows})"))?;
             details.push(rows);
         }
         // Any statement failure abandons the private connection and rolls

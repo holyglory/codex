@@ -882,11 +882,8 @@ impl ReportQuery {
         let mut prepared_records = None;
         let mut evidence = None;
         let mut deferred = None;
-        // The global worker can use the same narrow identity joins as an
-        // indexed chat when both input families are complete. Keep the
-        // general plan for retired, price-corrected or clipped inputs.
-        // Both joins count every operation sharing each response.
-        let global_sequences = background
+        let complete_global = background
+            && matches!(materialization, Materialization::Background)
             && batched_operations
             && range == TimeRange::all()
             && filter == &UsageFilter::default()
@@ -896,11 +893,6 @@ impl ReportQuery {
                 d.retired_operation_rows == 0 && d.operation_rollup_files.is_empty()
             })
             && links::overlay_in_window(&states, range);
-        let operation_keys = if indexed_preparation || global_sequences {
-            links::OperationKeys::FirstSequence
-        } else {
-            links::OperationKeys::Identifiers
-        };
         let operation_details = if indexed_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
             let scoped = format!(
@@ -1005,7 +997,11 @@ impl ReportQuery {
                     &connection,
                     &groups,
                     materialization,
-                    &operation_keys,
+                    if complete_global {
+                        selection::OperationWrites::Batched
+                    } else {
+                        selection::OperationWrites::Individual
+                    },
                     operation_batch,
                     execute,
                 )
@@ -1184,7 +1180,14 @@ impl ReportQuery {
                             || (batched_operations && links::overlay_in_window(&states, range)))
                         .then_some(&connection),
                         &work_source("SELECT * FROM token_operations"),
-                        operation_keys,
+                        // The extra sequence join fits a pruned chat. At
+                        // global scale its second operation hash table
+                        // can force the join to spill to disk.
+                        if indexed_preparation {
+                            links::OperationKeys::FirstSequence
+                        } else {
+                            links::OperationKeys::Identifiers
+                        },
                     )?)?;
                     check()?;
                     links::check_cardinality(&connection)
