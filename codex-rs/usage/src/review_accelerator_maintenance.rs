@@ -31,13 +31,40 @@ const PASS: Duration = Duration::from_secs(30);
 const MAX_INPUT_BYTES: u64 = 64 << 20;
 const MAX_SOURCES: usize = 1 << 16;
 const FAN_IN: usize = 8;
+const MEDIUM_FAN_IN: usize = 4;
+const MEDIUM_THRESHOLD: usize = MAX_PARQUET_FILES * 3 / 4;
 
 impl Run {
     pub(super) fn small(&self, family: Family) -> bool {
-        self.rows <= family.max_rows() / FAN_IN as u64
-            && self.data_bytes() <= family.batch_bytes() / FAN_IN as u64
-            && self.source_count <= MAX_SOURCES / FAN_IN
+        self.fits_share(family, FAN_IN)
     }
+
+    fn fits_share(&self, family: Family, fan_in: usize) -> bool {
+        self.rows <= family.max_rows() / fan_in as u64
+            && self.data_bytes() <= family.batch_bytes() / fan_in as u64
+            && self.source_count <= MAX_SOURCES / fan_in
+    }
+}
+
+fn merge_inputs(runs: &[Run], family: Family) -> Option<Vec<&Run>> {
+    let mut small: Vec<_> = runs.iter().filter(|run| run.small(family)).collect();
+    if small.len() >= FAN_IN {
+        small.sort_unstable_by_key(|run| (run.rows, run.data_bytes()));
+        small.truncate(FAN_IN);
+        return Some(small);
+    }
+    // Appends just above an eighth of a batch can otherwise accumulate
+    // past the single-query file limit. Leave the trailing small runs for
+    // their own fan-in and fold the oldest eligible medium runs together.
+    if runs.len() < MEDIUM_THRESHOLD {
+        return None;
+    }
+    let medium: Vec<_> = runs
+        .iter()
+        .filter(|run| !run.small(family) && run.fits_share(family, MEDIUM_FAN_IN))
+        .take(MEDIUM_FAN_IN)
+        .collect();
+    (medium.len() == MEDIUM_FAN_IN).then_some(medium)
 }
 
 struct Input {
@@ -231,12 +258,10 @@ impl Builder<'_> {
                 Ok(())
             },
         )?;
-        if matches!(family, Family::Contributions) {
-            // Coalescing only permutes already proven rows. A canonical
-            // append has to be checked before its output is made visible.
-            if let Some(proof) = &mut self.index.proof
-                && !coalescing
-            {
+        // A pure merge preserves both ID and page coverage, even when a
+        // long pass checkpoints before refreshing the optional copies.
+        if matches!(family, Family::Contributions) && !coalescing {
+            if let Some(proof) = &mut self.index.proof {
                 proof.through = proof.through.min(run.first);
                 if proof
                     .excludes_append(self.writer.root, std::slice::from_ref(&run.file), &[])
@@ -249,8 +274,18 @@ impl Builder<'_> {
             self.index.prefix = None;
         }
         let runs = family.runs(&mut self.index);
-        runs.retain(|old| !batch.files.contains(&old.file));
-        runs.push(run);
+        if coalescing {
+            // Replace at the first input so a stable run cannot move
+            // behind the small, still changing suffix of a chat prefix.
+            let first = runs
+                .iter()
+                .position(|old| batch.files.contains(&old.file))
+                .ok_or_else(|| invalid("missing clustered review merge inputs"))?;
+            runs.retain(|old| !batch.files.contains(&old.file));
+            runs.insert(first, run);
+        } else {
+            runs.push(run);
+        }
         // A normal append still needs its page prefix, typed supplements
         // and blocks. Keep the previous complete generation visible while
         // building those. Bound the work at risk on a long catch-up pass.
@@ -265,27 +300,19 @@ impl Builder<'_> {
     }
 
     fn coalesce(&mut self, family: Family) -> Result<bool> {
-        // Combine completed small appends only at a fan-in boundary. Never
-        // rewrite a large historical run just because a new row arrived.
-        loop {
-            let mut small = family
-                .runs(&mut self.index)
-                .iter()
-                .filter(|run| run.small(family))
-                .collect::<Vec<_>>();
-            if small.len() < FAN_IN || self.writer.full() {
-                return Ok(false);
-            }
+        while !self.writer.full() {
+            let Some(inputs) = merge_inputs(family.runs(&mut self.index), family) else {
+                break;
+            };
             if self.started.elapsed() >= PASS {
                 return Ok(true);
             }
-            small.sort_unstable_by_key(|run| (run.rows, run.data_bytes()));
             let mut merged = Batch {
                 first: i64::MAX,
                 last: i64::MIN,
                 ..Default::default()
             };
-            for run in small.into_iter().take(FAN_IN) {
+            for run in inputs {
                 merged.files.push(run.file.clone());
                 merged.sources.extend(run.sources(self.writer.root)?);
                 merged.rows += run.rows;
@@ -293,8 +320,12 @@ impl Builder<'_> {
                 merged.first = merged.first.min(run.first);
                 merged.last = merged.last.max(run.last);
             }
+            if self.started.elapsed() >= PASS {
+                return Ok(true);
+            }
             self.flush(family, merged)?;
         }
+        Ok(false)
     }
 
     fn build(&mut self, family: Family, inputs: Vec<Input>) -> Result<bool> {
@@ -549,15 +580,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     }
     let more = [Family::Operations, Family::Contributions]
         .into_iter()
-        .any(|family| {
-            family
-                .runs(&mut builder.index)
-                .iter()
-                .filter(|run| run.small(family))
-                .take(FAN_IN)
-                .count()
-                == FAN_IN
-        });
+        .any(|family| merge_inputs(family.runs(&mut builder.index), family).is_some());
     if !more
         && !pending_filters
         && matches!(pending_supplements, Ok(false))
@@ -597,3 +620,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             && !builder.writer.full(),
     )
 }
+
+#[cfg(test)]
+#[path = "review_accelerator_maintenance_tests.rs"]
+mod tests;
