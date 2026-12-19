@@ -138,6 +138,10 @@ impl ToolOutput for UsageStatsOutput {
     fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
         CodeModeToolResult::from(self.value.clone())
     }
+
+    fn into_code_mode_result(self: Box<Self>, _payload: &ToolPayload) -> CodeModeToolResult {
+        CodeModeToolResult::from(self.value)
+    }
 }
 
 impl ToolExecutor<ToolInvocation> for UsageStatsHandler {

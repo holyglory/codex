@@ -44,6 +44,10 @@ use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentState;
 use crate::function_tool::FunctionCallError;
 use crate::hook_mcp_executor::CoreHookMcpExecutor;
+use crate::hook_runtime::PreToolUseContextPolicy;
+use crate::hook_runtime::PreToolUseHookResult;
+use crate::hook_runtime::run_post_tool_use_hooks;
+use crate::hook_runtime::run_pre_tool_use_hooks;
 use crate::plugins::plugins_manager_for_config;
 use crate::realtime_conversation::RealtimeConversationSnapshot;
 use crate::session::step_context::StepContext;
@@ -51,6 +55,9 @@ use crate::shell::default_user_shell;
 use crate::shell_snapshot::ShellSnapshot;
 use crate::test_support::models_manager_with_provider;
 use crate::tools::format_exec_output_str;
+use crate::tools::hook_names::HookToolName;
+use crate::tools::registry::PostToolUsePayload;
+use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolRegistry;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
@@ -11889,9 +11896,67 @@ async fn hook_transcript_path_does_not_persist_non_local_thread_store() {
 
 #[tokio::test]
 async fn hook_transcript_path_materializes_lazy_local_thread() {
-    let (mut session, _) = make_session_and_context().await;
+    let (mut session, mut turn) = make_session_and_context().await;
     let rollout_path = open_thread_persistence(&mut session).await;
     assert!(!rollout_path.exists());
+
+    // No transcript preparation means no trip through the local writer for
+    // each continuation. A real turn would already have materialized the file.
+    let TurnEnvironmentState::Ready(environment) = &mut turn.initial_environments.environments[0]
+    else {
+        panic!("primary environment should be ready");
+    };
+    let handlers = json!([{"matcher":"^Bash$", "hooks":[{"type":"command","command":"echo"}]}]);
+    environment.config_mut().environment_hooks = serde_json::from_value(json!({
+        "PreToolUse": handlers, "PostToolUse": handlers,
+    }))
+    .expect("valid tool hooks");
+    let session = Arc::new(session);
+    let step = StepContext::for_test(Arc::new(turn));
+    for (feature_enabled, name) in [(false, "Bash"), (true, "usage_stats")] {
+        let hooks = session.hooks().reconfigured(HooksConfig {
+            feature_enabled,
+            ..HooksConfig::default()
+        });
+        session.services.hooks.store(Arc::new(hooks));
+        let payload = PreToolUsePayload {
+            tool_name: HookToolName::new(name),
+            tool_input: json!({}),
+        };
+        let pre = run_pre_tool_use_hooks(
+            &session,
+            &step,
+            "call",
+            /*parent_tool_use_id*/ None,
+            &payload,
+            /*tool_cwd*/ None,
+            &[],
+            PreToolUseContextPolicy::Publish,
+        )
+        .await;
+        assert!(matches!(
+            pre,
+            PreToolUseHookResult::Continue {
+                updated_input: None
+            }
+        ));
+        let post = run_post_tool_use_hooks(
+            &session,
+            &step,
+            PostToolUsePayload {
+                tool_cwd: None,
+                tool_name: payload.tool_name,
+                tool_use_id: "call".to_string(),
+                parent_tool_use_id: None,
+                tool_input: payload.tool_input,
+                tool_response: json!({}),
+            },
+            &[],
+        )
+        .await;
+        assert!(post.hook_events.is_empty());
+        assert!(!rollout_path.exists(), "unexpected transcript for {name}");
+    }
 
     assert_eq!(
         session.hook_transcript_path().await,

@@ -231,8 +231,27 @@ await tools.test_sync_tool({});
 const second = await tools.usage_stats({...args, outcome_cursor: cursor});
 if (!second.outcomes) throw new Error(JSON.stringify(second).slice(0, 256));
 const released = await tools.test_sync_tool(sync);
-text(JSON.stringify([await waiting, released, second.sourceSnapshotId === first.sourceSnapshotId,
-                     second.reportSections.length > 0]));
+const cursors = new Set([cursor]);
+const counts = {"/tokensByActivity": 0, "/cost/provenance": 0};
+function observe(page) {
+    if (page.sourceSnapshotId !== first.sourceSnapshotId) throw new Error("snapshot changed");
+    for (const section of page.reportSections) {
+        if (!(section.path in counts)) continue;
+        if (counts[section.path] !== section.offset) throw new Error("out-of-order section");
+        counts[section.path] += section.items.length;
+    }
+}
+observe(first);
+observe(second);
+let next = second.outcomes.nextCursor;
+while (next !== null) {
+    if (cursors.has(next)) throw new Error("repeated cursor");
+    cursors.add(next);
+    const page = await tools.usage_stats({...args, outcome_cursor: next});
+    observe(page);
+    next = page.outcomes.nextCursor;
+}
+text(JSON.stringify([await waiting, released, second.reportSections.length > 0, counts]));
 "#;
     let mock = mount_sse_sequence(
         &server,
@@ -257,7 +276,7 @@ text(JSON.stringify([await waiting, released, second.sourceSnapshotId === first.
     assert_eq!(
         serde_json::from_str::<Value>(&result)
             .with_context(|| format!("unexpected nested tool response {result:.512}"))?,
-        json!(["ok", "ok", true, true])
+        json!(["ok", "ok", true, {"/tokensByActivity": 64, "/cost/provenance": 64}])
     );
     test.codex.shutdown_and_wait().await?;
     Ok(())
