@@ -56,10 +56,12 @@ impl Bindings {
 
     pub(super) fn timing_contexts(
         &self,
+        selected: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, codex_usage::OutcomeTimingContext>, ()> {
-        self.operations
+        selected
             .iter()
-            .map(|(operation, binding)| {
+            .map(|operation| {
+                let binding = self.operations.get(operation).ok_or(())?;
                 let context = self.contexts.get(&binding.work_context_id).ok_or(())?;
                 Ok((
                     operation.clone(),

@@ -575,9 +575,18 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
         .await?;
     assert_eq!(fresh.summary["inputTokens"], 198);
     assert!(fresh.snapshot.journal_watermark > global.snapshot.journal_watermark);
+    let unobserved = |index| {
+        let mut line = declarations[0].clone();
+        line.operation_id = format!("unobserved-{index}");
+        line.work_context.id = format!("C{index}");
+        line
+    };
     let mut unscoped_params = params.clone();
     unscoped_params.expected_snapshot = Some(fresh.snapshot.source_watermark.clone());
     unscoped_params.workstream_id = None;
+    let mut mixed = declarations.clone();
+    mixed.extend((declarations.len() + 1..=256).map(unobserved));
+    unscoped_params.work_context_bindings = Some(mixed);
     let all: LocalUsageSummaryResponse = server
         .request(|request_id| ClientRequest::LocalUsageSummary {
             request_id,
@@ -585,6 +594,16 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
         })
         .await?;
     contract::assert_review(all.review.as_ref().unwrap())?;
+    let coverage = &all.report["workBindings"];
+    assert_eq!(
+        json!([
+            coverage["declaredOperations"],
+            coverage["matchedDeclarations"],
+            coverage["unmatchedDeclarations"]
+        ]),
+        json!([256, 3, 253])
+    );
+    assert_eq!(all.operation_bindings.len(), 3);
     assert_eq!(
         all.review.as_ref().unwrap()["outcomes"]["totals"]["cost"]["estimated_usd_micros"],
         480
@@ -635,16 +654,7 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
     }
     let mut maximum = params.clone();
     maximum.expected_snapshot = None;
-    maximum.work_context_bindings = Some(
-        (0..256)
-            .map(|index| {
-                let mut line = declarations[0].clone();
-                line.operation_id = format!("unobserved-{index}");
-                line.work_context.id = format!("C{index}");
-                line
-            })
-            .collect(),
-    );
+    maximum.work_context_bindings = Some((0..256).map(unobserved).collect());
     let maximum: LocalUsageSummaryResponse = server
         .request(|request_id| ClientRequest::LocalUsageSummary {
             request_id,
@@ -652,6 +662,19 @@ async fn local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ip
         })
         .await?;
     assert!(maximum.operation_bindings.is_empty());
+    let coverage = &maximum.report["workBindings"];
+    assert_eq!(
+        json!([
+            coverage["declaredOperations"],
+            coverage["matchedDeclarations"],
+            coverage["unmatchedDeclarations"]
+        ]),
+        json!([256, 0, 256])
+    );
+    assert_eq!(
+        maximum.review.as_ref().unwrap()["outcomes"]["rows"],
+        json!([])
+    );
     // A pending correction leaves the last consistent published headline usable.
     // Rich finite queries independently include the corrected journal tail.
     let correction_guard = std::fs::OpenOptions::new()
@@ -950,6 +973,38 @@ async fn local_usage_summary_reads_published_facts_and_preserves_unattributed_ef
     incomplete_tokens.event = Some("token_observation".into());
     incomplete_tokens.coverage = Some("recorded".into());
     store.append_record(incomplete_tokens)?;
+    // All three observations name the same response. Direct declarations win
+    // both for a conflicting operation and for an ID absent from the operation index.
+    for (id, response) in [("owner", Some("response-c")), ("conflict", None)] {
+        let mut operation = fixture_fact(
+            id, "thread-c", "turn-c", "repo-c", /*base*/ 0, /*tokens*/ 0,
+        );
+        operation.provider_total_tokens = None;
+        operation.response_id = response.map(str::to_owned);
+        store.append_record(operation)?;
+    }
+    let mut wait = fixture_fact(
+        "wait", "thread-c", "turn-c", "repo-c", /*base*/ 0, /*tokens*/ 0,
+    );
+    wait.event = Some("retry_wait_finished".into());
+    wait.provider_total_tokens = None;
+    store.append_record(wait)?;
+    for (id, operation, total) in [
+        ("direct", Some("token-only"), 7),
+        ("linked", None, 11),
+        ("conflicting", Some("conflict"), 13),
+    ] {
+        let mut token = UsageRecord::new_millis(
+            id, /*observed_at_ms*/ 2_000, total, /*output_tokens*/ 0,
+        )
+        .with_repository("repo-c")
+        .with_thread("thread-c");
+        token.operation_id = operation.map(str::to_owned);
+        token.response_id = Some("response-c".into());
+        token.event = Some("token_observation".into());
+        token.provider_total_tokens = Some(total);
+        store.append_record(token)?;
+    }
     UsagePublisher::open_at(store.root())?.publish_batch(JournalReadLimits {
         max_bytes: 1024 * 1024,
         max_entries: 64,
@@ -1134,6 +1189,57 @@ async fn local_usage_summary_reads_published_facts_and_preserves_unattributed_ef
         json!([
             {"startMs":0,"measuredTokens":0,"observationCount":1,"unknownObservations":1}
         ])
+    );
+    let declarations = ["owner", "token-only", "conflict", "wait", "not-observed"].map(|id| {
+        json!({"schemaVersion":1,"operationId":id,"capturedAtMs":500,
+            "workContext":{"schemaVersion":1,"id":id,"nativeProjectId":"project-c","outcomeId":id}})
+    });
+    let bindings = serde_json::from_value(json!(declarations))?;
+    let bound: LocalUsageSummaryResponse = server
+        .request(|request_id| ClientRequest::LocalUsageSummary {
+            request_id,
+            params: LocalUsageSummaryParams {
+                repository_id: Some("repo-c".into()),
+                work_context_bindings: Some(bindings),
+                from_at_ms: Some(0),
+                to_at_ms: Some(3_000),
+                include_review: true,
+                ..Default::default()
+            },
+        })
+        .await?;
+    let review = bound.review.as_ref().context("mixed binding review")?;
+    contract::assert_review(review)?;
+    let outcomes = &review["outcomes"];
+    let rows = outcomes["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let effort = &row["effort"];
+            json!([
+                row["outcomeId"],
+                effort["operations"],
+                effort["providerTotalTokens"]["measured"],
+                effort["activities"]["coding"]["measured"],
+                effort["recordedWaitMs"]["measured"]
+            ])
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            json!(["conflict", 1, 13, 13, 0]),
+            json!(["owner", 1, 11, 11, 0]),
+            json!(["token-only", 0, 7, 7, 0]),
+            json!(["wait", 0, 0, 0, 1_000])
+        ]
+    );
+    assert_eq!(bound.operation_bindings.len(), 4);
+    assert_eq!(bound.report["workBindings"]["boundOperations"], 2);
+    assert_eq!(
+        outcomes["unattributed"]["providerTotalTokens"]["measured"],
+        0
     );
     assert_eq!(std::fs::read(legacy)?, b"legacy usage must never be opened");
     Ok(())

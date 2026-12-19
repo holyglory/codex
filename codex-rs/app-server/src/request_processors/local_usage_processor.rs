@@ -178,9 +178,12 @@ pub(super) fn read(
     .map_err(|_| invalid_params("invalid or conflicting work context declarations"))?;
     let reader = &view.reader;
     let manifest = reader.manifest();
+    let declared_ids = binding_source
+        .as_ref()
+        .map_or_else(Default::default, Bindings::operation_ids);
     let recorded = if let Some(source) = &binding_source {
         let recorded = reader
-            .operation_binding_metadata(&source.operation_ids())
+            .operation_binding_metadata(&declared_ids)
             .map_err(unavailable)?;
         source
             .validate_metadata(&recorded, params.repository_id.as_deref())
@@ -264,12 +267,59 @@ pub(super) fn read(
     let outcome_totals = review
         .as_ref()
         .map(|review| review["outcomes"]["totals"].clone());
+    // Validate and count all declarations, but only override this window's evidence.
+    // Effort includes waits and token-only rows, with the same direct-before-linked
+    // precedence as outcome timing. A winning direct ID also excludes that token
+    // from sparse work even if its shadowed response link is absent from the set.
+    let (evidence, selected, explicit_bound) = if let Some(window) = &window {
+        let evidence = window
+            .bound_operation_effort(&declared_ids)
+            .map_err(unavailable)?;
+        let selected = evidence
+            .iter()
+            .map(|fact| fact.operation_id.clone())
+            .collect();
+        let bound = evidence
+            .iter()
+            .try_fold(0u64, |sum, fact| sum.checked_add(fact.operations))
+            .ok_or_else(|| unavailable(()))?;
+        (evidence, selected, bound)
+    } else {
+        let selected = recorded
+            .iter()
+            .filter(|fact| {
+                filter
+                    .account_id
+                    .as_ref()
+                    .is_none_or(|id| fact.account_id.as_ref() == Some(id))
+                    && filter
+                        .repository_id
+                        .as_ref()
+                        .is_none_or(|id| fact.repository_id.as_ref() == Some(id))
+                    && filter
+                        .thread_id
+                        .as_ref()
+                        .is_none_or(|id| fact.thread_id.as_ref() == Some(id))
+            })
+            .map(|fact| fact.operation_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let bound = recorded
+            .iter()
+            .filter(|fact| {
+                selected.contains(&fact.operation_id)
+                    && fact
+                        .kind
+                        .is_some_and(|kind| kind != ReviewOperationKind::Wait)
+            })
+            .count() as u64;
+        (Vec::new(), selected, bound)
+    };
     let outcome_timings = if let Some(window) = &window
         && review.is_some()
     {
         let overrides = binding_source
             .as_ref()
-            .map(Bindings::timing_contexts)
+            .map(|source| source.timing_contexts(&selected))
             .transpose()
             .map_err(unavailable)?
             .unwrap_or_default();
@@ -282,56 +332,8 @@ pub(super) fn read(
         None
     };
     let (mut work_contexts, operation_bindings) = if let Some(source) = &binding_source {
-        let evidence = if let Some(window) = &window {
-            window
-                .bound_operation_effort(&source.operation_ids())
-                .map_err(unavailable)?
-        } else {
-            Vec::new()
-        };
-        let selected = if facts.is_some() {
-            evidence
-                .iter()
-                .map(|fact| fact.operation_id.clone())
-                .collect()
-        } else {
-            recorded
-                .iter()
-                .filter(|fact| {
-                    filter
-                        .account_id
-                        .as_ref()
-                        .is_none_or(|id| fact.account_id.as_ref() == Some(id))
-                        && filter
-                            .repository_id
-                            .as_ref()
-                            .is_none_or(|id| fact.repository_id.as_ref() == Some(id))
-                        && filter
-                            .thread_id
-                            .as_ref()
-                            .is_none_or(|id| fact.thread_id.as_ref() == Some(id))
-                })
-                .map(|fact| fact.operation_id.clone())
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let bound = if facts.is_some() {
-            evidence
-                .iter()
-                .try_fold(0u64, |sum, fact| sum.checked_add(fact.operations))
-                .ok_or_else(|| unavailable(()))?
-        } else {
-            recorded
-                .iter()
-                .filter(|fact| {
-                    selected.contains(&fact.operation_id)
-                        && fact
-                            .kind
-                            .is_some_and(|kind| kind != ReviewOperationKind::Wait)
-                })
-                .count() as u64
-        };
         let unknown = count(&native_summary["counts"]["operations"])
-            .checked_sub(bound)
+            .checked_sub(explicit_bound)
             .ok_or_else(|| unavailable(()))?;
         let coverage = if selected.is_empty() {
             "unattributed"
@@ -340,7 +342,10 @@ pub(super) fn read(
         } else {
             "partial"
         };
-        report["workBindings"] = json!({"schemaVersion":1,"coverage":coverage,"basis":source.basis,"boundOperations":bound,"unknownOperations":unknown,"declaredOperations":source.operation_ids().len(),"matchedDeclarations":selected.len(),"unmatchedDeclarations":source.operation_ids().len().saturating_sub(selected.len()),"sourceRevision":source.revision});
+        report["workBindings"] = json!({"schemaVersion":1,"coverage":coverage,"basis":source.basis,
+            "boundOperations":explicit_bound,"unknownOperations":unknown,"declaredOperations":declared_ids.len(),
+            "matchedDeclarations":selected.len(),"unmatchedDeclarations":declared_ids.len().saturating_sub(selected.len()),
+            "sourceRevision":source.revision});
         report["coverage"]["workBindings"] = json!(coverage);
         if let Some(review) = &mut review
             && let Some(facts) = &facts
@@ -381,23 +386,11 @@ pub(super) fn read(
         } else if facts["workBindings"]["basis"] == "explicit_sparse_transitions" {
             report["workBindings"]["basis"] = json!("explicit_sparse_transitions");
         }
-        let explicit_ids = binding_source
-            .as_ref()
-            .map_or_else(Default::default, Bindings::operation_ids);
-        let sparse = window
-            .bound_work_effort(&explicit_ids)
-            .map_err(unavailable)?;
+        let sparse = window.bound_work_effort(&selected).map_err(unavailable)?;
         if !sparse.is_empty() {
-            let explicit_evidence = window
-                .bound_operation_effort(&explicit_ids)
-                .map_err(unavailable)?;
             let native_bound = sparse
                 .iter()
                 .try_fold(0u64, |sum, row| sum.checked_add(row.effort.operations))
-                .ok_or_else(|| unavailable(()))?;
-            let explicit_bound = explicit_evidence
-                .iter()
-                .try_fold(0u64, |sum, row| sum.checked_add(row.operations))
                 .ok_or_else(|| unavailable(()))?;
             let bound = native_bound
                 .checked_add(explicit_bound)
@@ -408,14 +401,14 @@ pub(super) fn read(
             let coverage = if unknown == 0 { "recorded" } else { "partial" };
             report["workBindings"] = json!({"schemaVersion":1,"coverage":coverage,"basis":"sparse_transitions_and_exceptional_declarations",
                 "boundOperations":bound,"unknownOperations":unknown,"sparseBoundOperations":native_bound,
-                "capturedContexts":sparse.len(),"declaredOperations":explicit_ids.len()});
+                "capturedContexts":sparse.len(),"declaredOperations":declared_ids.len()});
             report["coverage"]["workBindings"] = json!(coverage);
             if let Some(review) = &mut review {
                 let mut outcomes = Bindings::outcomes_with_sparse(
                     binding_source.as_ref(),
                     facts,
                     outcome_totals.as_ref().ok_or_else(|| unavailable(()))?,
-                    &explicit_evidence,
+                    &evidence,
                     params.workstream_id.as_deref(),
                     &sparse,
                     outcome_timings.as_ref().ok_or_else(|| unavailable(()))?,
