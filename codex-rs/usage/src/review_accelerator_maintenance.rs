@@ -33,7 +33,7 @@ const MAX_SOURCES: usize = 1 << 16;
 const FAN_IN: usize = 8;
 
 impl Run {
-    fn small(&self, family: Family) -> bool {
+    pub(super) fn small(&self, family: Family) -> bool {
         self.rows <= family.max_rows() / FAN_IN as u64
             && self.data_bytes() <= family.batch_bytes() / FAN_IN as u64
             && self.source_count <= MAX_SOURCES / FAN_IN
@@ -82,7 +82,7 @@ pub(super) fn rows(path: &Path) -> Result<u64> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Family {
+pub(super) enum Family {
     Operations,
     Contributions,
 }
@@ -370,6 +370,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             || !index.measurements.is_empty()
             || !index.timelines.is_empty()
             || !index.blocks.is_empty()
+            || !index.chat_prefixes.is_empty()
         {
             writer.publish(&mut Index::default())?;
             writer.sweep(&Index::default())?;
@@ -411,12 +412,14 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         tail
     } else {
         index.prefix = None;
+        let expanded;
         let fragments = if pages.is_empty() {
-            descriptor.contribution_fragments
+            &descriptor.contribution_fragments
         } else {
-            metadata_pages::review_fragments(root, &pages)?
+            expanded = metadata_pages::review_fragments(root, &pages)?;
+            &expanded
         };
-        index.uncovered_contributions(root, &fragments, &mut pins)
+        index.uncovered_contributions(root, fragments, &mut pins)
     };
     let last_rows = if let Some(prefix) = &index.prefix
         && prefix.pages.last() == pages.last()
@@ -530,7 +533,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         && (!builder.index.operations.is_empty() || !builder.index.contributions.is_empty())
     {
         builder.index.prefix = Some(Prefix {
-            pages,
+            pages: pages.clone(),
             last_rows,
             tail,
         });
@@ -555,16 +558,32 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
                 .count()
                 == FAN_IN
         });
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     if !more
         && !pending_filters
         && matches!(pending_supplements, Ok(false))
         && started.elapsed() < PASS
     {
+        // The ordinary append is durable. Optional reductions must not
+        // request another pass or postpone the global publisher indefinitely.
+        let deadline = (started + PASS).min(Instant::now() + Duration::from_secs(/*secs*/ 4));
+        if builder
+            .index
+            .refresh_chat_prefixes(
+                &mut builder.writer,
+                &manifest.value,
+                &descriptor,
+                &pages,
+                deadline,
+            )
+            .is_err()
+        {
+            tracing::debug!("optional chat prefix refresh deferred");
+        }
         // Only use spare time on an idle pass. Release the canonical
         // snapshot and writer before touching any optional read-ahead.
         drop(pin);
         drop(builder.writer);
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         super::warm::prefetch(
             root,
             &builder.index,

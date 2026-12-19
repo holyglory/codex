@@ -371,6 +371,10 @@ impl Index {
 pub(super) struct Inputs(BTreeMap<String, Run>);
 
 impl Inputs {
+    pub(super) fn identities(&self, files: &[String]) -> Option<Vec<&Run>> {
+        files.iter().map(|file| self.0.get(file)).collect()
+    }
+
     pub(super) fn new(index: &mut Index) -> Self {
         let mut blocks = Self::default();
         for (kind, sources) in [

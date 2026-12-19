@@ -96,7 +96,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
         thread,
         &HashSet::new(),
         TimeRange::all(),
-        &mut |row, position: &mut usize| {
+        &mut |_, row, position: &mut usize| {
             assert_eq!(Some(row), expected.next().map(|(_, row)| row));
             positions.push(*position);
             *position += 1;
@@ -112,7 +112,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
         thread,
         &HashSet::from([8, u64::MAX]),
         range,
-        &mut |row, _: &mut ()| {
+        &mut |_, row, _: &mut ()| {
             observed.push(row.operation_id.to_owned());
             Ok(())
         },
@@ -192,7 +192,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
             &thread,
             &HashSet::new(),
             range,
-            &mut |row, cache: &mut GroupCache<_>| {
+            &mut |_, row, cache: &mut GroupCache<_>| {
                 operations.observe(row, cache, |op, timing| {
                     intervals.observe_grouped(op.interval(), timing)
                 })
@@ -276,7 +276,7 @@ fn blocks_split_at_size_and_thread_boundaries_and_reset_the_dictionary() -> Resu
             thread,
             &HashSet::new(),
             TimeRange::all(),
-            &mut |row, seen: &mut bool| {
+            &mut |_, row, seen: &mut bool| {
                 assert_eq!(row, &expected);
                 assert!(!*seen);
                 *seen = true;
@@ -304,7 +304,7 @@ fn malformed_blocks_reject_truncation_overflow_and_invalid_labels() -> Result<()
             "thread",
             &HashSet::new(),
             TimeRange::all(),
-            &mut |_, _: &mut ()| Ok(()),
+            &mut |_, _, _: &mut ()| Ok(()),
         )
         .is_err()
     };

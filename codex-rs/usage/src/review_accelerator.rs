@@ -26,6 +26,8 @@ mod maintenance;
 mod measurements;
 #[path = "review_accelerator_operations.rs"]
 mod operations;
+#[path = "review_accelerator_prefix.rs"]
+mod prefix;
 #[path = "review_accelerator_proof.rs"]
 mod proof;
 #[path = "review_accelerator_storage.rs"]
@@ -37,6 +39,8 @@ mod timeline;
 mod warm;
 
 pub(crate) use maintenance::maintain;
+#[cfg(test)]
+pub(crate) use prefix::tests::build_existing_chat_prefixes;
 pub(crate) use proof::exact_record_ids;
 use storage::Run;
 pub(crate) use storage::valid_name as is_clustered_file;
@@ -58,6 +62,8 @@ struct Index {
     timelines: BTreeMap<String, Run>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     blocks: BTreeMap<String, Run>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    chat_prefixes: BTreeMap<String, prefix::ChatPrefix>,
 }
 
 /// The exact canonical page commitments at the last completed pass. The
@@ -104,6 +110,8 @@ pub(crate) struct Selection {
     measurements: measurements::Inputs,
     timelines: timeline::Inputs,
     blocks: blocks::Inputs,
+    chat_prefixes: BTreeMap<String, prefix::ChatPrefix>,
+    classifications: Option<String>,
     full_contribution_window: bool,
 }
 
@@ -212,6 +220,8 @@ pub(crate) struct PinnedIndex {
     pins: Vec<File>,
 }
 
+const MAX_PINS: usize = 512;
+
 impl std::fmt::Debug for PinnedIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PinnedIndex")
@@ -249,7 +259,6 @@ pub(crate) fn for_reader(
     let selected = index
         .clone()
         .select(root, descriptor, pages, range, filter)?;
-    const MAX_PINS: usize = 512;
     if selected.full_contribution_window() && index.runs().count() <= MAX_PINS {
         let pins = index
             .runs()
@@ -328,6 +337,8 @@ impl Selection {
         // Explicit token links can name an operation in another thread or
         // time range. Their exclusion filters must never be window-pruned.
         self.blocks = blocks::Inputs::new(&mut index);
+        self.chat_prefixes = index.chat_prefixes;
+        self.classifications = storage::digest(&descriptor.classification_files).ok();
         self.operation_proofs = index.operation_proofs;
         // Exact dimension and interval predicates are still applied by
         // ReportQuery, including journal replacements and late corrections.

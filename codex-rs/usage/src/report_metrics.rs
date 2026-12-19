@@ -27,11 +27,12 @@ pub(crate) use sql::typed_context_rows_query;
 #[path = "report_intervals.rs"]
 mod intervals;
 pub(crate) use intervals::IntervalAccumulator;
+pub(crate) use intervals::IntervalGroup;
 pub(crate) use intervals::IntervalObservation;
 pub(crate) use intervals::IntervalReport;
 pub(crate) use intervals::interval_metrics;
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct IntervalMetrics {
     pub active_ms: u64,
     pub elapsed_ms: u64,

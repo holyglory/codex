@@ -1,0 +1,184 @@
+use pretty_assertions::assert_eq;
+
+use super::*;
+use crate::report_query::chat_operations::GroupCache;
+use crate::report_query::timeline_scan::BorrowedOperation;
+
+#[test]
+fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_corrections() -> Result<()> {
+    let db =
+        crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
+            .map_err(query_error)?;
+    db.execute_batch(
+        "CREATE TABLE selected_classifications AS
+         SELECT * FROM (VALUES
+            ('b', 'missing', 2, 10, 'planning', 'research', 'agent_corrected'),
+            ('a', 'direct', 1, 10, NULL, 'verification', 'agent_corrected')
+         ) c(record_id, operation_id, source_sequence, observed_at_ms, phase, activity, classification)",
+    ).map_err(query_error)?;
+    let range = TimeRange::all();
+    let mut prefix = Operations::for_prefix(&db, range, /*expected_operations*/ 5)?;
+    let add = |ops: &mut Operations, operation_id: &str, response_id: &str| {
+        let row = BorrowedOperation {
+            operation_id,
+            response_id: Some(response_id),
+            kind: "model_request",
+            thread_id: Some("thread"),
+            repository_id: None,
+            tool: None,
+            phase: Some("implementation"),
+            activity: Some("coding"),
+            classification: None,
+            outcome: None,
+            agent_id: None,
+            work_native_project_id: Some("project"),
+            workstream_id: None,
+            work_outcome_id: None,
+            started_at_ms: Some(10),
+            ended_at_ms: Some(20),
+            terminal_observed: true,
+            attempt_number: None,
+            retry_of_operation_id: None,
+            rework_of_operation_id: None,
+        };
+        ops.observe(&row, &mut GroupCache::<()>::default(), |_, _| Ok(()))
+    };
+    add(&mut prefix, "direct", "first")?;
+    add(&mut prefix, "alias", "second")?;
+    add(&mut prefix, "collision-a", "shared")?;
+    add(&mut prefix, "collision-b", "shared")?;
+    add(&mut prefix, "later", "later-response")?;
+    let token = BorrowedMetric {
+        record_id: "r",
+        observed_at_ms: 20,
+        operation_id: Some("direct"),
+        response_id: Some("second"),
+        event: Some("token_observation"),
+        coverage: None,
+        phase: None,
+        activity: None,
+        classification: None,
+        work_native_project_id: None,
+        workstream_id: None,
+        work_outcome_id: None,
+        input_tokens: None,
+        cached_input_tokens: None,
+        output_tokens: None,
+        reasoning_output_tokens: None,
+        provider_total_tokens: Some(0),
+        cache_write_input_tokens: None,
+        missing_observations: None,
+        observation_count: None,
+        provider_total_unknowns: None,
+        cache_write_unknowns: None,
+        missing_observations_sum: None,
+        actual_billing_micros: None,
+        context: [None; 5],
+        window_class: None,
+        has_provenance: false,
+        identity: [None; 14],
+        charges: [None; 6],
+        unknowns: [None; 7],
+    };
+    prefix.observe_token(&token, |d| {
+        assert_eq!(
+            (d.activity, d.work_native_project_id),
+            ("verification", None)
+        );
+        Ok(())
+    })?;
+    prefix.observe_token(
+        &BorrowedMetric {
+            operation_id: None,
+            response_id: Some("shared"),
+            ..token
+        },
+        |d| {
+            assert_eq!(d.activity, "unknown");
+            Ok(())
+        },
+    )?;
+    prefix.observe_token(
+        &BorrowedMetric {
+            operation_id: Some("missing"),
+            response_id: Some("absent"),
+            ..token
+        },
+        |d| {
+            assert_eq!(d.activity, "research");
+            Ok(())
+        },
+    )?;
+    prefix.track_metric(&BorrowedMetric {
+        operation_id: Some("gap"),
+        response_id: Some("gap-response"),
+        event: Some("coverage_gap"),
+        provider_total_tokens: None,
+        ..token
+    })?;
+    let mut saved = Vec::new();
+    prefix.save_prefix(&mut saved)?;
+    db.execute_batch(
+        "CREATE OR REPLACE TABLE selected_classifications AS
+         SELECT * FROM selected_classifications ORDER BY operation_id",
+    )
+    .map_err(query_error)?;
+    let restore = || {
+        let mut input = saved.as_slice();
+        let ops = Operations::restore_prefix(&db, range, &mut input)?;
+        assert!(input.is_empty());
+        Ok::<_, crate::StorageError>(ops)
+    };
+    for (operation, response) in [
+        ("missing", "new"),
+        ("gap", "new"),
+        ("new", "second"),
+        ("new", "shared"),
+        ("new", "absent"),
+        ("new", "gap-response"),
+    ] {
+        let mut restored = restore()?;
+        add(&mut restored, operation, response)?;
+        assert!(restored.prefix_invalid());
+    }
+    let mut restored = restore()?;
+    add(&mut restored, "tail", "tail-response")?;
+    assert!(!restored.prefix_invalid());
+    restored.observe_token(
+        &BorrowedMetric {
+            operation_id: None,
+            response_id: Some("later-response"),
+            ..token
+        },
+        |d| {
+            assert_eq!(
+                (d.activity, d.work_native_project_id),
+                ("coding", Some("project"))
+            );
+            Ok(())
+        },
+    )?;
+    let mut missing = Vec::new();
+    let uncovered = restored.finish_tokens(&db, |ids| {
+        missing.append(ids);
+        Ok(false)
+    })?;
+    assert_eq!(missing, ["missing"]);
+    assert_eq!(uncovered, Some(1));
+    let counts: (u64, u64) = db
+        .query_row(
+            "SELECT SUM(operation_count)::UBIGINT, SUM(interval_sum_ms)::UBIGINT
+         FROM selected_operation_statistics",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(query_error)?;
+    assert_eq!(counts, (6, 60));
+    assert!(Operations::restore_prefix(&db, range, &mut &saved[..saved.len() - 1]).is_err());
+    db.execute_batch(
+        "UPDATE selected_classifications SET source_sequence=3 WHERE operation_id='direct'",
+    )
+    .map_err(query_error)?;
+    assert!(restore().is_err());
+    Ok(())
+}

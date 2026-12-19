@@ -6,7 +6,6 @@ use std::path::Path;
 
 use duckdb::Connection;
 use serde_json::Value;
-use serde_json::json;
 
 use super::chat_facets::Facets;
 use super::chat_facets::Totals;
@@ -29,6 +28,12 @@ use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_state::ReviewOperation;
 use crate::review_state::ReviewOperationKind;
 
+#[path = "report_timeline_prefix.rs"]
+mod prefix;
+use prefix::Reduction;
+use prefix::Rollup;
+pub(crate) use prefix::build_chat_prefix;
+
 pub(super) struct Timeline<'a> {
     thread: &'a str,
     files: &'a [String],
@@ -46,6 +51,8 @@ pub(super) struct Scan {
 }
 
 pub(crate) struct Evidence {
+    #[cfg(test)]
+    pub(crate) reused_measurements: usize,
     pub(crate) intervals: IntervalReport,
     pub(crate) retry_links: Vec<Value>,
     pub(crate) detail_count: u64,
@@ -120,32 +127,21 @@ impl<'a> Timeline<'a> {
         selected: Option<&Selection>,
         expected: u64,
     ) -> Result<Scan> {
-        let mut operations = Operations::new(worker, self.range, expected)?;
-        let mut intervals = IntervalAccumulator::new(self.range, /*cancellation*/ None);
-        let mut retries = BTreeMap::new();
-        let mut detail_count = 0;
-        let mut visit = |row: &BorrowedOperation<'_>, group: &mut GroupCache<_>| {
-            operations.observe(row, group, |op, timing| {
-                if op.kind != "wait" {
-                    detail_count += 1;
-                    if op.retry_of_operation_id.is_some() || op.rework_of_operation_id.is_some() {
-                        // Same LIMIT and ascending NULLS LAST order as RetryEvidence.
-                        let key = (op.started_at_ms.is_none(), op.started_at_ms, op.operation_id.to_owned());
-                        retries.insert(key, json!({
-                            "operationId": op.operation_id, "startedAtMs": op.started_at_ms,
-                            "attemptNumber": op.attempt_number, "retryOfOperationId": op.retry_of_operation_id,
-                            "reworkOfOperationId": op.rework_of_operation_id,
-                        }));
-                        if retries.len() > 17 {
-                            retries.pop_last();
-                        }
-                    }
-                }
-                intervals.observe_grouped(op.interval(), timing)
-            })
-        };
+        let mut rollup = Rollup::new(Operations::new(worker, self.range, expected)?, self.range);
+        self.extend(root, selected, /*covered*/ 0, &mut rollup)?;
+        Ok(rollup.into_scan())
+    }
+
+    fn extend(
+        &self,
+        root: &Path,
+        selected: Option<&Selection>,
+        covered: usize,
+        rollup: &mut Rollup,
+    ) -> Result<()> {
+        let remaining = &self.timelines[covered..];
         let (files, timelines) = if let Some(blocks) =
-            selected.and_then(|selected| selected.blocks(root, self.thread, &self.timelines))
+            selected.and_then(|selected| selected.blocks(root, self.thread, remaining))
         {
             blocks.visit(|block| {
                 packed_operations::decode(
@@ -153,15 +149,16 @@ impl<'a> Timeline<'a> {
                     self.thread,
                     &self.excluded,
                     self.range,
-                    &mut visit,
+                    &mut |_, row, group| rollup.observe(row, group),
                 )
             })?;
             (&self.files[self.timelines.len()..], &[][..])
         } else {
-            (self.files, &self.timelines[..])
+            (&self.files[covered..], remaining)
         };
         // Fresh partitions and journal rows have no verified shared tuple.
-        let mut visit = |row: BorrowedOperation<'_>| visit(&row, &mut GroupCache::default());
+        let mut visit =
+            |row: BorrowedOperation<'_>| rollup.observe(&row, &mut GroupCache::default());
         crate::report::ReportProfile::preparation().stage("operation_partitions", || {
             timeline_scan::scan(
                 root,
@@ -203,12 +200,7 @@ impl<'a> Timeline<'a> {
                 rework_of_operation_id: state.rework_of_operation_id.as_deref(),
             })?;
         }
-        Ok(Scan {
-            operations,
-            intervals,
-            retry_links: retries.into_values().collect(),
-            detail_count,
-        })
+        Ok(())
     }
 }
 
@@ -225,18 +217,33 @@ impl Timeline<'_> {
         let root = &reader.root;
         let prefix = files.partition_point(|file| is_clustered_file(file));
         let (clusters, tail) = files.split_at(prefix);
-        let Some(blocks) = selected.blocks(root, self.thread, clusters) else {
-            return Ok(None);
-        };
         let profile = crate::report::ReportProfile::preparation();
+        let checkpoint =
+            profile.stage("chat_prefix", || self.restore(root, selected, db, clusters))?;
         let expected = reader
             .manifest
             .review_counts
             .get(&format!("thread:{}", self.thread))
             .map_or(0, |c| c.operations);
-        let scan = profile.stage("packed_operations", || {
-            self.scan(root, db, Some(selected), expected)
+        let Reduction {
+            scan,
+            mut totals,
+            covered,
+        } = profile.stage("packed_operations", || {
+            if let Some(reduction) = checkpoint {
+                return Ok(reduction);
+            }
+            Ok(Reduction {
+                scan: self.scan(root, db, Some(selected), expected)?,
+                totals: Totals::default(),
+                covered: 0,
+            })
         })?;
+        let remaining = &clusters[covered..];
+        let blocks = selected.blocks(root, self.thread, remaining);
+        if blocks.is_none() && !remaining.is_empty() {
+            return Ok(None);
+        }
         // The interval union no longer needs the operation dictionary. Sort
         // and merge it while the primary thread uses that index to resolve
         // measurements, without reading any input twice.
@@ -249,7 +256,6 @@ impl Timeline<'_> {
         let (totals, intervals) = crate::read_cancel::parallel(
             db,
             || {
-                let mut totals = Totals::default();
                 profile.stage("packed_measurements", || {
                     let mut visit = |row: packed_metrics::BorrowedMetric<'_>| {
                         if self.range.contains_millis(row.observed_at_ms) {
@@ -257,7 +263,9 @@ impl Timeline<'_> {
                         }
                         Ok(())
                     };
-                    blocks.visit(|block| packed_metrics::decode(block, &mut visit))?;
+                    if let Some(blocks) = blocks {
+                        blocks.visit(|block| packed_metrics::decode(block, &mut visit))?;
+                    }
                     profile.stage("measurement_partitions", || {
                         if let Some(rows) = fresh(tail)? {
                             packed_metrics::fresh(db, &rows, &mut visit)?;
@@ -277,6 +285,8 @@ impl Timeline<'_> {
         };
         let facets = profile.stage("packed_costs", || totals.finish(db, self.thread))?;
         Ok(Some(Evidence {
+            #[cfg(test)]
+            reused_measurements: covered,
             intervals,
             retry_links,
             detail_count,
@@ -313,6 +323,8 @@ impl Scan {
         })?;
         let intervals = self.intervals.finish()?;
         Ok(model_without_total.map(|model_without_total| Evidence {
+            #[cfg(test)]
+            reused_measurements: 0,
             model_without_total,
             facets: None,
             intervals,

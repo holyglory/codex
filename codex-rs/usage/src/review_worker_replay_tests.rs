@@ -127,6 +127,10 @@ fn private_replay_large_chat_reviews() -> Result<()> {
         }
         assert!(passes < 100);
     }
+    let start = Instant::now();
+    let prefixes = crate::review_accelerator::build_existing_chat_prefixes(&root)?;
+    eprintln!("Verified chat prefixes={prefixes} in {:?}", start.elapsed());
+    assert!(prefixes >= 5, "large-chat reductions missing");
     let index: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("clustered-review.json"))?)?;
     let runs = &index[1];

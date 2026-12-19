@@ -15,9 +15,11 @@ use super::packed_metrics::BorrowedMetric;
 use crate::Result;
 use crate::reader_query::query_error;
 use crate::report_metrics::Costs;
+use crate::report_query::checkpoint::put_json;
+use crate::report_query::checkpoint::take_json;
 use crate::review_state::invalid;
 
-#[derive(Default)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(super) struct Totals {
     all: [u64; 4],
     measured: [u64; 6],
@@ -38,11 +40,18 @@ type Labels = [Option<String>; 3];
 
 /// Adjacent measurements often share an activity or assignment. Keep the
 /// original strings once per key and compare every hash hit for equality.
-#[derive(Default)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(bound(
+    serialize = "[u64; N]: serde::Serialize",
+    deserialize = "[u64; N]: serde::Deserialize<'de>"
+))]
 struct FacetIndex<const N: usize> {
+    #[serde(skip)]
     buckets: HashMap<u64, Vec<usize>>,
     rows: Vec<(Labels, [u64; N])>,
+    #[serde(skip)]
     recent: usize,
+    #[serde(skip)]
     bytes: usize,
 }
 
@@ -77,8 +86,23 @@ impl<const N: usize> FacetIndex<N> {
         self.rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         self.rows.into_iter()
     }
+
+    fn rebuild_prefix(&mut self) -> Result<()> {
+        // Reuse the same label limits and collision checks as a fresh row.
+        for (index, (labels, values)) in std::mem::take(&mut self.rows).into_iter().enumerate() {
+            if index.is_multiple_of(256) {
+                crate::read_cancel::check()?;
+            }
+            *self.lookup(labels.each_ref().map(Option::as_deref))? = values;
+            if self.recent != index {
+                return Err(invalid("duplicate saved chat facet"));
+            }
+        }
+        Ok(())
+    }
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) struct Facets {
     pub(crate) totals: [i64; 4],
     pub(crate) tokens: Value,
@@ -107,6 +131,27 @@ fn count(labels: &mut BTreeMap<String, u64>, key: &str, n: u64) -> Result<()> {
 }
 
 impl Totals {
+    pub(super) fn save_prefix(&self, out: &mut Vec<u8>) -> Result<()> {
+        crate::read_cancel::check()?;
+        put_json(out, self)
+    }
+
+    pub(super) fn restore_prefix(input: &mut &[u8]) -> Result<Self> {
+        crate::read_cancel::check()?;
+        let mut totals: Self = take_json(input)?;
+        if totals.windows.len() > 16_384
+            || totals.gaps.len() > 32
+            || totals.incomplete > totals.observations
+            || totals.missing_window > totals.observations
+        {
+            return Err(invalid("invalid saved chat measurement counts"));
+        }
+        totals.activities.rebuild_prefix()?;
+        totals.work.rebuild_prefix()?;
+        totals.costs.rebuild_prefix()?;
+        Ok(totals)
+    }
+
     pub(super) fn observe(
         &mut self,
         operations: &mut Operations,
@@ -292,3 +337,7 @@ impl Totals {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "report_chat_facets_tests.rs"]
+mod tests;

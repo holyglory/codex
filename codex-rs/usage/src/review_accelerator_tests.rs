@@ -949,6 +949,8 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let selected = select(&pages).unwrap();
     assert_eq!(selected.operations.len(), 1);
     assert_eq!(operations(&selected.operations)?, expected);
+    assert_eq!(build_existing_chat_prefixes(&root)?, 0);
+    prefix::tests::check_storage(&root, &header, &pages)?;
     let timelines = selected.timeline_files(&selected.operations).unwrap();
     let thread = UsageFilter::default().for_thread("thread-1");
     let mut scoped = header.clone();
@@ -986,6 +988,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         ordinary.timelines = timeline::Inputs::default();
         let canonical = prepare(Some(ordinary))?;
         let count = accelerated.timeline.as_ref().unwrap().detail_count;
+        assert_eq!(
+            accelerated.timeline.as_ref().unwrap().reused_measurements,
+            usize::from(range == TimeRange::all()),
+        );
         assert!(canonical.timeline.is_none());
         assert_eq!(
             accelerated.chat_facets().is_some(),

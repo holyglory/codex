@@ -236,7 +236,7 @@ pub(crate) fn decode<G: Default>(
     thread: &str,
     excluded: &HashSet<u64>,
     range: TimeRange,
-    visit: &mut impl FnMut(&BorrowedOperation<'_>, &mut G) -> Result<()>,
+    visit: &mut impl FnMut(u64, &BorrowedOperation<'_>, &mut G) -> Result<()>,
 ) -> Result<()> {
     check()?;
     if bytes.len() > MAX_BLOCK_BYTES || u32::from_le_bytes(take(&mut bytes)?) != VERSION {
@@ -372,7 +372,7 @@ pub(crate) fn decode<G: Default>(
             row.attempt_number = attempt_number;
             row.retry_of_operation_id = retry_of_operation_id;
             row.rework_of_operation_id = rework_of_operation_id;
-            visit(row, state)?;
+            visit(first_sequence, row, state)?;
         }
     }
     if !bytes.is_empty() || dictionary.len() != groups {

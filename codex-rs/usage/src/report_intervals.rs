@@ -22,6 +22,8 @@ use crate::review_storage::query_error;
 
 #[path = "report_intervals_groups.rs"]
 mod groups;
+#[path = "report_intervals_prefix.rs"]
+mod prefix;
 use groups::Dictionary;
 use groups::Groups;
 pub(crate) use groups::IntervalReport;
@@ -33,7 +35,7 @@ use groups::Membership;
 const MAX_SPANS: usize = 512 * 1024 * 1024 / size_of::<Span>();
 const MAX_OWNER_ENDS: usize = 8 * 1024 * 1024;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 enum Owner {
     Wait,
     Missing,
@@ -56,6 +58,7 @@ pub(crate) struct IntervalGroup {
     owner: Option<Owner>,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
 struct Observations {
     membership: Membership,
     wait: bool,

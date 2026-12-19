@@ -10,9 +10,12 @@ use super::IntervalMetrics;
 use crate::Result;
 use crate::review_state::invalid;
 
+#[path = "report_intervals_groups_prefix.rs"]
+mod prefix;
+
 // Preserve the independent result bounds of the outcome and facet queries.
 const MAX_GROUPS: usize = 16_643;
-const MAX_MEMBERSHIPS: usize = 262_144;
+pub(super) const MAX_MEMBERSHIPS: usize = 262_144;
 pub(super) const MAX_LABEL_BYTES: usize = 64 * 1024 * 1024;
 const _: () = assert!(2 * MAX_GROUPS + 3 <= u16::MAX as usize);
 const TOTALS: u16 = 0;
@@ -53,9 +56,17 @@ impl Dictionary {
     pub(super) fn len(&self) -> usize {
         self.ids.len()
     }
+
+    pub(super) fn labels(&self) -> Vec<&str> {
+        let mut names = vec![""; self.len()];
+        for (name, &id) in &self.ids {
+            names[id as usize] = name;
+        }
+        names
+    }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(super) struct Membership {
     outcome: u16,
     phase: u16,
@@ -168,10 +179,7 @@ impl Groups {
     // existing string keys and ordering used by the report and its cursors.
     pub(super) fn finish(mut self) -> Result<IntervalReport> {
         let mut report = IntervalReport::default();
-        let mut names = vec![""; self.names.len()];
-        for (name, &id) in &self.names.ids {
-            names[id as usize] = name;
-        }
+        let names = self.names.labels();
         let name = |id: u32| names[id as usize];
         // A single interned label may occur in many output keys.
         let mut remaining = MAX_LABEL_BYTES;

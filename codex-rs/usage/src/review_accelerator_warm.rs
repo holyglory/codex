@@ -67,6 +67,19 @@ pub(super) fn prefetch(
         (run, end - blocks::directory_tail(end)..end)
     });
     hints.advise(root, directories, DIRECTORY_BUDGET);
+    // A verified reduction substitutes for many individual chat blocks.
+    // The global hint budget still includes every payload and marker byte.
+    let mut prefixes = index
+        .chat_prefixes
+        .values()
+        .map(|entry| &entry.run)
+        .collect::<Vec<_>>();
+    prefixes.sort_unstable_by_key(|run| Reverse(run.data_bytes()));
+    hints.advise(
+        root,
+        prefixes.into_iter().map(|run| (run, 0..run.data_bytes())),
+        HINT_BUDGET,
+    );
     hints.chats(root, index, totals, DIRECTORY_READ_BUDGET);
 }
 

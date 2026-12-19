@@ -1,11 +1,13 @@
 //! Fold a single complete chat while its operation batches are borrowed.
 //! Keep explicit references to every operation, including tools and waits.
-//! No in-memory prefix may stand in for the complete scoped SQL selection.
+//! A restored prefix must be completed from the same scoped selection.
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::BuildHasher;
 
 use duckdb::Connection;
+use serde::Deserialize;
+use serde::Serialize;
 
 use super::packed_metrics::BorrowedMetric;
 use super::timeline_scan::BorrowedOperation;
@@ -18,6 +20,8 @@ use crate::review_state::invalid;
 #[path = "report_chat_ids.rs"]
 mod ids;
 use ids::Ids;
+#[path = "report_chat_prefix.rs"]
+mod prefix;
 #[path = "report_chat_tables.rs"]
 mod tables;
 
@@ -35,13 +39,16 @@ struct Operation {
     response: Option<u32>,
     model: bool,
     total: bool,
+    referenced: bool,
 }
 
+#[derive(Default)]
 struct Response {
     // A collision removes attribution, but a total still covers *every*
     // model request with this response, even across conflicting references.
     unique: Option<u32>,
     total: bool,
+    referenced: bool,
 }
 
 struct Reference<'a> {
@@ -73,6 +80,7 @@ struct Match {
     conflict: bool,
 }
 
+#[derive(Deserialize, Serialize)]
 struct Group {
     dimensions: [Option<Box<str>>; 11],
     counts: [u64; 8],
@@ -142,6 +150,9 @@ pub(super) struct Operations {
     metrics: usize,
     bytes: usize,
     fallback: bool,
+    // Only prefix construction records metric references and the exact
+    // ordered correction rows. Restored readers only probe the saved bits.
+    prefix: Option<Vec<u8>>,
 }
 
 impl Operations {
@@ -171,13 +182,15 @@ impl Operations {
             metrics: 0,
             bytes: 0,
             fallback: expected > MAX_GROUPS,
+            prefix: None,
         };
         if expected == 0 || operations.fallback {
             return Ok(operations);
         }
         let mut statement = connection
             .prepare(
-                "SELECT operation_id,phase,activity,classification FROM selected_classifications",
+                "SELECT operation_id,phase,activity,classification
+                 FROM selected_classifications ORDER BY operation_id",
             )
             .map_err(query_error)?;
         let rows = statement
@@ -235,7 +248,11 @@ impl Operations {
         }
         let operation = self.operation_ids.intern(id)?;
         let index = operation as usize;
-        if index < self.direct.len() && self.direct[index].observed {
+        if self
+            .direct
+            .get(index)
+            .is_some_and(|op| op.observed || op.referenced)
+        {
             self.fallback = true;
             return Ok(());
         }
@@ -281,12 +298,17 @@ impl Operations {
         };
         let response = if let Some(key) = row.response_id {
             let index = self.response_ids.intern(key)?;
-            if (index as usize) < self.responses.len() {
-                self.responses[index as usize].unique = None;
+            if let Some(response) = self.responses.get_mut(index as usize) {
+                if response.referenced {
+                    self.fallback = true;
+                    return Ok(());
+                }
+                response.unique = None;
             } else {
                 self.responses.push(Response {
                     unique: Some(operation),
                     total: false,
+                    referenced: false,
                 });
             }
             Some(index)
@@ -300,6 +322,7 @@ impl Operations {
             response,
             model,
             total: false,
+            referenced: false,
         };
         if index == self.direct.len() {
             self.direct.push(entry);
@@ -378,6 +401,9 @@ impl Operations {
         token: &BorrowedMetric<'_>,
         visit: impl FnOnce(TokenDimensions<'_>) -> Result<()>,
     ) -> Result<()> {
+        if self.prefix.is_some() {
+            self.track_metric(token)?;
+        }
         let resolved = self.resolve(Reference {
             operation_id: token.operation_id,
             response_id: token.response_id,

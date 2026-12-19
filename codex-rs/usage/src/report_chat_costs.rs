@@ -20,15 +20,18 @@ const MAX_GROUPS: usize = 65_536;
 const MAX_TEXT: usize = 64 << 20;
 const DIMENSIONS: usize = 5 + IDENTITY.len();
 
-#[derive(Default)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Costs {
+    #[serde(skip)]
     buckets: HashMap<u64, Vec<usize>>,
     rows: Vec<Subtotal>,
+    #[serde(skip)]
     recent: usize,
+    #[serde(skip)]
     text: usize,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 struct Subtotal {
     // Work, phase, activity, followed by every pricing identity column.
     labels: [Option<Box<str>>; DIMENSIONS],
@@ -181,6 +184,43 @@ impl Subtotal {
 }
 
 impl Costs {
+    /// Cost identities persist verbatim. Bucket hashes use this process's
+    /// seed and the text budget is charged again from the restored labels.
+    pub(crate) fn rebuild_prefix(&mut self) -> Result<()> {
+        if self.rows.len() > MAX_GROUPS {
+            return Err(invalid("too many saved chat cost groups"));
+        }
+        self.buckets.clear();
+        self.text = 0;
+        self.recent = 0;
+        for (index, row) in self.rows.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                check()?;
+            }
+            let labels = row.labels.each_ref().map(Option::as_deref);
+            self.text = labels
+                .iter()
+                .flatten()
+                .try_fold(self.text, |bytes, label| bytes.checked_add(label.len()))
+                .ok_or_else(|| invalid("saved chat cost text overflow"))?;
+            if self.text > MAX_TEXT
+                || labels[3].is_none()
+                || labels[4].is_none()
+                || (labels[2].is_none() && labels[..2].iter().any(Option::is_some))
+                || (!row.has_provenance && labels[5..].iter().any(Option::is_some))
+            {
+                return Err(invalid("invalid saved chat cost labels"));
+            }
+            let hash = self.buckets.hasher().hash_one(labels);
+            let bucket = self.buckets.entry(hash).or_default();
+            if bucket.iter().any(|&id| self.rows[id].labels == row.labels) {
+                return Err(invalid("duplicate saved chat cost labels"));
+            }
+            bucket.push(index);
+        }
+        Ok(())
+    }
+
     pub(crate) fn observe(
         &mut self,
         token: &BorrowedMetric<'_>,

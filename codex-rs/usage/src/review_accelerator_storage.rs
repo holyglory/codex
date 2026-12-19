@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::Index;
+use super::prefix;
 use crate::Result;
 use crate::TimeRange;
 use crate::projection_storage::check_reserve;
@@ -119,6 +120,7 @@ pub(super) enum Contents {
     Parquet,
     IdFilter,
     Blocks,
+    ChatPrefix,
 }
 
 impl Contents {
@@ -127,6 +129,7 @@ impl Contents {
             Self::Parquet => ".parquet",
             Self::IdFilter => ".ids",
             Self::Blocks => ".blocks",
+            Self::ChatPrefix => ".chat",
         }
     }
 
@@ -219,7 +222,20 @@ pub(super) fn load(root: &Path) -> Option<Index> {
     index
         .blocks
         .retain(|_, run| valid(Contents::Blocks, run) && run.source_count == 1);
+    let mut chat_bytes = 0;
+    index.chat_prefixes.retain(|_, entry| {
+        let run = &entry.run;
+        if run.data.bytes > prefix::MAX_BYTES || !valid(Contents::ChatPrefix, run) {
+            return false;
+        }
+        chat_bytes += run.data.bytes + run.proof.bytes;
+        true
+    });
+    if index.chat_prefixes.len() > prefix::MAX_CHATS || chat_bytes > prefix::BUDGET {
+        index.chat_prefixes.clear();
+    }
     if used > DISK_BUDGET {
+        index.chat_prefixes.clear();
         index.blocks.clear();
         index.timelines.clear();
         index.measurements.clear();
@@ -235,6 +251,7 @@ impl Index {
             .chain(self.measurements.values())
             .chain(self.timelines.values())
             .chain(self.blocks.values())
+            .chain(self.chat_prefixes.values().map(|entry| &entry.run))
             .chain(
                 self.proof
                     .iter()
@@ -248,6 +265,7 @@ pub(super) struct Writer<'a> {
     pub(super) root: &'a Path,
     _lock: File,
     used: u64,
+    chat_bytes: u64,
 }
 
 impl<'a> Writer<'a> {
@@ -278,6 +296,7 @@ impl<'a> Writer<'a> {
             root,
             _lock: lock,
             used: 0,
+            chat_bytes: 0,
         }))
     }
 
@@ -287,6 +306,7 @@ impl<'a> Writer<'a> {
             .map(|run| run.file.as_str())
             .collect::<HashSet<_>>();
         let mut used = 0u64;
+        let mut chat_bytes = 0u64;
         for entry in fs::read_dir(self.root.join(MARKERS))? {
             let entry = entry?;
             let name = entry.file_name();
@@ -294,6 +314,7 @@ impl<'a> Writer<'a> {
                 valid_name(name)
                     || Contents::IdFilter.accepts(name)
                     || Contents::Blocks.accepts(name)
+                    || Contents::ChatPrefix.accepts(name)
             }) else {
                 continue;
             };
@@ -320,16 +341,49 @@ impl<'a> Writer<'a> {
                 fs::remove_file(marker)?;
                 continue;
             }
-            used = used
-                .saturating_add(size)
-                .saturating_add(bytes.unwrap_or_default());
+            let charged = size.saturating_add(bytes.unwrap_or_default());
+            used = used.saturating_add(charged);
+            if Contents::ChatPrefix.accepts(name) {
+                chat_bytes = chat_bytes.saturating_add(charged);
+            }
         }
         self.used = used;
+        self.chat_bytes = chat_bytes;
         Ok(())
     }
 
     pub(super) fn full(&self) -> bool {
         self.used > DISK_BUDGET - MAX_OUTPUT - MAX_METADATA
+    }
+
+    /// Reserve room for the next primary output. Include source markers
+    /// and obsolete prefixes still pinned by an older reader in both caps.
+    pub(super) fn write_chat_prefix(
+        &mut self,
+        sources: &mut [String],
+        payload: &[u8],
+    ) -> Result<Option<Run>> {
+        let bytes = payload.len() as u64;
+        let charge = bytes.saturating_add(serde_json::to_vec(sources)?.len() as u64);
+        if !(1..=prefix::MAX_BYTES).contains(&bytes)
+            || self.chat_bytes.saturating_add(charge) > prefix::BUDGET
+            || self.used.saturating_add(charge) > DISK_BUDGET - MAX_OUTPUT - MAX_METADATA
+        {
+            return Ok(None);
+        }
+        let run = self.write_run(
+            Contents::ChatPrefix,
+            sources,
+            /*rows*/ 1,
+            i64::MIN,
+            i64::MAX,
+            |path| {
+                storage_file::create_new(path)?.write_all(payload)?;
+                Ok(())
+            },
+        )?;
+        self.chat_bytes += run.data.bytes + run.proof.bytes;
+        Ok(Some(run))
     }
 
     pub(super) fn write_run(
@@ -383,6 +437,10 @@ impl<'a> Writer<'a> {
 
     pub(super) fn publish(&self, index: &mut Index) -> Result<()> {
         let mut bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        if bytes.len() as u64 > MAX_METADATA && !index.chat_prefixes.is_empty() {
+            index.chat_prefixes.clear();
+            bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        }
         // Drop the outermost cache first. Blocks cannot be used without the
         // typed runs they reference and must not crowd them out of the index.
         if bytes.len() as u64 > MAX_METADATA && !index.blocks.is_empty() {

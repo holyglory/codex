@@ -474,7 +474,7 @@ fn publish_until_shutdown(
 }
 
 fn prewarm_recent_chats(root: PathBuf, signal: Weak<PublisherOwner>) {
-    let Ok(reader) = crate::UsageReader::open_review_at(root) else {
+    let Ok(reader) = crate::UsageReader::open_at(root) else {
         tracing::debug!("usage startup warmup could not pin a snapshot");
         return;
     };

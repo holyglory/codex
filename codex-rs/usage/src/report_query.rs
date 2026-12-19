@@ -34,6 +34,8 @@ mod chat_facets;
 #[path = "report_chat_operations.rs"]
 mod chat_operations;
 pub(crate) use chat_operations::TokenDimensions;
+#[path = "report_checkpoint.rs"]
+pub(crate) mod checkpoint;
 #[path = "report_hourly.rs"]
 mod hourly;
 #[path = "report_links.rs"]
@@ -50,6 +52,7 @@ pub(crate) use selection::operation_batch_size;
 mod tail;
 #[path = "report_timeline.rs"]
 mod timeline;
+pub(crate) use timeline::build_chat_prefix;
 #[path = "report_timeline_scan.rs"]
 pub(crate) mod timeline_scan;
 #[path = "report_work_lookup.rs"]
@@ -461,10 +464,9 @@ impl ReportQuery {
             &classifications,
         )?;
         let needs_classification = !classification_files.is_empty() || !classifications.is_empty();
-        let classifications = format!(
-            "SELECT * FROM ({classification_source} UNION ALL {classification_tail}) \
-             QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
-        );
+        let classifications = latest_classifications(&format!(
+            "{classification_source} UNION ALL {classification_tail}"
+        ));
         profile.stage("selected_classifications", || {
             let table = operation_tables.materialization.table();
             execute(&format!(
@@ -1310,6 +1312,13 @@ pub(crate) fn dimension_predicate(filter: &UsageFilter) -> String {
     } else {
         predicates.join(" AND ")
     }
+}
+
+fn latest_classifications(source: &str) -> String {
+    format!(
+        "SELECT * FROM ({source}) \
+         QUALIFY row_number() OVER (PARTITION BY operation_id ORDER BY source_sequence DESC) = 1"
+    )
 }
 
 pub(crate) fn sql_columns(
