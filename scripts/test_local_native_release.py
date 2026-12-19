@@ -733,9 +733,17 @@ class NativeReleaseTest(unittest.TestCase):
             self.root, self.base / "arm-compile", {key: "-C linker-flavor=ld.lld"}
         )
         log = runner.directory / "logs/prepare-arm-cxx-runtime.log"
-        log.write_text(shlex.join(["ld.lld", "-static", str(abi), str(cxx)]) + "\n")
+
+        def link_probe(name, command, *, timeout):
+            output = command[-1].removeprefix("-femit-bin=")
+            log.write_text(
+                "ld.lld -r -static -o /cache/crt1.o /compile/crt1.o\n"
+                + shlex.join(["ld.lld", "-static", "-o", output, str(abi), str(cxx)])
+                + "\n"
+            )
+
         with (
-            patch.object(runner, "run") as run,
+            patch.object(runner, "run", side_effect=link_probe) as run,
             patch.object(release, "elf_identity"),
             patch("prepare_local_musl.verify_archive_machine") as verify_archive,
         ):

@@ -81,16 +81,21 @@ def add_arm_cxx_runtime(runner, zig, target):
         driver.elf_identity(binary, target)
 
     log = runner.directory / "logs/prepare-arm-cxx-runtime.log"
-    commands = [
-        line for line in log.read_text().splitlines() if line.startswith("ld.lld ")
-    ]
+    # A cold Zig cache also links startup objects (e.g. ld.lld -r ... crt1.o).
+    # Only the probe executable identifies the runtime used by the final link.
+    commands = []
+    for line in log.read_text().splitlines():
+        if not line.startswith("ld.lld "):
+            continue
+        args = shlex.split(line)
+        if "-static" in args and any(
+            flag == "-o" and output == str(binary)
+            for flag, output in zip(args, args[1:])
+        ):
+            commands.append(args)
     driver.require(len(commands) == 1, "Expected Zig's static ARM64 linker invocation")
     names = {"libc++.a", "libc++abi.a"}
-    archives = [
-        archive
-        for archive in map(Path, shlex.split(commands[0]))
-        if archive.name in names
-    ]
+    archives = [archive for archive in map(Path, commands[0]) if archive.name in names]
     driver.require(
         len(archives) == len(names)
         and {path.name for path in archives} == names
