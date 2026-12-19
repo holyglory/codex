@@ -149,6 +149,10 @@ class NativeReleaseTest(unittest.TestCase):
             self.assertIn("--archive-file", command)
             self.assertIn("--workspace-remap", command)
             self.assertIn("platform(target)", command[command.index("-E") + 1])
+            if name == "product-regressions":
+                self.assertEqual(command[command.index("--test-threads") + 1], "4")
+                for package in release.REGRESSIONS:
+                    self.assertIn(f"package({package})", command[command.index("-E") + 1])
         text = (
             "codex-cli 1.2.3+multi.4\n"
             if name == "native-version"

@@ -226,9 +226,16 @@ threads-required = "num-test-threads"
 # The fixture budget is separate from the per-request deadline.
 filter = '''
     package(codex-usage) & (
+        test(=review_accelerator::tests::clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse) |
+        test(=review_accelerator::tests::clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild) |
+        test(=review_accelerator::tests::typed_measurements_match_canonical_rates_context_and_late_deltas) |
+        test(=review_compaction::tests::compacted_runs_preserve_public_reports_pinned_prefixes_and_retired_source_selection) |
         test(=review_projection::tests::finite_review_after_raw_retirement_bounds_contribution_selection) |
         test(=review_projection::tests::finite_review_deduplicates_reused_ids_before_selecting_token_and_gap_evidence) |
-        test(=review_projection::tests::provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns)
+        test(=review_projection::tests::provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns) |
+        test(=review_retention::tests::raw_index_origins_survive_mixed_retirement_and_cumulative_republication) |
+        test(=review_retention::tests::signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resume) |
+        test(=report_preserves_context_cost_provenance_and_union_intervals)
     )'''
 slow-timeout = { period = "1m", terminate-after = 3 }
 

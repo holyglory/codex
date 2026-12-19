@@ -267,7 +267,9 @@ def verify_target(args):
         + " | ".join(f"package({name})" for name in REGRESSIONS)
         + ")"
     )
-    runner.run("product-regressions", [*base, "-E", expression])
+    # Each usage fixture opens its own database and worker pool. Match the
+    # focused suite's concurrency even on hosts with many logical processors.
+    runner.run("product-regressions", [*base, "--test-threads", "4", "-E", expression])
     require(
         runner.run(
             "native-version", [str(package / "bin/codex"), "--version"], timeout=60
