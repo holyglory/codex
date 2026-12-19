@@ -9,6 +9,91 @@ use crate::UsageFilter;
 use crate::UsageReader;
 use crate::review_worker::TIME_LIMIT;
 
+// Exercise the installed journal on its actual volume before activation.
+// The replay below covers recovery and exact results on a frozen copy.
+#[test]
+#[ignore = "requires an explicit private home and chat in a dedicated nextest process"]
+fn private_live_chat_read() -> Result<()> {
+    let tree = std::env::var("CODEX_USAGE_REPLAY_TREE").expect("candidate source");
+    assert_eq!(option_env!("CODEX_USAGE_REPLAY_TREE"), Some(tree.as_str()));
+    super::limits::enforce()?;
+    let home = std::env::var_os("CODEX_USAGE_READ_HOME").expect("private home");
+    let current = std::env::var("CODEX_THREAD_ID").expect("current chat");
+    let mut slowest = std::time::Duration::ZERO;
+    for iteration in 0..3 {
+        let start = Instant::now();
+        let reader = UsageReader::open_for_review(&home)?;
+        let opened = start.elapsed();
+        let end = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let range = TimeRange::from_millis(/*start_ms*/ 0, end.try_into().unwrap())?;
+        let manifest = reader.manifest();
+        let mut chats: Vec<_> = manifest.thread_totals.iter().collect();
+        chats.sort_by_key(|(_, totals)| std::cmp::Reverse(totals.records));
+        chats.truncate(5);
+        assert_eq!(chats.len(), 5);
+        let chat = manifest
+            .thread_totals
+            .get_key_value(&current)
+            .expect("current chat history");
+        if !chats.contains(&chat) {
+            chats.push(chat);
+        }
+        eprintln!(
+            "Live candidate={tree} iteration={iteration} open={opened:?} pending={}",
+            reader.pending_entries()
+        );
+        for (index, (id, totals)) in chats.into_iter().enumerate() {
+            let filter = UsageFilter {
+                thread_id: Some(id.clone()),
+                ..UsageFilter::default()
+            };
+            let start = Instant::now();
+            let view = reader.prepare_window(range, &filter)?;
+            let summary = view.summary()?;
+            let review = view.performance_review()?;
+            let elapsed = start.elapsed()
+                + if index == 0 {
+                    opened
+                } else {
+                    std::time::Duration::ZERO
+                };
+            eprintln!(
+                "Read rank={} records={} elapsed={elapsed:?} operations={}",
+                index + 1,
+                totals.records,
+                review["counts"]["operations"]
+            );
+            slowest = slowest.max(elapsed);
+            assert!(elapsed < TIME_LIMIT);
+            assert!(review["counts"]["operations"].as_u64().unwrap() > 0);
+            assert_eq!(
+                summary["counts"]["operations"],
+                review["counts"]["operations"]
+            );
+            assert_eq!(review["outcomes"]["timing"], review["timing"]);
+            assert_eq!(review["outcomes"]["cost"], review["cost"]);
+            if manifest.watermark == reader.journal_watermark()
+                && manifest.watermark_at_ms.saturating_add(1_000) <= range.end_ms()
+            {
+                assert_eq!(summary["records"], totals.records);
+                assert_eq!(summary["inputTokens"], totals.input_tokens);
+                assert_eq!(summary["outputTokens"], totals.output_tokens);
+            }
+        }
+    }
+    let status = fs::read_to_string("/proc/self/status")?;
+    let peak = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap();
+    eprintln!("Live slowest={slowest:?} {peak}");
+    assert!(slowest < std::time::Duration::from_secs(1));
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a private replay in a dedicated nextest process"]
 fn private_replay_large_chat_reviews() -> Result<()> {

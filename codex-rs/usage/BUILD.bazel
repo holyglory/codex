@@ -11,4 +11,6 @@ codex_rust_crate(
         # The retention and restart tests exercise real DuckDB databases.
         "usage-unit-tests": 4,
     },
+    # A shard runs multiple publications and restarts against independent stores.
+    unit_test_timeout = "long",
 )

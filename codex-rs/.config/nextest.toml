@@ -222,6 +222,17 @@ filter = 'package(codex-exec) & binary(=all) & test(=suite::daybreak::exec_resum
 threads-required = "num-test-threads"
 
 [[profile.local.overrides]]
+# These fixtures publish independent databases and compare multiple reviews.
+# The fixture budget is separate from the per-request deadline.
+filter = '''
+    package(codex-usage) & (
+        test(=review_projection::tests::finite_review_after_raw_retirement_bounds_contribution_selection) |
+        test(=review_projection::tests::finite_review_deduplicates_reused_ids_before_selecting_token_and_gap_evidence) |
+        test(=review_projection::tests::provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns)
+    )'''
+slow-timeout = { period = "1m", terminate-after = 3 }
+
+[[profile.local.overrides]]
 # This fixture verifies hourly retirement, lifetime rollups, restart and resume
 # across repeated publications. Its functional checks exceed the generic 60s
 # ceiling on the shared build volume; query latency has separate scale assertions.
