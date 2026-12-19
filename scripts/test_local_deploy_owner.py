@@ -433,7 +433,9 @@ class PostDeploymentQualificationTests(unittest.TestCase):
                     start = owner.start_canonical_daemon
                     with (
                         patch.object(owner, "command") as command,
-                        patch.object(owner, "command_result", side_effect=successful_start),
+                        patch.object(
+                            owner, "command_result", side_effect=successful_start
+                        ),
                         patch.object(
                             owner, "event", side_effect=record_and_launch_external
                         ),
@@ -441,7 +443,9 @@ class PostDeploymentQualificationTests(unittest.TestCase):
                             owner,
                             "start_canonical_daemon",
                             side_effect=(
-                                start if case == "desktop-during-start" else start_replacement
+                                start
+                                if case == "desktop-during-start"
+                                else start_replacement
                             ),
                         ) as launch,
                     ):
@@ -505,7 +509,10 @@ class PostDeploymentQualificationTests(unittest.TestCase):
                             if case == "desktop-during-start":
                                 self.assertIn(
                                     "desktop-won-canonical-start",
-                                    [event["phase"] for event in owner.receipt["events"]],
+                                    [
+                                        event["phase"]
+                                        for event in owner.receipt["events"]
+                                    ],
                                 )
                 finally:
                     if owner is not None and hasattr(owner, "install_lock"):

@@ -58,7 +58,9 @@ def package_digest(root, *, allow_daemon_alias=False, expected_executable=None):
     ).hexdigest()
 
 
-def immutable_package_matches(root, package_sha256, executable_sha256, *, candidate=None):
+def immutable_package_matches(
+    root, package_sha256, executable_sha256, *, candidate=None
+):
     root = Path(root)
     try:
         # A new release has a different manifest. Reject it cheaply while the
@@ -75,7 +77,8 @@ def immutable_package_matches(root, package_sha256, executable_sha256, *, candid
             and root.is_dir()
             and package_digest(
                 root, allow_daemon_alias=True, expected_executable=executable_sha256
-            ) == package_sha256
+            )
+            == package_sha256
         )
     except OSError:
         return False
@@ -208,7 +211,8 @@ class Owner:
             if (
                 observed
                 and not observed["managed"]
-                and self.plan["restartPolicy"] in {
+                and self.plan["restartPolicy"]
+                in {
                     "force-matching-unmanaged",
                     "single-graceful-matching-unmanaged",
                 }
@@ -670,7 +674,10 @@ class Owner:
         ):
             raise RuntimeError("replacement-endpoint-identity-mismatch")
         mode = "managed" if observed["managed"] else "desktop-owned"
-        if observed["managed"] and observed["cgroup"] != identity(os.getpid())["cgroup"]:
+        if (
+            observed["managed"]
+            and observed["cgroup"] != identity(os.getpid())["cgroup"]
+        ):
             raise RuntimeError("canonical-child-outside-owner-unit")
         self.verify_serving(observed, mode)
 

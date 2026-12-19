@@ -87,10 +87,7 @@ def verify_review_server(plan, peer):
         not record.exists()
         and not record.is_symlink()
         and peer == receipt["serving"]
-        and (
-            plan["restartPolicy"] != "adopt-restarted-desktop"
-            or peer == plan["old"]
-        )
+        and (plan["restartPolicy"] != "adopt-restarted-desktop" or peer == plan["old"])
         and receipt["ownershipMode"] == "desktop-owned"
         and receipt["result"] == "passed"
         and receipt["packageSha256"] == plan["packageSha256"]
