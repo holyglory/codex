@@ -21,10 +21,16 @@ fn exact_ids_survive_fingerprint_collisions_and_growth() -> Result<()> {
     let mut input = saved.as_slice();
     let mut ids = Ids::restore(&mut input, names.len() + 1)?;
     assert!(input.is_empty());
-    // Growth after restore must move only the appended slots. The empty
-    // string and multibyte names keep their original indices.
-    for i in 0..512 {
+    let mut resaved = Vec::new();
+    ids.save(&mut resaved)?;
+    assert_eq!(resaved, saved);
+    // Both restored and appended names keep their original indices when
+    // the shared table grows, including empty and multibyte identifiers.
+    for i in 0..4096 {
         assert_eq!(ids.intern(&format!("new-{i}"))?, 513 + i);
+    }
+    for i in 0..4096 {
+        assert_eq!(ids.get(&format!("new-{i}")), Some(513 + i));
     }
     assert_eq!(ids.get(""), Some(first));
     for (index, name) in names.iter().enumerate().rev() {
@@ -32,10 +38,21 @@ fn exact_ids_survive_fingerprint_collisions_and_growth() -> Result<()> {
         assert_eq!(ids.intern(name)?, id);
         assert_eq!(ids.get(name), Some(id));
         assert_eq!(ids.name(id), name);
+        assert_eq!(ids.byte_len(id), name.len());
     }
-    // Reject an out-of-range order index, even with well-formed lengths.
-    let last = saved.len() - 4;
-    saved[last..].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(Ids::restore(&mut saved.as_slice(), names.len() + 1).is_err());
+    // A valid section length does not guarantee distinct IDs, valid UTF-8
+    // boundaries or full consumption of the text.
+    for (text, ends) in [
+        ("αα", [2_u32, 4]),
+        ("αβ", [1, 4]),
+        ("abc", [2, 1]),
+        ("abc", [1, 2]),
+        ("abc", [1, u32::MAX]),
+    ] {
+        let mut malformed = Vec::new();
+        put(&mut malformed, text.as_bytes())?;
+        put(&mut malformed, ends.map(u32::to_le_bytes).as_flattened())?;
+        assert!(Ids::restore(&mut malformed.as_slice(), ends.len()).is_err());
+    }
     Ok(())
 }

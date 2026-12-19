@@ -24,13 +24,14 @@ pub(super) struct Ids {
     slots: Vec<Slot>,
     offsets: Vec<u32>,
     text: String,
-    // Restored IDs are immutable and ordered by exact text. Only appended
-    // IDs enter the request's randomized table, avoiding a full rehash.
-    frozen: Vec<u32>,
 }
 
 impl Ids {
     pub(super) fn new(expected: usize) -> Self {
+        Self::with_capacity(expected, expected * 48)
+    }
+
+    fn with_capacity(expected: usize, text_bytes: usize) -> Self {
         let mut offsets = Vec::with_capacity(expected + 1);
         offsets.push(0);
         // Keep at least a third of the slots free, even when the journal
@@ -42,14 +43,18 @@ impl Ids {
             hashes: RandomState::new(),
             slots: vec![VACANT; capacity],
             offsets,
-            text: String::with_capacity(expected * 48),
-            frozen: Vec::new(),
+            text: String::with_capacity(text_bytes),
         }
     }
 
     pub(super) fn name(&self, id: u32) -> &str {
         let id = id as usize;
         &self.text[self.offsets[id] as usize..self.offsets[id + 1] as usize]
+    }
+
+    pub(super) fn byte_len(&self, id: u32) -> usize {
+        let id = id as usize;
+        (self.offsets[id + 1] - self.offsets[id]) as usize
     }
 
     // Adjacent probes touch only compact slots. A fingerprint is never
@@ -66,20 +71,7 @@ impl Ids {
         }
     }
 
-    fn frozen_id(&self, value: &str) -> Option<u32> {
-        let index = self
-            .frozen
-            .binary_search_by(|&id| self.name(id).cmp(value))
-            .ok()?;
-        Some(self.frozen[index])
-    }
-
     pub(super) fn get(&self, value: &str) -> Option<u32> {
-        if !self.frozen.is_empty()
-            && let Some(id) = self.frozen_id(value)
-        {
-            return Some(id);
-        }
         let position = self.position(value, self.hashes.hash_one(value) as u32);
         let id = self.slots[position].id;
         (id != EMPTY).then_some(id)
@@ -87,12 +79,7 @@ impl Ids {
 
     /// Stable insertion position, reused only for an exact match.
     pub(super) fn intern(&mut self, value: &str) -> Result<u32> {
-        if !self.frozen.is_empty()
-            && let Some(id) = self.frozen_id(value)
-        {
-            return Ok(id);
-        }
-        if self.offsets.len() - self.frozen.len() > self.slots.len() * 2 / 3 {
+        if self.offsets.len() > self.slots.len() * 2 / 3 {
             // Moving slots keeps all string offsets and assigned IDs intact.
             let capacity = self.slots.len() * 2;
             let mut slots = vec![VACANT; capacity];
@@ -124,57 +111,43 @@ impl Ids {
     }
 
     pub(super) fn save(&self, out: &mut Vec<u8>) -> Result<()> {
-        check()?;
         put(out, self.text.as_bytes())?;
-        let mut order = (0..(self.offsets.len() - 1) as u32).collect::<Vec<_>>();
-        order.sort_unstable_by_key(|&id| self.name(id));
-        check()?;
-        let mut entries = Vec::with_capacity(8 * order.len());
-        for (&end, id) in self.offsets[1..].iter().zip(order) {
-            entries.extend_from_slice(&end.to_le_bytes());
-            entries.extend_from_slice(&id.to_le_bytes());
+        let mut ends = Vec::with_capacity(4 * (self.offsets.len() - 1));
+        for batch in self.offsets[1..].chunks(4096) {
+            check()?;
+            for end in batch {
+                ends.extend_from_slice(&end.to_le_bytes());
+            }
         }
-        put(out, &entries)
+        put(out, &ends)
     }
 
     pub(super) fn restore(input: &mut &[u8], count: usize) -> Result<Self> {
         let text = std::str::from_utf8(take(input)?)
             .map_err(|_| invalid("invalid chat prefix ID text"))?;
-        let (entries, extra) = take(input)?.as_chunks::<8>();
-        if !extra.is_empty() || entries.len() != count {
+        let (ends, extra) = take(input)?.as_chunks::<4>();
+        if !extra.is_empty() || ends.len() != count {
             return Err(invalid("invalid chat prefix ID count"));
         }
-        let mut ids = Self::new(/*expected*/ 0);
-        ids.text.reserve(text.len() + (64 << 10));
-        ids.text.push_str(text);
-        ids.offsets.reserve(count + 1024);
-        ids.frozen.reserve(count);
+        // Read names in storage order and reuse the exact, randomized lookup
+        // table for both restored and appended IDs. Reserve a small tail.
+        let mut ids = Self::with_capacity(count + 1024, text.len() + (64 << 10));
         let mut start = 0;
-        for (i, &[a, b, c, d, e, f, g, h]) in entries.iter().enumerate() {
+        for (i, &end) in ends.iter().enumerate() {
             if i.is_multiple_of(4096) {
                 check()?;
             }
-            let end = u32::from_le_bytes([a, b, c, d]);
-            let id = u32::from_le_bytes([e, f, g, h]);
-            if end < start || !text.is_char_boundary(end as usize) || id as usize >= count {
-                return Err(invalid("invalid chat prefix ID entry"));
+            let end = u32::from_le_bytes(end) as usize;
+            let name = text
+                .get(start..end)
+                .ok_or_else(|| invalid("invalid chat prefix ID offset"))?;
+            if ids.intern(name)? as usize != i {
+                return Err(invalid("duplicate chat prefix ID"));
             }
-            ids.offsets.push(end);
-            ids.frozen.push(id);
             start = end;
         }
-        // Strict ordering of exactly count in-range IDs also proves this
-        // is a permutation, with no duplicate or unreachable string.
-        if start as usize != text.len() {
+        if start != text.len() {
             return Err(invalid("incomplete chat prefix ID text"));
-        }
-        for (i, pair) in ids.frozen.windows(2).enumerate() {
-            if i.is_multiple_of(4096) {
-                check()?;
-            }
-            if ids.name(pair[0]) >= ids.name(pair[1]) {
-                return Err(invalid("unordered chat prefix IDs"));
-            }
         }
         Ok(ids)
     }

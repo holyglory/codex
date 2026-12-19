@@ -50,6 +50,14 @@ struct Span {
     membership: Membership,
 }
 
+/// Durations already merged into every group. A later span may start
+/// before this boundary even if its record sequence is strictly newer.
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+struct Covered {
+    count: usize,
+    end: i64,
+}
+
 /// Reusable only for one immutable tuple of work, activity, kind and owner.
 /// Resolve the owner lazily, since a clipped or unknown interval needs none.
 pub(crate) struct IntervalGroup {
@@ -89,6 +97,7 @@ pub(crate) struct IntervalAccumulator<'a> {
     owners: Dictionary,
     previous_owner: Option<Label>,
     spans: Vec<Span>,
+    covered: Covered,
     pending: Option<Observations>,
     consumed: usize,
     unknown_key: String,
@@ -107,6 +116,7 @@ impl<'a> IntervalAccumulator<'a> {
             owners: Dictionary::default(),
             previous_owner: None,
             spans: Vec::new(),
+            covered: Covered::default(),
             pending: None,
             consumed: 0,
             unknown_key: String::new(),
@@ -185,8 +195,10 @@ impl<'a> IntervalAccumulator<'a> {
                     reason = Some("missing_active_owner");
                 }
                 // A run can arrive out of time order. Only touching spans
-                // with identical union targets can replace each other.
-                if let Some(last) = self.spans.last_mut()
+                // with identical union targets can replace each other. Keep
+                // the saved prefix immutable, even when a new row touches it.
+                if self.spans.len() > self.covered.count
+                    && let Some(last) = self.spans.last_mut()
                     && last.owner == owner
                     && last.membership == membership
                     && start <= last.end
@@ -310,18 +322,20 @@ impl<'a> IntervalAccumulator<'a> {
             cancellation,
             mut groups,
             mut spans,
+            covered,
             owners,
             ..
         } = self;
         check_stage(cancellation)?;
         let owner_count = owners.len();
         drop(owners);
-        // One start order suffices for every subset, including each agent's
-        // subset. Equal starts contribute the same union in any end order.
-        spans.sort_unstable_by_key(|span| span.start);
-        merge(&mut groups.metrics, &spans, owner_count, || {
-            check(cancellation)
-        })?;
+        merge(
+            &mut groups.metrics,
+            &mut spans,
+            covered,
+            owner_count,
+            || check(cancellation),
+        )?;
         drop(spans);
         check_stage(cancellation)?;
         groups.finish()
@@ -445,16 +459,39 @@ fn observe_batch(batch: &RecordBatch, accumulator: &mut IntervalAccumulator<'_>)
 
 fn merge(
     metrics: &mut [IntervalMetrics],
-    spans: &[Span],
+    spans: &mut [Span],
+    covered: Covered,
     owner_count: usize,
     check: impl Fn() -> Result<()>,
 ) -> Result<()> {
+    if covered.count == spans.len() {
+        return Ok(());
+    }
     let stride = metrics.len();
+    let slots = stride.saturating_mul(owner_count);
+    // Disjoint time ranges have additive unions for every group and owner.
+    // On overlap, replay the exact spans. Also replay sparse owner sets so
+    // the capacity check still sees every distinct (owner, group) pair.
+    let spans = if covered.count > 0
+        && (slots > MAX_OWNER_ENDS
+            || spans[covered.count..]
+                .iter()
+                .any(|span| span.start < covered.end))
+    {
+        for row in metrics.iter_mut() {
+            (row.active_ms, row.elapsed_ms, row.wait_ms) = (0, 0, 0);
+        }
+        spans
+    } else {
+        &mut spans[covered.count..]
+    };
+    // One start order suffices for every subset, including each agent's
+    // subset. Equal starts contribute the same union in any end order.
+    spans.sort_unstable_by_key(|span| span.start);
     let mut elapsed = vec![i64::MIN; stride];
     let mut waits = vec![i64::MIN; stride];
     // Compact dense indices keep common chat windows allocation-free in the
     // merge. For highly sparse sets, keep only observed agent/group pairs.
-    let slots = stride.saturating_mul(owner_count);
     let mut active = if slots <= MAX_OWNER_ENDS {
         vec![i64::MIN; slots]
     } else {

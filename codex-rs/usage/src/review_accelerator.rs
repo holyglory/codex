@@ -39,6 +39,8 @@ mod timeline;
 mod warm;
 
 pub(crate) use maintenance::maintain;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use prefix::tests::LivePrefixes;
 #[cfg(test)]
 pub(crate) use prefix::tests::build_existing_chat_prefixes;
 pub(crate) use proof::exact_record_ids;
@@ -64,6 +66,9 @@ struct Index {
     blocks: BTreeMap<String, Run>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     chat_prefixes: BTreeMap<String, prefix::ChatPrefix>,
+    #[cfg(all(test, target_os = "linux"))]
+    #[serde(skip)]
+    replay: Option<std::sync::Arc<prefix::tests::Replay>>,
 }
 
 /// The exact canonical page commitments at the last completed pass. The
@@ -111,6 +116,8 @@ pub(crate) struct Selection {
     timelines: timeline::Inputs,
     blocks: blocks::Inputs,
     chat_prefixes: BTreeMap<String, prefix::ChatPrefix>,
+    #[cfg(all(test, target_os = "linux"))]
+    replay: Option<std::sync::Arc<prefix::tests::Replay>>,
     classifications: Option<String>,
     full_contribution_window: bool,
 }
@@ -338,6 +345,10 @@ impl Selection {
         // time range. Their exclusion filters must never be window-pruned.
         self.blocks = blocks::Inputs::new(&mut index);
         self.chat_prefixes = index.chat_prefixes;
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            self.replay = index.replay;
+        }
         self.classifications = storage::digest(&descriptor.classification_files).ok();
         self.operation_proofs = index.operation_proofs;
         // Exact dimension and interval predicates are still applied by

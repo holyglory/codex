@@ -16,7 +16,43 @@ use crate::Result;
 use crate::StorageError;
 use crate::USAGE_DIRECTORY_NAME;
 
+// Dedicated Linux replay tests also read from worker threads. Keep their
+// live source read-only across those opens, including permission checks.
+#[cfg(all(test, target_os = "linux"))]
+static REPLAY_SOURCE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn read_only_replay(home: &Path) -> Result<impl Drop> {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            *REPLAY_SOURCE.lock().expect("usage replay lock poisoned") = None;
+        }
+    }
+    let root = home.join(USAGE_DIRECTORY_NAME);
+    codex_private_storage::verify_private_directory(&root).map_err(private_error)?;
+    let mut source = REPLAY_SOURCE.lock().expect("usage replay lock poisoned");
+    if source.is_some() {
+        return Err(io::Error::other("usage replay already active").into());
+    }
+    *source = Some(root);
+    Ok(Scope)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn read_only(path: &Path) -> bool {
+    REPLAY_SOURCE
+        .lock()
+        .expect("usage replay lock poisoned")
+        .as_ref()
+        .is_some_and(|root| path.starts_with(root))
+}
+
 pub(crate) fn ensure_usage_directory(root: &Path) -> Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    if read_only(root) {
+        return Err(io::Error::other("read-only usage replay").into());
+    }
     ensure_private_directory(root).map_err(private_error)?;
     ensure_private_directory(&root.join("segments")).map_err(private_error)
 }
@@ -33,6 +69,11 @@ pub(crate) fn open_append(path: &Path) -> Result<File> {
 }
 
 pub(crate) fn open_read_write(path: &Path) -> Result<File> {
+    #[cfg(all(test, target_os = "linux"))]
+    if read_only(path) {
+        protect_existing(path)?;
+        return Ok(File::open(path)?);
+    }
     prepare_parent(path)?;
     let file = OpenOptions::new()
         .create(true)
@@ -52,6 +93,14 @@ pub(crate) fn create_new(path: &Path) -> Result<File> {
 }
 
 pub(crate) fn protect_existing(path: &Path) -> Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    if read_only(path) {
+        codex_private_storage::verify_private_file(path).map_err(private_error)?;
+        if let Some(parent) = path.parent() {
+            codex_private_storage::verify_private_directory(parent).map_err(private_error)?;
+        }
+        return Ok(());
+    }
     ensure_private_file(path).map_err(private_error)?;
     protect_owned_parent(path)
 }
@@ -65,6 +114,10 @@ pub(crate) fn finish_generated(path: &Path) -> Result<()> {
 }
 
 fn prepare_parent(path: &Path) -> Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    if read_only(path) {
+        return Err(io::Error::other("read-only usage replay").into());
+    }
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

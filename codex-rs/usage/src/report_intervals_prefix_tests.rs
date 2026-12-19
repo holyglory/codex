@@ -127,6 +127,136 @@ fn restored_union_includes_late_overlaps_and_pending_lifecycle_bounds() -> Resul
 }
 
 #[test]
+fn restored_durations_extend_only_the_disjoint_tail_and_survive_another_save() -> Result<()> {
+    let range = TimeRange::all();
+    let mut fresh = IntervalAccumulator::new(range, /*cancellation*/ None);
+    let mut prefix = IntervalAccumulator::new(range, /*cancellation*/ None);
+    for fold in [&mut fresh, &mut prefix] {
+        for observation in [
+            row(),
+            IntervalObservation {
+                owner: Some("b"),
+                start: Some(5),
+                end: Some(20),
+                ..row()
+            },
+            IntervalObservation {
+                kind: Some("wait"),
+                start: Some(8),
+                end: Some(16),
+                ..row()
+            },
+        ] {
+            fold.observe_grouped(observation, /*group*/ &mut None)?;
+        }
+    }
+    let mut bytes = Vec::new();
+    prefix.save_prefix(&mut bytes)?;
+    let unchanged = IntervalAccumulator::restore_prefix(range, &mut bytes.as_slice())?;
+    let saved = &unchanged.groups.metrics[0];
+    assert_eq!(
+        (saved.active_ms, saved.elapsed_ms, saved.wait_ms),
+        (45, 35, 8)
+    );
+    assert_eq!(unchanged.finish()?.outcomes, prefix.finish()?.outcomes);
+
+    let mut restored = IntervalAccumulator::restore_prefix(range, &mut bytes.as_slice())?;
+    for fold in [&mut restored, &mut fresh] {
+        for observation in [
+            // Same owner and membership as the final saved span. Touching
+            // the boundary must not mutate the already-merged interval.
+            IntervalObservation {
+                start: Some(40),
+                end: Some(55),
+                ..row()
+            },
+            IntervalObservation {
+                kind: Some("wait"),
+                start: Some(60),
+                end: Some(80),
+                ..row()
+            },
+            IntervalObservation {
+                owner: Some("c"),
+                start: Some(48),
+                end: Some(64),
+                ..row()
+            },
+        ] {
+            fold.observe_grouped(observation, /*group*/ &mut None)?;
+        }
+    }
+    bytes.clear();
+    restored.save_prefix(&mut bytes)?;
+    let mut again = IntervalAccumulator::restore_prefix(range, &mut bytes.as_slice())?;
+    let combined = &again.groups.metrics[0];
+    assert_eq!(
+        (combined.active_ms, combined.elapsed_ms, combined.wait_ms),
+        (76, 59, 28)
+    );
+    // A row strictly after the last *start* can still overlap the prefix.
+    for fold in [&mut again, &mut fresh] {
+        fold.observe_grouped(
+            IntervalObservation {
+                kind: Some("wait"),
+                start: Some(65),
+                end: Some(85),
+                ..row()
+            },
+            /*group*/ &mut None,
+        )?;
+    }
+    let actual = again.finish()?;
+    let expected = fresh.finish()?;
+    assert_eq!(actual.outcomes, expected.outcomes);
+    assert_eq!(actual.activities, expected.activities);
+    assert_eq!(actual.facets, expected.facets);
+    Ok(())
+}
+
+#[test]
+fn prefix_uses_the_maximum_end_and_rejects_reordered_records() -> Result<()> {
+    let range = TimeRange::all();
+    let mut fold = IntervalAccumulator::new(range, /*cancellation*/ None);
+    for observation in [
+        IntervalObservation {
+            end: Some(100),
+            ..row()
+        },
+        IntervalObservation {
+            owner: Some("b"),
+            start: Some(20),
+            end: Some(30),
+            ..row()
+        },
+    ] {
+        fold.observe_grouped(observation, /*group*/ &mut None)?;
+    }
+    let mut saved = Vec::new();
+    fold.save_prefix(&mut saved)?;
+    let mut restored = IntervalAccumulator::restore_prefix(range, &mut saved.as_slice())?;
+    restored.observe_grouped(
+        IntervalObservation {
+            start: Some(40),
+            end: Some(60),
+            ..row()
+        },
+        /*group*/ &mut None,
+    )?;
+    let report = restored.finish()?;
+    let totals = &report.outcomes["totals"];
+    assert_eq!((totals.active_ms, totals.elapsed_ms), (100, 90));
+
+    let last = saved.len() - SHORT_BYTES;
+    saved[last + 4..last + 8].copy_from_slice(&(-1i32).to_le_bytes());
+    assert!(IntervalAccumulator::restore_prefix(range, &mut saved.as_slice()).is_err());
+    saved[last + 4..last + 8].copy_from_slice(&10i32.to_le_bytes());
+    saved[last - 4..last].copy_from_slice(&91u32.to_le_bytes());
+    assert!(IntervalAccumulator::restore_prefix(range, &mut saved.as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
 fn interval_prefix_rejects_bad_indices_clipping_truncation_and_overflow() -> Result<()> {
     let range = TimeRange::all();
     let mut prefix = IntervalAccumulator::new(range, /*cancellation*/ None);

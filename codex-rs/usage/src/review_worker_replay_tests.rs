@@ -7,6 +7,7 @@ use crate::Result;
 use crate::TimeRange;
 use crate::UsageFilter;
 use crate::UsageReader;
+use crate::review_accelerator::LivePrefixes;
 use crate::review_worker::TIME_LIMIT;
 
 // Exercise the real read-ahead policy in a separate process. Only the OS
@@ -17,9 +18,12 @@ fn private_startup_hints() -> Result<()> {
     let tree = std::env::var("CODEX_USAGE_REPLAY_TREE").expect("candidate source");
     assert_eq!(option_env!("CODEX_USAGE_REPLAY_TREE"), Some(tree.as_str()));
     super::limits::enforce()?;
-    let home = std::env::var_os("CODEX_USAGE_READ_HOME").expect("private home");
+    let home =
+        std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_READ_HOME").expect("private home"))
+            .canonicalize()?;
+    let _source = crate::storage_file::read_only_replay(&home)?;
     let start = Instant::now();
-    let reader = UsageReader::open_for_review(home)?;
+    let reader = UsageReader::open_for_review(&home)?;
     crate::review_accelerator::prefetch_existing(&reader.root, &reader.manifest().thread_totals);
     eprintln!("Startup hints completed in {:?}", start.elapsed());
     Ok(())
@@ -33,12 +37,27 @@ fn private_live_chat_read() -> Result<()> {
     let tree = std::env::var("CODEX_USAGE_REPLAY_TREE").expect("candidate source");
     assert_eq!(option_env!("CODEX_USAGE_REPLAY_TREE"), Some(tree.as_str()));
     super::limits::enforce()?;
-    let home = std::env::var_os("CODEX_USAGE_READ_HOME").expect("private home");
+    let home =
+        std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_READ_HOME").expect("private home"))
+            .canonicalize()?;
+    let _source = crate::storage_file::read_only_replay(&home)?;
     let current = std::env::var("CODEX_THREAD_ID").expect("current chat");
+    let prefixes = if std::env::var("CODEX_USAGE_CANDIDATE_PREFIXES").as_deref() == Ok("1") {
+        let start = Instant::now();
+        let candidate = LivePrefixes::prepare(&home)?;
+        eprintln!("Live candidate prefixes prepared in {:?}", start.elapsed());
+        Some(candidate)
+    } else {
+        None
+    };
     let mut slowest = std::time::Duration::ZERO;
+    let mut reads = 0;
     for iteration in 0..3 {
         let start = Instant::now();
         let reader = UsageReader::open_for_review(&home)?;
+        if let Some(candidate) = &prefixes {
+            candidate.install(&reader)?;
+        }
         let opened = start.elapsed();
         let end = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -48,6 +67,7 @@ fn private_live_chat_read() -> Result<()> {
         let manifest = reader.manifest();
         let mut chats: Vec<_> = manifest.thread_totals.iter().collect();
         chats.sort_by_key(|(_, totals)| std::cmp::Reverse(totals.records));
+        let sixth = chats.get(5).copied();
         chats.truncate(5);
         assert_eq!(chats.len(), 5);
         let chat = manifest
@@ -56,6 +76,8 @@ fn private_live_chat_read() -> Result<()> {
             .expect("current chat history");
         if !chats.contains(&chat) {
             chats.push(chat);
+        } else if prefixes.is_some() {
+            chats.push(sixth.expect("six distinct benchmark chats"));
         }
         eprintln!(
             "Live candidate={tree} iteration={iteration} open={opened:?} pending={}",
@@ -83,6 +105,7 @@ fn private_live_chat_read() -> Result<()> {
                 review["counts"]["operations"]
             );
             slowest = slowest.max(elapsed);
+            reads += 1;
             assert!(elapsed < TIME_LIMIT);
             assert!(review["counts"]["operations"].as_u64().unwrap() > 0);
             assert_eq!(
@@ -99,6 +122,12 @@ fn private_live_chat_read() -> Result<()> {
                 assert_eq!(summary["outputTokens"], totals.output_tokens);
             }
         }
+    }
+    if let Some(candidate) = prefixes {
+        let verified = candidate.verified();
+        eprintln!("Live reads={reads} verified candidate payloads={verified}");
+        assert_eq!(reads, 18);
+        assert!(verified > 0, "candidate payloads were never read");
     }
     let status = fs::read_to_string("/proc/self/status")?;
     let peak = status

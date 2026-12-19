@@ -6,6 +6,119 @@ use super::*;
 use crate::metadata_pages;
 use crate::review_state::invalid;
 
+/// Only the .chat payloads and their markers live in this temporary store.
+/// The immutable primary runs, typed runs and blocks remain on the live disk.
+#[cfg(target_os = "linux")]
+pub(in crate::review_accelerator) struct Replay {
+    pub(super) source: std::path::PathBuf,
+    pub(super) directory: tempfile::TempDir,
+    pub(super) verified: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct LivePrefixes {
+    replay: std::sync::Arc<Replay>,
+    prefixes: std::collections::BTreeMap<String, ChatPrefix>,
+}
+
+#[cfg(target_os = "linux")]
+impl LivePrefixes {
+    fn pin_live(root: &Path) -> Result<super::super::PinnedIndex> {
+        // The live writer can finish a new generation between load and
+        // the first pin. Retry once from a fresh, complete published index.
+        for _ in 0..2 {
+            let Some(mut index) = storage::load(root) else {
+                continue;
+            };
+            index.chat_prefixes.clear();
+            if index.runs().count() + MAX_CHATS > super::super::MAX_PINS {
+                return Err(invalid("live index exceeds candidate pin budget"));
+            }
+            let pins = index
+                .runs()
+                .map(|run| run.pin(root))
+                .collect::<Option<Vec<_>>>();
+            if let Some(pins) = pins {
+                return Ok(super::super::PinnedIndex { index, pins });
+            }
+        }
+        Err(invalid("missing or unstable live index"))
+    }
+
+    pub(crate) fn prepare(home: &Path) -> Result<Self> {
+        let reader = crate::UsageReader::open_for_review(home)?;
+        let manifest = reader.manifest();
+        let file = manifest
+            .review_projection_file
+            .as_deref()
+            .ok_or_else(|| invalid("missing live review projection"))?;
+        let (descriptor, pages) = metadata_pages::review_header(&reader.root, file)?;
+        if descriptor.watermark.sequence != manifest.watermark
+            || descriptor.watermark.byte_offset != manifest.journal_byte_offset
+        {
+            return Err(invalid("live review frontier mismatch"));
+        }
+        let temporary = std::env::temp_dir().canonicalize()?;
+        if temporary.starts_with(home.canonicalize()?) {
+            return Err(invalid("candidate directory must be outside the live home"));
+        }
+        let replay = std::sync::Arc::new(Replay {
+            source: reader.root.clone(),
+            directory: tempfile::tempdir_in(temporary)?,
+            verified: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut live = Self::pin_live(&reader.root)?;
+        live.index.replay = Some(std::sync::Arc::clone(&replay));
+        // Use the ordinary thresholds, ordering, serialization, quota and
+        // publication. All writer operations target the private directory.
+        let root = replay.directory.path();
+        let mut writer = Writer::acquire(root)?.ok_or_else(|| invalid("busy candidate writer"))?;
+        live.index.refresh_chat_prefixes(
+            &mut writer,
+            manifest,
+            &descriptor,
+            &pages,
+            Instant::now() + crate::review_worker::TIME_LIMIT,
+        )?;
+        drop(writer);
+        let prefixes = storage::load(root)
+            .ok_or_else(|| invalid("missing candidate index"))?
+            .chat_prefixes;
+        assert_eq!(prefixes.len(), MAX_CHATS, "incomplete live candidate");
+        Ok(Self { replay, prefixes })
+    }
+
+    /// Include fresh index I/O and every marker pin in the timed open.
+    /// A concurrent append can still extend or invalidate this prefix.
+    pub(crate) fn install(&self, reader: &crate::UsageReader) -> Result<()> {
+        if reader.root != self.replay.source {
+            return Err(invalid("candidate reader does not match the live source"));
+        }
+        let mut live = Self::pin_live(&reader.root)?;
+        for entry in self.prefixes.values() {
+            let pin = entry
+                .run
+                .pin(self.replay.directory.path())
+                .ok_or_else(|| invalid("candidate prefix changed during pin"))?;
+            live.pins.push(pin);
+        }
+        live.index.chat_prefixes.clone_from(&self.prefixes);
+        live.index.replay = Some(std::sync::Arc::clone(&self.replay));
+        reader
+            .review_index
+            .as_ref()
+            .ok_or_else(|| invalid("missing live review index slot"))?
+            .set(live)
+            .map_err(|_| invalid("live review index already installed"))
+    }
+
+    pub(crate) fn verified(&self) -> usize {
+        self.replay
+            .verified
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Exercise just the optional prefix pass on a private replay store whose
 /// primary runs have already been built by ordinary maintenance.
 pub(crate) fn build_existing_chat_prefixes(root: &Path) -> Result<usize> {

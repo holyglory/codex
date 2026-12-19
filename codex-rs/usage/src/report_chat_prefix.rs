@@ -15,7 +15,6 @@ use super::Response;
 use crate::Result;
 use crate::TimeRange;
 use crate::read_cancel::check;
-use crate::reader_query::query_error;
 use crate::report_query::checkpoint;
 use crate::report_query::checkpoint::put;
 use crate::report_query::checkpoint::put_json;
@@ -39,31 +38,15 @@ impl Operations {
         range: TimeRange,
         expected_operations: u64,
     ) -> Result<Self> {
-        let mut operations = Self::new(db, range, expected_operations)?;
+        let operations = Self::with_corrections(
+            db,
+            range,
+            expected_operations,
+            super::Corrections::WithSource,
+        )?;
         if operations.fallback {
             return Err(invalid("chat prefix correction capacity exceeded"));
         }
-        let mut corrections = Vec::new();
-        if !operations.corrections.is_empty() {
-            // Include record identity, sequence and observation time even
-            // when the effective labels of a new correction are unchanged.
-            let mut statement = db.prepare(
-                "SELECT to_json(c)::VARCHAR FROM selected_classifications c ORDER BY c.operation_id",
-            ).map_err(query_error)?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(query_error)?;
-            let mut count = 0;
-            for row in rows {
-                check()?;
-                put(&mut corrections, row.map_err(query_error)?.as_bytes())?;
-                count += 1;
-            }
-            if count != operations.corrections.len() {
-                return Err(invalid("incomplete chat prefix corrections"));
-            }
-        }
-        operations.prefix = Some(corrections);
         Ok(operations)
     }
 
@@ -181,6 +164,9 @@ impl Operations {
             return Err(invalid("invalid chat prefix counters"));
         }
         operations.metrics = metrics;
+        // Keep the remaining count and model flag together. Repeated
+        // operations need neither the group labels nor the full ID strings.
+        let mut remaining = Vec::with_capacity(groups);
         for index in 0..groups {
             check()?;
             let group: Group = take_json(input)?;
@@ -196,6 +182,7 @@ impl Operations {
             {
                 return Err(invalid("invalid chat prefix statistics"));
             }
+            remaining.push((counts[0], dimensions[3] == Some("model_request")));
             operations.statistics.groups[index].counts = counts;
         }
         let (direct, extra) = take(input)?.as_chunks::<6>();
@@ -233,7 +220,6 @@ impl Operations {
             });
         }
 
-        let mut counts = vec![0_u64; groups];
         let mut seen = vec![false; responses.len()];
         operations.direct.clear();
         operations.direct.reserve(direct.len() + 1024);
@@ -248,17 +234,18 @@ impl Operations {
             let referenced = flags & REFERENCED != 0;
             let total = flags & TOTAL != 0;
             let missing = flags & MISSING != 0;
-            let name = operations.operation_ids.name(index as u32);
             let mut model = false;
             if observed {
-                if group as usize >= groups || missing || (total && !referenced) {
+                let Some((count, is_model)) = remaining.get_mut(group as usize) else {
                     return Err(invalid("invalid chat prefix operation group"));
+                };
+                if *count == 0 || missing || (total && !referenced) {
+                    return Err(invalid("invalid chat prefix operation"));
                 }
-                model = operations.statistics.groups[group as usize].dimensions[3].as_deref()
-                    == Some("model_request");
+                *count -= 1;
+                model = *is_model;
                 operations.observed += 1;
-                counts[group as usize] += 1;
-                operations.bytes += name.len();
+                operations.bytes += operations.operation_ids.byte_len(index as u32);
                 if let Some(id) = response {
                     let entry = operations
                         .responses
@@ -266,7 +253,7 @@ impl Operations {
                         .ok_or_else(|| invalid("invalid chat prefix response link"))?;
                     entry.unique = (!seen[id as usize]).then_some(index as u32);
                     seen[id as usize] = true;
-                    operations.bytes += operations.response_ids.name(id).len();
+                    operations.bytes += operations.response_ids.byte_len(id);
                 }
             } else {
                 if group != 0
@@ -277,9 +264,10 @@ impl Operations {
                     return Err(invalid("invalid chat prefix reserved ID"));
                 }
                 if index >= operations.corrections.len() {
-                    operations.bytes += name.len();
+                    operations.bytes += operations.operation_ids.byte_len(index as u32);
                 }
                 if missing {
+                    let name = operations.operation_ids.name(index as u32);
                     operations.bytes += name.len();
                     operations.missing.insert(name.to_owned());
                 }
@@ -301,15 +289,12 @@ impl Operations {
                 if !operations.responses[index].referenced {
                     return Err(invalid("invalid chat prefix reserved response"));
                 }
-                operations.bytes += operations.response_ids.name(index as u32).len();
+                operations.bytes += operations.response_ids.byte_len(index as u32);
             }
         }
         if operations.observed != observed
             || operations.bytes != bytes
-            || counts
-                .iter()
-                .zip(&operations.statistics.groups)
-                .any(|(&n, group)| n != group.counts[0])
+            || remaining.iter().any(|&(n, _)| n != 0)
         {
             return Err(invalid("inconsistent chat prefix counters"));
         }

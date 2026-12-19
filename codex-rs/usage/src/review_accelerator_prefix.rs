@@ -51,7 +51,7 @@ fn binding(
     measurements: &[String],
 ) -> Option<String> {
     storage::digest(&(
-        "chat-prefix-v1",
+        "chat-prefix-v2",
         thread,
         selected.classifications.as_deref()?,
         timelines,
@@ -104,6 +104,11 @@ impl Selection {
         ]
         .concat();
         let _blocks = self.blocks(root, thread, &files)?;
+        #[cfg(all(test, target_os = "linux"))]
+        let root = self
+            .replay
+            .as_ref()
+            .map_or(root, |replay| replay.directory.path());
         let _pin = entry.run.pin(root)?;
         files.sort_unstable();
         if entry.run.sources(root).ok()? != files || entry.run.data_bytes() > MAX_BYTES {
@@ -122,6 +127,12 @@ impl Selection {
         }
         if checksum.finalize().to_hex().as_str() != entry.checksum {
             return None;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(replay) = &self.replay {
+            replay
+                .verified
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Some((entry.timelines, entry.measurements, bytes))
     }
@@ -251,9 +262,15 @@ impl Index {
         }
         let before = storage::digest(&self.chat_prefixes)?;
         let mut interrupted = false;
+        let input = writer.root;
+        #[cfg(all(test, target_os = "linux"))]
+        let input = self
+            .replay
+            .as_ref()
+            .map_or(input, |replay| replay.source.as_path());
         if !largest.is_empty()
             && !writer.full()
-            && let Some(inputs) = Inputs::prepare(writer.root, self, descriptor, pages)
+            && let Some(inputs) = Inputs::prepare(input, self, descriptor, pages)
         {
             let Inputs {
                 selected,
@@ -286,7 +303,7 @@ impl Index {
                     break;
                 };
                 let Ok(Some(bytes)) = crate::report_query::build_chat_prefix(
-                    writer.root,
+                    input,
                     &selected,
                     descriptor,
                     thread,

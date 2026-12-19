@@ -702,6 +702,7 @@ command = ["bash", "-ec", "test -s codex-rs/target/review-thread-id; export CODE
 [test.large-chat-startup]
 timeout_seconds = 1800
 [test.large-chat-startup.env]
+CODEX_USAGE_CANDIDATE_PREFIXES = "1"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-scan-safety-1779"

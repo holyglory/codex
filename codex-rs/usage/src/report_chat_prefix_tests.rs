@@ -1,6 +1,7 @@
 use pretty_assertions::assert_eq;
 
 use super::*;
+use crate::reader_query::query_error;
 use crate::report_query::chat_operations::GroupCache;
 use crate::report_query::timeline_scan::BorrowedOperation;
 
@@ -17,12 +18,12 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
          ) c(record_id, operation_id, source_sequence, observed_at_ms, phase, activity, classification)",
     ).map_err(query_error)?;
     let range = TimeRange::all();
-    let mut prefix = Operations::for_prefix(&db, range, /*expected_operations*/ 5)?;
-    let add = |ops: &mut Operations, operation_id: &str, response_id: &str| {
+    let mut prefix = Operations::for_prefix(&db, range, /*expected_operations*/ 6)?;
+    let add = |ops: &mut Operations, kind: &str, operation_id: &str, response_id: &str| {
         let row = BorrowedOperation {
             operation_id,
             response_id: Some(response_id),
-            kind: "model_request",
+            kind,
             thread_id: Some("thread"),
             repository_id: None,
             tool: None,
@@ -43,11 +44,12 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
         };
         ops.observe(&row, &mut GroupCache::<()>::default(), |_, _| Ok(()))
     };
-    add(&mut prefix, "direct", "first")?;
-    add(&mut prefix, "alias", "second")?;
-    add(&mut prefix, "collision-a", "shared")?;
-    add(&mut prefix, "collision-b", "shared")?;
-    add(&mut prefix, "later", "later-response")?;
+    add(&mut prefix, "model_request", "direct", "first")?;
+    add(&mut prefix, "model_request", "alias", "second")?;
+    add(&mut prefix, "tool", "read-α", "tool-response")?;
+    add(&mut prefix, "model_request", "collision-a", "shared")?;
+    add(&mut prefix, "model_request", "collision-b", "shared")?;
+    add(&mut prefix, "model_request", "later", "later-response")?;
     let token = BorrowedMetric {
         record_id: "r",
         observed_at_ms: 20,
@@ -138,11 +140,11 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
         ("new", "gap-response"),
     ] {
         let mut restored = restore()?;
-        add(&mut restored, operation, response)?;
+        add(&mut restored, "model_request", operation, response)?;
         assert!(restored.prefix_invalid());
     }
     let mut restored = restore()?;
-    add(&mut restored, "tail", "tail-response")?;
+    add(&mut restored, "model_request", "tail", "tail-response")?;
     assert!(!restored.prefix_invalid());
     restored.observe_token(
         &BorrowedMetric {
@@ -173,7 +175,7 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(query_error)?;
-    assert_eq!(counts, (6, 60));
+    assert_eq!(counts, (7, 70));
     assert!(Operations::restore_prefix(&db, range, &mut &saved[..saved.len() - 1]).is_err());
     db.execute_batch(
         "UPDATE selected_classifications SET source_sequence=3 WHERE operation_id='direct'",

@@ -1,5 +1,5 @@
-//! Restore the original union inputs, not finalized durations. Later records
-//! can fill gaps or overlap any earlier span, even across different agents.
+//! Save exact union durations for the common disjoint tail. Keep the sorted
+//! inputs too, since later records may fill gaps or overlap any earlier span.
 use super::*;
 use crate::report_query::checkpoint::MAX_BYTES;
 use crate::report_query::checkpoint::put;
@@ -15,7 +15,7 @@ type Metadata = (
     Vec<String>,
     Option<Observations>,
     Vec<(Owner, Membership)>,
-    usize,
+    Covered,
 );
 
 fn number<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
@@ -27,12 +27,29 @@ fn number<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
 }
 
 impl IntervalAccumulator<'static> {
-    pub(crate) fn save_prefix(&self, out: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn save_prefix(&mut self, out: &mut Vec<u8>) -> Result<()> {
         check(self.cancellation)?;
         let available = MAX_BYTES.saturating_sub(out.len());
         if self.spans.len() > available / SHORT_BYTES {
             return Err(invalid("interval prefix exceeds checkpoint capacity"));
         }
+        let cancellation = self.cancellation;
+        merge(
+            &mut self.groups.metrics,
+            &mut self.spans,
+            self.covered,
+            self.owners.len(),
+            || check(cancellation),
+        )?;
+        self.covered = Covered {
+            count: self.spans.len(),
+            end: self
+                .spans
+                .iter()
+                .map(|span| span.end)
+                .max()
+                .unwrap_or(i64::MIN),
+        };
         // The first Unix timestamp usually needs a full endpoint pair.
         // Reserve once, without ever growing this buffer beyond the budget.
         let mut bytes = Vec::new();
@@ -88,7 +105,7 @@ impl IntervalAccumulator<'static> {
                 self.owners.labels(),
                 &self.pending,
                 targets,
-                self.spans.len(),
+                self.covered,
             ),
         )?;
         self.groups.save_prefix(out)?;
@@ -97,7 +114,8 @@ impl IntervalAccumulator<'static> {
 
     pub(crate) fn restore_prefix(range: TimeRange, input: &mut &[u8]) -> Result<Self> {
         crate::read_cancel::check()?;
-        let (consumed, names, pending, targets, count): Metadata = take_json(input)?;
+        let (consumed, names, pending, targets, covered): Metadata = take_json(input)?;
+        let count = covered.count;
         let owners = Dictionary::from_labels(names)?;
         if count > MAX_SPANS
             || count > consumed
@@ -126,7 +144,10 @@ impl IntervalAccumulator<'static> {
                 || row.wait_unknown > row.wait_observations
                 || row.active_unknown > row.execution_observations
                 || row.active_unknown != row.elapsed_unknown
-                || (row.active_ms, row.elapsed_ms, row.wait_ms) != (0, 0, 0)
+                || row.active_ms > row.elapsed_ms.saturating_mul(owners.len() as u64)
+                || row.elapsed_ms > groups.metrics[0].elapsed_ms
+                || row.active_ms > groups.metrics[0].active_ms
+                || row.wait_ms > groups.metrics[0].wait_ms
                 || row
                     .unknown_reasons
                     .values()
@@ -147,6 +168,7 @@ impl IntervalAccumulator<'static> {
         }
         let mut result = Self {
             consumed,
+            covered,
             owners,
             pending,
             groups,
@@ -157,6 +179,7 @@ impl IntervalAccumulator<'static> {
         // the saved count doubles the span buffer on the very next row.
         result.reserve(count + 4096)?;
         let mut previous = 0i64;
+        let mut latest = i64::MIN;
         for index in 0..count {
             if index.is_multiple_of(4096) {
                 crate::read_cancel::check()?;
@@ -181,9 +204,14 @@ impl IntervalAccumulator<'static> {
                     .ok_or_else(|| invalid("interval prefix end overflow"))?;
                 (start, end)
             };
-            if start >= end || start < range.start_ms() || end > range.end_ms() {
+            if start >= end
+                || start < range.start_ms()
+                || end > range.end_ms()
+                || (index != 0 && start < previous)
+            {
                 return Err(invalid("invalid interval prefix bounds"));
             }
+            latest = latest.max(end);
             result.spans.push(Span {
                 start,
                 end,
@@ -192,8 +220,18 @@ impl IntervalAccumulator<'static> {
             });
             previous = start;
         }
-        if !data.is_empty() {
-            return Err(invalid("trailing interval prefix data"));
+        let width = result
+            .spans
+            .first()
+            .map_or(0, |span| latest.abs_diff(span.start));
+        let totals = &result.groups.metrics[0];
+        if !data.is_empty()
+            || latest != covered.end
+            || totals.elapsed_ms > width
+            || totals.wait_ms > width
+            || (count > 0 && totals.elapsed_ms == 0 && totals.wait_ms == 0)
+        {
+            return Err(invalid("inconsistent interval prefix coverage"));
         }
         Ok(result)
     }

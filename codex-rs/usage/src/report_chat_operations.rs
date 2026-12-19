@@ -155,11 +155,25 @@ pub(super) struct Operations {
     prefix: Option<Vec<u8>>,
 }
 
+enum Corrections {
+    Labels,
+    WithSource,
+}
+
 impl Operations {
     pub(super) fn new(
         connection: &Connection,
         range: TimeRange,
         expected_operations: u64,
+    ) -> Result<Self> {
+        Self::with_corrections(connection, range, expected_operations, Corrections::Labels)
+    }
+
+    fn with_corrections(
+        connection: &Connection,
+        range: TimeRange,
+        expected_operations: u64,
+        corrections: Corrections,
     ) -> Result<Self> {
         check()?;
         let expected: usize = connection
@@ -182,33 +196,43 @@ impl Operations {
             metrics: 0,
             bytes: 0,
             fallback: expected > MAX_GROUPS,
-            prefix: None,
+            prefix: matches!(corrections, Corrections::WithSource).then(Vec::new),
         };
         if expected == 0 || operations.fallback {
             return Ok(operations);
         }
-        let mut statement = connection
-            .prepare(
+        // Derive the labels and their full source evidence from one ordered
+        // scan. An otherwise identical correction can have a new sequence.
+        let query = match corrections {
+            Corrections::Labels => {
                 "SELECT operation_id,phase,activity,classification
-                 FROM selected_classifications ORDER BY operation_id",
-            )
-            .map_err(query_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    [row.get::<_, Option<String>>(1)?, row.get(2)?, row.get(3)?],
-                ))
-            })
-            .map_err(query_error)?;
-        for (index, row) in rows.enumerate() {
+                FROM selected_classifications ORDER BY operation_id"
+            }
+            Corrections::WithSource => {
+                "SELECT operation_id,phase,activity,classification,to_json(c)::VARCHAR
+                FROM selected_classifications c ORDER BY c.operation_id"
+            }
+        };
+        let mut statement = connection.prepare(query).map_err(query_error)?;
+        let mut rows = statement.query([]).map_err(query_error)?;
+        while let Some(row) = rows.next().map_err(query_error)? {
+            let index = operations.corrections.len();
             if index.is_multiple_of(1024) {
                 check()?;
             }
             if index >= expected {
                 return Err(invalid("unexpected chat classifications"));
             }
-            let (id, fields) = row.map_err(query_error)?;
+            let id = row.get::<_, String>(0).map_err(query_error)?;
+            let fields: [Option<String>; 3] = [
+                row.get(1).map_err(query_error)?,
+                row.get(2).map_err(query_error)?,
+                row.get(3).map_err(query_error)?,
+            ];
+            if let Some(prefix) = &mut operations.prefix {
+                let source = row.get::<_, String>(4).map_err(query_error)?;
+                super::checkpoint::put(prefix, source.as_bytes())?;
+            }
             operations.bytes += id.len() + fields.iter().flatten().map(String::len).sum::<usize>();
             if operations.bytes > MAX_BYTES {
                 operations.fallback = true;

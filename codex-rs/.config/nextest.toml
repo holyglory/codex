@@ -222,7 +222,9 @@ filter = 'package(codex-exec) & binary(=all) & test(=suite::daybreak::exec_resum
 threads-required = "num-test-threads"
 
 [[profile.local.overrides]]
-# These fixtures publish independent databases and compare multiple reviews.
+# These fixtures publish independent databases or compare multiple reviews.
+# Both prepared-window cases compare 20 windows across five scopes before
+# checking operation pages. Keep all scope and boundary assertions enabled.
 # The fixture budget is separate from the per-request deadline.
 filter = '''
     package(codex-usage) & (
@@ -235,6 +237,8 @@ filter = '''
         test(=review_projection::tests::provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns) |
         test(=review_retention::tests::raw_index_origins_survive_mixed_retirement_and_cumulative_republication) |
         test(=review_retention::tests::signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resume) |
+        test(=prepared_window_matches_raw_summary_across_corrections_and_scopes) |
+        test(=prepared_window_matches_raw_summary_after_publication) |
         test(=report_preserves_context_cost_provenance_and_union_intervals)
     )'''
 slow-timeout = { period = "1m", terminate-after = 3 }
