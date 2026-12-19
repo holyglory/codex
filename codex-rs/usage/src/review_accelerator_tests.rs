@@ -499,6 +499,28 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     // Its query object and lazy block readers are gone before maintenance.
     let leased = UsageReader::open_for_review(directory.path())?;
     assert_eq!(leased.performance_review(all, &thread)?, lifetime_before);
+    // Independent leases of the same store must not retain four copies
+    // of every marker. Each still selects its own time and thread scope.
+    #[cfg(unix)]
+    let mut peers = {
+        let held = leased.review_index.as_ref().unwrap().get().unwrap();
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let peer = UsageReader::open_for_review(directory.path())?;
+            let sources = crate::report_sources::Sources::for_window(&peer, later, &another)?;
+            assert!(sources.clustered.is_some());
+            let shared = peer.review_index.as_ref().unwrap().get().unwrap();
+            assert_eq!(held.pins.len(), shared.pins.len());
+            assert!(
+                held.pins
+                    .iter()
+                    .zip(&shared.pins)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            );
+            readers.push(peer);
+        }
+        readers
+    };
     assert_eq!(fs::read(root.join("manifest.json"))?, canonical);
     assert_eq!(
         UsageReader::open_at(&root)?.performance_review(window, &thread)?,
@@ -648,14 +670,29 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     // One damaged supplement disqualifies the shortcut, without affecting
     // either full cluster or the published report.
     let damaged = root.join("segments").join(&supplements[1]);
+    let refreshed = UsageReader::open_for_review(directory.path())?;
+    assert_eq!(refreshed.performance_review(all, &thread)?, expected);
+    #[cfg(unix)]
+    {
+        let old = leased.review_index.as_ref().unwrap().get().unwrap();
+        let new = refreshed.review_index.as_ref().unwrap().get().unwrap();
+        assert!(new.pins.len() > old.pins.len());
+        assert!(
+            old.pins
+                .iter()
+                .all(|a| new.pins.iter().any(|b| Arc::ptr_eq(a, b)))
+        );
+    }
     fs::write(&damaged, b"truncated")?;
     let fallback = selection(&root, &current, all, &thread).unwrap();
     assert_eq!(fallback.contributions, both.contributions);
     assert_eq!(fallback.measurement_files(&fallback.contributions), None);
-    assert_eq!(
-        UsageReader::open_at(&root)?.performance_review(all, &thread)?,
-        expected
-    );
+    // A live lock is not evidence that the file is still intact.
+    let checked = UsageReader::open_for_review(directory.path())?;
+    assert_eq!(checked.performance_review(all, &thread)?, expected);
+    assert!(checked.review_index.as_ref().unwrap().get().is_none());
+    drop(checked);
+    drop(refreshed);
     drop(fallback);
     // Removing only one immutable input disqualifies exactly its whole run.
     current.contribution_fragments.remove(0);
@@ -728,6 +765,16 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         assert_eq!(leased.performance_review(later, &another)?, another_before);
     }
     drop(leased);
+    #[cfg(unix)]
+    {
+        let last = peers.pop().unwrap();
+        drop(peers);
+        assert!(!maintain(&root)?);
+        assert!(old.is_file());
+        assert!(old_measurements.is_file());
+        assert_eq!(last.performance_review(later, &another)?, another_before);
+        drop(last);
+    }
     assert!(!maintain(&root)?);
     assert!(!old.exists());
     assert!(!old_measurements.exists());

@@ -34,12 +34,8 @@ impl LivePrefixes {
             if index.runs().count() + MAX_CHATS > super::super::MAX_PINS {
                 return Err(invalid("live index exceeds candidate pin budget"));
             }
-            let pins = index
-                .runs()
-                .map(|run| run.pin(root))
-                .collect::<Option<Vec<_>>>();
-            if let Some(pins) = pins {
-                return Ok(super::super::PinnedIndex { index, pins });
+            if let Some(pinned) = super::super::PinnedIndex::retain(root, index) {
+                return Ok(pinned);
             }
         }
         Err(invalid("missing or unstable live index"))
@@ -100,7 +96,7 @@ impl LivePrefixes {
                 .run
                 .pin(self.replay.directory.path())
                 .ok_or_else(|| invalid("candidate prefix changed during pin"))?;
-            live.pins.push(pin);
+            live.pins.push(std::sync::Arc::new(pin));
         }
         live.index.chat_prefixes.clone_from(&self.prefixes);
         live.index.replay = Some(std::sync::Arc::clone(&self.replay));

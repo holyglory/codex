@@ -5,6 +5,11 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::Weak;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -224,10 +229,66 @@ impl Index {
 /// lazy supplements and ID filters, until the reader releases its snapshot.
 pub(crate) struct PinnedIndex {
     index: Index,
-    pins: Vec<File>,
+    pins: Vec<Arc<File>>,
 }
 
 const MAX_PINS: usize = 512;
+
+impl PinnedIndex {
+    fn retain(root: &Path, index: Index) -> Option<Self> {
+        let count = index.runs().count();
+        if count > MAX_PINS {
+            return None;
+        }
+        // Only live readers own locks. Leave at least half the inherited
+        // descriptors for active queries, their independent pins and IPC.
+        #[cfg(unix)]
+        static LIVE: Mutex<BTreeMap<(u64, u64), Weak<File>>> = Mutex::new(BTreeMap::new());
+        #[cfg(unix)]
+        let budget = {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: getrlimit writes the current limits into our stack value.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == -1 {
+                return None;
+            }
+            let budget = usize::try_from(limit.rlim_cur / 2)
+                .unwrap_or(usize::MAX)
+                .min(4 * MAX_PINS);
+            if count > budget {
+                return None;
+            }
+            LIVE.lock().ok()?.retain(|_, pin| pin.strong_count() != 0);
+            budget
+        };
+        let mut pins = Vec::with_capacity(count);
+        for run in index.runs() {
+            crate::read_cancel::check().ok()?;
+            // Revalidate both stamps and acquire the shared lock first.
+            // Coalesce only identical open markers, never a reused path.
+            let pin = Arc::new(run.pin(root)?);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let marker = pin.metadata().ok()?;
+                let key = (marker.dev(), marker.ino());
+                let mut live = LIVE.lock().ok()?;
+                if let Some(existing) = live.get(&key).and_then(Weak::upgrade) {
+                    pins.push(existing);
+                    continue;
+                }
+                if live.len() >= budget {
+                    return None;
+                }
+                live.insert(key, Arc::downgrade(&pin));
+            }
+            pins.push(pin);
+        }
+        Some(Self { index, pins })
+    }
+}
 
 impl std::fmt::Debug for PinnedIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -266,19 +327,12 @@ pub(crate) fn for_reader(
     let selected = index
         .clone()
         .select(root, descriptor, pages, range, filter)?;
-    if selected.full_contribution_window() && index.runs().count() <= MAX_PINS {
-        let pins = index
-            .runs()
-            .map(|run| {
-                crate::read_cancel::check().ok()?;
-                run.pin(root)
-            })
-            .collect::<Option<Vec<_>>>();
-        if let Some(pins) = pins {
-            // A racing first request can win. Never hold a lock across I/O
-            // or turn failure to retain optional inputs into a failed read.
-            let _ = slot.set(PinnedIndex { index, pins });
-        }
+    if selected.full_contribution_window()
+        && let Some(pinned) = PinnedIndex::retain(root, index)
+    {
+        // A racing first request can win. Never hold a lock across I/O
+        // or turn failure to retain optional inputs into a failed read.
+        let _ = slot.set(pinned);
     }
     Some(selected)
 }
