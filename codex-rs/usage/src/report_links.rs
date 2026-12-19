@@ -94,12 +94,14 @@ fn shared_projection(keys: &str, responses: bool, operation_keys: OperationKeys)
         )
     } else if responses {
         (
-            // Establish uniqueness on the key alone. The sole matching
-            // operation already contains the complete tuple, including NULLs.
+            // Count every matching operation. Also filter the probe side
+            // explicitly so rows without a response can skip the wide
+            // work and activity read before the semijoin.
             "WITH response_links AS NOT MATERIALIZED (
                     SELECT response_id,operation_id,work_native_project_id,workstream_id,
                            work_outcome_id,phase,activity,classification
-                    FROM selected_operations SEMI JOIN (
+                    FROM (SELECT * FROM selected_operations WHERE response_id IS NOT NULL) o
+                    SEMI JOIN (
                         SELECT response_id FROM selected_operations WHERE response_id IS NOT NULL
                         GROUP BY response_id HAVING count(*)=1
                     ) USING (response_id))",

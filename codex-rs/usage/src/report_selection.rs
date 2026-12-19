@@ -530,18 +530,24 @@ pub(super) struct Links {
 
 /// Keep every matching response, including collisions, until the consumer
 /// checks ambiguity. Direct and response references are independent.
-pub(super) fn linked_operations(connection: &Connection) -> Result<Links> {
-    let (direct, responses, needs_lookup): (bool, bool, bool) = connection
-        .query_row(
-            &format!(
-                "SELECT count(operation_id)>0, count(response_id)>0,
-            count(*) FILTER (WHERE operation_id IS NOT NULL AND work_native_project_id IS NULL
-                AND ({TOKEN_PREDICATE}))>0 FROM selected_contributions"
-            ),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(query_error)?;
+pub(super) fn linked_operations(key_probe: Option<&Connection>) -> Result<Links> {
+    let (direct, responses, needs_lookup): (bool, bool, bool) = match key_probe {
+        Some(connection) => connection
+            .query_row(
+                &format!(
+                    "SELECT count(operation_id)>0, count(response_id)>0,
+                     count(*) FILTER (WHERE operation_id IS NOT NULL AND work_native_project_id IS NULL
+                         AND ({TOKEN_PREDICATE}))>0 FROM selected_contributions"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(query_error)?,
+        // The global worker can check operation coverage by row count
+        // without reading every measurement just to prune these keys.
+        // Keep both predicates and the exact lookup for any missing rows.
+        None => (true, true, true),
+    };
     let mut keys = Vec::new();
     for (present, field) in [(direct, "operation_id"), (responses, "response_id")] {
         if present {

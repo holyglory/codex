@@ -1104,7 +1104,7 @@ impl ReportQuery {
             }
         } else if compressed_metrics {
             profile.stage("operation_link_selection", || {
-                selection::linked_operations(&connection)
+                selection::linked_operations((!complete_global).then_some(&connection))
             })?
         } else {
             selection::Links {
