@@ -1,5 +1,8 @@
 use std::io::IsTerminal;
 
+use codex_protocol::account::PlanType;
+use codex_protocol::auth::AuthMode;
+use codex_tui::plan_type_display_name;
 use owo_colors::OwoColorize;
 use owo_colors::Style;
 use unicode_width::UnicodeWidthStr;
@@ -43,6 +46,7 @@ pub(super) fn print(mut entries: Vec<AccountListEntry<'_>>) {
             "BANKED RESETS",
             "LIMITS",
             "RESET IN",
+            "PLAN",
             "TURN SUCCESS",
         ]);
     }
@@ -136,6 +140,26 @@ pub(super) fn print(mut entries: Vec<AccountListEntry<'_>>) {
             } else {
                 row.extend(std::iter::repeat_n(("unknown".to_string(), plain), 3));
             }
+            let live_plan = entry
+                .limits
+                .and_then(limits::AccountLimitsJson::observed_codex_bucket)
+                .and_then(|bucket| bucket.plan_type)
+                .filter(|plan| *plan != PlanType::Unknown);
+            let plan = if let Some(plan) = live_plan {
+                plan_type_display_name(plan)
+            } else if account.auth_mode == AuthMode::ApiKey {
+                "n/a".to_string()
+            } else if let Some(plan) = account
+                .token_plan
+                .into_iter()
+                .chain(account.plan_type.map(PlanType::from))
+                .find(|plan| *plan != PlanType::Unknown)
+            {
+                format!("{} (saved)", plan_type_display_name(plan))
+            } else {
+                "unknown".to_string()
+            };
+            row.push((plan, plain));
             let rate = match entry.turn_success_rate {
                 Some(rate) => {
                     let percent = rate

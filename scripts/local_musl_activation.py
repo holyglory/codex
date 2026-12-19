@@ -261,12 +261,13 @@ def qualify(args, run_id):
         list_command, env=list_env, text=True, timeout=150
     ).splitlines()
     require(
-        len(table) > 1
-        and table[0].endswith("TURN SUCCESS")
+        len(table) == len(listed) + 1
+        and re.split(r" {2,}", table[0])[-3:] == ["RESET IN", "PLAN", "TURN SUCCESS"]
         and all(
-            re.search(r"\s\d+/\d+,(?:\d+(?:\.\d+)?%|n/a)$", line) for line in table[1:]
+            re.search(r"  \S+(?: \S+)*  +\d+/\d+,(?:\d+(?:\.\d+)?%|n/a)$", line)
+            for line in table[1:]
         ),
-        "The installed CLI did not display a turn success rate on each row",
+        "The installed CLI did not display a plan and turn success rate on each row",
     )
     require(
         resource.prlimit(serving["pid"], resource.RLIMIT_NOFILE) == (NOFILE, NOFILE)
@@ -305,6 +306,7 @@ def qualify(args, run_id):
             "serving_nofile": owner["servingNofile"],
             "account_pool_size": count,
             "accounts_with_turn_success_rate": len(listed),
+            "accounts_with_plan_column": len(table) - 1,
             "account_routing_usage_threshold_percent": ACCOUNT_USAGE_THRESHOLD_PERCENT,
         },
         "reminder-restart.json": reminder_proof,
@@ -320,7 +322,7 @@ def qualify(args, run_id):
                     "expected_result": (
                         "The installed daemon serves the release with 524288 open files "
                         "and a five-account routing pool with a 90% usage threshold. "
-                        "The installed CLI reports the turn success rate for every account."
+                        "The installed CLI displays the plan and turn success rate for every account."
                     ),
                     "evidence_refs": [f"run/{run_id}/{check}"],
                 },

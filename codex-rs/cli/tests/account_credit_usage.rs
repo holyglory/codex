@@ -1,15 +1,24 @@
 use std::path::Path;
 
 use anyhow::Result;
+use app_test_support::write_managed_chatgpt_profiles;
 use chrono::DateTime;
 use codex_account_registry::AccountMetadata;
 use codex_account_registry::AccountRegistry;
 use codex_account_registry::AccountTurnOutcome;
 use codex_account_registry::RegistryStore;
 use codex_protocol::auth::AuthMode;
+use codex_protocol::auth::KnownPlan;
+use codex_protocol::auth::PlanType;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
+use wiremock::Mock;
+use wiremock::MockServer;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::header;
+use wiremock::matchers::method;
+use wiremock::matchers::path;
 
 fn account_command(codex_home: &Path) -> Result<assert_cmd::Command> {
     let mut command = assert_cmd::Command::new(codex_utils_cargo_bin::cargo_bin("codex")?);
@@ -175,6 +184,8 @@ async fn account_tables_preserve_unicode_alignment_notes_and_command_order() -> 
         account.credit_usage_enabled = credit_usage_enabled;
         accounts.push(account);
     }
+    accounts[0].plan_type = Some(PlanType::Known(KnownPlan::Plus));
+    accounts[1].auth_mode = AuthMode::ApiKey;
     let store = RegistryStore::new(codex_home.path());
     let sqlite = codex_state::SqliteConfig::new_for_testing(codex_home.path().try_into()?);
     let alpha = accounts[0].id.clone();
@@ -202,10 +213,10 @@ async fn account_tables_preserve_unicode_alignment_notes_and_command_order() -> 
         .stdout
         .clone();
     insta::assert_snapshot!(String::from_utf8(output)?, @r"
-    ALIAS   PRIORITY  NOTE       CREDITS  CREDIT USE  BANKED RESETS  LIMITS                           RESET IN  TURN SUCCESS
-     beta   10                   unknown  disabled    unknown        unknown (credentialUnavailable)  unknown   0/1,0%
-    *alpha  1000      東京 team  unknown  enabled     unknown        unknown (credentialUnavailable)  unknown   2/3,66.7%
-     gamma  1000      short      unknown  disabled    unknown        unknown (credentialUnavailable)  unknown   0/0,n/a
+    ALIAS   PRIORITY  NOTE       CREDITS  CREDIT USE  BANKED RESETS  LIMITS                           RESET IN  PLAN          TURN SUCCESS
+     beta   10                   unknown  disabled    unknown        unknown (credentialUnavailable)  unknown   n/a           0/1,0%
+    *alpha  1000      東京 team  unknown  enabled     unknown        unknown (credentialUnavailable)  unknown   Plus (saved)  2/3,66.7%
+     gamma  1000      short      unknown  disabled    unknown        unknown (credentialUnavailable)  unknown   unknown       0/0,n/a
     ");
     let output = account_command(codex_home.path())?
         .args(["list", "--json"])
@@ -270,5 +281,65 @@ async fn account_tables_preserve_unicode_alignment_notes_and_command_order() -> 
      gamma  1000
      beta   10
     ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_list_shows_each_live_plan_and_marks_unavailable_claims_as_saved() -> Result<()> {
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir()?;
+    write_managed_chatgpt_profiles(home.path(), &[("alpha", 1), ("beta", 2), ("gamma", 3)])?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"\n",
+            server.uri()
+        ),
+    )?;
+    let store = RegistryStore::new(home.path());
+    let initial = store.read()?;
+    let saved = store.compare_and_swap(initial.generation, |registry| {
+        registry.accounts[0].plan_type = Some(PlanType::Known(KnownPlan::Free));
+        registry.accounts[2].enabled = false;
+    })?;
+    for (alias, plan) in [("alpha", "plus"), ("beta", "promax")] {
+        Mock::given(method("GET"))
+            .and(path("/backend-api/wham/usage"))
+            .and(header("authorization", format!("Bearer {alias}-access")))
+            .respond_with(ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
+                "plan_type": plan,
+                "rate_limit": {"allowed": true, "limit_reached": false,
+                    "primary_window": {"used_percent": 25, "limit_window_seconds": 18000,
+                                       "reset_after_seconds": 0, "reset_at": 0}},
+                "rate_limit_reset_credits": {"available_count": 0}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+    }
+    let output = account_command(home.path())?.arg("list").assert().success();
+    insta::assert_snapshot!(String::from_utf8_lossy(&output.get_output().stdout), @r"
+    ALIAS   PRIORITY  CREDITS  CREDIT USE  BANKED RESETS  LIMITS              RESET IN  PLAN             TURN SUCCESS
+    *alpha  1         unknown  disabled    none           25%                 unknown   Plus             0/0,n/a
+     beta   2         unknown  disabled    none           25%                 unknown   Pro 500          0/0,n/a
+     gamma  3         unknown  disabled    unknown        unknown (disabled)  unknown   Pro 200 (saved)  0/0,n/a
+    ");
+    let json = account_command(home.path())?
+        .args(["list", "--json"])
+        .assert()
+        .success();
+    let json: Value = serde_json::from_slice(&json.get_output().stdout)?;
+    let alpha = &json["accounts"][0];
+    assert_eq!(alpha["planType"], "free");
+    assert_eq!(alpha["limits"]["buckets"][0]["plan_type"], "plus");
+    assert_eq!(store.read()?, saved);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .len(),
+        4
+    );
     Ok(())
 }

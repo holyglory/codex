@@ -361,6 +361,17 @@ pub(super) fn window_usage_label(window: Option<&RateLimitWindow>) -> String {
     }
 }
 
+impl AccountLimitsJson {
+    pub(super) fn observed_codex_bucket(&self) -> Option<&RateLimitSnapshot> {
+        if self.state != "observed" {
+            return None;
+        }
+        self.buckets
+            .iter()
+            .find(|bucket| bucket.limit_id.as_deref() == Some("codex"))
+    }
+}
+
 pub(super) fn codex_usage_percent(limits: &AccountLimitsJson) -> Option<f64> {
     limits
         .buckets

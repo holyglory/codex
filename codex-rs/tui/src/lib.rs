@@ -236,6 +236,7 @@ mod startup_preflight;
 mod startup_presentation;
 mod startup_recovery;
 mod status;
+pub use status::plan_type_display_name;
 mod status_indicator_widget;
 mod statusline_metrics;
 mod statusline_provider;

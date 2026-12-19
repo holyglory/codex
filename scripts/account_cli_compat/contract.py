@@ -331,6 +331,7 @@ def validate(case, style, result, initial, expected_fingerprints) -> list[str]:
                     "BANKED RESETS",
                     "LIMITS",
                     "RESET IN",
+                    "PLAN",
                     "TURN SUCCESS",
                 ]
             lines = result["stdout"].splitlines()

@@ -97,7 +97,8 @@ pub(crate) fn compose_account_display(
     account_display.cloned()
 }
 
-pub(crate) fn plan_type_display_name(plan_type: PlanType) -> String {
+/// Render the same subscription tier in the status card and CLI account list.
+pub fn plan_type_display_name(plan_type: PlanType) -> String {
     crate::subscription::SubscriptionDisplay::Status
         .label(plan_type)
         .to_string()

@@ -9,6 +9,7 @@ use codex_account_registry::AccountTurnCounts;
 use codex_account_registry::RegistryStore;
 use codex_core::config::Config;
 use codex_login::ProfileAuthStorage;
+use codex_protocol::account::PlanType as AccountPlan;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::auth::PlanType;
 use serde::Serialize;
@@ -33,6 +34,8 @@ struct AccountView {
     auth_mode: AuthMode,
     email: Option<String>,
     plan_type: Option<PlanType>,
+    #[serde(skip)]
+    token_plan: Option<AccountPlan>,
     enabled: bool,
     authenticated: bool,
     priority: u32,
@@ -60,7 +63,10 @@ impl AccountView {
             .load()
             .map_err(|_| AccountCommandError::new(AccountErrorKind::CredentialStore))?;
         let authenticated = auth.is_some();
-        if auth.is_some_and(|auth| auth.resolved_mode() != account.auth_mode) {
+        if auth
+            .as_ref()
+            .is_some_and(|auth| auth.resolved_mode() != account.auth_mode)
+        {
             return Err(AccountCommandError::new(AccountErrorKind::Integrity));
         }
         Ok(Self {
@@ -69,6 +75,10 @@ impl AccountView {
             auth_mode: account.auth_mode,
             email: account.email.clone(),
             plan_type: account.plan_type.clone(),
+            token_plan: auth
+                .and_then(|auth| auth.tokens)
+                .and_then(|tokens| tokens.id_token.chatgpt_plan_type)
+                .map(AccountPlan::from),
             enabled: account.enabled,
             authenticated,
             priority: account.priority,

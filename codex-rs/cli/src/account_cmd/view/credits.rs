@@ -2,13 +2,7 @@ use super::super::limits::AccountLimitsJson;
 
 pub(super) fn label(limits: Option<&AccountLimitsJson>) -> String {
     let credits = limits
-        .filter(|limits| limits.state == "observed")
-        .and_then(|limits| {
-            limits
-                .buckets
-                .iter()
-                .find(|bucket| bucket.limit_id.as_deref() == Some("codex"))
-        })
+        .and_then(AccountLimitsJson::observed_codex_bucket)
         .and_then(|bucket| bucket.credits.as_ref());
     match credits {
         Some(credits) if credits.unlimited => "unlimited".to_string(),
