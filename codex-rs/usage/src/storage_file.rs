@@ -26,12 +26,16 @@ pub(crate) fn read_only_replay(home: &Path) -> Result<impl Drop> {
     struct Scope;
     impl Drop for Scope {
         fn drop(&mut self) {
-            *REPLAY_SOURCE.lock().expect("usage replay lock poisoned") = None;
+            *REPLAY_SOURCE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
     }
     let root = home.join(USAGE_DIRECTORY_NAME);
     codex_private_storage::verify_private_directory(&root).map_err(private_error)?;
-    let mut source = REPLAY_SOURCE.lock().expect("usage replay lock poisoned");
+    let mut source = REPLAY_SOURCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if source.is_some() {
         return Err(io::Error::other("usage replay already active").into());
     }
@@ -43,7 +47,7 @@ pub(crate) fn read_only_replay(home: &Path) -> Result<impl Drop> {
 fn read_only(path: &Path) -> bool {
     REPLAY_SOURCE
         .lock()
-        .expect("usage replay lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .is_some_and(|root| path.starts_with(root))
 }

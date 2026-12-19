@@ -238,20 +238,20 @@ pub(super) fn clustered_batch(
 /// after removing gaps or splitting an append across batches.
 pub(super) fn materialize_measurements(
     connection: &Connection,
-    batches: &[&[String]],
-    batch_source: impl Fn(&[String], bool) -> Result<String>,
+    sources: impl ExactSizeIterator<Item = Result<String>>,
     cancellation: Option<&GlobalReviewCancellation>,
 ) -> Result<()> {
     let columns = measurement_columns(/*has_response*/ true);
     // Background reports have no detail pages and no connection-local
     // journal tables. Link through the exact record ID instead of physical
     // row order, so the pinned, prepriced measurements stay in Parquet.
-    let lazy = cancellation.is_some() && batches.len() == 1;
-    for (index, group) in batches.iter().enumerate() {
-        if batches.len() > 1 {
+    let batches = sources.len();
+    let lazy = cancellation.is_some() && batches == 1;
+    for (index, source) in sources.enumerate() {
+        if batches > 1 {
             crate::duckdb_connection::reset_external_file_cache(connection)?;
         }
-        let source = batch_source(group, index == 0)?;
+        let source = source?;
         let write = if lazy {
             "CREATE VIEW report_slice.evidence AS"
         } else if index == 0 {

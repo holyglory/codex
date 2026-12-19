@@ -26,6 +26,7 @@ use crate::review_state::ReviewOperation;
 use crate::review_state::lifecycle;
 use crate::review_storage::CLASSIFICATION_COLUMNS;
 use crate::review_storage::CONTRIBUTION_COLUMNS;
+use crate::review_storage::MAX_PARQUET_FILES;
 use crate::review_storage::OPERATION_COLUMNS;
 use crate::review_storage::parquet_batches;
 
@@ -101,7 +102,7 @@ pub(crate) struct ReportQuery {
     pub(crate) activity_operations: String,
     pub(crate) operation_details: Vec<String>,
     pub(crate) timeline: Option<timeline::Evidence>,
-    deferred: Option<String>,
+    deferred: Option<Vec<String>>,
     loaded: OnceLock<()>,
     pub(crate) operation_statistics: String,
     pub(crate) retained_operation_statistics: String,
@@ -409,20 +410,26 @@ impl ReportQuery {
         let batched_operations = (large_selection || background) && canonical_operations;
         let fold_statistics =
             clustered.is_some() && filter.thread_id.is_some() && batched_operations;
-        // Only single-batch scans can overlap: a batch boundary resets the
-        // shared file cache. Require proven winners before either scan starts.
-        let parallel_preparation = fold_statistics
+        // The packed reader opens clustered measurements separately from
+        // the fresh Parquet scan. Bound each group independently. The SQL
+        // fallback and deferred details still batch the complete selection.
+        let indexed_preparation = fold_statistics
             && !background
             && matches!(materialization, Materialization::Foreground)
             && uncorrected
             && complete_contributions
             && exact_record_ids
-            && operation_files.len() <= crate::review_storage::MAX_PARQUET_FILES
-            && contribution_files.len() <= crate::review_storage::MAX_PARQUET_FILES;
+            && operation_files.len() <= MAX_PARQUET_FILES
+            && {
+                let packed = contribution_files
+                    .partition_point(|file| crate::review_accelerator::is_clustered_file(file));
+                packed <= MAX_PARQUET_FILES
+                    && contribution_files.len() - packed <= MAX_PARQUET_FILES
+            };
         // Avoid spawning a parallel SQL pool only to tear it down immediately
         // for the indexed path. Its bulk reads are outside the SQL engine.
         if clustered.is_some() && filter.thread_id.is_some() && !background {
-            execute(if parallel_preparation {
+            execute(if indexed_preparation {
                 "SET threads=1"
             } else {
                 "SET threads=12"
@@ -444,7 +451,7 @@ impl ReportQuery {
         // The worker has its own temporary schema. Use the ordinary-table
         // storage mode for its inputs within this private in-memory database.
         let operation_tables = tail::TailTables {
-            materialization: if parallel_preparation {
+            materialization: if indexed_preparation {
                 Materialization::Background
             } else {
                 materialization
@@ -795,7 +802,7 @@ impl ReportQuery {
             |range| crate::review_aggregate::retained_statistics_source(&rollups, range, filter);
         let retained_operation_statistics = retained(range);
         let lifetime_retained_operation_statistics = retained(TimeRange::all());
-        let timeline = if parallel_preparation
+        let timeline = if indexed_preparation
             && let Some(selected) = &clustered
             && let Some(descriptor) = &descriptor
         {
@@ -834,6 +841,12 @@ impl ReportQuery {
         if stream_inserts {
             execute("SET preserve_insertion_order = false")?;
         }
+        let measurement_sources = || {
+            batches
+                .iter()
+                .enumerate()
+                .map(|(index, files)| batch_source(files, index == 0))
+        };
         let prepare_contributions = || {
             profile.stage("selected_contributions", || {
                 if cluster_input == selection::ClusterInput::Measurements {
@@ -842,8 +855,7 @@ impl ReportQuery {
                     // already valued against the same rate inputs.
                     selection::materialize_measurements(
                         &connection,
-                        &batches,
-                        batch_source,
+                        measurement_sources(),
                         inputs.cancellation,
                     )?;
                     return selected_record_count.ok_or_else(|| {
@@ -870,7 +882,7 @@ impl ReportQuery {
         let mut prepared_records = None;
         let mut evidence = None;
         let mut deferred = None;
-        let operation_details = if parallel_preparation {
+        let operation_details = if indexed_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
             let scoped = format!(
                 "SELECT first_sequence,{} FROM ({operations})",
@@ -885,7 +897,6 @@ impl ReportQuery {
             };
             let root = &reader.root;
             if cluster_input == selection::ClusterInput::Measurements
-                && batches.len() == 1
                 && let Some((timeline, selected, descriptor)) = &timeline
                 && !crate::report_facets::hourly(range, complete_from_sequence)
             {
@@ -910,10 +921,7 @@ impl ReportQuery {
                     Ok(Some(facts)) => {
                         execute("COMMIT")?;
                         evidence = Some(facts);
-                        deferred = Some(batch_source(
-                            &contribution_files,
-                            /*first_batch*/ true,
-                        )?);
+                        deferred = Some(measurement_sources().collect::<Result<Vec<_>>>()?);
                     }
                     other => {
                         check()?;
@@ -930,24 +938,24 @@ impl ReportQuery {
                     .ok_or_else(|| crate::review_state::invalid("missing selected record count"))?
             } else {
                 execute("SET threads=12")?;
-                let (records, scanned) =
-                    crate::read_cancel::parallel(&connection, prepare_contributions, |worker| {
-                        crate::report::ReportProfile::preparation().stage(
-                            "selected_operations",
-                            || {
-                                if let Some((timeline, _, _)) = &timeline {
-                                    return timeline
-                                        .scan(
-                                            root, worker, /*selected*/ None,
-                                            /*expected*/ 0,
-                                        )
-                                        .map(Some);
-                                }
-                                materialize(worker)?;
-                                Ok(None)
-                            },
-                        )
-                    })?;
+                let scan = |worker: &Connection| {
+                    crate::report::ReportProfile::preparation().stage("selected_operations", || {
+                        if let Some((timeline, _, _)) = &timeline {
+                            return timeline
+                                .scan(root, worker, /*selected*/ None, /*expected*/ 0)
+                                .map(Some);
+                        }
+                        materialize(worker)?;
+                        Ok(None)
+                    })
+                };
+                // Resetting the shared file cache between SQL batches must
+                // never overlap a second scan on a sibling connection.
+                let (records, scanned) = if batches.len() == 1 {
+                    crate::read_cancel::parallel(&connection, prepare_contributions, scan)?
+                } else {
+                    (prepare_contributions()?, scan(&connection)?)
+                };
                 if let Some(scan) = scanned
                     && let Some((_, selected, descriptor)) = &timeline
                 {
@@ -1053,7 +1061,7 @@ impl ReportQuery {
         };
         let stats_sql =
             format!("CREATE {statistics} selected_operation_statistics AS {operation_statistics}");
-        if !parallel_preparation {
+        if !indexed_preparation {
             profile.stage("selected_operation_statistics", || execute(&stats_sql))?;
         }
         if compressed_metrics {
@@ -1167,7 +1175,7 @@ impl ReportQuery {
                             || (batched_operations && links::overlay_in_window(&states, range)))
                         .then_some(&connection),
                         &work_source("SELECT * FROM token_operations"),
-                        if parallel_preparation {
+                        if indexed_preparation {
                             links::OperationKeys::FirstSequence
                         } else {
                             links::OperationKeys::Identifiers
@@ -1177,7 +1185,7 @@ impl ReportQuery {
                     links::check_cardinality(&connection)
                 })
             };
-            if parallel_preparation {
+            if indexed_preparation {
                 // Both statements only read the committed, scoped operations.
                 // The sibling publishes the grouped counts as an ordinary
                 // table in this request's private in-memory database.
@@ -1242,7 +1250,7 @@ impl ReportQuery {
     /// The common report has additive token facets. Requests overriding
     /// individual operations need their original, pinned measurement rows.
     pub(crate) fn ensure_token_detail(&self) -> Result<()> {
-        let Some(source) = self
+        let Some(sources) = self
             .deferred
             .as_ref()
             .filter(|_| self.loaded.get().is_none())
@@ -1254,8 +1262,7 @@ impl ReportQuery {
         db.execute_batch("SET threads=12").map_err(query_error)?;
         selection::materialize_measurements(
             db,
-            &[&[]],
-            |_, _| Ok(source.clone()),
+            sources.iter().cloned().map(Ok),
             /*cancellation*/ None,
         )?;
         db.execute_batch(&links::projection(

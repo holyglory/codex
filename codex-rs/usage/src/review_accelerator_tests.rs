@@ -837,6 +837,35 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let store = crate::ManifestStore::new(root.join("manifest.json"));
     let mut manifest = store.load()?;
     let mut projection = load_review_projection(&root, &manifest)?.unwrap();
+    // Keep a second real frontier with one batch of published observations
+    // and a distinct, unpublished observation for the same operation.
+    let tail = (0..=MAX_PARQUET_FILES)
+        .map(|id| {
+            let mut row = crate::UsageRecord::new_millis(
+                format!("append-{id}"),
+                /*observed_at_ms*/ 1_300,
+                /*input_tokens*/ 1,
+                /*output_tokens*/ 1,
+            )
+            .with_thread("thread-1")
+            .with_operation("operation-5");
+            row.event = Some("token_observation".into());
+            row.provider_total_tokens = Some(2);
+            row
+        })
+        .collect::<Vec<_>>();
+    let positions = journal.append_batch(
+        tail.iter()
+            .cloned()
+            .map(crate::JournalPayload::Record)
+            .collect(),
+    )?;
+    publisher.publish_batch(crate::JournalReadLimits {
+        max_entries: MAX_PARQUET_FILES,
+        ..crate::reader::REPORT_TAIL_LIMITS
+    })?;
+    let appended = UsageReader::open_at(&root)?;
+    assert_eq!(appended.records.len(), 1);
     let template = projection.partitions.remove(0);
     let db =
         crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
@@ -960,9 +989,34 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     scoped.contribution_fragments.retain(|f| f.file != whole);
     scoped.watermark.sequence = original.manifest().watermark;
     scoped.operation_id_index_file = None;
-    for range in [
-        TimeRange::all(),
-        TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_165)?,
+    // One clustered file plus a full fresh batch exceeds a single SQL
+    // scan. Only the fresh rows require Parquet on the packed path. The
+    // explicit override below must later reopen both bounded batches.
+    let mut extended = scoped.clone();
+    extended.watermark.sequence = appended.manifest().watermark;
+    extended.watermark.byte_offset = appended.manifest().journal_byte_offset;
+    for (row, position) in tail.iter().zip(positions).take(MAX_PARQUET_FILES) {
+        let contribution =
+            crate::review_state::ReviewContribution::from_fact(position.sequence, row);
+        let file = format!("fixture-append-{}.parquet", position.sequence);
+        crate::review_storage::write_rows(
+            &root,
+            &file,
+            std::slice::from_ref(&contribution),
+            crate::review_storage::CONTRIBUTION_COLUMNS,
+        )?;
+        extended.contribution_fragments.push(Fragment {
+            file,
+            membership_file: format!("fixture-membership-{}.parquet", position.sequence),
+            min_observed_at_ms: contribution.observed_at_ms,
+            max_observed_at_ms: contribution.observed_at_ms,
+        });
+    }
+    let clipped = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_165)?;
+    for (original, scoped, range, batches) in [
+        (&appended, &extended, TimeRange::all(), 2),
+        (&original, &scoped, TimeRange::all(), 1),
+        (&original, &scoped, clipped, 1),
     ] {
         let prepare = |clustered| {
             let connection = crate::duckdb_connection::open_read_in_memory(
@@ -970,7 +1024,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             )
             .map_err(crate::review_storage::query_error)?;
             crate::report_query::ReportQuery::from_sources(
-                &original,
+                original,
                 range,
                 &thread,
                 connection,
@@ -982,9 +1036,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 },
             )
         };
-        let accelerated = prepare(selection(&root, &scoped, range, &thread))?;
+        let accelerated = prepare(selection(&root, scoped, range, &thread))?;
+        assert_eq!(accelerated.contribution_batch_count, batches);
         // Compare with exactly the same run list, only disabling timelines.
-        let mut ordinary = selection(&root, &scoped, range, &thread).unwrap();
+        let mut ordinary = selection(&root, scoped, range, &thread).unwrap();
         ordinary.timelines = timeline::Inputs::default();
         let canonical = prepare(Some(ordinary))?;
         let count = accelerated.timeline.as_ref().unwrap().detail_count;
@@ -1025,7 +1080,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             )?)
         };
         assert_eq!(work(&accelerated)?, work(&canonical)?);
-        if range == TimeRange::all() {
+        if range == TimeRange::all() && batches == 1 {
             // Damage a directory after its reader acquired the original stamp.
             // That reader must detect it, and the next report must use the
             // original measurement input without losing any categories.
@@ -1060,7 +1115,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             data[checksum] ^= 1;
             fs::write(path, data)?;
             assert!(pinned.visit(|_| Ok(())).is_err());
-            let fallback = prepare(selection(&root, &scoped, range, &thread))?;
+            let fallback = prepare(selection(&root, scoped, range, &thread))?;
             assert!(fallback.chat_facets().is_none());
             assert_eq!(
                 original.review_from_query(range, &thread, &fallback)?,
