@@ -1,10 +1,15 @@
-//! Request-local packed operation and response identifiers. The parent
-//! bounds total text and entry count below u32::MAX before each insertion.
+//! A checked prefix can share its exact name index across requests. Appended
+//! names and all operation, response, and classification data stay private.
+//! The parent bounds total text and entry count below u32::MAX.
+use std::collections::VecDeque;
 use std::hash::BuildHasher;
 use std::hash::RandomState;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use crate::Result;
 use crate::read_cancel::check;
+use crate::report_query::checkpoint::MAX_BYTES;
 use crate::report_query::checkpoint::put;
 use crate::report_query::checkpoint::take;
 use crate::review_state::invalid;
@@ -19,21 +24,30 @@ struct Slot {
 
 const VACANT: Slot = Slot { hash: 0, id: EMPTY };
 
+// Bound retained heap per process, independently of the checkpoint file
+// budget. Concurrent readers can always bypass a busy index cache.
+const MAX_INDEX_BYTES: usize = 192 << 20;
+const MAX_INDEXES: usize = 32;
+type IndexCache = Mutex<VecDeque<Arc<Index>>>;
+static INDEXES: IndexCache = Mutex::new(VecDeque::new());
+
 pub(super) struct Ids {
+    prefix: Option<Arc<Index>>,
+    tail: Index,
+}
+
+struct Index {
     hashes: RandomState,
     slots: Vec<Slot>,
-    offsets: Vec<u32>,
+    // Keep the checkpoint representation for exact comparisons in bulk.
+    offsets: Vec<[u8; 4]>,
     text: String,
 }
 
-impl Ids {
-    pub(super) fn new(expected: usize) -> Self {
-        Self::with_capacity(expected, expected * 48)
-    }
-
+impl Index {
     fn with_capacity(expected: usize, text_bytes: usize) -> Self {
         let mut offsets = Vec::with_capacity(expected + 1);
-        offsets.push(0);
+        offsets.push([0; 4]);
         // Keep at least a third of the slots free, even when the journal
         // extends the estimate. A slot never needs a deletion marker.
         let capacity = (expected + expected.div_ceil(2))
@@ -47,14 +61,16 @@ impl Ids {
         }
     }
 
-    pub(super) fn name(&self, id: u32) -> &str {
-        let id = id as usize;
-        &self.text[self.offsets[id] as usize..self.offsets[id + 1] as usize]
+    fn len(&self) -> u32 {
+        (self.offsets.len() - 1) as u32
     }
 
-    pub(super) fn byte_len(&self, id: u32) -> usize {
-        let id = id as usize;
-        (self.offsets[id + 1] - self.offsets[id]) as usize
+    fn offset(&self, index: u32) -> usize {
+        u32::from_le_bytes(self.offsets[index as usize]) as usize
+    }
+
+    fn name(&self, id: u32) -> &str {
+        &self.text[self.offset(id)..self.offset(id + 1)]
     }
 
     // Adjacent probes touch only compact slots. A fingerprint is never
@@ -71,14 +87,13 @@ impl Ids {
         }
     }
 
-    pub(super) fn get(&self, value: &str) -> Option<u32> {
+    fn get(&self, value: &str) -> Option<u32> {
         let position = self.position(value, self.hashes.hash_one(value) as u32);
         let id = self.slots[position].id;
         (id != EMPTY).then_some(id)
     }
 
-    /// Stable insertion position, reused only for an exact match.
-    pub(super) fn intern(&mut self, value: &str) -> Result<u32> {
+    fn intern(&mut self, value: &str) -> Result<u32> {
         if self.offsets.len() > self.slots.len() * 2 / 3 {
             // Moving slots keeps all string offsets and assigned IDs intact.
             let capacity = self.slots.len() * 2;
@@ -104,34 +119,20 @@ impl Ids {
         if slot.id == EMPTY {
             let id = (self.offsets.len() - 1) as u32;
             self.text.push_str(value);
-            self.offsets.push(self.text.len() as u32);
+            self.offsets.push((self.text.len() as u32).to_le_bytes());
             *slot = Slot { hash, id };
         }
         Ok(slot.id)
     }
 
-    pub(super) fn save(&self, out: &mut Vec<u8>) -> Result<()> {
-        put(out, self.text.as_bytes())?;
-        let mut ends = Vec::with_capacity(4 * (self.offsets.len() - 1));
-        for batch in self.offsets[1..].chunks(4096) {
-            check()?;
-            for end in batch {
-                ends.extend_from_slice(&end.to_le_bytes());
-            }
-        }
-        put(out, &ends)
-    }
-
-    pub(super) fn restore(input: &mut &[u8], count: usize) -> Result<Self> {
-        let text = std::str::from_utf8(take(input)?)
-            .map_err(|_| invalid("invalid chat prefix ID text"))?;
-        let (ends, extra) = take(input)?.as_chunks::<4>();
-        if !extra.is_empty() || ends.len() != count {
-            return Err(invalid("invalid chat prefix ID count"));
-        }
-        // Read names in storage order and reuse the exact, randomized lookup
-        // table for both restored and appended IDs. Reserve a small tail.
-        let mut ids = Self::with_capacity(count + 1024, text.len() + (64 << 10));
+    fn decode(text: &[u8], ends: &[[u8; 4]]) -> Result<Self> {
+        let text = std::str::from_utf8(text).map_err(|_| invalid("invalid chat prefix ID text"))?;
+        check()?;
+        // The size is known. Populate the fixed index without per-name text
+        // copies, capacity checks or potential table growth.
+        let mut ids = Self::with_capacity(ends.len(), text.len());
+        ids.text.push_str(text);
+        ids.offsets.extend_from_slice(ends);
         let mut start = 0;
         for (i, &end) in ends.iter().enumerate() {
             if i.is_multiple_of(4096) {
@@ -141,15 +142,161 @@ impl Ids {
             let name = text
                 .get(start..end)
                 .ok_or_else(|| invalid("invalid chat prefix ID offset"))?;
-            if ids.intern(name)? as usize != i {
+            let hash = ids.hashes.hash_one(name) as u32;
+            let position = ids.position(name, hash);
+            if ids.slots[position].id != EMPTY {
                 return Err(invalid("duplicate chat prefix ID"));
             }
+            ids.slots[position] = Slot { hash, id: i as u32 };
             start = end;
         }
         if start != text.len() {
             return Err(invalid("incomplete chat prefix ID text"));
         }
         Ok(ids)
+    }
+
+    fn allocated(&self) -> usize {
+        self.slots.capacity() * size_of::<Slot>()
+            + self.offsets.capacity() * size_of::<[u8; 4]>()
+            + self.text.capacity()
+    }
+
+    fn load(cache: &IndexCache, text: &[u8], ends: &[[u8; 4]]) -> Result<Arc<Self>> {
+        let same_size = |index: &Arc<Self>| {
+            index.text.len() == text.len() && index.offsets.len() == ends.len() + 1
+        };
+        // Sizes only select a candidate. Compare every byte, including all
+        // boundaries, before reusing validation and duplicate detection.
+        // The surrounding selection, file checksum, corrections and time
+        // bounds are still checked separately for every report.
+        if let Ok(mut entries) = cache.try_lock()
+            && let Some(i) = entries.iter().position(same_size)
+            && entries[i].offsets[1..] == *ends
+        {
+            let mut equal = true;
+            for (a, b) in entries[i]
+                .text
+                .as_bytes()
+                .chunks(1 << 20)
+                .zip(text.chunks(1 << 20))
+            {
+                check()?;
+                if a != b {
+                    equal = false;
+                    break;
+                }
+            }
+            if equal && let Some(index) = entries.remove(i) {
+                entries.push_front(Arc::clone(&index));
+                return Ok(index);
+            }
+        }
+        let index = Arc::new(Self::decode(text, ends)?);
+        check()?;
+        if index.allocated() <= MAX_INDEX_BYTES
+            && let Ok(mut entries) = cache.try_lock()
+        {
+            entries.retain(|entry| !same_size(entry));
+            let mut bytes =
+                index.allocated() + entries.iter().map(|e| e.allocated()).sum::<usize>();
+            while (entries.len() >= MAX_INDEXES || bytes > MAX_INDEX_BYTES)
+                && let Some(old) = entries.pop_back()
+            {
+                bytes -= old.allocated();
+            }
+            entries.push_front(Arc::clone(&index));
+        }
+        Ok(index)
+    }
+}
+
+impl Ids {
+    pub(super) fn new(expected: usize) -> Self {
+        Self {
+            prefix: None,
+            tail: Index::with_capacity(expected, expected * 48),
+        }
+    }
+
+    fn locate(&self, id: u32) -> (&Index, u32) {
+        if let Some(prefix) = &self.prefix {
+            if id < prefix.len() {
+                return (prefix, id);
+            }
+            return (&self.tail, id - prefix.len());
+        }
+        (&self.tail, id)
+    }
+
+    pub(super) fn name(&self, id: u32) -> &str {
+        let (index, id) = self.locate(id);
+        index.name(id)
+    }
+
+    pub(super) fn byte_len(&self, id: u32) -> usize {
+        let (index, id) = self.locate(id);
+        index.offset(id + 1) - index.offset(id)
+    }
+
+    pub(super) fn text_bytes(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.text.len()) + self.tail.text.len()
+    }
+
+    pub(super) fn get(&self, value: &str) -> Option<u32> {
+        if let Some(prefix) = &self.prefix {
+            return prefix
+                .get(value)
+                .or_else(|| self.tail.get(value).map(|id| id + prefix.len()));
+        }
+        self.tail.get(value)
+    }
+
+    /// Stable insertion position, reused only for an exact match.
+    pub(super) fn intern(&mut self, value: &str) -> Result<u32> {
+        if let Some(prefix) = &self.prefix {
+            if let Some(id) = prefix.get(value) {
+                return Ok(id);
+            }
+            return Ok(prefix.len() + self.tail.intern(value)?);
+        }
+        self.tail.intern(value)
+    }
+
+    pub(super) fn save(&self, out: &mut Vec<u8>) -> Result<()> {
+        let Some(prefix) = &self.prefix else {
+            put(out, self.tail.text.as_bytes())?;
+            return put(out, self.tail.offsets[1..].as_flattened());
+        };
+        if self.text_bytes() > MAX_BYTES.saturating_sub(out.len()) {
+            return Err(invalid("review checkpoint too large"));
+        }
+        put(
+            out,
+            &[prefix.text.as_bytes(), self.tail.text.as_bytes()].concat(),
+        )?;
+        let mut ends = prefix.offsets[1..].to_vec();
+        for chunk in self.tail.offsets[1..].chunks(4096) {
+            check()?;
+            ends.extend(
+                chunk
+                    .iter()
+                    .map(|&end| (u32::from_le_bytes(end) + prefix.text.len() as u32).to_le_bytes()),
+            );
+        }
+        put(out, ends.as_flattened())
+    }
+
+    pub(super) fn restore(input: &mut &[u8], count: usize) -> Result<Self> {
+        let text = take(input)?;
+        let (ends, extra) = take(input)?.as_chunks::<4>();
+        if !extra.is_empty() || ends.len() != count {
+            return Err(invalid("invalid chat prefix ID count"));
+        }
+        Ok(Self {
+            prefix: Some(Index::load(&INDEXES, text, ends)?),
+            tail: Index::with_capacity(/*expected*/ 128, /*text_bytes*/ 8192),
+        })
     }
 }
 

@@ -8,9 +8,9 @@ fn exact_ids_survive_fingerprint_collisions_and_growth() -> Result<()> {
     let first = ids.intern("")?;
     // Exercise the same probe with an intentionally identical fingerprint.
     // Randomly generated collisions would make this check nondeterministic.
-    let hash = ids.hashes.hash_one("") as u32;
-    let distinct = ids.position("α", hash);
-    assert_eq!(ids.slots[distinct].id, EMPTY);
+    let hash = ids.tail.hashes.hash_one("") as u32;
+    let distinct = ids.tail.position("α", hash);
+    assert_eq!(ids.tail.slots[distinct].id, EMPTY);
 
     let names = (0..512).map(|id| format!("α-{id}")).collect::<Vec<_>>();
     for (index, name) in names.iter().enumerate() {
@@ -28,7 +28,15 @@ fn exact_ids_survive_fingerprint_collisions_and_growth() -> Result<()> {
     // the shared table grows, including empty and multibyte identifiers.
     for i in 0..4096 {
         assert_eq!(ids.intern(&format!("new-{i}"))?, 513 + i);
+        assert_eq!(ids.get(&format!("new-{i}")), Some(513 + i));
     }
+    let mut independent = Ids::restore(&mut saved.as_slice(), names.len() + 1)?;
+    assert_eq!(independent.get("new-0"), None);
+    assert_eq!(independent.intern("other")?, 513);
+    assert_eq!(ids.get("other"), None);
+    let mut extended = Vec::new();
+    ids.save(&mut extended)?;
+    let mut ids = Ids::restore(&mut extended.as_slice(), names.len() + 4097)?;
     for i in 0..4096 {
         assert_eq!(ids.get(&format!("new-{i}")), Some(513 + i));
     }
@@ -54,5 +62,42 @@ fn exact_ids_survive_fingerprint_collisions_and_growth() -> Result<()> {
         put(&mut malformed, ends.map(u32::to_le_bytes).as_flattened())?;
         assert!(Ids::restore(&mut malformed.as_slice(), ends.len()).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn reuse_requires_exact_names_and_boundaries_and_never_waits_for_readers() -> Result<()> {
+    let cache = IndexCache::default();
+    let ends = [2_u32, 4].map(u32::to_le_bytes);
+    let first = Index::load(&cache, b"abcd", &ends)?;
+    assert!(Arc::ptr_eq(&first, &Index::load(&cache, b"abcd", &ends)?));
+    // Same text with a different split, then different text with the same
+    // split. Each dictionary must still give the original IDs to its reader.
+    let split = [1_u32, 4].map(u32::to_le_bytes);
+    let other = Index::load(&cache, b"abcd", &split)?;
+    let next = Index::load(&cache, b"axcd", &split)?;
+    assert_eq!(
+        (first.get("ab"), other.get("bcd"), next.get("xcd")),
+        (Some(0), Some(1), Some(1))
+    );
+    assert_eq!(
+        (first.get("a"), other.get("xcd"), next.get("bcd")),
+        (None, None, None)
+    );
+    assert!(Index::load(&cache, "αβ".as_bytes(), &split).is_err());
+    assert!(Index::load(&cache, b"abab", &ends).is_err());
+    assert!(Arc::ptr_eq(&next, &Index::load(&cache, b"axcd", &split)?));
+    {
+        let _busy = cache.lock().unwrap();
+        let bypass = Index::load(&cache, b"axcd", &split)?;
+        assert_eq!(bypass.get("xcd"), Some(1));
+        assert!(!Arc::ptr_eq(&next, &bypass));
+    }
+    for len in 1..=MAX_INDEXES {
+        Index::load(&cache, &vec![b'a'; len], &[(len as u32).to_le_bytes()])?;
+    }
+    assert_eq!(cache.lock().unwrap().len(), MAX_INDEXES);
+    assert_eq!(next.get("xcd"), Some(1));
+    assert!(!Arc::ptr_eq(&next, &Index::load(&cache, b"axcd", &split)?));
     Ok(())
 }

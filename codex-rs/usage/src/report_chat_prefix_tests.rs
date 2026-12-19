@@ -146,6 +146,18 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
     let mut restored = restore()?;
     add(&mut restored, "model_request", "tail", "tail-response")?;
     assert!(!restored.prefix_invalid());
+    // Two requests can share the same historical dictionaries while seeing
+    // different names and response links in their appended rows.
+    let mut other = restore()?;
+    assert_eq!(other.operation_ids.get("tail"), None);
+    assert_eq!(other.response_ids.get("tail-response"), None);
+    add(&mut other, "tool", "other-tail", "tail-response")?;
+    assert!(!other.prefix_invalid());
+    assert_eq!(restored.operation_ids.get("other-tail"), None);
+    assert_eq!(
+        other.bytes,
+        prefix.bytes + "other-tail".len() + "tail-response".len()
+    );
     restored.observe_token(
         &BorrowedMetric {
             operation_id: None,

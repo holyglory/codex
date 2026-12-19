@@ -201,6 +201,11 @@ impl Operations {
                 return Err(invalid("invalid chat prefix correction ID"));
             }
         }
+        // Every name contributes its length once, including IDs reserved by
+        // metrics. Corrections paid for their reserved names above. Only an
+        // observed correction or a repeated response incurs another charge.
+        operations.bytes += operation_ids.text_bytes() - operations.operation_ids.text_bytes();
+        operations.bytes += response_ids.text_bytes();
         operations.operation_ids = operation_ids;
         operations.response_ids = response_ids;
         // Leave space for a small journal tail without reallocating and
@@ -245,15 +250,21 @@ impl Operations {
                 *count -= 1;
                 model = *is_model;
                 operations.observed += 1;
-                operations.bytes += operations.operation_ids.byte_len(index as u32);
+                if index < operations.corrections.len() {
+                    operations.bytes += operations.operation_ids.byte_len(index as u32);
+                }
                 if let Some(id) = response {
                     let entry = operations
                         .responses
                         .get_mut(id as usize)
                         .ok_or_else(|| invalid("invalid chat prefix response link"))?;
-                    entry.unique = (!seen[id as usize]).then_some(index as u32);
-                    seen[id as usize] = true;
-                    operations.bytes += operations.response_ids.byte_len(id);
+                    if seen[id as usize] {
+                        entry.unique = None;
+                        operations.bytes += operations.response_ids.byte_len(id);
+                    } else {
+                        entry.unique = Some(index as u32);
+                        seen[id as usize] = true;
+                    }
                 }
             } else {
                 if group != 0
@@ -262,9 +273,6 @@ impl Operations {
                     || (!referenced && (missing || index >= operations.corrections.len()))
                 {
                     return Err(invalid("invalid chat prefix reserved ID"));
-                }
-                if index >= operations.corrections.len() {
-                    operations.bytes += operations.operation_ids.byte_len(index as u32);
                 }
                 if missing {
                     let name = operations.operation_ids.name(index as u32);
@@ -284,12 +292,9 @@ impl Operations {
                 referenced,
             });
         }
-        for (index, matched) in seen.into_iter().enumerate() {
-            if !matched {
-                if !operations.responses[index].referenced {
-                    return Err(invalid("invalid chat prefix reserved response"));
-                }
-                operations.bytes += operations.response_ids.byte_len(index as u32);
+        for (matched, response) in seen.into_iter().zip(&operations.responses) {
+            if !matched && !response.referenced {
+                return Err(invalid("invalid chat prefix reserved response"));
             }
         }
         if operations.observed != observed
