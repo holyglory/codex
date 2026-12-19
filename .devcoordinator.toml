@@ -451,6 +451,7 @@ exec python3 .github/scripts/run_bazel.py --batch test --config=ci --jobs=6 --lo
 [test.stable177-3-native-x64]
 timeout_seconds = 25200
 [test.stable177-3-native-x64.env]
+CARGO_BUILD_JOBS = "8"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 PYTHONDONTWRITEBYTECODE = "1"
 TARGET = "x86_64-unknown-linux-musl"
@@ -525,6 +526,7 @@ command = ["env", "-u", "BUILDBUDDY_API_KEY", "bash", ".github/scripts/downstrea
 [test.stable177-3-native-arm]
 timeout_seconds = 18000
 [test.stable177-3-native-arm.env]
+CARGO_BUILD_JOBS = "8"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 PYTHONDONTWRITEBYTECODE = "1"
 TARGET = "aarch64-unknown-linux-musl"
