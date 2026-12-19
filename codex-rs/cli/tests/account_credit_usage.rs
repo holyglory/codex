@@ -329,7 +329,12 @@ async fn account_list_shows_each_live_plan_and_marks_unavailable_claims_as_saved
         .assert()
         .success();
     let json: Value = serde_json::from_slice(&json.get_output().stdout)?;
-    let alpha = &json["accounts"][0];
+    let alpha = json["accounts"]
+        .as_array()
+        .expect("account list")
+        .iter()
+        .find(|account| account["alias"] == "alpha")
+        .expect("alpha profile");
     assert_eq!(alpha["planType"], "free");
     assert_eq!(alpha["limits"]["buckets"][0]["plan_type"], "plus");
     assert_eq!(store.read()?, saved);
