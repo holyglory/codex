@@ -118,7 +118,11 @@ impl<'a> Plan<'a> {
             let start = index.checked_mul(PAGE_BYTES)?;
             let length = size.checked_sub(start)?.min(PAGE_BYTES);
             let cached = self.cache.try_lock().ok().and_then(|cache| {
-                cache.pages.get(&page.checksum).filter(|bytes| bytes.len() == length).cloned()
+                cache
+                    .pages
+                    .get(&page.checksum)
+                    .filter(|bytes| bytes.len() == length)
+                    .cloned()
             });
             if let Some(bytes) = cached {
                 // The caller holds its original pin. Recheck both file

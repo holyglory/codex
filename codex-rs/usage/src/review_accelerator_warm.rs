@@ -25,10 +25,14 @@ pub(super) fn prefetch(root: &Path, index: &Index, pass_deadline: Instant) {
     let will_need = |file: &File, offset, len| fadvise(file, offset, Some(len), Advice::WillNeed);
     // Both the record and operation filters receive scattered probes. Let
     // the kernel skip cached pages and reduce read-ahead under pressure.
-    let filters = index.proof.iter().chain(&index.operation_proofs).map(|proof| {
-        let run = &proof.filter;
-        (run, 0..run.data_bytes())
-    });
+    let filters = index
+        .proof
+        .iter()
+        .chain(&index.operation_proofs)
+        .map(|proof| {
+            let run = &proof.filter;
+            (run, 0..run.data_bytes())
+        });
     advise(root, filters, FILTER_BUDGET, deadline, will_need);
 
     // Match the small and large tail reads in blocks::read_blocks. The
@@ -66,7 +70,8 @@ fn advise<'a>(
             }
             // A zero length means the rest of the file to posix_fadvise.
             // Charge attempted bytes even if a filesystem declines the hint.
-            let Some(len) = NonZeroU64::new(remaining.min(CHUNK_BYTES).min(range.end - offset)) else {
+            let Some(len) = NonZeroU64::new(remaining.min(CHUNK_BYTES).min(range.end - offset))
+            else {
                 return;
             };
             remaining -= len.get();

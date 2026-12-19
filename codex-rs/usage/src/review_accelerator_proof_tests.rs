@@ -199,7 +199,8 @@ fn cancellation_stops_a_merged_probe_before_the_next_page() {
             &queries,
             || Some(()),
             |_| None,
-        ).unwrap();
+        )
+        .unwrap();
         let result = plan.run(
             |_, offset, range| (&bytes[offset as usize..]).read_exact(range),
             |_| {

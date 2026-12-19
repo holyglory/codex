@@ -224,14 +224,16 @@ impl ReportQuery {
         } else {
             None
         };
-        let exact_record_ids = reader.manifest.retired_observations == 0
-            || reader
-                .manifest
-                .raw_admission_cutoff_at_ms
-                .is_some_and(|cutoff| range.start_ms() >= cutoff)
-            || clustered.as_ref().is_some_and(|selected| {
-                crate::review_accelerator::exact_record_ids(reader, selected, &connection)
-            });
+        let exact_record_ids = profile.stage("record_id_coverage", || {
+            Ok(reader.manifest.retired_observations == 0
+                || reader
+                    .manifest
+                    .raw_admission_cutoff_at_ms
+                    .is_some_and(|cutoff| range.start_ms() >= cutoff)
+                || clustered.as_ref().is_some_and(|selected| {
+                    crate::review_accelerator::exact_record_ids(reader, selected, &connection)
+                }))
+        })?;
         let mut complete_from_sequence = reader.manifest.watermark.saturating_add(1);
         if let Some(descriptor) = &descriptor {
             complete_from_sequence = descriptor.complete_from_sequence;
@@ -332,16 +334,19 @@ impl ReportQuery {
             && let Some(descriptor) = &descriptor
         {
             check()?;
-            load_review_operations_checked(
-                &reader.root,
-                descriptor,
-                &operation_ids,
-                &connection,
-                check,
-            )?
-            .into_iter()
-            .map(|row| (row.operation_id.clone(), row))
-            .collect::<BTreeMap<_, _>>()
+            profile
+                .stage("journal_operations", || {
+                    load_review_operations_checked(
+                        &reader.root,
+                        descriptor,
+                        &operation_ids,
+                        &connection,
+                        check,
+                    )
+                })?
+                .into_iter()
+                .map(|row| (row.operation_id.clone(), row))
+                .collect::<BTreeMap<_, _>>()
         } else {
             BTreeMap::new()
         };
@@ -615,7 +620,9 @@ impl ReportQuery {
                 .count() as u64;
             selected_record_count = all.checked_sub(excluded);
             if selected_record_count.is_some()
-                && let Some(files) = selected.measurement_files(&contribution_files)
+                && let Some(files) = profile.stage("measurement_pins", || {
+                    Ok(selected.measurement_files(&contribution_files))
+                })?
             {
                 contribution_files = files;
                 cluster_input = selection::ClusterInput::Measurements;

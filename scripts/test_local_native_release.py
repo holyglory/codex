@@ -152,7 +152,9 @@ class NativeReleaseTest(unittest.TestCase):
             if name == "product-regressions":
                 self.assertEqual(command[command.index("--test-threads") + 1], "4")
                 for package in release.REGRESSIONS:
-                    self.assertIn(f"package({package})", command[command.index("-E") + 1])
+                    self.assertIn(
+                        f"package({package})", command[command.index("-E") + 1]
+                    )
         text = (
             "codex-cli 1.2.3+multi.4\n"
             if name == "native-version"

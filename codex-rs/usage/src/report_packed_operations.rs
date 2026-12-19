@@ -340,19 +340,19 @@ pub(crate) fn decode<G: Default>(
             let (attempt_number, response_id, retry_of_operation_id, rework_of_operation_id) =
                 if flags & (ATTEMPT | RESPONSE | RETRY | REWORK) == 0 {
                     (None, None, None, None)
-            } else {
-                let attempt = if flags & ATTEMPT == 0 {
-                    None
                 } else {
-                    Some(u64::from_le_bytes(take(&mut bytes)?))
+                    let attempt = if flags & ATTEMPT == 0 {
+                        None
+                    } else {
+                        Some(u64::from_le_bytes(take(&mut bytes)?))
+                    };
+                    (
+                        attempt,
+                        link(&mut bytes, flags, RESPONSE)?,
+                        link(&mut bytes, flags, RETRY)?,
+                        link(&mut bytes, flags, REWORK)?,
+                    )
                 };
-                (
-                    attempt,
-                    link(&mut bytes, flags, RESPONSE)?,
-                    link(&mut bytes, flags, RETRY)?,
-                    link(&mut bytes, flags, REWORK)?,
-                )
-            };
             if range.start_ms() >= range.end_ms()
                 || !timeline_scan::includes(
                     excluded,

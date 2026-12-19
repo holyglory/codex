@@ -507,7 +507,11 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
                 == FAN_IN
         });
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-    if !more && !pending_filters && matches!(pending_supplements, Ok(false)) && started.elapsed() < PASS {
+    if !more
+        && !pending_filters
+        && matches!(pending_supplements, Ok(false))
+        && started.elapsed() < PASS
+    {
         // Only use spare time on an idle pass. Release the canonical
         // snapshot and writer before touching any optional read-ahead.
         drop(pin);

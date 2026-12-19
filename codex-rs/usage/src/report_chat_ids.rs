@@ -29,7 +29,9 @@ impl Ids {
         offsets.push(0);
         // Keep at least a third of the slots free, even when the journal
         // extends the estimate. A slot never needs a deletion marker.
-        let capacity = (expected + expected.div_ceil(2)).max(128).next_power_of_two();
+        let capacity = (expected + expected.div_ceil(2))
+            .max(128)
+            .next_power_of_two();
         Self {
             hashes: RandomState::new(),
             slots: vec![VACANT; capacity],

@@ -130,10 +130,13 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
     };
     let rows = [
         (1, span("first", 105, 145)),
-        (2, BorrowedOperation {
-            response_id: Some("response-α"),
-            ..span("corrected", 115, 131)
-        }),
+        (
+            2,
+            BorrowedOperation {
+                response_id: Some("response-α"),
+                ..span("corrected", 115, 131)
+            },
+        ),
         (3, span("last", 163, 210)),
         (4, span("earlier", 142, 163)),
         (8, span("nested", 160, 169)),
@@ -205,13 +208,15 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
     })?;
     assert_eq!(uncovered, Some(0));
     assert_eq!(missing, ["outside"]);
-    let links: (u64, u64) = db.query_row(
-        "SELECT count(*) FILTER (WHERE activity='debugging' AND work_operation_id='corrected'),
+    let links: (u64, u64) = db
+        .query_row(
+            "SELECT count(*) FILTER (WHERE activity='debugging' AND work_operation_id='corrected'),
                 count(*) FILTER (WHERE activity='research' AND work_operation_id IS NULL)
          FROM report_slice.token_links",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ).map_err(query_error)?;
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(query_error)?;
     assert_eq!(links, (2, 1));
     let stats: (u64, u64, u64, u64) = db
         .query_row(

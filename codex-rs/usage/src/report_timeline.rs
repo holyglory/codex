@@ -162,15 +162,17 @@ impl<'a> Timeline<'a> {
         };
         // Fresh partitions and journal rows have no verified shared tuple.
         let mut visit = |row: BorrowedOperation<'_>| visit(&row, &mut GroupCache::default());
-        timeline_scan::scan(
-            root,
-            files,
-            timelines,
-            self.thread,
-            &self.excluded,
-            self.range,
-            &mut visit,
-        )?;
+        crate::report::ReportProfile::preparation().stage("operation_partitions", || {
+            timeline_scan::scan(
+                root,
+                files,
+                timelines,
+                self.thread,
+                &self.excluded,
+                self.range,
+                &mut visit,
+            )
+        })?;
         for state in self.states {
             crate::read_cancel::check()?;
             visit(BorrowedOperation {
@@ -256,10 +258,12 @@ impl Timeline<'_> {
                         Ok(())
                     };
                     blocks.visit(|block| packed_metrics::decode(block, &mut visit))?;
-                    if let Some(rows) = fresh(tail)? {
-                        packed_metrics::fresh(db, &rows, &mut visit)?;
-                    }
-                    Ok(())
+                    profile.stage("measurement_partitions", || {
+                        if let Some(rows) = fresh(tail)? {
+                            packed_metrics::fresh(db, &rows, &mut visit)?;
+                        }
+                        Ok(())
+                    })
                 })?;
                 Ok(totals)
             },

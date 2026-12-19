@@ -241,21 +241,21 @@ impl Operations {
         }
         let corrected;
         let mut scratch;
-        let (row, cache) = if let Some([phase, activity, classification]) = self.corrections.get(index)
-        {
-            // This override belongs only to the named operation. Never read
-            // or replace the dictionary entry with an overridden mapping.
-            corrected = BorrowedOperation {
-                phase: phase.as_deref().or(row.phase),
-                activity: activity.as_deref().or(row.activity),
-                classification: classification.as_deref().or(row.classification),
-                ..*row
+        let (row, cache) =
+            if let Some([phase, activity, classification]) = self.corrections.get(index) {
+                // This override belongs only to the named operation. Never read
+                // or replace the dictionary entry with an overridden mapping.
+                corrected = BorrowedOperation {
+                    phase: phase.as_deref().or(row.phase),
+                    activity: activity.as_deref().or(row.activity),
+                    classification: classification.as_deref().or(row.classification),
+                    ..*row
+                };
+                scratch = GroupCache::default();
+                (&corrected, &mut scratch)
+            } else {
+                (row, cache)
             };
-            scratch = GroupCache::default();
-            (&corrected, &mut scratch)
-        } else {
-            (row, cache)
-        };
         let group = if let Some(group) = cache.statistics {
             group
         } else {
@@ -339,7 +339,8 @@ impl Operations {
             return None;
         }
         self.metrics += 1;
-        let direct = token.operation_id
+        let direct = token
+            .operation_id
             .and_then(|id| self.operation_ids.get(id))
             .filter(|&id| self.direct[id as usize].observed);
         if let Some(id) = direct {

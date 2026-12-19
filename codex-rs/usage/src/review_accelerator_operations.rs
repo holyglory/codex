@@ -63,9 +63,9 @@ impl Index {
             .map(|p| p.operation_index_file.as_str())
             .collect::<HashSet<_>>();
         self.operation_proofs.retain(|proof| {
-            proof.addresses(writer.root).is_some_and(|(_pin, sources)| {
-                Proof::cover_addresses(&sources, &mut remaining)
-            })
+            proof
+                .addresses(writer.root)
+                .is_some_and(|(_pin, sources)| Proof::cover_addresses(&sources, &mut remaining))
         });
         let pending = partitions
             .iter()
