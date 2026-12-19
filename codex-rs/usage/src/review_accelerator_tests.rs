@@ -389,7 +389,7 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
         )
         .map_err(crate::review_storage::query_error)?;
         let sources = crate::report_sources::Sources::for_window(&reader, range, filter)?;
-        let proven = exact_record_ids(&reader, sources.clustered.as_ref().unwrap(), &db);
+        let proven = exact_record_ids(&reader, sources.clustered.as_ref().unwrap());
         let actual = reader.performance_review(range, filter)?;
         let canonical = crate::report_query::ReportQuery::from_sources(
             &reader,
@@ -471,6 +471,9 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let lifetime_before = pinned.performance_review(all, &thread)?;
     let lifetime_counts = pinned.prepare_window(all, &thread)?.summary()?;
     let total = pinned.performance_review(all, &UsageFilter::default())?;
+    let another = UsageFilter::default().for_thread("thread-0");
+    let later = TimeRange::from_millis(/*start_ms*/ 0, /*end_ms*/ 1_500)?;
+    let another_before = pinned.performance_review(later, &another)?;
     assert!(!maintain(&root)?);
     let first = selection(&root, &descriptor, all, &thread).unwrap();
     assert_eq!(first.contributions.len(), 1);
@@ -484,6 +487,10 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert_ne!(projected, first.contributions);
     let old_measurements = root.join("segments").join(&projected[0]);
     let old = root.join("segments").join(&first.contributions[0]);
+    // Keep a public review lease across the append and rebuild below.
+    // Its query object and lazy block readers are gone before maintenance.
+    let leased = UsageReader::open_for_review(directory.path())?;
+    assert_eq!(leased.performance_review(all, &thread)?, lifetime_before);
     assert_eq!(fs::read(root.join("manifest.json"))?, canonical);
     assert_eq!(
         UsageReader::open_at(&root)?.performance_review(window, &thread)?,
@@ -666,10 +673,31 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert!(!root.join(".clustered-review.tmp").exists());
     drop(first);
     assert!(!maintain(&root)?);
+    // A different chat and fresh end time reuse the old generation but
+    // still apply their own predicates. Its supplementary files stay live.
+    {
+        let sources = crate::report_sources::Sources::for_window(&leased, later, &another)?;
+        let selected = sources.clustered.unwrap();
+        assert_eq!(root.join("segments").join(&selected.contributions[0]), old);
+        let files = selected.measurement_files(&selected.contributions).unwrap();
+        assert!(selected.blocks(&root, "thread-0", &files).is_some());
+        assert_eq!(leased.performance_review(later, &another)?, another_before);
+        assert_eq!(leased.performance_review(window, &thread)?, before);
+    }
+    // Retaining the generation must not cache a successful stamp check.
+    fs::write(&old_measurements, b"damaged")?;
+    {
+        let sources = crate::report_sources::Sources::for_window(&leased, later, &another)?;
+        let selected = sources.clustered.unwrap();
+        assert_eq!(selected.measurement_files(&selected.contributions), None);
+        assert_eq!(leased.performance_review(later, &another)?, another_before);
+    }
+    drop(leased);
+    assert!(!maintain(&root)?);
     assert!(!old.exists());
     assert!(!old_measurements.exists());
     assert_eq!(
-        UsageReader::open_at(&root)?.performance_review(all, &thread)?,
+        UsageReader::open_for_review(directory.path())?.performance_review(all, &thread)?,
         expected
     );
 

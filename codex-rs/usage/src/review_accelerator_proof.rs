@@ -1,27 +1,34 @@
 //! Paged filters for immutable ID sets. A contribution filter proves
 //! uniqueness. Operation filters can only exclude absent addresses.
 use std::fs::File;
+use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
 use arrow_array::StringArray;
-use duckdb::Connection;
+use bytes::Bytes;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::reader::ChunkReader;
 use serde::Deserialize;
 use serde::Serialize;
 
 use super::Fragment;
 use super::Run;
 use super::Selection;
+use super::blocks::read_ordered;
 use super::storage;
+use crate::Result;
 use crate::UsageReader;
 use crate::UsageRecord;
 use crate::id_hash;
 use crate::id_index::ID_HASH_VERSION;
-use crate::review_storage::parquet_source;
+use crate::read_cancel::check;
+use crate::report::ReportProfile;
+use crate::review_state::invalid;
+use crate::review_storage::segment_path;
 use crate::storage_file;
 
 #[path = "review_accelerator_proof_io.rs"]
@@ -29,19 +36,22 @@ mod probe_io;
 
 const MAX_APPEND_ROWS: usize = 16_384;
 const MAX_ID_BYTES: usize = 1_024;
+const SMALL_FILE_BYTES: u64 = 256 << 10;
+const MAX_TAIL_FILE_BYTES: u64 = 32 << 20;
+const MAX_KEY_GROUP_BYTES: i64 = 32 << 20;
 const PAGE_ROWS: usize = 8_192;
 const KEY_BYTES: usize = size_of::<u32>();
 const PAGE_BYTES: usize = PAGE_ROWS * KEY_BYTES;
 // Reserve time for the bounded in-memory sort, write and atomic publish.
 const SCAN_DEADLINE: Duration = Duration::from_secs(45);
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Page {
     last: u64,
     checksum: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Proof {
     pub(super) through: i64,
     hash_version: u32,
@@ -55,29 +65,63 @@ pub(super) struct Selected {
     _pin: File,
 }
 
-/// Read only the identity column, checking the row count from the immutable
-/// source descriptor before accepting any negative membership result.
-pub(super) fn read_keys(
-    root: &Path,
-    file: &str,
-    rows: u64,
+#[derive(Clone, Copy)]
+pub(super) enum KeyRows {
+    Exact(u64),
+    Append,
+}
+
+/// Decode only the ID column. The append descriptor has no per-file count,
+/// so check every footer against the row budget and every batch against it.
+fn read_keys(
+    input: impl ChunkReader + 'static,
+    rows: KeyRows,
     column: &str,
     started: Instant,
     hashes: &mut Vec<u64>,
 ) -> Option<()> {
-    let input = File::open(root.join("segments").join(file)).ok()?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(input).ok()?;
-    if u64::try_from(builder.metadata().file_metadata().num_rows()).ok()? != rows {
+    let count = u64::try_from(builder.metadata().file_metadata().num_rows()).ok()?;
+    let valid = match rows {
+        KeyRows::Exact(expected) => count == expected,
+        KeyRows::Append => count <= MAX_APPEND_ROWS as u64,
+    };
+    if !valid || count == 0 {
         return None;
     }
-    let mask = ProjectionMask::columns(builder.parquet_schema(), [column]);
+    let schema = builder.parquet_schema();
+    let mut columns = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.path().parts() == [column]);
+    let (index, _) = columns.next()?;
+    if columns.next().is_some() {
+        return None;
+    }
+    let mut declared = count;
+    for group in builder.metadata().row_groups() {
+        declared = declared.checked_sub(u64::try_from(group.num_rows()).ok()?)?;
+        let chunk = group.columns().get(index)?;
+        if chunk.num_values() != group.num_rows()
+            || !(0..=MAX_KEY_GROUP_BYTES).contains(&chunk.uncompressed_size())
+            || !(0..=MAX_KEY_GROUP_BYTES).contains(&chunk.compressed_size())
+        {
+            return None;
+        }
+    }
+    if declared != 0 {
+        return None;
+    }
+    let mask = ProjectionMask::leaves(schema, [index]);
     let batches = builder
         .with_projection(mask)
         .with_batch_size(PAGE_ROWS)
         .build()
         .ok()?;
-    let mut remaining = rows;
+    let mut remaining = count;
     for batch in batches {
+        check().ok()?;
         if started.elapsed() >= SCAN_DEADLINE {
             return None;
         }
@@ -96,6 +140,56 @@ pub(super) fn read_keys(
         }
     }
     (remaining == 0).then_some(())
+}
+
+/// Read tiny publications in one pass instead of seeking separately for
+/// their footer and key column. Larger files use a projected file reader.
+/// Only a complete, bounded batch can establish absence.
+pub(super) fn read_tail(
+    root: &Path,
+    files: &[(&str, KeyRows)],
+    column: &str,
+    limit: usize,
+    hashes: &mut Vec<u64>,
+) -> Result<()> {
+    let started = Instant::now();
+    let initial = hashes.len();
+    let result = read_ordered(
+        files,
+        |&(file, rows), emit| {
+            if let KeyRows::Exact(count) = rows
+                && count > limit as u64
+            {
+                return Err(invalid("review key source exceeds the row budget"));
+            }
+            let mut input = File::open(segment_path(root, file)?)?;
+            let size = input.metadata()?.len();
+            if !(1..=MAX_TAIL_FILE_BYTES).contains(&size) {
+                return Err(invalid("review key source exceeds the tail budget"));
+            }
+            let mut keys = Vec::new();
+            if size <= SMALL_FILE_BYTES {
+                let mut bytes = vec![0; size as usize];
+                input.read_exact(&mut bytes)?;
+                read_keys(Bytes::from(bytes), rows, column, started, &mut keys)
+            } else {
+                read_keys(input, rows, column, started, &mut keys)
+            }
+            .ok_or_else(|| invalid("incomplete review key source"))?;
+            emit(keys)
+        },
+        |keys| {
+            if hashes.len().saturating_add(keys.len()) > limit {
+                return Err(invalid("review key count exceeds the tail budget"));
+            }
+            hashes.extend(keys);
+            Ok(())
+        },
+    );
+    if result.is_err() {
+        hashes.truncate(initial);
+    }
+    result
 }
 
 impl Proof {
@@ -149,7 +243,8 @@ impl Proof {
             .ok()?;
         let mut sources = Vec::new();
         for (file, rows) in files {
-            read_keys(writer.root, file, rows, column, started, &mut hashes)?;
+            let input = File::open(segment_path(writer.root, file).ok()?).ok()?;
+            read_keys(input, KeyRows::Exact(rows), column, started, &mut hashes)?;
             sources.push(file.to_owned());
         }
         hashes.sort_unstable();
@@ -221,7 +316,6 @@ impl Proof {
     pub(super) fn excludes_append(
         &self,
         root: &Path,
-        db: &Connection,
         files: &[String],
         journal: &[UsageRecord],
     ) -> Option<()> {
@@ -229,22 +323,17 @@ impl Proof {
             .iter()
             .map(|row| id_hash(&row.id))
             .collect::<Vec<_>>();
+        let profile = ReportProfile::preparation();
         if !files.is_empty() {
-            let source = parquet_source(root, files).ok()?;
-            let limit = MAX_APPEND_ROWS + 1;
-            let mut statement = db
-                .prepare(&format!(
-                    "SELECT CASE WHEN octet_length(encode(record_id)) <= {MAX_ID_BYTES} \
-                        THEN record_id END FROM {source} LIMIT {limit}"
-                ))
+            let sources = files
+                .iter()
+                .map(|file| (file.as_str(), KeyRows::Append))
+                .collect::<Vec<_>>();
+            profile
+                .stage("record_id_tail", || {
+                    read_tail(root, &sources, "record_id", MAX_APPEND_ROWS, &mut hashes)
+                })
                 .ok()?;
-            let mut rows = statement.query([]).ok()?;
-            while let Some(row) = rows.next().ok()? {
-                if hashes.len() >= MAX_APPEND_ROWS {
-                    return None;
-                }
-                hashes.push(id_hash(&row.get::<_, String>(0).ok()?));
-            }
         }
         if hashes.is_empty() {
             return Some(());
@@ -253,18 +342,18 @@ impl Proof {
         if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }
-        Self::probe(root, [self], &hashes, |_| None)
+        profile
+            .stage("record_id_proof", || {
+                Ok(Self::probe(root, [self], &hashes, |_| None))
+            })
+            .ok()?
     }
 }
 
 /// Check the still-unclustered suffix and the already reconciled journal
 /// before ReportQuery takes the selected file vectors. Never use a partial
 /// proof to suppress the normal first-write winner selection.
-pub(crate) fn exact_record_ids(
-    reader: &UsageReader,
-    selected: &Selection,
-    db: &Connection,
-) -> bool {
+pub(crate) fn exact_record_ids(reader: &UsageReader, selected: &Selection) -> bool {
     let Some(Selected {
         proof,
         append_start,
@@ -282,7 +371,7 @@ pub(crate) fn exact_record_ids(
             .get(*append_start..)
             .is_some_and(|files| {
                 proof
-                    .excludes_append(&reader.root, db, files, &reader.records)
+                    .excludes_append(&reader.root, files, &reader.records)
                     .is_some()
             })
 }

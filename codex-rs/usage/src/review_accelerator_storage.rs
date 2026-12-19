@@ -28,7 +28,7 @@ const MAX_METADATA: u64 = 8 << 20;
 pub(super) const MAX_OUTPUT: u64 = 128 << 20;
 const DISK_BUDGET: u64 = 4 << 30;
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct Stamp {
     bytes: u64,
     modified_ns: u128,
@@ -54,7 +54,7 @@ impl Stamp {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Run {
     pub(super) file: String,
     pub(super) rows: u64,
@@ -160,12 +160,17 @@ fn index_digest(index: &Index) -> Result<String> {
     ))
 }
 
-pub(super) fn load(root: &Path) -> Option<Index> {
+pub(super) fn check_directories(root: &Path) -> Option<()> {
     for directory in [root.to_owned(), root.join(MARKERS), root.join("segments")] {
         if !fs::symlink_metadata(directory).ok()?.is_dir() {
             return None;
         }
     }
+    Some(())
+}
+
+pub(super) fn load(root: &Path) -> Option<Index> {
+    check_directories(root)?;
     let path = root.join(INDEX);
     if regular(&path).ok()?.len() > MAX_METADATA {
         return None;
@@ -222,6 +227,23 @@ pub(super) fn load(root: &Path) -> Option<Index> {
     Some(index)
 }
 
+impl Index {
+    pub(super) fn runs(&self) -> impl Iterator<Item = &Run> {
+        self.operations
+            .iter()
+            .chain(&self.contributions)
+            .chain(self.measurements.values())
+            .chain(self.timelines.values())
+            .chain(self.blocks.values())
+            .chain(
+                self.proof
+                    .iter()
+                    .chain(&self.operation_proofs)
+                    .map(|proof| &proof.filter),
+            )
+    }
+}
+
 pub(super) struct Writer<'a> {
     pub(super) root: &'a Path,
     _lock: File,
@@ -261,19 +283,7 @@ impl<'a> Writer<'a> {
 
     pub(super) fn sweep(&mut self, index: &Index) -> Result<()> {
         let live = index
-            .operations
-            .iter()
-            .chain(&index.contributions)
-            .chain(index.measurements.values())
-            .chain(index.timelines.values())
-            .chain(index.blocks.values())
-            .chain(
-                index
-                    .proof
-                    .iter()
-                    .chain(&index.operation_proofs)
-                    .map(|proof| &proof.filter),
-            )
+            .runs()
             .map(|run| run.file.as_str())
             .collect::<HashSet<_>>();
         let mut used = 0u64;

@@ -176,15 +176,20 @@ impl<'a> Plan<'a> {
                     .map_err(|_| invalid("review proof read exceeds memory budget"))?;
                 bytes.resize(size, /*value*/ 0);
                 read(range.file, range.start as u64, &mut bytes)?;
+                // Verify cold pages on the same bounded readers while the
+                // caller searches earlier ranges and fills the shared cache.
+                for &(offset, page, _) in &range.pages {
+                    let data = &bytes[offset..bytes.len().min(offset + PAGE_BYTES)];
+                    if data.is_empty() || blake3::hash(data).to_hex().as_str() != page.checksum {
+                        return Err(invalid("invalid review proof page"));
+                    }
+                }
                 emit((range, bytes))
             },
             |(range, bytes)| {
                 for &(offset, page, wanted) in &range.pages {
                     check()?;
                     let data = &bytes[offset..bytes.len().min(offset + PAGE_BYTES)];
-                    if data.is_empty() || blake3::hash(data).to_hex().as_str() != page.checksum {
-                        return Err(invalid("invalid review proof page"));
-                    }
                     if let Ok(mut cache) = self.cache.try_lock() {
                         cache.insert(&page.checksum, data);
                     }

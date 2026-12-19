@@ -10,11 +10,14 @@ use super::Descriptor;
 use super::Index;
 use super::Selection;
 use super::blocks::read_ordered;
+use super::proof::KeyRows;
 use super::proof::Proof;
-use super::proof::read_keys;
+use super::proof::read_tail;
 use super::storage::Writer;
 use crate::id_hash;
+use crate::report::ReportProfile;
 use crate::review_projection::ReviewPartition;
+use crate::review_state::REVIEW_PARTITION_SIZE;
 
 // Up to 16 MiB per immutable filter. The active partition keeps changing:
 // read its narrow key column directly, together with a few new partitions.
@@ -126,35 +129,50 @@ impl Selection {
         // Overlap the independent marker opens. Reconcile replacements and
         // retired addresses in the same order as the pinned descriptor.
         let proofs = self.operation_proofs.iter().collect::<Vec<_>>();
-        read_ordered(
-            &proofs,
-            |&proof, emit| emit((proof, proof.addresses(root))),
-            |(proof, entry)| {
-                if let Some((pin, sources)) = entry
-                    && Proof::cover_addresses(&sources, &mut remaining)
-                {
-                    groups.push((proof, pin));
-                }
-                Ok(())
-            },
-        )
-        .ok()?;
+        let profile = ReportProfile::preparation();
+        profile
+            .stage("operation_proof_sources", || {
+                read_ordered(
+                    &proofs,
+                    |&proof, emit| emit((proof, proof.addresses(root))),
+                    |(proof, entry)| {
+                        if let Some((pin, sources)) = entry
+                            && Proof::cover_addresses(&sources, &mut remaining)
+                        {
+                            groups.push((proof, pin));
+                        }
+                        Ok(())
+                    },
+                )
+            })
+            .ok()?;
         if groups.is_empty() || remaining.len() > MAX_TAIL {
             return None;
         }
-        let started = Instant::now();
         let mut hashes = Vec::new();
-        for part in &descriptor.partitions {
-            if remaining.contains(part.operation_index_file.as_str()) {
-                read_keys(
-                    root,
-                    &part.operation_index_file,
-                    u64::from(part.operation_count),
-                    "operation_id",
-                    started,
-                    &mut hashes,
-                )?;
-            }
+        if !remaining.is_empty() {
+            let files = descriptor
+                .partitions
+                .iter()
+                .filter(|part| remaining.contains(part.operation_index_file.as_str()))
+                .map(|part| {
+                    (
+                        part.operation_index_file.as_str(),
+                        KeyRows::Exact(u64::from(part.operation_count)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            profile
+                .stage("operation_id_tail", || {
+                    read_tail(
+                        root,
+                        &files,
+                        "operation_id",
+                        MAX_TAIL * REVIEW_PARTITION_SIZE as usize,
+                        &mut hashes,
+                    )
+                })
+                .ok()?;
         }
         Some(OperationFilter {
             root,
@@ -170,12 +188,14 @@ impl OperationFilter<'_> {
         hashes.sort_unstable();
         let mut possible = HashSet::new();
         let proofs = self.groups.iter().map(|(proof, _pin)| *proof);
-        if Proof::probe(self.root, proofs, &hashes, |hash| {
-            possible.insert(hash);
-            Some(())
-        })
-        .is_none()
-        {
+        let profile = ReportProfile::preparation();
+        let result = profile.stage("operation_id_proof", || {
+            Ok(Proof::probe(self.root, proofs, &hashes, |hash| {
+                possible.insert(hash);
+                Some(())
+            }))
+        });
+        if !matches!(result, Ok(Some(()))) {
             // A failed read must leave the entire batch for exact lookup.
             return;
         }

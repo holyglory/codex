@@ -226,12 +226,7 @@ impl Builder<'_> {
             {
                 proof.through = proof.through.min(run.first);
                 if proof
-                    .excludes_append(
-                        self.writer.root,
-                        connection,
-                        std::slice::from_ref(&run.file),
-                        &[],
-                    )
+                    .excludes_append(self.writer.root, std::slice::from_ref(&run.file), &[])
                     .is_none()
                 {
                     self.index.proof = None;

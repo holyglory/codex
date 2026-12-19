@@ -41,7 +41,7 @@ pub(crate) use proof::exact_record_ids;
 use storage::Run;
 pub(crate) use storage::valid_name as is_clustered_file;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Index {
     operations: Vec<Run>,
     contributions: Vec<Run>,
@@ -60,7 +60,7 @@ struct Index {
 
 /// The exact canonical page commitments at the last completed pass. The
 /// unclustered tail is small. A partial build omits this shortcut completely.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Prefix {
     pages: Vec<String>,
     last_rows: usize,
@@ -179,6 +179,90 @@ impl Index {
         }
         Some(tail)
     }
+
+    fn select(
+        mut self,
+        root: &Path,
+        descriptor: &Descriptor,
+        pages: &[String],
+        range: TimeRange,
+        filter: &UsageFilter,
+    ) -> Option<Selection> {
+        let mut selected = Selection::default();
+        let tail = if pages.is_empty() {
+            self.uncovered_contributions(
+                root,
+                &descriptor.contribution_fragments,
+                &mut selected.pins,
+            )
+        } else {
+            self.paged_tail(root, pages, &mut selected.pins)?
+        };
+        selected.finish(root, self, descriptor, &tail, range, filter)
+    }
+}
+
+/// One verified generation per leased review reader. The mutable index can
+/// advance during a chat batch. Keep its old immutable inputs, including
+/// lazy supplements and ID filters, until the reader releases its snapshot.
+pub(crate) struct PinnedIndex {
+    index: Index,
+    pins: Vec<File>,
+}
+
+impl std::fmt::Debug for PinnedIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedIndex")
+            .field("files", &self.pins.len())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn for_reader(
+    reader: &crate::UsageReader,
+    descriptor: &Descriptor,
+    pages: &[String],
+    range: TimeRange,
+    filter: &UsageFilter,
+) -> Option<Selection> {
+    let root = &reader.root;
+    let Some(slot) = reader
+        .review_index
+        .as_ref()
+        .filter(|_| filter.thread_id.is_some() && reader.can_read_metadata_summary(filter))
+    else {
+        return select_paged(root, descriptor, pages, range, filter);
+    };
+    if let Some(pinned) = slot.get() {
+        // Recompute coverage, stamps, range pruning and lazy pins for each
+        // request. Neither the chat nor its end timestamp is part of the index.
+        storage::check_directories(root)?;
+        return pinned
+            .index
+            .clone()
+            .select(root, descriptor, pages, range, filter)
+            .or_else(|| select_paged(root, descriptor, pages, range, filter));
+    }
+    let index = storage::load(root)?;
+    let selected = index
+        .clone()
+        .select(root, descriptor, pages, range, filter)?;
+    const MAX_PINS: usize = 512;
+    if selected.full_contribution_window() && index.runs().count() <= MAX_PINS {
+        let pins = index
+            .runs()
+            .map(|run| {
+                crate::read_cancel::check().ok()?;
+                run.pin(root)
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(pins) = pins {
+            // A racing first request can win. Never hold a lock across I/O
+            // or turn failure to retain optional inputs into a failed read.
+            let _ = slot.set(PinnedIndex { index, pins });
+        }
+    }
+    Some(selected)
 }
 
 /// Use exact page commitments to avoid loading all source names on every
@@ -190,13 +274,7 @@ pub(crate) fn select_paged(
     range: TimeRange,
     filter: &UsageFilter,
 ) -> Option<Selection> {
-    if pages.is_empty() {
-        return selection(root, descriptor, range, filter);
-    }
-    let index = storage::load(root)?;
-    let mut selected = Selection::default();
-    let tail = index.paged_tail(root, pages, &mut selected.pins)?;
-    selected.finish(root, index, descriptor, &tail, range, filter)
+    storage::load(root)?.select(root, descriptor, pages, range, filter)
 }
 
 pub(crate) fn selection(
@@ -205,11 +283,7 @@ pub(crate) fn selection(
     range: TimeRange,
     filter: &UsageFilter,
 ) -> Option<Selection> {
-    let mut index = storage::load(root)?;
-    let mut selected = Selection::default();
-    let tail =
-        index.uncovered_contributions(root, &descriptor.contribution_fragments, &mut selected.pins);
-    selected.finish(root, index, descriptor, &tail, range, filter)
+    select_paged(root, descriptor, &[], range, filter)
 }
 
 impl Selection {

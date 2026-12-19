@@ -231,7 +231,7 @@ impl ReportQuery {
                     .raw_admission_cutoff_at_ms
                     .is_some_and(|cutoff| range.start_ms() >= cutoff)
                 || clustered.as_ref().is_some_and(|selected| {
-                    crate::review_accelerator::exact_record_ids(reader, selected, &connection)
+                    crate::review_accelerator::exact_record_ids(reader, selected)
                 }))
         })?;
         let mut complete_from_sequence = reader.manifest.watermark.saturating_add(1);
@@ -269,11 +269,9 @@ impl ReportQuery {
             // Keep space for Arrow, the overlay and native allocations outside
             // the database buffer pool inside the process-wide ceiling.
             execute("SET memory_limit='2560MiB'")?;
-            execute(if filter.thread_id.is_some() && !background {
-                "SET threads=12"
-            } else {
-                "SET threads=4"
-            })?;
+            if filter.thread_id.is_none() || background {
+                execute("SET threads=4")?;
+            }
         }
         if large_selection || background {
             // Both paths retain the selected facts. Release file buffers
@@ -418,6 +416,15 @@ impl ReportQuery {
             && exact_record_ids
             && operation_files.len() <= crate::review_storage::MAX_PARQUET_FILES
             && contribution_files.len() <= crate::review_storage::MAX_PARQUET_FILES;
+        // Avoid spawning a parallel SQL pool only to tear it down immediately
+        // for the indexed path. Its bulk reads are outside the SQL engine.
+        if clustered.is_some() && filter.thread_id.is_some() && !background {
+            execute(if parallel_preparation {
+                "SET threads=1"
+            } else {
+                "SET threads=12"
+            })?;
+        }
         // The large canonical path already scoped the merged states. Retain
         // the complete tail for the other paths' latest-state selection.
         let replacements = if batched_operations && let Some(descriptor) = &descriptor {
@@ -880,9 +887,6 @@ impl ReportQuery {
                 && let Some((timeline, selected, descriptor)) = &timeline
                 && !crate::report_facets::hourly(range, complete_from_sequence)
             {
-                // The indexed path queries only small group dictionaries and
-                // the fresh tail. Reserve parallel SQL scans for raw details.
-                execute("SET threads=1")?;
                 execute("BEGIN TRANSACTION")?;
                 let attempt = timeline.reduce(
                     reader,
@@ -912,7 +916,6 @@ impl ReportQuery {
                     other => {
                         check()?;
                         connection.execute_batch("ROLLBACK").map_err(query_error)?;
-                        execute("SET threads=12")?;
                         if let Err(error) = other {
                             // Database errors can contain row contents and local paths.
                             tracing::debug!(kind = ?std::mem::discriminant(&error), "using canonical chat measurements");
@@ -924,6 +927,7 @@ impl ReportQuery {
                 selected_record_count
                     .ok_or_else(|| crate::review_state::invalid("missing selected record count"))?
             } else {
+                execute("SET threads=12")?;
                 let (records, scanned) =
                     crate::read_cancel::parallel(&connection, prepare_contributions, |worker| {
                         crate::report::ReportProfile::preparation().stage(

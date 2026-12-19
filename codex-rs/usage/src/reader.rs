@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use crate::Freshness;
 use crate::JournalCheckpoint;
@@ -31,6 +32,7 @@ pub struct UsageReader {
     _pin: crate::reclamation::SnapshotPin,
     pub(crate) root: PathBuf,
     pub(crate) manifest: std::sync::Arc<UsageManifest>,
+    pub(crate) review_index: Option<OnceLock<crate::review_accelerator::PinnedIndex>>,
     raw_pages: Option<crate::metadata_pages::RawPages>,
     pub(crate) metadata_revision: u64,
     pub(crate) metadata_identity: Option<crate::metadata_cache::Identity>,
@@ -147,7 +149,9 @@ impl UsageReader {
     pub(crate) fn open_review_at(root: PathBuf) -> Result<Self> {
         crate::read_cancel::check()?;
         let (pin, parsed, pages) = crate::metadata_pages::RawPages::open(&root)?;
-        Self::from_snapshot(root, pin, parsed, pages)
+        let mut reader = Self::from_snapshot(root, pin, parsed, pages)?;
+        reader.review_index = Some(OnceLock::new());
+        Ok(reader)
     }
 
     /// Pin published metadata and a bounded, complete journal tail.
@@ -277,6 +281,7 @@ impl UsageReader {
             raw_pages,
             root,
             manifest,
+            review_index: None,
             metadata_revision,
             metadata_identity,
             records,
