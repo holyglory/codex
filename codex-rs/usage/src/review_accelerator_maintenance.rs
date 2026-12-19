@@ -506,6 +506,15 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
                 .count()
                 == FAN_IN
         });
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    if !more && !pending_filters && matches!(pending_supplements, Ok(false)) && started.elapsed() < PASS {
+        // Only use spare time on an idle pass. Release the canonical
+        // snapshot and writer before touching any optional read-ahead.
+        drop(pin);
+        drop(builder.writer);
+        super::warm::prefetch(root, &builder.index, started + PASS);
+        return Ok(false);
+    }
     Ok(
         (more || pending_filters || pending_supplements.unwrap_or_default())
             && !builder.writer.full(),

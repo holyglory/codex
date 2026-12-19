@@ -32,6 +32,9 @@ mod proof;
 mod storage;
 #[path = "review_accelerator_timeline.rs"]
 mod timeline;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+#[path = "review_accelerator_warm.rs"]
+mod warm;
 
 pub(crate) use maintenance::maintain;
 pub(crate) use proof::exact_record_ids;
