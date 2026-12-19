@@ -8,8 +8,9 @@ from pathlib import Path
 import resource
 import time
 
-from local_deploy_owner import connected_peer
+from local_deploy_owner import connected_peer, digest, identity
 from local_deploy_rpc import Rpc, valid_cost
+from local_musl_activation import NOFILE
 
 
 def require(condition, reason):
@@ -62,20 +63,54 @@ def validate(result, thread, finish):
     return operations, len(activities), len(outcomes["rows"])
 
 
+def verify_review_server(plan, peer):
+    home = Path(plan["codexHome"])
+    record = home / "app-server-daemon/daemon.pid"
+    require(
+        peer["uid"] == os.getuid() == plan["ownerUid"]
+        and peer["executableSha256"] == plan["executableSha256"]
+        and peer["noNewPrivileges"] == 0,
+        "unexpected serving process",
+    )
+    if peer["managed"]:
+        require(
+            plan["restartPolicy"] != "adopt-restarted-desktop"
+            and peer["pid"] == json.loads(record.read_bytes())["pid"],
+            "unexpected managed server",
+        )
+        return None
+
+    receipt = json.loads((Path(plan["state"]) / "receipt.json").read_bytes())
+    owner = receipt["owner"]
+    limits = resource.prlimit(peer["pid"], resource.RLIMIT_NOFILE)
+    require(
+        not record.exists()
+        and not record.is_symlink()
+        and peer == receipt["serving"]
+        and (
+            plan["restartPolicy"] != "adopt-restarted-desktop"
+            or peer == plan["old"]
+        )
+        and receipt["ownershipMode"] == "desktop-owned"
+        and receipt["result"] == "passed"
+        and receipt["packageSha256"] == plan["packageSha256"]
+        and owner == identity(owner["pid"])
+        and limits == (NOFILE, NOFILE)
+        and receipt["servingNofile"] == {"soft": NOFILE, "hard": NOFILE}
+        and digest(home / "packages/standalone/current/bin/codex")
+        == plan["executableSha256"],
+        "expected the pinned and verified Desktop process",
+    )
+    return owner
+
+
 def measure(plan, rounds):
     home = Path(plan["codexHome"])
     server = Rpc(home / "app-server-control/app-server-control.sock")
     try:
         peer = connected_peer(server.connection)
         pid = peer["pid"]
-        require(
-            peer["managed"]
-            and peer["uid"] == os.getuid()
-            and peer["executableSha256"] == plan["executableSha256"]
-            and pid
-            == json.loads((home / "app-server-daemon/daemon.pid").read_bytes())["pid"],
-            "unexpected serving process",
-        )
+        supervisor = verify_review_server(plan, peer)
         server.connection.settimeout(65)
         server.call(
             "initialize",
@@ -141,6 +176,11 @@ def measure(plan, rounds):
         require(
             connected_peer(server.connection) == peer, "daemon changed during review"
         )
+        if supervisor:
+            require(
+                supervisor == identity(supervisor["pid"]),
+                "supervisor changed during review",
+            )
         samples.sort()
         print(
             json.dumps(

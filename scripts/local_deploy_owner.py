@@ -32,9 +32,10 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def package_digest(root, *, allow_daemon_alias=False):
+def package_digest(root, *, allow_daemon_alias=False, expected_executable=None):
     root = Path(root)
     entries = []
+    executable = None
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
         if path.is_symlink():
@@ -46,19 +47,35 @@ def package_digest(root, *, allow_daemon_alias=False):
                 continue
             raise RuntimeError("package-symlink-not-supported")
         if path.is_file():
-            entries.append([str(relative), path.stat().st_mode & 0o777, digest(path)])
+            checksum = digest(path)
+            if relative == Path("bin/codex"):
+                executable = checksum
+            entries.append([str(relative), path.stat().st_mode & 0o777, checksum])
+    if expected_executable is not None and executable != expected_executable:
+        return None
     return hashlib.sha256(
         json.dumps(entries, separators=(",", ":")).encode()
     ).hexdigest()
 
 
-def immutable_package_matches(root, package_sha256, executable_sha256):
+def immutable_package_matches(root, package_sha256, executable_sha256, *, candidate=None):
     root = Path(root)
     try:
+        # A new release has a different manifest. Reject it cheaply while the
+        # socket is vacant. Only the complete digests can authorize reuse.
+        if candidate is not None:
+            manifest = root / "codex-package.json"
+            if manifest.is_symlink() or not manifest.is_file():
+                return False
+            if digest(manifest) != digest(candidate / "codex-package.json"):
+                return False
         return (
-            root.is_dir()
-            and package_digest(root, allow_daemon_alias=True) == package_sha256
-            and digest(root / "bin/codex") == executable_sha256
+            package_sha256 is not None
+            and executable_sha256 is not None
+            and root.is_dir()
+            and package_digest(
+                root, allow_daemon_alias=True, expected_executable=executable_sha256
+            ) == package_sha256
         )
     except OSError:
         return False
@@ -185,7 +202,26 @@ class Owner:
             "canonical-start", [binary, "app-server", "daemon", "start"]
         )
         if not start.returncode:
-            return self.managed_identity(peer(self.endpoint))
+            observed = peer(self.endpoint)
+            # Desktop may have taken the socket during the native update or
+            # start. Apply the same replacement checks as before startup.
+            if (
+                observed
+                and not observed["managed"]
+                and self.plan["restartPolicy"] in {
+                    "force-matching-unmanaged",
+                    "single-graceful-matching-unmanaged",
+                }
+                and self.plan.get("old")
+                and not self.plan["old"]["managed"]
+                and observed["uid"] == self.plan["ownerUid"]
+                and observed["executableSha256"] == self.plan["executableSha256"]
+                and observed["noNewPrivileges"] == 0
+                and not (self.task_codex_home / "app-server-daemon/daemon.pid").exists()
+            ):
+                self.event("desktop-won-canonical-start", pid=observed["pid"])
+                return observed
+            return self.managed_identity(observed)
 
         # The CLI prints the same first line for early child exit and timeout.
         # Wait only for the process it actually published for this installation.
@@ -580,18 +616,7 @@ class Owner:
                 fixture_binary = Path(self.plan["mismatchBinary"])
             self.fixture_server(fixture_binary)
         observed = peer(self.endpoint)
-        if observed:
-            if (
-                observed["uid"] != self.plan["ownerUid"]
-                or observed["executableSha256"] != self.plan["executableSha256"]
-            ):
-                raise RuntimeError("replacement-endpoint-identity-mismatch")
-            mode = "managed" if observed["managed"] else "desktop-owned"
-            if mode == "managed":
-                self.managed_identity(observed)
-                if observed["cgroup"] != identity(os.getpid())["cgroup"]:
-                    raise RuntimeError("canonical-child-outside-owner-unit")
-        else:
+        if not observed:
             binary = str(self.candidate / "bin/codex")
             prior_state = self.task_codex_home / "app-server-daemon"
             prior_selection = (
@@ -617,6 +642,7 @@ class Owner:
                     prior_selection,
                     self.plan["packageSha256"],
                     self.plan["executableSha256"],
+                    candidate=self.candidate,
                 ):
                     self.event(
                         "canonical-update-skipped",
@@ -636,9 +662,16 @@ class Owner:
                         ],
                     )
             observed = self.start_canonical_daemon(binary)
-            mode = "managed"
-            if observed["cgroup"] != identity(os.getpid())["cgroup"]:
-                raise RuntimeError("canonical-child-outside-owner-unit")
+        elif observed["managed"]:
+            self.managed_identity(observed)
+        if (
+            observed["uid"] != self.plan["ownerUid"]
+            or observed["executableSha256"] != self.plan["executableSha256"]
+        ):
+            raise RuntimeError("replacement-endpoint-identity-mismatch")
+        mode = "managed" if observed["managed"] else "desktop-owned"
+        if observed["managed"] and observed["cgroup"] != identity(os.getpid())["cgroup"]:
+            raise RuntimeError("canonical-child-outside-owner-unit")
         self.verify_serving(observed, mode)
 
     def run(self):

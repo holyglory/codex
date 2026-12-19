@@ -61,6 +61,18 @@ class ServingReceiptWaitTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "package-symlink-not-supported"):
                 immutable_package_matches(package, package_sha, executable_sha)
             alias.unlink()
+            candidate = package / "next"
+            candidate.mkdir()
+            (candidate / "codex-package.json").write_text('{"version":"next"}')
+            with patch("local_deploy_owner.package_digest") as full_digest:
+                self.assertFalse(
+                    immutable_package_matches(
+                        package, package_sha, executable_sha, candidate=candidate
+                    )
+                )
+                full_digest.assert_not_called()
+            (candidate / "codex-package.json").unlink()
+            candidate.rmdir()
             (package / "codex-package.json").write_text(
                 '{"entrypoint":"bin/codex","changed":true}\n'
             )
@@ -335,6 +347,7 @@ class PostDeploymentQualificationTests(unittest.TestCase):
         cases = {
             "adequate": None,
             "replacement": None,
+            "desktop-during-start": None,
             "external-low": None,
             "adopt-desktop": None,
             "adopt-wrong-process": "desktop-nofile-requires-pinned-replacement",
@@ -413,15 +426,23 @@ class PostDeploymentQualificationTests(unittest.TestCase):
                         if phase == "old-exited" and case == "external-low":
                             start_replacement()
 
+                    def successful_start(*_):
+                        start_replacement()
+                        return SimpleNamespace(returncode=0)
+
+                    start = owner.start_canonical_daemon
                     with (
                         patch.object(owner, "command") as command,
+                        patch.object(owner, "command_result", side_effect=successful_start),
                         patch.object(
                             owner, "event", side_effect=record_and_launch_external
                         ),
                         patch.object(
                             owner,
                             "start_canonical_daemon",
-                            side_effect=start_replacement,
+                            side_effect=(
+                                start if case == "desktop-during-start" else start_replacement
+                            ),
                         ) as launch,
                     ):
                         with self.assertRaisesRegex(
@@ -458,9 +479,34 @@ class PostDeploymentQualificationTests(unittest.TestCase):
                         else:
                             self.assertEqual(owner.receipt["result"], "passed")
                             self.assertEqual(
-                                launch.call_count, int(case == "replacement")
+                                launch.call_count,
+                                int(case in {"replacement", "desktop-during-start"}),
                             )
                             command.assert_called_once()
+                            if case in {"desktop-during-start", "adopt-desktop"}:
+                                import verify_large_usage_reviews as review
+
+                                self.assertEqual(
+                                    owner.receipt["ownershipMode"], "desktop-owned"
+                                )
+                                serving = launcher.peer(endpoint)
+                                with (
+                                    patch.object(review, "NOFILE", hard),
+                                    patch.object(review, "identity", fixture_identity),
+                                ):
+                                    self.assertEqual(
+                                        review.verify_review_server(plan, serving),
+                                        owner.receipt["owner"],
+                                    )
+                                    with self.assertRaisesRegex(RuntimeError, "pinned"):
+                                        review.verify_review_server(
+                                            plan, {**serving, "startTicks": "changed"}
+                                        )
+                            if case == "desktop-during-start":
+                                self.assertIn(
+                                    "desktop-won-canonical-start",
+                                    [event["phase"] for event in owner.receipt["events"]],
+                                )
                 finally:
                     if owner is not None and hasattr(owner, "install_lock"):
                         owner.install_lock.close()
