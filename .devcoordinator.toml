@@ -23,8 +23,8 @@ CODEX_REPO_ROOT = "."
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 INSTA_UPDATE = "no"
 [[test.multi2-reminders.check]]
 name = "reminders-and-previous-incident"
@@ -53,8 +53,8 @@ CODEX_REPO_ROOT = "."
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 INSTA_UPDATE = "no"
 [[test.daemon-file-limits.check]]
 name = "owner-restart"
@@ -71,7 +71,7 @@ timeout_seconds = 28800
 [test.pricing-focused.env]
 GNU_VOICE_INPUTS_DIR = "codex-rs/target/stable177-3-voice-gnu"
 RUSTUP_TOOLCHAIN = "1.99.1"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
 PYTHONDONTWRITEBYTECODE = "1"
@@ -95,12 +95,12 @@ command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storag
 name = "capture-inheritance-and-public-rpc"
 tier = "release"
 timeout_seconds = 27600
-command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-p", "codex-code-mode-host", "-p", "codex-login", "-E", "package(codex-login) | test(account_profiles::) | test(pre_sampling_compact_falls_back) | test(session::account_routing) | test(local_usage) | test(usage_stats) | test(automatic_reminders) | test(unified_exec_exports_declared_review_context_and_falls_back_when_unavailable) | test(configured_local_coordinator_mcp_calls_register_only_healthy_bound_work) | test(websocket_wake_policy_requires_authenticated_control) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(recovery_preserves_durable_turn_attribution)"]
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-p", "codex-code-mode-host", "-p", "codex-login", "-E", "package(codex-login) | test(account_profiles::) | test(pre_sampling_compact_falls_back) | test(session::account_routing) | test(local_usage) | test(usage_stats) | test(hook_transcript_path) | test(pre_tool_use) | test(post_tool_use) | test(review_worker_enforces_memory_deadline_and_abandoned_pipe) | test(automatic_reminders) | test(unified_exec_exports_declared_review_context_and_falls_back_when_unavailable) | test(configured_local_coordinator_mcp_calls_register_only_healthy_bound_work) | test(websocket_wake_policy_requires_authenticated_control) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(recovery_preserves_durable_turn_attribution)"]
 [test.stable177-3-workspace]
 timeout_seconds = 28800
 [test.stable177-3-workspace.env]
 RUSTUP_TOOLCHAIN = "1.99.1"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu"
 GNU_VOICE_INPUTS_DIR = "codex-rs/target/stable177-3-voice-gnu"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
@@ -117,8 +117,8 @@ timeout_seconds = 10800
 [test.local-thread-bridge.env]
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 INSTA_UPDATE = "no"
 [[test.local-thread-bridge.check]]
 name = "tui-handoff"
@@ -142,8 +142,8 @@ timeout_seconds = 10800
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
 RUSTUP_TOOLCHAIN = "1.99.1"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 INSTA_UPDATE = "no"
 [[test.account-routing.check]]
 name = "three-account-messaging"
@@ -186,8 +186,8 @@ BAZEL_PLATFORM = "linux_x86_64"
 BAZEL_CONFIG = "ci"
 BAZEL_OUTPUT_USER_ROOT = "/mnt/build-storage/codex/rebase173-bazel"
 BAZEL_DISK_CACHE = "/mnt/build-storage/codex/rebase173-bazel-disk-cache"
-SOURCE_VERSION = "0.177.3+multi.10"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu"
+SOURCE_VERSION = "0.177.3+multi.11"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu"
 [[test.stable177-3-v8-gnu.check]]
 name = "build-native-v8-pair"
 tier = "release"
@@ -204,8 +204,8 @@ BAZEL_PLATFORM = "linux_amd64_musl"
 BAZEL_CONFIG = "ci"
 BAZEL_OUTPUT_USER_ROOT = "/mnt/build-storage/codex/rebase173-bazel"
 BAZEL_DISK_CACHE = "/mnt/build-storage/codex/rebase173-bazel-disk-cache"
-SOURCE_VERSION = "0.177.3+multi.10"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-musl"
+SOURCE_VERSION = "0.177.3+multi.11"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-musl"
 [[test.stable177-3-v8-musl.check]]
 name = "build-native-v8-pair"
 tier = "release"
@@ -220,7 +220,7 @@ PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/us
 CODEX_REPO_ROOT = "."
 PYTHONDONTWRITEBYTECODE = "1"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-release-target"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu"
 [[test.stable177-3-local-gnu-package.check]]
 name = "local-handover-settings"
 tier = "release"
@@ -257,8 +257,8 @@ timeout_seconds = 6600
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
 RUSTUP_TOOLCHAIN = "1.99.1"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 CODEXMULTI_ROUTING_LIVE_HOME = "/home/holyglory/.codex"
 INSTA_UPDATE = "no"
 [[test.live-account-routing.check]]
@@ -274,8 +274,8 @@ timeout_seconds = 10800
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
 RUSTUP_TOOLCHAIN = "1.99.1"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 INSTA_UPDATE = "no"
 [[test.multi1-capacity.check]]
 name = "penalty-selection-and-persistence"
@@ -302,9 +302,9 @@ RUSTUP_TOOLCHAIN = "1.99.1"
 RUST_BACKTRACE = "1"
 RUST_LIB_BACKTRACE = "0"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-focused"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 INSTA_UPDATE = "no"
 
 [[test.stable177-3-focused.check]]
@@ -370,9 +370,9 @@ RUSTUP_TOOLCHAIN = "1.99.1"
 RUST_BACKTRACE = "1"
 RUST_LIB_BACKTRACE = "0"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-snapshots"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 INSTA_UPDATE = "new"
 
 [[test.stable177-3-snapshots.check]]
@@ -460,21 +460,21 @@ CARGO_BUILD_JOBS = "8"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 PYTHONDONTWRITEBYTECODE = "1"
 TARGET = "x86_64-unknown-linux-musl"
-CODEX_NATIVE_RELEASE_DIR = "codex-rs/target/stable177-3-m10-native"
-CODEX_RELEASE_REMINDER_PROOF = "codex-rs/target/stable177-3-m10-native/verified/reminder-restart.json"
+CODEX_NATIVE_RELEASE_DIR = "codex-rs/target/stable177-3-m11-native"
+CODEX_RELEASE_REMINDER_PROOF = "codex-rs/target/stable177-3-m11-native/verified/reminder-restart.json"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-x64-musl"
 CODEX_MUSL_CACHE = "/mnt/build-storage/codex/rebase177-musl-cache"
 CODEX_MUSL_ZIG = "/mnt/build-storage/codex/state/codex-musl-tools-zig-0.14.0/zig-linux-x86_64-0.14.0/zig"
 CODEX_NATIVE_STRIP = "/usr/bin/llvm-strip-21"
 # The native packager verifies this producer's locked inputs against the candidate.
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-musl"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-musl"
 
 [[test.stable177-3-native-x64.check]]
 name = "compile-native-package"
 tier = "release"
 timeout_seconds = 13200
 resources = [
-    {kind = "directory", id = "codex-rs/target/stable177-3-m10-native", access = "exclusive"},
+    {kind = "directory", id = "codex-rs/target/stable177-3-m11-native", access = "exclusive"},
 ]
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "bash", "scripts/run_local_musl_release_stage.sh", "compile"]
 
@@ -490,7 +490,7 @@ name = "build-packaged-test-harness"
 tier = "release"
 timeout_seconds = 7200
 # Build the standalone test harness separately from the multi-crate workspace binaries.
-env = {CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-packaged-tests", RUSTUP_TOOLCHAIN = "1.99.1", RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz", RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"}
+env = {CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-packaged-tests", RUSTUP_TOOLCHAIN = "1.99.1", RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz", RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"}
 command = ["cargo", "build", "--locked", "--manifest-path", "codex-rs/Cargo.toml", "--profile", "test", "-p", "codex-app-server", "--test", "all"]
 
 [[test.stable177-3-native-x64.check]]
@@ -498,8 +498,8 @@ name = "verify-packaged-reminder-restart"
 tier = "release"
 requires = ["verify-native-package", "build-packaged-test-harness"]
 timeout_seconds = 1800
-env = {CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-packaged-tests", RUSTUP_TOOLCHAIN = "1.99.1", RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz", RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"}
-command = ["python3", "scripts/local_musl_activation.py", "reminders", "--executable", "codex-rs/target/stable177-3-m10-native/verified/package/bin/codex", "--output", "codex-rs/target/stable177-3-m10-native/verified/reminder-restart.json"]
+env = {CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-packaged-tests", RUSTUP_TOOLCHAIN = "1.99.1", RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz", RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"}
+command = ["python3", "scripts/local_musl_activation.py", "reminders", "--executable", "codex-rs/target/stable177-3-m11-native/verified/package/bin/codex", "--output", "codex-rs/target/stable177-3-m11-native/verified/reminder-restart.json"]
 
 [[test.stable177-3-native-x64.check]]
 name = "seal-native-package"
@@ -507,7 +507,7 @@ tier = "release"
 requires = ["verify-packaged-reminder-restart"]
 timeout_seconds = 180
 command = ["bash", "scripts/run_local_musl_release_stage.sh", "seal"]
-retained_artifacts = [{name = "linux-x64-musl", path = "codex-rs/target/stable177-3-m10-native/sealed", max_bytes = 1073741824}]
+retained_artifacts = [{name = "linux-x64-musl", path = "codex-rs/target/stable177-3-m11-native/sealed", max_bytes = 1073741824}]
 
 [test.stable177-3-v8-arm]
 timeout_seconds = 14600
@@ -519,8 +519,8 @@ BAZEL_CONFIG = "ci"
 BAZEL_JOBS = "8"
 BAZEL_OUTPUT_USER_ROOT = "/mnt/build-storage/codex/rebase173-bazel"
 BAZEL_DISK_CACHE = "/mnt/build-storage/codex/rebase173-bazel-disk-cache"
-SOURCE_VERSION = "0.177.3+multi.10"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-verified-arm64-musl"
+SOURCE_VERSION = "0.177.3+multi.11"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-verified-arm64-musl"
 [[test.stable177-3-v8-arm.check]]
 name = "build-arm64-v8-pair"
 tier = "release"
@@ -535,9 +535,9 @@ CARGO_BUILD_JOBS = "8"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 PYTHONDONTWRITEBYTECODE = "1"
 TARGET = "aarch64-unknown-linux-musl"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-verified-arm64-musl"
-CODEX_NATIVE_RELEASE_DIR = "codex-rs/target/stable177-3-m10-native-arm"
-CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi10-arm64-musl"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-verified-arm64-musl"
+CODEX_NATIVE_RELEASE_DIR = "codex-rs/target/stable177-3-m11-native-arm"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi11-arm64-musl"
 CODEX_MUSL_CACHE = "/mnt/build-storage/codex/rebase177-musl-cache"
 CODEX_MUSL_ZIG = "/mnt/build-storage/codex/state/codex-musl-tools-zig-0.14.0/zig-linux-x86_64-0.14.0/zig"
 CODEX_NATIVE_STRIP = "/usr/bin/llvm-strip-21"
@@ -554,9 +554,9 @@ name = "compile-native-arm64-package"
 tier = "release"
 requires = ["arm64-linker-contract"]
 timeout_seconds = 17400
-resources = [{kind = "directory", id = "codex-rs/target/stable177-3-m10-native-arm", access = "exclusive"}]
+resources = [{kind = "directory", id = "codex-rs/target/stable177-3-m11-native-arm", access = "exclusive"}]
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "bash", "scripts/run_local_musl_release_stage.sh", "compile"]
-retained_artifacts = [{name = "linux-arm64-compiled", path = "codex-rs/target/stable177-3-m10-native-arm/compiled", max_bytes = 1073741824}]
+retained_artifacts = [{name = "linux-arm64-compiled", path = "codex-rs/target/stable177-3-m11-native-arm/compiled", max_bytes = 1073741824}]
 
 [test.stable177-3-activation-plan]
 timeout_seconds = 7200
@@ -564,7 +564,7 @@ timeout_seconds = 7200
 timeout_seconds = 150
 name = "prepare-owner-handover"
 tier = "release"
-command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/stable177-3-m10-native/sealed", "--plan", "codex-rs/target/stable177-3-m10-local-plan.json"]
+command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/stable177-3-m11-native/sealed", "--plan", "codex-rs/target/stable177-3-m11-local-plan.json"]
 
 [test.stable177-3-desktop-plan]
 timeout_seconds = 7200
@@ -572,31 +572,31 @@ timeout_seconds = 7200
 timeout_seconds = 150
 name = "prepare-pinned-desktop-recovery"
 tier = "release"
-command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/stable177-3-m10-native/sealed", "--plan", "codex-rs/target/stable177-3-m10-desktop-plan.json", "--repair-desktop"]
+command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/stable177-3-m11-native/sealed", "--plan", "codex-rs/target/stable177-3-m11-desktop-plan.json", "--repair-desktop"]
 
-[deployment.stable177-3-multi10-local]
+[deployment.stable177-3-multi11-local]
 source = ["worktree"]
 components = ["owner"]
 public = false
-[deployment.stable177-3-multi10-local.component.owner]
+[deployment.stable177-3-multi11-local.component.owner]
 type = "process"
 allow_new_privileges = true
-command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/stable177-3-m10-local-plan.json"]
+command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/stable177-3-m11-local-plan.json"]
 port = false
 route = false
-persistent_paths = ["codex-rs/target/stable177-3-m10-local-plan.json"]
+persistent_paths = ["codex-rs/target/stable177-3-m11-local-plan.json"]
 
-[deployment.stable177-3-multi10-desktop]
+[deployment.stable177-3-multi11-desktop]
 source = ["worktree"]
 components = ["owner"]
 public = false
-[deployment.stable177-3-multi10-desktop.component.owner]
+[deployment.stable177-3-multi11-desktop.component.owner]
 type = "process"
 allow_new_privileges = true
-command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/stable177-3-m10-desktop-plan.json"]
+command = ["python3", "scripts/local_deploy_owner.py", "codex-rs/target/stable177-3-m11-desktop-plan.json"]
 port = false
 route = false
-persistent_paths = ["codex-rs/target/stable177-3-m10-desktop-plan.json"]
+persistent_paths = ["codex-rs/target/stable177-3-m11-desktop-plan.json"]
 
 [test.stable177-3-live-qualification]
 timeout_seconds = 1900
@@ -604,21 +604,21 @@ timeout_seconds = 1900
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-packaged-tests"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 [[test.stable177-3-live-qualification.check]]
 name = "verify-installed-release"
 tier = "release"
-command = ["bash", "-ec", "plan=codex-rs/target/stable177-3-m10-local-plan.json; if [[ -e codex-rs/target/stable177-3-m10-desktop-plan.json ]]; then plan=codex-rs/target/stable177-3-m10-desktop-plan.json; fi; exec python3 scripts/local_musl_activation.py qualify --plan \"$plan\" --artifact stable177-3-installed --output codex-rs/target/stable177-3-m10-installed"]
-retained_artifacts = [{name = "stable177-3-installed", path = "codex-rs/target/stable177-3-m10-installed", max_bytes = 1073741824}]
+command = ["bash", "-ec", "plan=codex-rs/target/stable177-3-m11-local-plan.json; if [[ -e codex-rs/target/stable177-3-m11-desktop-plan.json ]]; then plan=codex-rs/target/stable177-3-m11-desktop-plan.json; fi; exec python3 scripts/local_musl_activation.py qualify --plan \"$plan\" --artifact stable177-3-installed --output codex-rs/target/stable177-3-m11-installed"]
+retained_artifacts = [{name = "stable177-3-installed", path = "codex-rs/target/stable177-3-m11-installed", max_bytes = 1073741824}]
 
 [test.account-turn-outcomes]
 timeout_seconds = 28800
 [test.account-turn-outcomes.env]
 RUSTUP_TOOLCHAIN = "1.99.1"
-V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu"
-RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
-RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi10-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi11-v8-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 GNU_VOICE_INPUTS_DIR = "codex-rs/target/stable177-3-voice-gnu"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
@@ -734,7 +734,7 @@ PYTHONDONTWRITEBYTECODE = "1"
 name = "live-review-latency"
 tier = "release"
 timeout_seconds = 1600
-command = ["bash", "-ec", "plan=codex-rs/target/stable177-3-m10-local-plan.json; if [[ -e codex-rs/target/stable177-3-m10-desktop-plan.json ]]; then plan=codex-rs/target/stable177-3-m10-desktop-plan.json; fi; if [[ -f codex-rs/target/review-thread-id ]]; then export CODEX_THREAD_ID=$(<codex-rs/target/review-thread-id); fi; exec python3 scripts/verify_large_usage_reviews.py --plan \"$plan\""]
+command = ["bash", "-ec", "plan=codex-rs/target/stable177-3-m11-local-plan.json; if [[ -e codex-rs/target/stable177-3-m11-desktop-plan.json ]]; then plan=codex-rs/target/stable177-3-m11-desktop-plan.json; fi; if [[ -f codex-rs/target/review-thread-id ]]; then export CODEX_THREAD_ID=$(<codex-rs/target/review-thread-id); fi; exec python3 scripts/verify_large_usage_reviews.py --plan \"$plan\""]
 
 [test.usage-projection]
 timeout_seconds = 11000
@@ -838,9 +838,9 @@ tier = "release"
 timeout_seconds = 10800
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--lib", "--run-ignored", "ignored-only", "--no-tests=fail", "--retries", "0", "--test-threads", "1", "-E", "test(=headline::tests::large_headline_index_reuses_files_and_replaces_only_changed_observations)"]
 
-[test.release-schema10]
+[test.release-schema11]
 timeout_seconds = 7200
-[test.release-schema10.env]
+[test.release-schema11.env]
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RUSTUP_TOOLCHAIN = "1.99.1"
 INSTA_UPDATE = "no"
@@ -852,12 +852,12 @@ CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-mu
 CARGO_BUILD_JOBS = "3"
 CARGO_PROFILE_DEV_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
-[[test.release-schema10.check]]
+[[test.release-schema11.check]]
 name = "bazel-lock"
 tier = "release"
 timeout_seconds = 1800
 command = ["bash", "-ec", "trap 'env -u BUILDBUDDY_API_KEY python3 -B .github/scripts/run_bazel.py shutdown' EXIT; env -u BUILDBUDDY_API_KEY just bazel-lock-check"]
-[[test.release-schema10.check]]
+[[test.release-schema11.check]]
 name = "generated-schemas"
 tier = "release"
 timeout_seconds = 6900

@@ -7,8 +7,8 @@
 - Peeled commit: `58a34cdec07973026e933ce8ee6d436df11d22b9`
 - Selected: 2026-12-12
 - Prior downstream archive: `archive/0.177.1-multi.1-source-fb681ac3fc` (`fb681ac3fcfc47d614b6cf4c759e7406e135a8ee`)
-- Downstream Rust version: `0.177.3+multi.10`
-- Downstream npm version: `0.177.3-multi.10`
+- Downstream Rust version: `0.177.3+multi.11`
+- Downstream npm version: `0.177.3-multi.11`
 
 The stable tag is the reproducible source boundary. The tag object and peeled
 commit must be recorded before the candidate is built.
