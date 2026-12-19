@@ -55,7 +55,7 @@ impl Dictionary {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Membership {
     outcome: u16,
     phase: u16,

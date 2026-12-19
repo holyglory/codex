@@ -1,6 +1,10 @@
 use pretty_assertions::assert_eq;
 
 use super::*;
+use crate::report_metrics::IntervalAccumulator;
+use crate::report_query::chat_operations::GroupCache;
+use crate::report_query::chat_operations::Operations;
+use crate::review_storage::query_error;
 
 fn point() -> BorrowedOperation<'static> {
     BorrowedOperation {
@@ -86,17 +90,21 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
     assert_eq!(blocks.len(), 1);
     let (thread, bytes) = &blocks[0];
     let mut expected = rows.iter();
+    let mut positions = Vec::new();
     decode(
         bytes,
         thread,
         &HashSet::new(),
         TimeRange::all(),
-        &mut |row| {
-            assert_eq!(Some(row), expected.next().map(|(_, row)| *row));
+        &mut |row, position: &mut usize| {
+            assert_eq!(Some(row), expected.next().map(|(_, row)| row));
+            positions.push(*position);
+            *position += 1;
             Ok(())
         },
     )?;
     assert_eq!(expected.next(), None);
+    assert_eq!(positions, [0, 1, 0, 2]);
     let range = TimeRange::from_millis(/*start_ms*/ 100, /*end_ms*/ 200)?;
     let mut observed = Vec::new();
     decode(
@@ -104,12 +112,102 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
         thread,
         &HashSet::from([8, u64::MAX]),
         range,
-        &mut |row| {
+        &mut |row, _: &mut ()| {
             observed.push(row.operation_id.to_owned());
             Ok(())
         },
     )?;
     assert_eq!(observed, ["at-start"]);
+
+    // The correction in the middle must neither reuse nor replace the
+    // cached group. The adjacent reverse-ordered and touching spans form
+    // one union, while the other agent contributes independent active time.
+    let span = |operation_id: &'static str, start, end| BorrowedOperation {
+        operation_id,
+        started_at_ms: Some(start),
+        ended_at_ms: Some(end),
+        ..point()
+    };
+    let rows = [
+        (1, span("first", 105, 145)),
+        (2, span("corrected", 115, 131)),
+        (3, span("last", 163, 210)),
+        (4, span("earlier", 142, 163)),
+        (8, span("nested", 160, 169)),
+        (
+            5,
+            BorrowedOperation {
+                agent_id: Some("second-agent"),
+                ..span("parallel", 130, 150)
+            },
+        ),
+        (
+            6,
+            BorrowedOperation {
+                kind: "wait",
+                ..span("wait", 90, 115)
+            },
+        ),
+        (
+            7,
+            BorrowedOperation {
+                operation_id: "unfinished",
+                started_at_ms: Some(197),
+                ended_at_ms: None,
+                terminal_observed: false,
+                ..point()
+            },
+        ),
+    ];
+    let db =
+        crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
+            .map_err(query_error)?;
+    db.execute_batch(
+        "CREATE TABLE selected_classifications AS
+         SELECT 'corrected' operation_id, NULL::VARCHAR phase,
+                'debugging' activity, 'agent_corrected' classification",
+    )
+    .map_err(query_error)?;
+    let mut operations = Operations::new(&db, range, rows.len() as u64)?;
+    let mut intervals = IntervalAccumulator::new(range, /*cancellation*/ None);
+    for (thread, bytes) in encode(&rows)? {
+        decode(
+            &bytes,
+            &thread,
+            &HashSet::new(),
+            range,
+            &mut |row, cache: &mut GroupCache<_>| {
+                operations.observe(row, cache, |op, timing| {
+                    intervals.observe_grouped(op.interval(), timing)
+                })
+            },
+        )?;
+    }
+    assert_eq!(operations.finish_tokens(&db, |_| Ok(false))?, Some(0));
+    let stats: (u64, u64, u64, u64) = db
+        .query_row(
+            "SELECT operation_count,interval_sum_ms,unknown_intervals,unfinished
+         FROM selected_operation_statistics WHERE kind='tool' AND activity='verification'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(query_error)?;
+    assert_eq!(stats, (6, 127, 1, 1));
+    let report = intervals.finish()?;
+    let total = &report.outcomes["totals"];
+    assert_eq!(
+        (total.active_ms, total.elapsed_ms, total.wait_ms),
+        (115, 95, 15)
+    );
+    assert_eq!(
+        total.unknown_reasons,
+        std::collections::BTreeMap::from([("tool:missing_end".into(), 1)])
+    );
+    assert_eq!(
+        (total.first_started_at_ms, total.last_ended_at_ms),
+        (Some(90), Some(210))
+    );
+    assert_eq!(report.facets[r#"["testing","debugging"]"#].active_ms, 16);
     Ok(())
 }
 
@@ -134,8 +232,10 @@ fn blocks_split_at_size_and_thread_boundaries_and_reset_the_dictionary() -> Resu
             thread,
             &HashSet::new(),
             TimeRange::all(),
-            &mut |row| {
-                assert_eq!(row, expected);
+            &mut |row, seen: &mut bool| {
+                assert_eq!(row, &expected);
+                assert!(!*seen);
+                *seen = true;
                 count += 1;
                 Ok(())
             },
@@ -160,7 +260,7 @@ fn malformed_blocks_reject_truncation_overflow_and_invalid_labels() -> Result<()
             "thread",
             &HashSet::new(),
             TimeRange::all(),
-            &mut |_| Ok(()),
+            &mut |_, _: &mut ()| Ok(()),
         )
         .is_err()
     };

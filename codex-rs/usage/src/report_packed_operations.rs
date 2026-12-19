@@ -229,13 +229,14 @@ fn link<'a>(bytes: &mut &'a [u8], flags: u8, bit: u8) -> Result<Option<&'a str>>
 }
 
 /// All text borrows the checked block. Only the bounded table of dimension
-/// references is allocated. Discard the whole partial reduction on failure.
-pub(crate) fn decode(
+/// references is allocated. Each entry owns its reduction state for exactly
+/// this block, including nonadjacent runs. Discard partial results on failure.
+pub(crate) fn decode<G: Default>(
     mut bytes: &[u8],
     thread: &str,
     excluded: &HashSet<u64>,
     range: TimeRange,
-    visit: &mut impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+    visit: &mut impl FnMut(&BorrowedOperation<'_>, &mut G) -> Result<()>,
 ) -> Result<()> {
     check()?;
     if bytes.len() > MAX_BLOCK_BYTES || u32::from_le_bytes(take(&mut bytes)?) != VERSION {
@@ -260,22 +261,46 @@ pub(crate) fn decode(
             for label in &mut labels {
                 *label = text(&mut bytes)?;
             }
-            dictionary.push(labels);
+            let [
+                kind,
+                repository_id,
+                tool,
+                phase,
+                activity,
+                classification,
+                outcome,
+                agent_id,
+                work_native_project_id,
+                workstream_id,
+                work_outcome_id,
+            ] = labels;
+            // Only the fields following work_outcome_id vary within a run.
+            // Overwrite all of them before visiting any selected operation.
+            let row = BorrowedOperation {
+                kind: kind.ok_or_else(malformed)?,
+                thread_id: Some(thread),
+                repository_id,
+                tool,
+                phase,
+                activity,
+                classification,
+                outcome,
+                agent_id,
+                work_native_project_id,
+                workstream_id,
+                work_outcome_id,
+                operation_id: "",
+                response_id: None,
+                started_at_ms: None,
+                ended_at_ms: None,
+                terminal_observed: false,
+                attempt_number: None,
+                retry_of_operation_id: None,
+                rework_of_operation_id: None,
+            };
+            dictionary.push((row, G::default()));
         }
-        let [
-            kind,
-            repository_id,
-            tool,
-            phase,
-            activity,
-            classification,
-            outcome,
-            agent_id,
-            work_native_project_id,
-            workstream_id,
-            work_outcome_id,
-        ] = *dictionary.get(group).ok_or_else(malformed)?;
-        let kind = kind.ok_or_else(malformed)?;
+        let (row, state) = dictionary.get_mut(group).ok_or_else(malformed)?;
         for _ in 0..count {
             if remaining.is_multiple_of(1024) {
                 check()?;
@@ -329,28 +354,15 @@ pub(crate) fn decode(
             {
                 continue;
             }
-            visit(BorrowedOperation {
-                kind,
-                thread_id: Some(thread),
-                repository_id,
-                tool,
-                phase,
-                activity,
-                classification,
-                outcome,
-                agent_id,
-                work_native_project_id,
-                workstream_id,
-                work_outcome_id,
-                operation_id,
-                response_id,
-                started_at_ms,
-                ended_at_ms,
-                terminal_observed: flags & TERMINAL != 0,
-                attempt_number,
-                retry_of_operation_id,
-                rework_of_operation_id,
-            })?;
+            row.operation_id = operation_id;
+            row.response_id = response_id;
+            row.started_at_ms = started_at_ms;
+            row.ended_at_ms = ended_at_ms;
+            row.terminal_observed = flags & TERMINAL != 0;
+            row.attempt_number = attempt_number;
+            row.retry_of_operation_id = retry_of_operation_id;
+            row.rework_of_operation_id = rework_of_operation_id;
+            visit(row, state)?;
         }
     }
     if !bytes.is_empty() || dictionary.len() != groups {

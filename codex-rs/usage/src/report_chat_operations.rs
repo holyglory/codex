@@ -76,6 +76,14 @@ struct Group {
     counts: [u64; 8],
 }
 
+/// One immutable dimension tuple. Timing also distinguishes the agent, so
+/// this belongs to the decoder's dictionary, not the statistics group.
+#[derive(Default)]
+pub(super) struct GroupCache<I> {
+    statistics: Option<u32>,
+    intervals: I,
+}
+
 #[derive(Default)]
 struct Statistics {
     buckets: HashMap<u64, Vec<u32>>,
@@ -195,46 +203,60 @@ impl Operations {
 
     /// Apply the latest override before both the interval observer and
     /// grouped statistics see the operation. Null fields retain their source.
-    pub(super) fn observe(
+    pub(super) fn observe<I: Default>(
         &mut self,
-        row: BorrowedOperation<'_>,
-        visit: impl FnOnce(&BorrowedOperation<'_>) -> Result<()>,
+        row: &BorrowedOperation<'_>,
+        cache: &mut GroupCache<I>,
+        visit: impl FnOnce(&BorrowedOperation<'_>, &mut I) -> Result<()>,
     ) -> Result<()> {
         if self.fallback {
             return Ok(());
         }
         let id = row.operation_id;
-        let row = if let Some([phase, activity, classification]) = self.corrections.get(id) {
-            BorrowedOperation {
+        let corrected;
+        let mut scratch;
+        let (row, cache) = if let Some([phase, activity, classification]) = self.corrections.get(id)
+        {
+            // This override belongs only to the named operation. Never read
+            // or replace the dictionary entry with an overridden mapping.
+            corrected = BorrowedOperation {
                 phase: phase.as_deref().or(row.phase),
                 activity: activity.as_deref().or(row.activity),
                 classification: classification.as_deref().or(row.classification),
-                ..row
-            }
+                ..*row
+            };
+            scratch = GroupCache::default();
+            (&corrected, &mut scratch)
         } else {
-            row
+            (row, cache)
         };
         self.bytes += id.len() + row.response_id.map_or(0, str::len);
         if self.direct.len() >= MAX_OPERATIONS || self.bytes > MAX_BYTES {
             self.fallback = true;
             return Ok(());
         }
-        let dimensions = [
-            row.thread_id,
-            row.repository_id,
-            row.tool,
-            Some(row.kind),
-            row.outcome,
-            row.phase,
-            row.activity,
-            row.classification,
-            row.work_native_project_id,
-            row.workstream_id,
-            row.work_outcome_id,
-        ];
-        let Some(group) = self.statistics.group(dimensions, &mut self.bytes) else {
-            self.fallback = true;
-            return Ok(());
+        let group = if let Some(group) = cache.statistics {
+            group
+        } else {
+            let dimensions = [
+                row.thread_id,
+                row.repository_id,
+                row.tool,
+                Some(row.kind),
+                row.outcome,
+                row.phase,
+                row.activity,
+                row.classification,
+                row.work_native_project_id,
+                row.workstream_id,
+                row.work_outcome_id,
+            ];
+            let Some(group) = self.statistics.group(dimensions, &mut self.bytes) else {
+                self.fallback = true;
+                return Ok(());
+            };
+            cache.statistics = Some(group);
+            group
         };
         let operation = self.operation_ids.intern(id);
         if operation as usize != self.direct.len() {
@@ -281,7 +303,7 @@ impl Operations {
         counts[5] += u64::from(model && retry);
         counts[6] += u64::from(model && row.attempt_number.is_some());
         counts[7] += u64::from(execution && (retry || rework));
-        visit(&row)
+        visit(row, &mut cache.intervals)
     }
 
     /// Attribution needs an unambiguous response, while provider coverage

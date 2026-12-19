@@ -28,12 +28,12 @@ pub(crate) use groups::IntervalReport;
 use groups::Label;
 use groups::Membership;
 
-// One numeric span per positive-length operation, independent of how many
+// At most one span per positive-length operation, independent of how many
 // groups it belongs to. Reject excess input instead of publishing a prefix.
 const MAX_SPANS: usize = 512 * 1024 * 1024 / size_of::<Span>();
 const MAX_OWNER_ENDS: usize = 8 * 1024 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Owner {
     Wait,
     Missing,
@@ -46,6 +46,21 @@ struct Span {
     end: i64,
     owner: Owner,
     membership: Membership,
+}
+
+/// Reusable only for one immutable tuple of work, activity, kind and owner.
+/// Resolve the owner lazily, since a clipped or unknown interval needs none.
+pub(crate) struct IntervalGroup {
+    membership: Membership,
+    wait: bool,
+    owner: Option<Owner>,
+}
+
+struct Observations {
+    membership: Membership,
+    wait: bool,
+    weight: u64,
+    endpoints: Option<(i64, i64)>,
 }
 
 /// One operation or weighted retired observation. All labels can be borrowed
@@ -63,7 +78,7 @@ pub(crate) struct IntervalObservation<'a> {
 }
 
 /// One bounded set of interval unions, independent of the source of the rows.
-/// Only the cancellation handle must outlive a call to `observe`.
+/// Only the cancellation handle must outlive a call to `observe_grouped`.
 pub(crate) struct IntervalAccumulator<'a> {
     range: TimeRange,
     cancellation: Option<&'a GlobalReviewCancellation>,
@@ -71,6 +86,7 @@ pub(crate) struct IntervalAccumulator<'a> {
     owners: Dictionary,
     previous_owner: Option<Label>,
     spans: Vec<Span>,
+    pending: Option<Observations>,
     consumed: usize,
     unknown_key: String,
     remaining_reason_bytes: usize,
@@ -88,6 +104,7 @@ impl<'a> IntervalAccumulator<'a> {
             owners: Dictionary::default(),
             previous_owner: None,
             spans: Vec::new(),
+            pending: None,
             consumed: 0,
             unknown_key: String::new(),
             remaining_reason_bytes: groups::MAX_LABEL_BYTES,
@@ -100,7 +117,11 @@ impl<'a> IntervalAccumulator<'a> {
             .map_err(|_| invalid("cannot allocate review interval spans"))
     }
 
-    pub(crate) fn observe(&mut self, row: IntervalObservation<'_>) -> Result<()> {
+    pub(crate) fn observe_grouped(
+        &mut self,
+        row: IntervalObservation<'_>,
+        group: &mut Option<IntervalGroup>,
+    ) -> Result<()> {
         // Callback inputs need not have batch boundaries. Also sample on rows
         // without a span, including long runs of retired observations.
         if self.consumed.is_multiple_of(4096) {
@@ -110,13 +131,21 @@ impl<'a> IntervalAccumulator<'a> {
             .consumed
             .checked_add(1)
             .ok_or_else(|| invalid("review interval count overflow"))?;
-        let membership = self.groups.resolve(
-            row.work,
-            row.phase.unwrap_or("unknown"),
-            row.activity.unwrap_or("unknown"),
-        )?;
         let kind = row.kind.unwrap_or("unknown");
-        let wait = kind == "wait";
+        let group = match group {
+            Some(group) => group,
+            None => group.insert(IntervalGroup {
+                membership: self.groups.resolve(
+                    row.work,
+                    row.phase.unwrap_or("unknown"),
+                    row.activity.unwrap_or("unknown"),
+                )?,
+                wait: kind == "wait",
+                owner: None,
+            }),
+        };
+        let membership = group.membership;
+        let wait = group.wait;
         let weight = row.weight;
         let (endpoints, mut reason) = match (row.retired, row.start, row.end) {
             (true, _, _) => (None, Some("retired_interval")),
@@ -129,7 +158,9 @@ impl<'a> IntervalAccumulator<'a> {
             let start = start.max(self.range.start_ms());
             let end = end.min(self.range.end_ms());
             if start < end {
-                let owner = if wait {
+                let owner = if let Some(owner) = group.owner {
+                    owner
+                } else if wait {
                     Owner::Wait
                 } else if let Some(agent) = row.owner {
                     if let Some(previous) = &self.previous_owner
@@ -143,26 +174,77 @@ impl<'a> IntervalAccumulator<'a> {
                         owner
                     }
                 } else {
-                    // Its elapsed contribution is known, but a missing owner
-                    // leaves both execution measurements without exact coverage.
-                    reason = Some("missing_active_owner");
                     Owner::Missing
                 };
-                if self.spans.len() == MAX_SPANS {
-                    return Err(invalid("review interval spans exceed their capacity"));
+                group.owner = Some(owner);
+                if owner == Owner::Missing {
+                    // Report every missing owner, even for coalesced spans.
+                    reason = Some("missing_active_owner");
                 }
-                if self.spans.len() == self.spans.capacity() {
-                    self.reserve(self.spans.len().max(1024))?;
+                // A run can arrive out of time order. Only touching spans
+                // with identical union targets can replace each other.
+                if let Some(last) = self.spans.last_mut()
+                    && last.owner == owner
+                    && last.membership == membership
+                    && start <= last.end
+                    && last.start <= end
+                {
+                    last.start = last.start.min(start);
+                    last.end = last.end.max(end);
+                } else {
+                    if self.spans.len() == MAX_SPANS {
+                        return Err(invalid("review interval spans exceed their capacity"));
+                    }
+                    if self.spans.len() == self.spans.capacity() {
+                        self.reserve(self.spans.len().max(1024))?;
+                    }
+                    self.spans.push(Span {
+                        start,
+                        end,
+                        owner,
+                        membership,
+                    });
                 }
-                self.spans.push(Span {
-                    start,
-                    end,
-                    owner,
-                    membership,
-                });
             }
         }
+        let observations = Observations {
+            membership,
+            wait,
+            weight,
+            endpoints,
+        };
         if let Some(reason) = reason {
+            return self.count(observations, Some((kind, reason)));
+        }
+        // Union spans stay separate from the raw lifecycle bounds. Batch
+        // known observations before updating all four or five memberships.
+        if let Some(run) = &mut self.pending
+            && run.membership == membership
+            && run.wait == wait
+            && let (Some((first, last)), Some((start, end))) = (&mut run.endpoints, endpoints)
+        {
+            run.weight = run
+                .weight
+                .checked_add(weight)
+                .ok_or_else(|| invalid("review interval count overflow"))?;
+            *first = (*first).min(start);
+            *last = (*last).max(end);
+            return Ok(());
+        }
+        if let Some(run) = self.pending.replace(observations) {
+            self.count(run, /*unknown*/ None)?;
+        }
+        Ok(())
+    }
+
+    fn count(&mut self, observations: Observations, unknown: Option<(&str, &str)>) -> Result<()> {
+        let Observations {
+            membership,
+            wait,
+            weight,
+            endpoints,
+        } = observations;
+        if let Some((kind, reason)) = unknown {
             // Kind comes from the reader. Bound both the reusable scratch
             // buffer and the copies retained across all groups.
             let bytes = kind.len().saturating_add(1 + reason.len());
@@ -194,7 +276,7 @@ impl<'a> IntervalAccumulator<'a> {
                     Some(metrics.first_started_at_ms.unwrap_or(start).min(start));
                 metrics.last_ended_at_ms = Some(metrics.last_ended_at_ms.unwrap_or(end).max(end));
             }
-            if reason.is_some() {
+            if unknown.is_some() {
                 if let Some(count) = metrics.unknown_reasons.get_mut(&self.unknown_key) {
                     *count += weight;
                 } else {
@@ -217,7 +299,10 @@ impl<'a> IntervalAccumulator<'a> {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<IntervalReport> {
+    pub(crate) fn finish(mut self) -> Result<IntervalReport> {
+        if let Some(run) = self.pending.take() {
+            self.count(run, /*unknown*/ None)?;
+        }
         let Self {
             cancellation,
             mut groups,
@@ -337,17 +422,20 @@ fn observe_batch(batch: &RecordBatch, accumulator: &mut IntervalAccumulator<'_>)
     let weights = column::<UInt64Array>(batch, /*index*/ 9)?;
     let retired = column::<BooleanArray>(batch, /*index*/ 10)?;
     for i in 0..batch.num_rows() {
-        accumulator.observe(IntervalObservation {
-            work: [text(projects, i), text(streams, i), text(outcomes, i)],
-            phase: text(phases, i),
-            activity: text(activities, i),
-            kind: text(kinds, i),
-            owner: text(agents, i),
-            start: starts.is_valid(i).then(|| starts.value(i)),
-            end: ends.is_valid(i).then(|| ends.value(i)),
-            weight: weights.value(i),
-            retired: retired.value(i),
-        })?;
+        accumulator.observe_grouped(
+            IntervalObservation {
+                work: [text(projects, i), text(streams, i), text(outcomes, i)],
+                phase: text(phases, i),
+                activity: text(activities, i),
+                kind: text(kinds, i),
+                owner: text(agents, i),
+                start: starts.is_valid(i).then(|| starts.value(i)),
+                end: ends.is_valid(i).then(|| ends.value(i)),
+                weight: weights.value(i),
+                retired: retired.value(i),
+            },
+            /*group*/ &mut None,
+        )?;
     }
     Ok(())
 }

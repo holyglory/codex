@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::chat_facets::Facets;
 use super::chat_facets::Totals;
+use super::chat_operations::GroupCache;
 use super::chat_operations::Operations;
 use super::links;
 use super::packed_metrics;
@@ -50,6 +51,26 @@ pub(crate) struct Evidence {
     pub(crate) detail_count: u64,
     pub(crate) model_without_total: u64,
     pub(crate) facets: Option<Facets>,
+}
+
+impl BorrowedOperation<'_> {
+    pub(super) fn interval(&self) -> IntervalObservation<'_> {
+        IntervalObservation {
+            work: [
+                self.work_native_project_id,
+                self.workstream_id,
+                self.work_outcome_id,
+            ],
+            phase: self.phase,
+            activity: self.activity,
+            kind: Some(self.kind),
+            owner: self.agent_id.or(self.thread_id),
+            start: self.started_at_ms,
+            end: self.ended_at_ms,
+            weight: 1,
+            retired: false,
+        }
+    }
 }
 
 impl<'a> Timeline<'a> {
@@ -103,8 +124,8 @@ impl<'a> Timeline<'a> {
         let mut intervals = IntervalAccumulator::new(self.range, /*cancellation*/ None);
         let mut retries = BTreeMap::new();
         let mut detail_count = 0;
-        let mut visit = |row: BorrowedOperation<'_>| {
-            operations.observe(row, |op| {
+        let mut visit = |row: &BorrowedOperation<'_>, group: &mut GroupCache<_>| {
+            operations.observe(row, group, |op, timing| {
                 if op.kind != "wait" {
                     detail_count += 1;
                     if op.retry_of_operation_id.is_some() || op.rework_of_operation_id.is_some() {
@@ -120,17 +141,7 @@ impl<'a> Timeline<'a> {
                         }
                     }
                 }
-                intervals.observe(IntervalObservation {
-                    work: [op.work_native_project_id, op.workstream_id, op.work_outcome_id],
-                    phase: op.phase,
-                    activity: op.activity,
-                    kind: Some(op.kind),
-                    owner: op.agent_id.or(op.thread_id),
-                    start: op.started_at_ms,
-                    end: op.ended_at_ms,
-                    weight: 1,
-                    retired: false,
-                })
+                intervals.observe_grouped(op.interval(), timing)
             })
         };
         let (files, timelines) = if let Some(blocks) =
@@ -149,6 +160,8 @@ impl<'a> Timeline<'a> {
         } else {
             (self.files, &self.timelines[..])
         };
+        // Fresh partitions and journal rows have no verified shared tuple.
+        let mut visit = |row: BorrowedOperation<'_>| visit(&row, &mut GroupCache::default());
         timeline_scan::scan(
             root,
             files,
