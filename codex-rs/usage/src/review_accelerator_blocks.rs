@@ -9,6 +9,7 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -85,6 +86,69 @@ fn read_size(bytes: &[u8]) -> usize {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
 }
 
+/// Stripe files across a fixed number of readers. Each sends its results
+/// followed by an end-of-file marker, including for an empty match. Draining
+/// the channels in turn preserves both file order and order within a file.
+/// A reader holds at most one directory, one queued block and one in progress.
+fn read_ordered<T: Sync, U: Send>(
+    files: &[T],
+    read: impl Fn(&T, &mut dyn FnMut(U) -> Result<()>) -> Result<()> + Sync,
+    mut visit: impl FnMut(U) -> Result<()>,
+) -> Result<()> {
+    const READERS: usize = 8;
+    check()?;
+    if let [file] = files {
+        read(file, &mut |value| {
+            check()?;
+            visit(value)
+        })?;
+        return check();
+    }
+
+    let count = files.len().min(READERS);
+    std::thread::scope(|scope| {
+        let mut receivers = Vec::with_capacity(count);
+        for offset in 0..count {
+            let (send, receive) = mpsc::sync_channel(/*bound*/ 1);
+            let read = &read;
+            std::thread::Builder::new()
+                .name("usage-review-block".into())
+                .spawn_scoped(scope, move || {
+                    for file in files[offset..].iter().step_by(count) {
+                        let result = read(file, &mut |value| {
+                            send.send(Ok(Some(value)))
+                                .map_err(|_| invalid("review block reader stopped"))
+                        });
+                        let failed = result.is_err();
+                        if send.send(result.map(|()| None)).is_err() || failed {
+                            break;
+                        }
+                    }
+                })?;
+            receivers.push(receive);
+        }
+        // Cancellation is local to the caller. Dropping every receiver on
+        // early return unblocks all sends before the scoped threads join.
+        for receiver in receivers.iter().cycle().take(files.len()) {
+            loop {
+                check()?;
+                match receiver.recv_timeout(Duration::from_millis(10)) {
+                    Ok(result) => {
+                        let Some(value) = result? else { break };
+                        check()?;
+                        visit(value)?;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(invalid("review block reader exited early"));
+                    }
+                }
+            }
+        }
+        check()
+    })
+}
+
 pub(crate) struct Blocks<'a> {
     root: &'a Path,
     thread: &'a str,
@@ -95,61 +159,85 @@ impl Blocks<'_> {
     pub(crate) fn visit(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let hash = blake3::hash(self.thread.as_bytes());
         let key = &hash.as_bytes()[..KEY_BYTES];
-        let mut directory = Vec::new();
-        let mut block = Vec::new();
-        for (run, _pin) in &self.files {
-            check()?;
-            let mut file = File::open(self.root.join("segments").join(&run.file))?;
-            let mut trailer = [0; TRAILER as usize];
-            let end = file.seek(SeekFrom::End(-(TRAILER as i64)))?;
-            file.read_exact(&mut trailer)?;
-            let length = read_size(&trailer[32..]);
-            if end + TRAILER != run.data_bytes()
-                || length > MAX_DIRECTORY
-                || length as u64 > end
-                || !length.is_multiple_of(RECORD)
-            {
-                return Err(invalid("invalid review thread directory"));
-            }
-            let start = end - length as u64;
-            file.seek(SeekFrom::Start(start))?;
-            directory.resize(length, 0);
-            file.read_exact(&mut directory)?;
-            if blake3::hash(&directory).as_bytes() != &trailer[..32] {
-                return Err(invalid("damaged review thread directory"));
-            }
-            let (records, _) = directory.as_chunks::<RECORD>();
-            let lower = records.partition_point(|record| &record[..KEY_BYTES] < key);
-            for record in records[lower..]
-                .iter()
-                .take_while(|record| &record[..KEY_BYTES] == key)
-            {
-                check()?;
-                let offset = read_size(&record[16..20]) as u64;
-                let size = read_size(&record[20..24]);
-                if !(5..=MAX_BLOCK_BYTES + MAX_THREAD + 4).contains(&size)
-                    || offset + size as u64 > start
-                {
-                    return Err(invalid("invalid review thread address"));
-                }
-                file.seek(SeekFrom::Start(offset))?;
-                block.resize(size, 0);
-                file.read_exact(&mut block)?;
-                if blake3::hash(&block).as_bytes() != &record[24..] {
-                    return Err(invalid("damaged review thread block"));
-                }
+        read_ordered(
+            &self.files,
+            |(run, _pin), emit| read_blocks(self.root, run, key, emit),
+            |block| {
                 let length = read_size(&block[..4]);
-                if length > MAX_THREAD || length + 4 >= size {
+                if length > MAX_THREAD || length + 4 >= block.len() {
                     return Err(invalid("invalid review thread identity"));
                 }
                 // A hash collision is a candidate only, never a match.
                 if &block[4..4 + length] == self.thread.as_bytes() {
                     visit(&block[4 + length..])?;
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
+}
+
+fn read_blocks(
+    root: &Path,
+    run: &Run,
+    key: &[u8],
+    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut file = File::open(root.join("segments").join(&run.file))?;
+    // Read the trailer and usually the entire directory in one I/O. Small
+    // measurement runs have much shorter directories than large timelines.
+    let bytes = run.data_bytes();
+    let tail = bytes.min(if bytes <= 8 << 20 {
+        16 << 10
+    } else {
+        128 << 10
+    });
+    if tail < TRAILER || file.seek(SeekFrom::End(-(tail as i64)))? != bytes - tail {
+        return Err(invalid("invalid review thread directory"));
+    }
+    let mut buffer = vec![0; tail as usize];
+    file.read_exact(&mut buffer)?;
+    let (suffix, trailer) = buffer.split_at((tail - TRAILER) as usize);
+    let length = read_size(&trailer[32..]);
+    let end = bytes - TRAILER;
+    if length > MAX_DIRECTORY || length as u64 > end || !length.is_multiple_of(RECORD) {
+        return Err(invalid("invalid review thread directory"));
+    }
+    let start = end - length as u64;
+    let mut extended;
+    let directory = if length <= suffix.len() {
+        &suffix[suffix.len() - length..]
+    } else {
+        extended = vec![0; length];
+        let (prefix, rest) = extended.split_at_mut(length - suffix.len());
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(prefix)?;
+        rest.copy_from_slice(suffix);
+        &extended[..]
+    };
+    if blake3::hash(directory).as_bytes() != &trailer[..32] {
+        return Err(invalid("damaged review thread directory"));
+    }
+    let (records, _) = directory.as_chunks::<RECORD>();
+    let lower = records.partition_point(|record| &record[..KEY_BYTES] < key);
+    for record in records[lower..]
+        .iter()
+        .take_while(|record| &record[..KEY_BYTES] == key)
+    {
+        let offset = read_size(&record[16..20]) as u64;
+        let size = read_size(&record[20..24]);
+        if !(5..=MAX_BLOCK_BYTES + MAX_THREAD + 4).contains(&size) || offset + size as u64 > start {
+            return Err(invalid("invalid review thread address"));
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut block = vec![0; size];
+        file.read_exact(&mut block)?;
+        if blake3::hash(&block).as_bytes() != &record[24..] {
+            return Err(invalid("damaged review thread block"));
+        }
+        emit(block)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -267,14 +355,27 @@ impl Selection {
             return None;
         }
         let mut pinned = Vec::with_capacity(files.len());
-        for file in files {
-            let run = self.blocks.0.get(file)?;
-            let pin = run.pin(root)?;
-            if run.sources(root).ok()? != [file.as_str()] {
-                return None;
-            }
-            pinned.push((run, pin));
-        }
+        let available = &self.blocks.0;
+        read_ordered(
+            files,
+            |file, emit| {
+                let run = available
+                    .get(file)
+                    .ok_or_else(|| invalid("missing review block"))?;
+                let pin = run
+                    .pin(root)
+                    .ok_or_else(|| invalid("unavailable review block"))?;
+                if run.sources(root)? != [file.as_str()] {
+                    return Err(invalid("invalid review block source"));
+                }
+                emit((run, pin))
+            },
+            |entry| {
+                pinned.push(entry);
+                Ok(())
+            },
+        )
+        .ok()?;
         Some(Blocks {
             root,
             thread,

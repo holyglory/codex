@@ -502,7 +502,27 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         assert_eq!(&view.performance_review()?, review);
     }
 
-    for index in 8..16 {
+    // One publication with enough distinct chats to put the beginning of
+    // the second measurement directory outside the initial tail read.
+    journal.append_batch(
+        (0..320)
+            .map(|index| {
+                let id = format!("other-{index}");
+                let mut row = crate::UsageRecord::new_millis(
+                    id.clone(),
+                    /*observed_at_ms*/ 1_180,
+                    /*input_tokens*/ 1,
+                    /*output_tokens*/ 0,
+                )
+                .with_thread(id);
+                row.event = Some("token_observation".into());
+                row.provider_total_tokens = Some(1);
+                crate::JournalPayload::Record(row)
+            })
+            .collect(),
+    )?;
+    publisher.publish_batch(crate::reader::REPORT_TAIL_LIMITS)?;
+    for index in 9..16 {
         publish(&journal, &mut publisher, index)?;
     }
     let reader = UsageReader::open_at(&root)?;
@@ -530,9 +550,61 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let both = selection(&root, &current, all, &thread).unwrap();
     assert_eq!(both.contributions.len(), 2);
     assert_eq!(both.contributions[0], first.contributions[0]);
+    let supplements = both.measurement_files(&both.contributions).unwrap();
+    // Cross multiple reader rotations and finish on an uneven group.
+    // Compare the entire byte stream with each file visited on its own.
+    let files = supplements
+        .iter()
+        .cycle()
+        .take(19)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut serial = Vec::new();
+    for file in &files {
+        both.blocks(&root, "thread-1", std::slice::from_ref(file))
+            .unwrap()
+            .visit(|block| {
+                serial.push(block.to_vec());
+                Ok(())
+            })?;
+    }
+    let parallel = both.blocks(&root, "thread-1", &files).unwrap();
+    let mut observed = Vec::new();
+    parallel.visit(|block| {
+        observed.push(block.to_vec());
+        Ok(())
+    })?;
+    assert_eq!(observed, serial);
+    // An abandoned caller must stop queued reads without visiting more
+    // blocks or holding up the join of a reader waiting to send.
+    let (started, ready) = std::sync::mpsc::sync_channel(/*bound*/ 0);
+    let (resume, wait) = std::sync::mpsc::sync_channel(/*bound*/ 0);
+    let (guard, read) = crate::cancellable_read(move || {
+        let mut count = 0;
+        let result = parallel.visit(|_| {
+            count += 1;
+            if count == 1 {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            }
+            Ok(())
+        });
+        (count, result)
+    });
+    let (count, result) = std::thread::scope(|scope| {
+        let handle = scope.spawn(read);
+        ready.recv().unwrap();
+        drop(guard);
+        resume.send(()).unwrap();
+        handle.join().unwrap().unwrap()
+    });
+    assert_eq!(count, 1);
+    assert!(
+        matches!(result, Err(crate::StorageError::InvalidData(message)) if message == "usage read cancelled")
+    );
+
     // One damaged supplement disqualifies the shortcut, without affecting
     // either full cluster or the published report.
-    let supplements = both.measurement_files(&both.contributions).unwrap();
     let damaged = root.join("segments").join(&supplements[1]);
     fs::write(&damaged, b"truncated")?;
     let fallback = selection(&root, &current, all, &thread).unwrap();
@@ -891,7 +963,8 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             let metrics = selected
                 .measurement_files(&selected.contributions[..1])
                 .unwrap();
-            let pinned = selected.blocks(&root, "thread-1", &metrics).unwrap();
+            let files = [timelines.clone(), metrics.clone()].concat();
+            let pinned = selected.blocks(&root, "thread-1", &files).unwrap();
             let index = storage::load(&root).unwrap();
             let block = index
                 .blocks
@@ -900,6 +973,20 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 .unwrap();
             let path = root.join("segments").join(&block.file);
             let mut data = fs::read(&path)?;
+            // Corruption of the selected block in a later file must fail
+            // the entire visit even after an earlier file was delivered.
+            let identity = b"thread-1";
+            let position = data
+                .windows(identity.len())
+                .position(|v| v == identity)
+                .unwrap();
+            data[position] ^= 1;
+            fs::write(&path, &data)?;
+            let error = pinned.visit(|_| Ok(())).unwrap_err();
+            assert!(
+                matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block")
+            );
+            data[position] ^= 1;
             let checksum = data.len() - 36;
             data[checksum] ^= 1;
             fs::write(path, data)?;
