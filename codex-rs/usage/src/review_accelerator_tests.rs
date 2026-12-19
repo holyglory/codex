@@ -504,6 +504,20 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     #[cfg(unix)]
     let mut peers = {
         let held = leased.review_index.as_ref().unwrap().get().unwrap();
+        // Watch the directories and their entries for chmod, including
+        // mode-preserving writes that a permission check cannot distinguish.
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            use rustix::fs::inotify;
+            let watch =
+                inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
+                    .expect("watch repeated review opens");
+            for path in [&root, &root.join("segments")] {
+                inotify::add_watch(&watch, path, inotify::WatchFlags::ATTRIB)
+                    .expect("watch private usage metadata");
+            }
+            watch
+        };
         let mut readers = Vec::new();
         for _ in 0..3 {
             let peer = UsageReader::open_for_review(directory.path())?;
@@ -519,6 +533,12 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
             );
             readers.push(peer);
         }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            rustix::io::read(&attributes, &mut [0_u8; 1024]),
+            Err(rustix::io::Errno::AGAIN),
+            "reopening a private review must leave the storage metadata alone"
+        );
         readers
     };
     assert_eq!(fs::read(root.join("manifest.json"))?, canonical);

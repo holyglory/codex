@@ -5,6 +5,10 @@ use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Component;
 use std::path::Path;
 
@@ -15,6 +19,9 @@ use codex_private_storage::ensure_private_file;
 use crate::Result;
 use crate::StorageError;
 use crate::USAGE_DIRECTORY_NAME;
+
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
 
 // Dedicated Linux replay tests also read from worker threads. Keep their
 // live source read-only across those opens, including permission checks.
@@ -57,19 +64,15 @@ pub(crate) fn ensure_usage_directory(root: &Path) -> Result<()> {
     if read_only(root) {
         return Err(io::Error::other("read-only usage replay").into());
     }
-    ensure_private_directory(root).map_err(private_error)?;
-    ensure_private_directory(&root.join("segments")).map_err(private_error)
+    protect_directory(root)?;
+    protect_directory(&root.join("segments"))
 }
 
 pub(crate) fn open_append(path: &Path) -> Result<File> {
-    prepare_parent(path)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
-    ensure_private_file(path).map_err(private_error)?;
-    Ok(file)
+    open_private(
+        path,
+        OpenOptions::new().create(true).read(true).append(true),
+    )
 }
 
 pub(crate) fn open_read_write(path: &Path) -> Result<File> {
@@ -78,21 +81,26 @@ pub(crate) fn open_read_write(path: &Path) -> Result<File> {
         protect_existing(path)?;
         return Ok(File::open(path)?);
     }
-    prepare_parent(path)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    ensure_private_file(path).map_err(private_error)?;
-    Ok(file)
+    open_private(
+        path,
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true),
+    )
 }
 
 pub(crate) fn create_new(path: &Path) -> Result<File> {
+    open_private(path, OpenOptions::new().create_new(true).write(true))
+}
+
+fn open_private(path: &Path, options: &mut OpenOptions) -> Result<File> {
     prepare_parent(path)?;
-    let file = OpenOptions::new().create_new(true).write(true).open(path)?;
-    ensure_private_file(path).map_err(private_error)?;
+    #[cfg(unix)]
+    options.mode(PRIVATE_FILE_MODE);
+    let file = options.open(path)?;
+    protect_file(path)?;
     Ok(file)
 }
 
@@ -105,8 +113,37 @@ pub(crate) fn protect_existing(path: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    ensure_private_file(path).map_err(private_error)?;
+    protect_file(path)?;
     protect_owned_parent(path)
+}
+
+// Even an unchanged chmod updates ctime and can wait on a filesystem journal
+// transaction. Keep the shared type and permission checks on every open. Only
+// skip repair for our own entries with no special bits, never for a symlink.
+#[cfg(unix)]
+fn has_private_mode(path: &Path, required: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        !metadata.is_symlink()
+            && metadata.mode() & 0o7777 == required
+            // SAFETY: geteuid has no arguments or preconditions.
+            && metadata.uid() == unsafe { libc::geteuid() }
+    })
+}
+
+fn protect_file(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if has_private_mode(path, PRIVATE_FILE_MODE) {
+        return codex_private_storage::verify_private_file(path).map_err(private_error);
+    }
+    ensure_private_file(path).map_err(private_error)
+}
+
+fn protect_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if has_private_mode(path, /*required*/ 0o700) {
+        return codex_private_storage::verify_private_directory(path).map_err(private_error);
+    }
+    ensure_private_directory(path).map_err(private_error)
 }
 
 /// DuckDB creates files inside an already-private directory. Protect and verify
@@ -125,6 +162,7 @@ fn prepare_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
+        && (!cfg!(unix) || !parent.is_dir())
     {
         fs::create_dir_all(parent)?;
     }
@@ -152,9 +190,9 @@ fn protect_owned_parent(path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    ensure_private_directory(root).map_err(private_error)?;
+    protect_directory(root)?;
     if parent != root {
-        ensure_private_directory(parent).map_err(private_error)?;
+        protect_directory(parent)?;
     }
     Ok(())
 }

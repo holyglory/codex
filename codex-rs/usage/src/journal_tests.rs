@@ -560,6 +560,24 @@ fn private_usage_files_do_not_change_generic_or_codex_home_permissions() {
     codex_private_storage::verify_private_directory(&root).expect("private usage namespace");
     codex_private_storage::verify_private_file(journal.path())
         .expect("private acknowledged journal");
+    // A read must still repair each special bit even when the ordinary
+    // access bits alone would pass the shared private-storage verifier.
+    let checkpoint = journal.checkpoint().expect("private checkpoint");
+    let mode = |path: &std::path::Path| {
+        fs::metadata(path)
+            .expect("repaired mode")
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    for special in [0o4000, 0o2000, 0o1000] {
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700 | special))
+            .expect("set special directory bit");
+        fs::set_permissions(journal.path(), fs::Permissions::from_mode(0o600 | special))
+            .expect("set special file bit");
+        assert_eq!(journal.checkpoint().expect("repair on read"), checkpoint);
+        assert_eq!((mode(&root), mode(journal.path())), (0o700, 0o600));
+    }
     assert!(
         fs::read(journal.path())
             .expect("retained facts")
