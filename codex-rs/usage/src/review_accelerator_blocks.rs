@@ -90,7 +90,7 @@ fn read_size(bytes: &[u8]) -> usize {
 /// followed by an end-of-file marker, including for an empty match. Draining
 /// the channels in turn preserves both file order and order within a file.
 /// A reader holds at most one directory, one queued block and one in progress.
-fn read_ordered<T: Sync, U: Send>(
+pub(super) fn read_ordered<T: Sync, U: Send>(
     files: &[T],
     read: impl Fn(&T, &mut dyn FnMut(U) -> Result<()>) -> Result<()> + Sync,
     mut visit: impl FnMut(U) -> Result<()>,

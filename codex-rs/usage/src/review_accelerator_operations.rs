@@ -9,6 +9,7 @@ use std::time::Instant;
 use super::Descriptor;
 use super::Index;
 use super::Selection;
+use super::blocks::read_ordered;
 use super::proof::Proof;
 use super::proof::read_keys;
 use super::storage::Writer;
@@ -21,12 +22,16 @@ const GROUP: usize = 256;
 const MAX_TAIL: usize = 4;
 
 impl Proof {
-    fn cover_addresses(&self, root: &Path, remaining: &mut HashSet<&str>) -> Option<File> {
+    fn addresses(&self, root: &Path) -> Option<(File, Vec<String>)> {
         if !self.covers(i64::MAX) {
             return None;
         }
         let pin = self.filter.pin(root)?;
         let sources = self.filter.sources(root).ok()?;
+        Some((pin, sources))
+    }
+
+    fn cover_addresses(sources: &[String], remaining: &mut HashSet<&str>) -> bool {
         // A retired file can only add false positives. Replace the group
         // once most of its inputs are obsolete to bound stale storage.
         if sources
@@ -35,12 +40,12 @@ impl Proof {
             .count()
             < sources.len().div_ceil(2)
         {
-            return None;
+            return false;
         }
         for name in sources {
             remaining.remove(name.as_str());
         }
-        Some(pin)
+        true
     }
 }
 
@@ -57,8 +62,11 @@ impl Index {
             .iter()
             .map(|p| p.operation_index_file.as_str())
             .collect::<HashSet<_>>();
-        self.operation_proofs
-            .retain(|proof| proof.cover_addresses(writer.root, &mut remaining).is_some());
+        self.operation_proofs.retain(|proof| {
+            proof.addresses(writer.root).is_some_and(|(_pin, sources)| {
+                Proof::cover_addresses(&sources, &mut remaining)
+            })
+        });
         let pending = partitions
             .iter()
             .filter(|p| {
@@ -115,11 +123,22 @@ impl Selection {
             return None;
         }
         let mut groups = Vec::new();
-        for proof in &self.operation_proofs {
-            if let Some(pin) = proof.cover_addresses(root, &mut remaining) {
-                groups.push((proof, pin));
-            }
-        }
+        // Overlap the independent marker opens. Reconcile replacements and
+        // retired addresses in the same order as the pinned descriptor.
+        let proofs = self.operation_proofs.iter().collect::<Vec<_>>();
+        read_ordered(
+            &proofs,
+            |&proof, emit| emit((proof, proof.addresses(root))),
+            |(proof, entry)| {
+                if let Some((pin, sources)) = entry
+                    && Proof::cover_addresses(&sources, &mut remaining)
+                {
+                    groups.push((proof, pin));
+                }
+                Ok(())
+            },
+        )
+        .ok()?;
         if groups.is_empty() || remaining.len() > MAX_TAIL {
             return None;
         }
@@ -150,17 +169,15 @@ impl OperationFilter<'_> {
         let mut hashes = ids.iter().map(|id| id_hash(id)).collect::<Vec<_>>();
         hashes.sort_unstable();
         let mut possible = HashSet::new();
-        for (proof, _pin) in &self.groups {
-            if proof
-                .probe(self.root, &hashes, |hash| {
-                    possible.insert(hash);
-                    Some(())
-                })
-                .is_none()
-            {
-                // A failed read must leave the entire batch for exact lookup.
-                return;
-            }
+        let proofs = self.groups.iter().map(|(proof, _pin)| *proof);
+        if Proof::probe(self.root, proofs, &hashes, |hash| {
+            possible.insert(hash);
+            Some(())
+        })
+        .is_none()
+        {
+            // A failed read must leave the entire batch for exact lookup.
+            return;
         }
         ids.retain(|id| {
             let hash = id_hash(id);

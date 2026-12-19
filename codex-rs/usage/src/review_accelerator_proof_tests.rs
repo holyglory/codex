@@ -1,7 +1,9 @@
-use std::io::Cursor;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use pretty_assertions::assert_eq;
 
+use super::super::PAGE_ROWS;
 use super::*;
 
 // Adjacent pages alternate even and odd low keys. A search across page
@@ -32,23 +34,26 @@ fn collect(
     queries: &[u64],
     reads: &mut Vec<(u64, usize)>,
 ) -> Option<Vec<u64>> {
-    let mut input = Cursor::new(data);
+    let cache = Mutex::default();
+    let mut plan = Plan {
+        cache: &cache,
+        ranges: Vec::new(),
+    };
+    plan.add("proof", pages, size, queries, || Some(()), |_| None)?;
     let mut hits = Vec::new();
-    probe_pages(
-        pages,
-        size,
-        queries,
-        |offset, range| {
-            reads.push((offset, range.len()));
-            input.set_position(offset);
-            input.read_exact(range)
+    let reads = Mutex::new(reads);
+    let result = plan.run(
+        |_, offset, range| {
+            reads.lock().unwrap().push((offset, range.len()));
+            (&data[offset as usize..]).read_exact(range)
         },
         |hash| {
             hits.push(hash);
             Some(())
         },
-    )?;
-    Some(hits)
+    );
+    reads.into_inner().unwrap().sort_unstable();
+    result.map(|()| hits)
 }
 
 #[test]
@@ -75,7 +80,9 @@ fn dense_probes_share_bounded_reads_and_keep_page_boundaries() {
     bytes[limit - 1] ^= 1;
     reads.clear();
     assert_eq!(collect(&pages, size, &bytes, &queries, &mut reads), None);
-    assert_eq!(reads, [(0, limit)]);
+    // The second bounded read may already have been submitted when the
+    // caller rejected the first. Neither range can make the probe succeed.
+    assert_eq!(reads.first(), Some(&(0, limit)));
 }
 
 #[test]
@@ -108,17 +115,93 @@ fn sparse_probes_skip_distant_pages_and_reject_late_damage() {
 }
 
 #[test]
+fn consecutive_probes_recheck_each_file_and_search_new_keys_in_verified_bytes() {
+    let (pages, data) = filter(/*full_pages*/ 2);
+    let cache = Mutex::default();
+    let reads = AtomicUsize::new(0);
+    let lookup = |queries: &[u64], confirm: &mut dyn FnMut() -> Option<()>| {
+        let mut plan = Plan {
+            cache: &cache,
+            ranges: Vec::new(),
+        };
+        let mut hits = Vec::new();
+        let mut record = |hash| {
+            hits.push(hash);
+            Some(())
+        };
+        for file in ["first", "second"] {
+            plan.add(
+                file,
+                &pages,
+                data.len() as u64,
+                queries,
+                &mut *confirm,
+                &mut record,
+            )?;
+        }
+        plan.run(
+            |_, offset, range| {
+                reads.fetch_add(/*val*/ 1, Ordering::Relaxed);
+                (&data[offset as usize..]).read_exact(range)
+            },
+            record,
+        )?;
+        Some(hits)
+    };
+    let [a, b, c] = [pages[0].last, pages[1].last, pages[2].last];
+    let mut checks = 0;
+    let mut confirm = || {
+        checks += 1;
+        Some(())
+    };
+    assert_eq!(lookup(&[a, b], &mut confirm), Some(vec![a, b, a, b]));
+    assert_eq!(reads.swap(/*val*/ 0, Ordering::Relaxed), 2);
+    assert_eq!(lookup(&[a - 1, b], &mut confirm), Some(vec![b, b]));
+    assert_eq!(reads.swap(/*val*/ 0, Ordering::Relaxed), 0);
+    // Both files lack the short final page. The previously checked full
+    // pages still have to reject absent keys in this different query.
+    assert_eq!(lookup(&[a - 1, b - 1, c], &mut confirm), Some(vec![c, c]));
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(checks, 4);
+    assert_eq!(lookup(&[a], &mut || None), None);
+}
+
+#[test]
+fn page_cache_evicts_old_entries_even_when_their_pages_are_short() {
+    let mut cache = VerifiedPages::default();
+    for key in 0..=MAX_CACHED_PAGES {
+        let bytes = (key as u32).to_be_bytes();
+        cache.insert(blake3::hash(&bytes).to_hex().as_str(), &bytes);
+    }
+    let first = blake3::hash(&0u32.to_be_bytes()).to_hex();
+    assert!(!cache.pages.contains_key(first.as_str()));
+    assert_eq!(cache.pages.len(), MAX_CACHED_PAGES);
+    assert_eq!(cache.order.len(), MAX_CACHED_PAGES);
+}
+
+#[test]
 fn cancellation_stops_a_merged_probe_before_the_next_page() {
     let (pages, bytes) = filter(/*full_pages*/ 1);
     let (started, ready) = std::sync::mpsc::sync_channel(/*bound*/ 0);
     let (resume, wait) = std::sync::mpsc::sync_channel(/*bound*/ 0);
     let (guard, read) = crate::cancellable_read(move || {
         let mut hits = 0;
-        let result = probe_pages(
+        let cache = Mutex::default();
+        let mut plan = Plan {
+            cache: &cache,
+            ranges: Vec::new(),
+        };
+        let queries = [pages[0].last, pages[1].last];
+        plan.add(
+            "proof",
             &pages,
             bytes.len() as u64,
-            &[pages[0].last, pages[1].last],
-            |offset, range| (&bytes[offset as usize..]).read_exact(range),
+            &queries,
+            || Some(()),
+            |_| None,
+        ).unwrap();
+        let result = plan.run(
+            |_, offset, range| (&bytes[offset as usize..]).read_exact(range),
             |_| {
                 hits += 1;
                 if hits == 1 {

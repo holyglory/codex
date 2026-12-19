@@ -1,9 +1,6 @@
 //! Paged filters for immutable ID sets. A contribution filter proves
 //! uniqueness. Operation filters can only exclude absent addresses.
 use std::fs::File;
-use std::io::Read;
-use std::io::Seek;
-use std::io::SeekFrom;
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -27,15 +24,14 @@ use crate::id_index::ID_HASH_VERSION;
 use crate::review_storage::parquet_source;
 use crate::storage_file;
 
+#[path = "review_accelerator_proof_io.rs"]
+mod probe_io;
+
 const MAX_APPEND_ROWS: usize = 16_384;
 const MAX_ID_BYTES: usize = 1_024;
 const PAGE_ROWS: usize = 8_192;
 const KEY_BYTES: usize = size_of::<u32>();
 const PAGE_BYTES: usize = PAGE_ROWS * KEY_BYTES;
-// Amortize cold seeks across nearby probes. Read at most 2 MiB at a time
-// and never bridge more than 256 KiB of unrequested pages.
-const MAX_READ_PAGES: usize = 64;
-const MAX_GAP_PAGES: usize = 8;
 // Reserve time for the bounded in-memory sort, write and atomic publish.
 const SCAN_DEADLINE: Duration = Duration::from_secs(45);
 
@@ -257,90 +253,8 @@ impl Proof {
         if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }
-        self.probe(root, &hashes, |_| None)
+        Self::probe(root, [self], &hashes, |_| None)
     }
-
-    /// Visit every possible match in a sorted batch. Never accept partial
-    /// results when a page is unavailable or its checksum disagrees.
-    pub(super) fn probe(
-        &self,
-        root: &Path,
-        hashes: &[u64],
-        candidate: impl FnMut(u64) -> Option<()>,
-    ) -> Option<()> {
-        let mut input = File::open(root.join("segments").join(&self.filter.file)).ok()?;
-        probe_pages(
-            &self.pages,
-            self.filter.data_bytes(),
-            hashes,
-            |offset, bytes| {
-                input.seek(SeekFrom::Start(offset))?;
-                input.read_exact(bytes)
-            },
-            candidate,
-        )
-    }
-}
-
-fn probe_pages(
-    pages: &[Page],
-    data_bytes: u64,
-    mut pending: &[u64],
-    mut read: impl FnMut(u64, &mut [u8]) -> std::io::Result<()>,
-    mut candidate: impl FnMut(u64) -> Option<()>,
-) -> Option<()> {
-    let mut buffer = Vec::new();
-    let mut batch = Vec::with_capacity(MAX_READ_PAGES);
-    while let Some(&next) = pending.first() {
-        crate::read_cancel::check().ok()?;
-        let first = pages.partition_point(|page| page.last < next);
-        if first == pages.len() {
-            // All remaining hashes exceed the maximum indexed hash.
-            break;
-        }
-        // Keep the original per-page routing. A short gap can share the
-        // read, but its keys must never participate in another page's probe.
-        let mut end = 0;
-        for (index, page) in pages[first..].iter().take(MAX_READ_PAGES).enumerate() {
-            if pending.is_empty() || index > end + MAX_GAP_PAGES {
-                break;
-            }
-            if page.last < pending[0] {
-                continue;
-            }
-            let count = pending.partition_point(|hash| *hash <= page.last);
-            batch.push((index, page, &pending[..count]));
-            pending = &pending[count..];
-            end = index + 1;
-        }
-        let start = (first * PAGE_BYTES) as u64;
-        let size = data_bytes
-            .checked_sub(start)?
-            .min((end * PAGE_BYTES) as u64) as usize;
-        if size > buffer.len() {
-            buffer.try_reserve_exact(size - buffer.len()).ok()?;
-            buffer.resize(size, 0);
-        }
-        let range = &mut buffer[..size];
-        read(start, range).ok()?;
-        for (index, page, wanted) in batch.drain(..) {
-            crate::read_cancel::check().ok()?;
-            let bytes = range.chunks(PAGE_BYTES).nth(index)?;
-            if blake3::hash(bytes).to_hex().as_str() != page.checksum {
-                return None;
-            }
-            let (keys, extra) = bytes.as_chunks::<KEY_BYTES>();
-            if !extra.is_empty() {
-                return None;
-            }
-            for &hash in wanted {
-                if keys.binary_search(&(hash as u32).to_be_bytes()).is_ok() {
-                    candidate(hash)?;
-                }
-            }
-        }
-    }
-    Some(())
 }
 
 /// Check the still-unclustered suffix and the already reconciled journal
@@ -372,7 +286,3 @@ pub(crate) fn exact_record_ids(
                     .is_some()
             })
 }
-
-#[cfg(test)]
-#[path = "review_accelerator_proof_tests.rs"]
-mod tests;
