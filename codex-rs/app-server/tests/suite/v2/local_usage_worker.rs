@@ -39,6 +39,7 @@ pub(super) async fn local_process(server: &mut TestAppServer) -> Result<PathBuf>
 async fn review_worker_enforces_memory_deadline_and_abandoned_pipe() -> Result<()> {
     let home = TempDir::new()?;
     let mut store = UsageStore::open(home.path())?;
+    let mut checkpoints = Vec::new();
     for id in 0..96 {
         let fact = fixture_fact(
             &format!("op-{id}"),
@@ -50,13 +51,63 @@ async fn review_worker_enforces_memory_deadline_and_abandoned_pipe() -> Result<(
         )
         .with_activity(format!("activity-{id}"), "implementation");
         store.append_record(fact)?;
+        if (id + 1) % 48 == 0 {
+            checkpoints.push(store.journal().checkpoint()?);
+        }
     }
-    UsagePublisher::open_at(store.root())?.publish_batch(JournalReadLimits {
-        max_bytes: 1024 * 1024,
-        max_entries: 128,
-    })?;
-    let pin = store.root().join(".readers.lock");
+    let root = store.root().to_path_buf();
+    let pin = root.join(".readers.lock");
     drop(store);
+    let timeout_budget = Duration::from_secs(15);
+    let binary = codex_utils_cargo_bin::cargo_bin("codex-app-server")?;
+    let worker = |role: &str| {
+        Command::new(&binary)
+            .args(["--codex-internal-usage-worker", role])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    // Each batch runs in a fresh publisher. Only the durable checkpoint can
+    // tell the second process where to resume before the tool reads the data.
+    for expected in checkpoints {
+        let mut child = worker("publisher")?;
+        let mut input = child.stdin.take().context("missing publisher stdin")?;
+        let mut output = child.stdout.take().context("missing publisher stdout")?;
+        let request = serde_json::to_vec(&json!({
+            "root": root.as_os_str(),
+            "max_bytes": 1024 * 1024,
+            "max_entries": 48,
+        }))?;
+        input
+            .write_u64(u64::try_from(timeout_budget.as_nanos())?)
+            .await?;
+        input.write_u32(u32::try_from(request.len())?).await?;
+        input.write_all(&request).await?;
+        let length = timeout(timeout_budget, output.read_u32()).await??;
+        anyhow::ensure!((1..=1024).contains(&length), "invalid progress frame");
+        let mut bytes = vec![0; length as usize];
+        timeout(timeout_budget, output.read_exact(&mut bytes)).await??;
+        drop(input);
+        assert!(timeout(timeout_budget, child.wait()).await??.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes)?,
+            json!({"Published": {
+                "watermark": expected.sequence,
+                "journal_byte_offset": expected.byte_offset,
+                "pending_corrections": false,
+                "summaries_include_corrections": true,
+                "large": false,
+            }})
+        );
+        let reader = UsageReader::open(home.path())?;
+        let manifest = reader.manifest();
+        assert_eq!(
+            (manifest.watermark, manifest.journal_byte_offset),
+            (expected.sequence, expected.byte_offset)
+        );
+    }
     let issue = async |input: &mut ChildStdin,
                        budget: Duration,
                        cursor: Option<&str>|
@@ -78,15 +129,8 @@ async fn review_worker_enforces_memory_deadline_and_abandoned_pipe() -> Result<(
         let result: Result<Value, String> = serde_json::from_slice(&bytes)?;
         result.map_err(anyhow::Error::msg)
     };
-    let timeout_budget = Duration::from_secs(15);
     for exit in [124, 0] {
-        let mut child = Command::new(codex_utils_cargo_bin::cargo_bin("codex-app-server")?)
-            .args(["--codex-internal-usage-worker", "tool"])
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut child = worker("tool")?;
         let mut input = child.stdin.take().context("missing worker stdin")?;
         let mut output = child.stdout.take().context("missing worker stdout")?;
         issue(&mut input, timeout_budget, /*cursor*/ None).await?;

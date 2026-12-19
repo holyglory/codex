@@ -1,11 +1,11 @@
 //! Process boundary for usage reports. Only executables which dispatch our
 //! private pipe protocol can re-exec themselves. Library hosts (including
 //! libtest) retain their synchronous, in-process storage API.
+use std::ffi::OsString;
 use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
@@ -149,7 +149,7 @@ impl ReviewWorker {
 
 #[derive(Deserialize, Serialize)]
 struct PublisherRequest {
-    root: PathBuf,
+    root: OsString,
     max_bytes: u64,
     max_entries: usize,
 }
@@ -171,15 +171,30 @@ pub(crate) struct PublisherProgress {
     pub(crate) large: bool,
 }
 
-pub(crate) fn publisher_manifest_is_large(root: &Path, manifest: &crate::UsageManifest) -> bool {
-    manifest.segment_files.len() >= 512
-        || manifest.review_segment_contributions.len() >= 512
-        || manifest
-            .review_projection_file
-            .as_deref()
-            .and_then(|name| crate::review_storage::segment_path(root, name).ok())
-            .and_then(|path| std::fs::metadata(path).ok())
-            .is_some_and(|meta| meta.len() >= 16 * 1024 * 1024)
+impl PublisherRequest {
+    fn publish(&self) -> Result<PublisherProgress> {
+        let root = Path::new(&self.root);
+        let limits = crate::JournalReadLimits {
+            max_bytes: self.max_bytes,
+            max_entries: self.max_entries,
+        };
+        let manifest = crate::UsagePublisher::new(root.to_path_buf()).publish_batch(limits)?;
+        let large = manifest.segment_files.len() >= 512
+            || manifest.review_segment_contributions.len() >= 512
+            || manifest
+                .review_projection_file
+                .as_deref()
+                .and_then(|name| crate::review_storage::segment_path(root, name).ok())
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|meta| meta.len() >= 16 * 1024 * 1024);
+        Ok(PublisherProgress {
+            watermark: manifest.watermark,
+            journal_byte_offset: manifest.journal_byte_offset,
+            pending_corrections: !manifest.pending_corrections.is_empty(),
+            summaries_include_corrections: manifest.summaries_include_corrections,
+            large,
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -198,34 +213,42 @@ pub(crate) fn publish_snapshot(
     root: &Path,
     limits: crate::JournalReadLimits,
 ) -> Result<PublisherProgress> {
+    let until = Instant::now() + TIME_LIMIT;
+    let request = PublisherRequest {
+        root: root.as_os_str().to_owned(),
+        max_bytes: limits.max_bytes,
+        max_entries: limits.max_entries,
+    };
     if !enabled() {
-        let manifest = crate::UsagePublisher::new(root.to_path_buf()).publish_batch(limits)?;
-        return Ok(PublisherProgress {
-            watermark: manifest.watermark,
-            journal_byte_offset: manifest.journal_byte_offset,
-            pending_corrections: !manifest.pending_corrections.is_empty(),
-            summaries_include_corrections: manifest.summaries_include_corrections,
-            large: publisher_manifest_is_large(root, &manifest),
-        });
+        return request.publish();
     }
-    let response: PublisherResponse = Worker::start("publisher")?.exchange(
-        serde_json::to_vec(&PublisherRequest {
-            root: root.to_path_buf(),
-            max_bytes: limits.max_bytes,
-            max_entries: limits.max_entries,
-        })?,
-        Instant::now() + TIME_LIMIT,
-        None,
-    )?;
+    let request = serde_json::to_vec(&request)?;
+    let mut worker = Worker::start("publisher")?;
+    check(until, /*cancellation*/ None)?;
+    let response = worker.exchange(request, until, /*cancellation*/ None)?;
+    check(until, /*cancellation*/ None)?;
     match response {
         PublisherResponse::Published(progress) => Ok(progress),
         PublisherResponse::StorageFull => Err(StorageError::Io(io::ErrorKind::StorageFull.into())),
         PublisherResponse::OperationIndexAtCapacity => Err(StorageError::OperationIndexAtCapacity),
         PublisherResponse::Failed(failure) => Err(match failure {
             PublisherFailure::Io(message) => StorageError::Io(io::Error::other(message)),
-            PublisherFailure::Json(message) => StorageError::InvalidData(message),
+            PublisherFailure::Json(message) => {
+                StorageError::Json(serde::de::Error::custom(message))
+            }
             PublisherFailure::InvalidData(message) => StorageError::InvalidData(message),
-            PublisherFailure::UnsupportedFormat(format) => StorageError::Columnar(format),
+            PublisherFailure::UnsupportedFormat(format) => {
+                // StorageError borrows the codec's static label. Never leak worker strings.
+                let label = [
+                    "Arrow",
+                    "DuckDB",
+                    "usage correction segments require ParquetCorrectionSegmentCodec",
+                ]
+                .into_iter()
+                .find(|label| *label == format)
+                .unwrap_or("unknown publisher format");
+                StorageError::UnsupportedFormat(label)
+            }
             PublisherFailure::Columnar(message) => StorageError::Columnar(message),
         }),
     }

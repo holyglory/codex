@@ -1,6 +1,5 @@
 //! Child-only dispatch, before normal startup or any database initialization.
 use super::*;
-use std::ffi::OsString;
 
 #[path = "review_worker_limits.rs"]
 mod limits;
@@ -93,51 +92,32 @@ fn serve(
             Some("tool") => handle(ReviewWorker::Tool, &request)?,
             Some("local") => handle(ReviewWorker::Local, &request)?,
             Some("publisher") => {
-                let request = serde_json::from_slice::<super::PublisherRequest>(&request)?;
-                let limits = crate::JournalReadLimits {
-                    max_bytes: request.max_bytes,
-                    max_entries: request.max_entries,
+                use PublisherResponse::Failed;
+
+                let request = serde_json::from_slice::<PublisherRequest>(&request)?;
+                let response = match request.publish() {
+                    Ok(progress) => PublisherResponse::Published(progress),
+                    Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::StorageFull => {
+                        PublisherResponse::StorageFull
+                    }
+                    Err(StorageError::OperationIndexAtCapacity) => {
+                        PublisherResponse::OperationIndexAtCapacity
+                    }
+                    Err(StorageError::Io(error)) => Failed(PublisherFailure::Io(error.to_string())),
+                    Err(StorageError::Json(error)) => {
+                        Failed(PublisherFailure::Json(error.to_string()))
+                    }
+                    Err(StorageError::InvalidData(message)) => {
+                        Failed(PublisherFailure::InvalidData(message))
+                    }
+                    Err(StorageError::UnsupportedFormat(format)) => {
+                        Failed(PublisherFailure::UnsupportedFormat(format.to_string()))
+                    }
+                    Err(StorageError::Columnar(message)) => {
+                        Failed(PublisherFailure::Columnar(message))
+                    }
                 };
-                match crate::UsagePublisher::new(request.root.clone()).publish_batch(limits) {
-                    Ok(manifest) => serde_json::to_vec(&super::PublisherResponse::Published(
-                        super::PublisherProgress {
-                            watermark: manifest.watermark,
-                            journal_byte_offset: manifest.journal_byte_offset,
-                            pending_corrections: !manifest.pending_corrections.is_empty(),
-                            summaries_include_corrections: manifest.summaries_include_corrections,
-                            large: super::publisher_manifest_is_large(&request.root, &manifest),
-                        },
-                    ))?,
-                    Err(crate::StorageError::Io(error))
-                        if error.kind() == std::io::ErrorKind::StorageFull =>
-                    {
-                        serde_json::to_vec(&super::PublisherResponse::StorageFull)?
-                    }
-                    Err(crate::StorageError::OperationIndexAtCapacity) => {
-                        serde_json::to_vec(&super::PublisherResponse::OperationIndexAtCapacity)?
-                    }
-                    Err(error) => {
-                        let failure = match error {
-                            crate::StorageError::Io(error) => {
-                                super::PublisherFailure::Io(error.to_string())
-                            }
-                            crate::StorageError::Json(error) => {
-                                super::PublisherFailure::Json(error.to_string())
-                            }
-                            crate::StorageError::InvalidData(message) => {
-                                super::PublisherFailure::InvalidData(message)
-                            }
-                            crate::StorageError::UnsupportedFormat(format) => {
-                                super::PublisherFailure::UnsupportedFormat(format.to_string())
-                            }
-                            crate::StorageError::Columnar(message) => {
-                                super::PublisherFailure::Columnar(message)
-                            }
-                            crate::StorageError::OperationIndexAtCapacity => unreachable!(),
-                        };
-                        serde_json::to_vec(&super::PublisherResponse::Failed(failure))?
-                    }
-                }
+                serde_json::to_vec(&response)?
             }
             Some("global") => {
                 let path = serde_json::from_slice::<OsString>(&request)?;
