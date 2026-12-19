@@ -4,6 +4,8 @@ use std::path::Path;
 
 use duckdb::Connection;
 
+use super::Materialization;
+use super::links::OperationKeys;
 use crate::Result;
 use crate::TimeRange;
 use crate::UsageReader;
@@ -71,6 +73,57 @@ pub(super) const OPERATION_FACTS: &str = "kind,thread_id,repository_id,tool,phas
      work_native_project_id,workstream_id,work_outcome_id,operation_id,response_id, \
      started_at_ms,ended_at_ms,terminal_observed,attempt_number,retry_of_operation_id, \
      rework_of_operation_id";
+
+/// Keep every scan bounded separately. DuckDB writes full row groups of
+/// ordinary disk-backed tables before commit, so several inserts can share
+/// one checkpoint without keeping the whole history in a transaction.
+pub(super) fn materialize_clustered_operations(
+    connection: &Connection,
+    groups: &[&[String]],
+    materialization: Materialization,
+    keys: &OperationKeys,
+    source: impl Fn(&[String], bool) -> Result<String>,
+    execute: impl Fn(&str) -> Result<()>,
+) -> Result<Vec<String>> {
+    const MAX_INSERTS_PER_TRANSACTION: usize = 4;
+    let columns = match keys {
+        OperationKeys::FirstSequence => format!("first_sequence,{OPERATION_FACTS}"),
+        OperationKeys::Identifiers => OPERATION_FACTS.to_owned(),
+    };
+    let statements = if matches!(keys, OperationKeys::FirstSequence)
+        && matches!(materialization, Materialization::Background)
+    {
+        MAX_INSERTS_PER_TRANSACTION
+    } else {
+        1
+    };
+    let mut details = Vec::with_capacity(groups.len());
+    for batch in groups.chunks(statements) {
+        if batch.len() > 1 {
+            execute("BEGIN TRANSACTION")?;
+        }
+        for group in batch {
+            let first = details.is_empty();
+            if !first {
+                crate::duckdb_connection::reset_external_file_cache(connection)?;
+            }
+            let rows = source(group, first)?;
+            let write = if first {
+                format!("CREATE {} selected_operations AS", materialization.table())
+            } else {
+                "INSERT INTO selected_operations BY NAME".into()
+            };
+            execute(&format!("{write} SELECT {columns} FROM ({rows})"))?;
+            details.push(rows);
+        }
+        // Any statement failure abandons the private connection and rolls
+        // back its uncommitted group. No partial candidate can be published.
+        if batch.len() > 1 {
+            execute("COMMIT")?;
+        }
+    }
+    Ok(details)
+}
 
 /// Bound both open Parquet readers and the uncompressed rows since the
 /// last checkpoint. A missing count costs a full first-sequence partition.

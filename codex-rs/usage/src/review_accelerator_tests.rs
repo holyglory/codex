@@ -883,6 +883,45 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
                 "measuredTokens":18,"unknownObservations":0}
         ])
     );
+    // Split the same published operations over enough real Parquet inputs
+    // to span two worker transactions. The journal and its correction must
+    // enter exactly once, including ambiguous and conflicting responses.
+    let filter = UsageFilter::default();
+    let expected = reader.performance_review(all, &filter)?;
+    let mut sources = crate::report_sources::Sources::for_window(&reader, all, &filter)?;
+    let selected = sources.clustered.as_mut().unwrap();
+    let source = crate::review_storage::parquet_source(&root, &selected.operations)?;
+    let operations: Vec<crate::review_state::ReviewOperation> =
+        crate::review_storage::query_rows_with_provenance(
+            &query.connection,
+            &format!("SELECT * FROM {source}"),
+            /*max_rows*/ 16,
+        )?;
+    assert_eq!(operations.len(), 15);
+    selected.operations.clear();
+    for (index, operation) in operations.iter().enumerate() {
+        let file = format!("worker-operation-{index}.parquet");
+        crate::review_operation_storage::write_operation_rows(
+            &root,
+            &file,
+            std::slice::from_ref(operation),
+        )?;
+        selected.operations.push(file);
+    }
+    let spill = root.join("spill");
+    fs::create_dir(&spill)?;
+    let db = crate::duckdb_connection::open_background_report(&root.join("worker.duckdb"), &spill)
+        .map_err(crate::review_storage::query_error)?;
+    let worker = crate::report_query::ReportQuery::from_sources(
+        &reader,
+        all,
+        &filter,
+        db,
+        crate::report_query::Materialization::Background,
+        Some(crate::global_review_cancel::GlobalReviewCancellation::for_store(&root)),
+        sources,
+    )?;
+    assert_eq!(reader.review_from_query(all, &filter, &worker)?, expected);
     Ok(())
 }
 

@@ -882,6 +882,25 @@ impl ReportQuery {
         let mut prepared_records = None;
         let mut evidence = None;
         let mut deferred = None;
+        // The global worker can use the same narrow identity joins as an
+        // indexed chat when both input families are complete. Keep the
+        // general plan for retired, price-corrected or clipped inputs.
+        // Both joins count every operation sharing each response.
+        let global_sequences = background
+            && batched_operations
+            && range == TimeRange::all()
+            && filter == &UsageFilter::default()
+            && cluster_input == selection::ClusterInput::Measurements
+            && reader.manifest.retired_review_operations == 0
+            && descriptor.as_ref().is_some_and(|d| {
+                d.retired_operation_rows == 0 && d.operation_rollup_files.is_empty()
+            })
+            && links::overlay_in_window(&states, range);
+        let operation_keys = if indexed_preparation || global_sequences {
+            links::OperationKeys::FirstSequence
+        } else {
+            links::OperationKeys::Identifiers
+        };
         let operation_details = if indexed_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
             let scoped = format!(
@@ -982,24 +1001,14 @@ impl ReportQuery {
         } else if clustered.is_some() && batched_operations {
             let groups = crate::report_sources::cluster_batches(&operation_files, filter);
             profile.stage("selected_operations", || {
-                let mut details = Vec::with_capacity(groups.len());
-                for (index, group) in groups.iter().enumerate() {
-                    if index > 0 {
-                        crate::duckdb_connection::reset_external_file_cache(&connection)?;
-                    }
-                    let operations = operation_batch(group, index == 0)?;
-                    let write = if index == 0 {
-                        format!("CREATE {table} selected_operations AS")
-                    } else {
-                        "INSERT INTO selected_operations BY NAME".into()
-                    };
-                    execute(&format!(
-                        "{write} SELECT {} FROM ({operations})",
-                        selection::OPERATION_FACTS,
-                    ))?;
-                    details.push(operations);
-                }
-                Ok(details)
+                selection::materialize_clustered_operations(
+                    &connection,
+                    &groups,
+                    materialization,
+                    &operation_keys,
+                    operation_batch,
+                    execute,
+                )
             })?
         } else if background && batched_operations {
             profile.stage("selected_operations", || {
@@ -1175,11 +1184,7 @@ impl ReportQuery {
                             || (batched_operations && links::overlay_in_window(&states, range)))
                         .then_some(&connection),
                         &work_source("SELECT * FROM token_operations"),
-                        if indexed_preparation {
-                            links::OperationKeys::FirstSequence
-                        } else {
-                            links::OperationKeys::Identifiers
-                        },
+                        operation_keys,
                     )?)?;
                     check()?;
                     links::check_cardinality(&connection)
