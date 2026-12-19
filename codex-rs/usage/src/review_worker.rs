@@ -5,6 +5,7 @@ use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
@@ -18,6 +19,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -142,6 +144,90 @@ impl ReviewWorker {
         slot.idle = Some((worker, Instant::now() + retention));
         check(until, /*cancellation*/ None)?;
         Ok(result)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct PublisherRequest {
+    root: PathBuf,
+    max_bytes: u64,
+    max_entries: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+enum PublisherResponse {
+    Published(PublisherProgress),
+    StorageFull,
+    OperationIndexAtCapacity,
+    Failed(PublisherFailure),
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PublisherProgress {
+    pub(crate) watermark: u64,
+    pub(crate) journal_byte_offset: u64,
+    pub(crate) pending_corrections: bool,
+    pub(crate) summaries_include_corrections: bool,
+    pub(crate) large: bool,
+}
+
+pub(crate) fn publisher_manifest_is_large(root: &Path, manifest: &crate::UsageManifest) -> bool {
+    manifest.segment_files.len() >= 512
+        || manifest.review_segment_contributions.len() >= 512
+        || manifest
+            .review_projection_file
+            .as_deref()
+            .and_then(|name| crate::review_storage::segment_path(root, name).ok())
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|meta| meta.len() >= 16 * 1024 * 1024)
+}
+
+#[derive(Deserialize, Serialize)]
+enum PublisherFailure {
+    Io(String),
+    Json(String),
+    InvalidData(String),
+    UnsupportedFormat(String),
+    Columnar(String),
+}
+
+/// Publish one bounded journal batch outside the long-lived daemon process.
+/// DuckDB native failures therefore cannot corrupt the daemon or retain its
+/// address space after the batch completes.
+pub(crate) fn publish_snapshot(
+    root: &Path,
+    limits: crate::JournalReadLimits,
+) -> Result<PublisherProgress> {
+    if !enabled() {
+        let manifest = crate::UsagePublisher::new(root.to_path_buf()).publish_batch(limits)?;
+        return Ok(PublisherProgress {
+            watermark: manifest.watermark,
+            journal_byte_offset: manifest.journal_byte_offset,
+            pending_corrections: !manifest.pending_corrections.is_empty(),
+            summaries_include_corrections: manifest.summaries_include_corrections,
+            large: publisher_manifest_is_large(root, &manifest),
+        });
+    }
+    let response: PublisherResponse = Worker::start("publisher")?.exchange(
+        serde_json::to_vec(&PublisherRequest {
+            root: root.to_path_buf(),
+            max_bytes: limits.max_bytes,
+            max_entries: limits.max_entries,
+        })?,
+        Instant::now() + TIME_LIMIT,
+        None,
+    )?;
+    match response {
+        PublisherResponse::Published(progress) => Ok(progress),
+        PublisherResponse::StorageFull => Err(StorageError::Io(io::ErrorKind::StorageFull.into())),
+        PublisherResponse::OperationIndexAtCapacity => Err(StorageError::OperationIndexAtCapacity),
+        PublisherResponse::Failed(failure) => Err(match failure {
+            PublisherFailure::Io(message) => StorageError::Io(io::Error::other(message)),
+            PublisherFailure::Json(message) => StorageError::InvalidData(message),
+            PublisherFailure::InvalidData(message) => StorageError::InvalidData(message),
+            PublisherFailure::UnsupportedFormat(format) => StorageError::Columnar(format),
+            PublisherFailure::Columnar(message) => StorageError::Columnar(message),
+        }),
     }
 }
 

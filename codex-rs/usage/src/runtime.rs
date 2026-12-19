@@ -14,6 +14,7 @@ use crate::JournalReadLimits;
 use crate::Result;
 use crate::StorageError;
 use crate::USAGE_DIRECTORY_NAME;
+#[cfg(test)]
 use crate::UsagePublisher;
 use crate::reader::REPORT_TAIL_LIMITS;
 
@@ -351,7 +352,7 @@ fn publish_until_shutdown(
             continue;
         }
 
-        let result = UsagePublisher::new(root.clone()).publish_batch(PUBLICATION_LIMITS);
+        let result = crate::review_worker::publish_snapshot(&root, PUBLICATION_LIMITS);
         let now = Instant::now();
         let maintenance_requested = match result {
             Ok(manifest) => {
@@ -363,20 +364,12 @@ fn publish_until_shutdown(
                 };
                 let end = journal.checkpoint();
                 let catch_up = end.as_ref().is_ok_and(|end| end.sequence > start.sequence);
-                settled = (manifest.pending_corrections.is_empty()
-                    && manifest.summaries_include_corrections)
+                settled = (!manifest.pending_corrections && manifest.summaries_include_corrections)
                     .then_some(start);
                 // Incremental descriptors can be tiny even for large stores.
                 // File size is only a scheduling hint. A descriptor must never
                 // be decoded here without a pin after the writer lock drops.
-                let large = manifest.segment_files.len() >= 512
-                    || manifest.review_segment_contributions.len() >= 512
-                    || manifest
-                        .review_projection_file
-                        .as_deref()
-                        .and_then(|name| crate::review_storage::segment_path(&root, name).ok())
-                        .and_then(|path| std::fs::metadata(path).ok())
-                        .is_some_and(|meta| meta.len() >= 16 * 1024 * 1024);
+                let large = manifest.large;
                 if large && end.is_ok_and(|end| can_coalesce(start, end)) {
                     pause_until = now + COALESCE_INTERVAL;
                     next_check = pause_until;
