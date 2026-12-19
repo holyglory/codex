@@ -130,7 +130,10 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
     };
     let rows = [
         (1, span("first", 105, 145)),
-        (2, span("corrected", 115, 131)),
+        (2, BorrowedOperation {
+            response_id: Some("response-α"),
+            ..span("corrected", 115, 131)
+        }),
         (3, span("last", 163, 210)),
         (4, span("earlier", 142, 163)),
         (8, span("nested", 160, 169)),
@@ -165,7 +168,17 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
     db.execute_batch(
         "CREATE TABLE selected_classifications AS
          SELECT 'corrected' operation_id, NULL::VARCHAR phase,
-                'debugging' activity, 'agent_corrected' classification",
+                'debugging' activity, 'agent_corrected' classification
+         UNION ALL SELECT 'outside', 'planning', 'research', 'agent_corrected';
+         CREATE SCHEMA report_slice;
+         CREATE TABLE report_slice.token_metrics AS
+         SELECT operation_id, response_id, 'thread' thread_id, 150::BIGINT observed_at_ms,
+                false review_rollup, 1::UBIGINT provider_total_tokens, 1::UBIGINT observation_count,
+                0::UBIGINT provider_total_unknowns, NULL::VARCHAR work_native_project_id,
+                NULL::VARCHAR workstream_id, NULL::VARCHAR work_outcome_id,
+                NULL::VARCHAR phase, NULL::VARCHAR activity, NULL::VARCHAR classification
+         FROM (VALUES ('corrected', NULL), ('outside', NULL), (NULL, 'response-α'))
+              AS refs(operation_id, response_id)",
     )
     .map_err(query_error)?;
     let mut operations = Operations::new(&db, range, rows.len() as u64)?;
@@ -183,7 +196,23 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
             },
         )?;
     }
-    assert_eq!(operations.finish_tokens(&db, |_| Ok(false))?, Some(0));
+    // An override for an out-of-window ID supplies classification, but it
+    // cannot satisfy a missing reference or claim another operation's work.
+    let mut missing = Vec::new();
+    let uncovered = operations.finish(&db, |ids| {
+        missing.append(ids);
+        Ok(false)
+    })?;
+    assert_eq!(uncovered, Some(0));
+    assert_eq!(missing, ["outside"]);
+    let links: (u64, u64) = db.query_row(
+        "SELECT count(*) FILTER (WHERE activity='debugging' AND work_operation_id='corrected'),
+                count(*) FILTER (WHERE activity='research' AND work_operation_id IS NULL)
+         FROM report_slice.token_links",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(query_error)?;
+    assert_eq!(links, (2, 1));
     let stats: (u64, u64, u64, u64) = db
         .query_row(
             "SELECT operation_count,interval_sum_ms,unknown_intervals,unfinished
@@ -208,6 +237,16 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
         (Some(90), Some(210))
     );
     assert_eq!(report.facets[r#"["testing","debugging"]"#].active_ms, 16);
+    // Both an initially reserved ID and a newly inserted ID must reject
+    // a second occurrence and request the complete fallback.
+    for (_, duplicate) in &rows[..2] {
+        let mut operations = Operations::new(&db, range, /*expected_operations*/ 0)?;
+        let mut cache = GroupCache::<()>::default();
+        for _ in 0..2 {
+            operations.observe(duplicate, &mut cache, |_, _| Ok(()))?;
+        }
+        assert_eq!(operations.finish_tokens(&db, |_| Ok(false))?, None);
+    }
     Ok(())
 }
 

@@ -335,14 +335,24 @@ pub(crate) fn decode<G: Default>(
             let started_at_ms = (flags & START != 0).then_some(start);
             let ended_at_ms = (flags & END != 0).then_some(end);
             let operation_id = text(&mut bytes)?.ok_or_else(malformed)?;
-            let attempt_number = if flags & ATTEMPT == 0 {
-                None
+            // Most grouped tool and wait records have no individual links.
+            // Clear all four fields together after a linked record.
+            let (attempt_number, response_id, retry_of_operation_id, rework_of_operation_id) =
+                if flags & (ATTEMPT | RESPONSE | RETRY | REWORK) == 0 {
+                    (None, None, None, None)
             } else {
-                Some(u64::from_le_bytes(take(&mut bytes)?))
+                let attempt = if flags & ATTEMPT == 0 {
+                    None
+                } else {
+                    Some(u64::from_le_bytes(take(&mut bytes)?))
+                };
+                (
+                    attempt,
+                    link(&mut bytes, flags, RESPONSE)?,
+                    link(&mut bytes, flags, RETRY)?,
+                    link(&mut bytes, flags, REWORK)?,
+                )
             };
-            let response_id = link(&mut bytes, flags, RESPONSE)?;
-            let retry_of_operation_id = link(&mut bytes, flags, RETRY)?;
-            let rework_of_operation_id = link(&mut bytes, flags, REWORK)?;
             if range.start_ms() >= range.end_ms()
                 || !timeline_scan::includes(
                     excluded,

@@ -28,7 +28,9 @@ const MAX_METRICS: usize = 1 << 19;
 const MAX_GROUPS: usize = 1 << 16;
 const MAX_BYTES: usize = 128 << 20;
 
+#[derive(Default)]
 struct Operation {
+    observed: bool,
     group: u32,
     response: Option<u32>,
     model: bool,
@@ -129,10 +131,11 @@ impl Statistics {
 
 pub(super) struct Operations {
     range: TimeRange,
-    corrections: HashMap<String, [Option<String>; 3]>,
+    corrections: Vec<[Option<String>; 3]>,
     statistics: Statistics,
     operation_ids: Ids,
     direct: Vec<Operation>,
+    observed: usize,
     response_ids: Ids,
     responses: Vec<Response>,
     missing: HashSet<String>,
@@ -154,12 +157,14 @@ impl Operations {
             })
             .map_err(query_error)?;
         let capacity = expected_operations.min(MAX_OPERATIONS as u64) as usize;
+        let overrides = expected.min(MAX_GROUPS);
         let mut operations = Self {
             range,
-            corrections: HashMap::new(),
+            corrections: Vec::with_capacity(overrides),
             statistics: Statistics::default(),
-            operation_ids: Ids::new(capacity),
-            direct: Vec::with_capacity(capacity),
+            operation_ids: Ids::new(capacity + overrides),
+            direct: Vec::with_capacity(capacity + overrides),
+            observed: 0,
             response_ids: Ids::new(capacity / 8),
             responses: Vec::with_capacity(capacity / 8),
             missing: HashSet::new(),
@@ -187,13 +192,23 @@ impl Operations {
             if index.is_multiple_of(1024) {
                 check()?;
             }
+            if index >= expected {
+                return Err(invalid("unexpected chat classifications"));
+            }
             let (id, fields) = row.map_err(query_error)?;
             operations.bytes += id.len() + fields.iter().flatten().map(String::len).sum::<usize>();
             if operations.bytes > MAX_BYTES {
                 operations.fallback = true;
                 return Ok(operations);
             }
-            operations.corrections.insert(id, fields);
+            // Reserve the first IDs for overrides. This saves an independent
+            // string lookup on every operation. A correction alone is never
+            // evidence that an operation was selected in the current window.
+            if operations.operation_ids.intern(&id)? as usize != index {
+                return Err(invalid("duplicate chat classification"));
+            }
+            operations.corrections.push(fields);
+            operations.direct.push(Operation::default());
         }
         if operations.corrections.len() != expected {
             return Err(invalid("incomplete chat classifications"));
@@ -213,9 +228,20 @@ impl Operations {
             return Ok(());
         }
         let id = row.operation_id;
+        self.bytes += id.len() + row.response_id.map_or(0, str::len);
+        if self.observed >= MAX_OPERATIONS || self.bytes > MAX_BYTES {
+            self.fallback = true;
+            return Ok(());
+        }
+        let operation = self.operation_ids.intern(id)?;
+        let index = operation as usize;
+        if index < self.direct.len() && self.direct[index].observed {
+            self.fallback = true;
+            return Ok(());
+        }
         let corrected;
         let mut scratch;
-        let (row, cache) = if let Some([phase, activity, classification]) = self.corrections.get(id)
+        let (row, cache) = if let Some([phase, activity, classification]) = self.corrections.get(index)
         {
             // This override belongs only to the named operation. Never read
             // or replace the dictionary entry with an overridden mapping.
@@ -230,11 +256,6 @@ impl Operations {
         } else {
             (row, cache)
         };
-        self.bytes += id.len() + row.response_id.map_or(0, str::len);
-        if self.direct.len() >= MAX_OPERATIONS || self.bytes > MAX_BYTES {
-            self.fallback = true;
-            return Ok(());
-        }
         let group = if let Some(group) = cache.statistics {
             group
         } else {
@@ -258,13 +279,8 @@ impl Operations {
             cache.statistics = Some(group);
             group
         };
-        let operation = self.operation_ids.intern(id);
-        if operation as usize != self.direct.len() {
-            self.fallback = true;
-            return Ok(());
-        }
-        let response = row.response_id.map(|key| {
-            let index = self.response_ids.intern(key);
+        let response = if let Some(key) = row.response_id {
+            let index = self.response_ids.intern(key)?;
             if (index as usize) < self.responses.len() {
                 self.responses[index as usize].unique = None;
             } else {
@@ -273,15 +289,24 @@ impl Operations {
                     total: false,
                 });
             }
-            index
-        });
+            Some(index)
+        } else {
+            None
+        };
         let model = row.kind == "model_request";
-        self.direct.push(Operation {
+        let entry = Operation {
+            observed: true,
             group,
             response,
             model,
             total: false,
-        });
+        };
+        if index == self.direct.len() {
+            self.direct.push(entry);
+        } else {
+            self.direct[index] = entry;
+        }
+        self.observed += 1;
         // Match detail_statistics, including waits and incomplete intervals.
         let counts = &mut self.statistics.groups[group as usize].counts;
         counts[0] += 1;
@@ -314,7 +339,9 @@ impl Operations {
             return None;
         }
         self.metrics += 1;
-        let direct = token.operation_id.and_then(|id| self.operation_ids.get(id));
+        let direct = token.operation_id
+            .and_then(|id| self.operation_ids.get(id))
+            .filter(|&id| self.direct[id as usize].observed);
         if let Some(id) = direct {
             self.direct[id as usize].total |= token.total;
         } else if token.uncaptured
@@ -385,7 +412,11 @@ impl Operations {
                 fields[6].as_deref(),
                 fields[7].as_deref(),
             ]
-        } else if let Some(fields) = token.operation_id.and_then(|id| self.corrections.get(id)) {
+        } else if !self.corrections.is_empty()
+            && let Some(id) = token.operation_id
+            && let Some(index) = self.operation_ids.get(id)
+            && let Some(fields) = self.corrections.get(index as usize)
+        {
             fields.each_ref().map(Option::as_deref)
         } else {
             [None; 3]
