@@ -474,7 +474,7 @@ fn publish_until_shutdown(
 }
 
 fn prewarm_recent_chats(root: PathBuf, signal: Weak<PublisherOwner>) {
-    let Ok(reader) = crate::UsageReader::open_at(root) else {
+    let Ok(reader) = crate::UsageReader::open_review_at(root) else {
         tracing::debug!("usage startup warmup could not pin a snapshot");
         return;
     };
@@ -492,9 +492,20 @@ fn prewarm_recent_chats(root: PathBuf, signal: Weak<PublisherOwner>) {
             break;
         }
         let filter = crate::UsageFilter::default().for_thread(thread);
-        if reader.summary(crate::TimeRange::all(), &filter).is_err() {
+        if reader.can_read_metadata_summary(&filter)
+            && reader.summary(crate::TimeRange::all(), &filter).is_err()
+        {
             tracing::debug!("usage startup warmup skipped an unavailable summary");
         }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    if signal.strong_count() > 0 {
+        // The hints use only the immutable counts. Release the snapshot
+        // first so slow storage cannot extend the retention pin.
+        let totals = Arc::clone(&reader.manifest);
+        let root = reader.root.clone();
+        drop(reader);
+        crate::review_accelerator::prefetch_existing(&root, &totals.thread_totals);
     }
 }
 

@@ -8,6 +8,7 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -28,9 +29,15 @@ use crate::review_state::invalid;
 pub(crate) const MAX_BLOCK_BYTES: usize = 4 << 20;
 const MAX_DIRECTORY: usize = 4 << 20;
 const MAX_THREAD: usize = 4096;
-const TRAILER: u64 = 36;
+pub(super) const TRAILER: u64 = 36;
 const KEY_BYTES: usize = 16;
 const RECORD: usize = KEY_BYTES + 4 + 4 + 32;
+
+pub(super) fn thread_key(thread: &str) -> [u8; KEY_BYTES] {
+    let mut key = [0; KEY_BYTES];
+    key.copy_from_slice(&blake3::hash(thread.as_bytes()).as_bytes()[..KEY_BYTES]);
+    key
+}
 
 pub(crate) struct ThreadWriter {
     file: BufWriter<File>,
@@ -39,6 +46,16 @@ pub(crate) struct ThreadWriter {
 }
 
 impl ThreadWriter {
+    pub(super) fn write(path: &Path, pack: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let mut sink = Self {
+            file: BufWriter::new(crate::storage_file::create_new(path)?),
+            directory: Vec::new(),
+            length: 0,
+        };
+        pack(&mut sink)?;
+        sink.finish()
+    }
+
     pub(crate) fn append(&mut self, thread: &str, payload: &[u8]) -> Result<()> {
         check()?;
         let size = thread.len().saturating_add(4).saturating_add(payload.len());
@@ -53,8 +70,7 @@ impl ThreadWriter {
             return Err(invalid("thread block exceeds storage budget"));
         }
         let mut record = [0; RECORD];
-        record[..KEY_BYTES]
-            .copy_from_slice(&blake3::hash(thread.as_bytes()).as_bytes()[..KEY_BYTES]);
+        record[..KEY_BYTES].copy_from_slice(&thread_key(thread));
         record[16..20].copy_from_slice(&(self.length as u32).to_le_bytes());
         record[20..24].copy_from_slice(&(size as u32).to_le_bytes());
         let header = (thread.len() as u32).to_le_bytes();
@@ -157,11 +173,10 @@ pub(crate) struct Blocks<'a> {
 
 impl Blocks<'_> {
     pub(crate) fn visit(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let hash = blake3::hash(self.thread.as_bytes());
-        let key = &hash.as_bytes()[..KEY_BYTES];
+        let key = thread_key(self.thread);
         read_ordered(
             &self.files,
-            |(run, _pin), emit| read_blocks(self.root, run, key, emit),
+            |(run, _pin), emit| read_blocks(self.root, run, &key, emit),
             |block| {
                 let length = read_size(&block[..4]);
                 if length > MAX_THREAD || length + 4 >= block.len() {
@@ -184,60 +199,101 @@ fn read_blocks(
     emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     let mut file = File::open(root.join("segments").join(&run.file))?;
-    // Read the trailer and usually the entire directory in one I/O. Small
-    // measurement runs have much shorter directories than large timelines.
     let bytes = run.data_bytes();
-    let tail = bytes.min(if bytes <= 8 << 20 {
+    let directory = read_directory(&mut file, bytes, directory_tail(bytes), |_| Ok(()))?;
+    directory.visit(key, |range, checksum| {
+        file.seek(SeekFrom::Start(range.start))?;
+        let mut block = vec![0; (range.end - range.start) as usize];
+        file.read_exact(&mut block)?;
+        if blake3::hash(&block).as_bytes() != checksum {
+            return Err(invalid("damaged review thread block"));
+        }
+        emit(block)
+    })
+}
+
+// Read the trailer and usually the entire directory in one I/O. Small
+// measurement runs have much shorter directories than large timelines.
+pub(super) fn directory_tail(bytes: u64) -> u64 {
+    bytes.min(if bytes <= 8 << 20 {
         16 << 10
     } else {
         128 << 10
-    });
-    if tail < TRAILER || file.seek(SeekFrom::End(-(tail as i64)))? != bytes - tail {
+    })
+}
+
+pub(super) struct Directory {
+    buffer: Vec<u8>,
+    skip: usize,
+    start: u64,
+}
+
+/// Maintenance starts with just the trailer and charges every read before
+/// allocation. Foreground reads keep the usual single tail read.
+pub(super) fn read_directory(
+    file: &mut File,
+    bytes: u64,
+    tail: u64,
+    mut reserve: impl FnMut(u64) -> Result<()>,
+) -> Result<Directory> {
+    if tail < TRAILER || tail > bytes || file.seek(SeekFrom::End(-(tail as i64)))? != bytes - tail {
         return Err(invalid("invalid review thread directory"));
     }
+    reserve(tail)?;
     let mut buffer = vec![0; tail as usize];
     file.read_exact(&mut buffer)?;
-    let (suffix, trailer) = buffer.split_at((tail - TRAILER) as usize);
+    let mut trailer = [0; TRAILER as usize];
+    let suffix = (tail - TRAILER) as usize;
+    trailer.copy_from_slice(&buffer[suffix..]);
+    buffer.truncate(suffix);
     let length = read_size(&trailer[32..]);
     let end = bytes - TRAILER;
     if length > MAX_DIRECTORY || length as u64 > end || !length.is_multiple_of(RECORD) {
         return Err(invalid("invalid review thread directory"));
     }
     let start = end - length as u64;
-    let mut extended;
-    let directory = if length <= suffix.len() {
-        &suffix[suffix.len() - length..]
-    } else {
-        extended = vec![0; length];
-        let (prefix, rest) = extended.split_at_mut(length - suffix.len());
+    if length > suffix {
+        reserve((length - suffix) as u64)?;
+        let mut extended = vec![0; length];
+        let (prefix, rest) = extended.split_at_mut(length - suffix);
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(prefix)?;
-        rest.copy_from_slice(suffix);
-        &extended[..]
-    };
-    if blake3::hash(directory).as_bytes() != &trailer[..32] {
+        rest.copy_from_slice(&buffer);
+        buffer = extended;
+    }
+    let skip = buffer.len() - length;
+    if blake3::hash(&buffer[skip..]).as_bytes() != &trailer[..32] {
         return Err(invalid("damaged review thread directory"));
     }
-    let (records, _) = directory.as_chunks::<RECORD>();
-    let lower = records.partition_point(|record| &record[..KEY_BYTES] < key);
-    for record in records[lower..]
-        .iter()
-        .take_while(|record| &record[..KEY_BYTES] == key)
-    {
-        let offset = read_size(&record[16..20]) as u64;
-        let size = read_size(&record[20..24]);
-        if !(5..=MAX_BLOCK_BYTES + MAX_THREAD + 4).contains(&size) || offset + size as u64 > start {
-            return Err(invalid("invalid review thread address"));
+    Ok(Directory {
+        buffer,
+        skip,
+        start,
+    })
+}
+
+impl Directory {
+    pub(super) fn visit(
+        &self,
+        key: &[u8],
+        mut visit: impl FnMut(Range<u64>, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (records, _) = self.buffer[self.skip..].as_chunks::<RECORD>();
+        let lower = records.partition_point(|record| &record[..KEY_BYTES] < key);
+        for record in records[lower..]
+            .iter()
+            .take_while(|record| &record[..KEY_BYTES] == key)
+        {
+            let offset = read_size(&record[16..20]) as u64;
+            let size = read_size(&record[20..24]);
+            let end = offset + size as u64;
+            if !(5..=MAX_BLOCK_BYTES + MAX_THREAD + 4).contains(&size) || end > self.start {
+                return Err(invalid("invalid review thread address"));
+            }
+            visit(offset..end, &record[24..])?;
         }
-        file.seek(SeekFrom::Start(offset))?;
-        let mut block = vec![0; size];
-        file.read_exact(&mut block)?;
-        if blake3::hash(&block).as_bytes() != &record[24..] {
-            return Err(invalid("damaged review thread block"));
-        }
-        emit(block)?;
+        Ok(())
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -299,16 +355,10 @@ impl Index {
                 source.first,
                 source.last,
                 |path| {
-                    let mut sink = ThreadWriter {
-                        file: BufWriter::new(crate::storage_file::create_new(path)?),
-                        directory: Vec::new(),
-                        length: 0,
-                    };
-                    match kind {
-                        Kind::Operations => packed_operations::pack(&input, &mut sink)?,
-                        Kind::Metrics => packed_metrics::pack(&input, &mut sink)?,
-                    }
-                    sink.finish()
+                    ThreadWriter::write(path, |sink| match kind {
+                        Kind::Operations => packed_operations::pack(&input, sink),
+                        Kind::Metrics => packed_metrics::pack(&input, sink),
+                    })
                 },
             )?;
             self.blocks.insert(key, run);

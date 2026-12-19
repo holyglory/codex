@@ -9,6 +9,22 @@ use crate::UsageFilter;
 use crate::UsageReader;
 use crate::review_worker::TIME_LIMIT;
 
+// Exercise the real read-ahead policy in a separate process. Only the OS
+// page cache survives. No reader, report or proof cache is shared.
+#[test]
+#[ignore = "requires an explicit private home in a dedicated nextest process"]
+fn private_startup_hints() -> Result<()> {
+    let tree = std::env::var("CODEX_USAGE_REPLAY_TREE").expect("candidate source");
+    assert_eq!(option_env!("CODEX_USAGE_REPLAY_TREE"), Some(tree.as_str()));
+    super::limits::enforce()?;
+    let home = std::env::var_os("CODEX_USAGE_READ_HOME").expect("private home");
+    let start = Instant::now();
+    let reader = UsageReader::open_for_review(home)?;
+    crate::review_accelerator::prefetch_existing(&reader.root, &reader.manifest().thread_totals);
+    eprintln!("Startup hints completed in {:?}", start.elapsed());
+    Ok(())
+}
+
 // Exercise the installed journal on its actual volume before activation.
 // The replay below covers recovery and exact results on a frozen copy.
 #[test]

@@ -24,31 +24,137 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
 
     // Record requested ranges without making any assumptions about how
     // much data a particular filesystem decides to keep in cache.
-    let hints = |deadline| {
+    let hints = |deadline, after_marker: &mut dyn FnMut()| {
         let mut observed = Vec::new();
-        advise(
+        let mut hints = Hints {
+            deadline,
+            remaining: HINT_BUDGET,
+            request: |_: &File, offset, len: NonZeroU64| {
+                observed.push((offset, len.get()));
+                if observed.len() == 1 {
+                    after_marker();
+                }
+                Ok(())
+            },
+        };
+        hints.advise(
             root,
             std::iter::once((&run, CHUNK_BYTES..run.data_bytes())),
             CHUNK_BYTES + 7,
-            deadline,
-            |_, offset, len| {
-                observed.push((offset, len.get()));
-                Ok(())
-            },
         );
         observed
     };
-    assert!(hints(Instant::now()).is_empty());
+    assert!(hints(Instant::now(), &mut || {}).is_empty());
     let deadline = Instant::now() + Duration::from_secs(/*secs*/ 30);
     assert_eq!(
-        hints(deadline),
+        hints(deadline, &mut || {}),
         [
-            (0, MARKER_BYTES.get()),
+            (0, MARKER_BYTES),
             (CHUNK_BYTES, CHUNK_BYTES),
             (2 * CHUNK_BYTES, 7),
         ]
     );
+    let (started, ready) = std::sync::mpsc::sync_channel(/*bound*/ 0);
+    let (resume, wait) = std::sync::mpsc::sync_channel(/*bound*/ 0);
+    let (guard, read) = crate::cancellable_read(move || {
+        hints(deadline, &mut || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+        })
+    });
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(read);
+        ready.recv().unwrap();
+        drop(guard);
+        resume.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Some(vec![(0, MARKER_BYTES)]));
+    });
     std::fs::write(root.join("segments").join(&run.file), b"replaced")?;
-    assert!(hints(deadline).is_empty());
+    assert!(hints(deadline, &mut || {}).is_empty());
+    Ok(())
+}
+
+#[test]
+fn largest_chats_get_verified_ranges_across_files_in_record_count_order() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut writer = storage::Writer::acquire(root)?.unwrap();
+    let mut index = Index::default();
+    for (name, threads) in [
+        ("first", ["cold", "warm", "hot"]),
+        ("second", ["hot", "hot", "cold"]),
+        ("bad-checksum", ["warm", "cold", "hot"]),
+        ("bad-address", ["hot", "cold", "warm"]),
+    ] {
+        let run = writer.write_run(
+            storage::Contents::Blocks,
+            &mut [format!("{name}.parquet")],
+            /*rows*/ 3,
+            /*first*/ 1,
+            /*last*/ 1,
+            |path| {
+                blocks::ThreadWriter::write(path, |sink| {
+                    for thread in threads {
+                        sink.append(thread, b"x")?;
+                    }
+                    Ok(())
+                })?;
+                // Damage before stamping so pinning succeeds. Removing one
+                // byte leaves the checksum valid and only the last address bad.
+                if name.starts_with("bad-") {
+                    let mut data = std::fs::read(path)?;
+                    if name == "bad-address" {
+                        data.remove(0);
+                    } else {
+                        let checksum = data.len() - blocks::TRAILER as usize;
+                        data[checksum] ^= 1;
+                    }
+                    std::fs::write(path, data)?;
+                }
+                Ok(())
+            },
+        )?;
+        index.blocks.insert(name.to_owned(), run);
+    }
+    drop(writer);
+    let mut totals = BTreeMap::new();
+    for (name, records) in [("cold", 1), ("warm", 3), ("hot", 4)]
+        .into_iter()
+        .map(|(name, count)| (name.to_owned(), count))
+        .chain((0..MAX_CHATS - 2).map(|id| (format!("other-{id}"), 2)))
+    {
+        totals.insert(
+            name,
+            UsageTotals {
+                records,
+                ..UsageTotals::default()
+            },
+        );
+    }
+    let requests = |remaining, read_budget| {
+        let mut observed = Vec::new();
+        let mut hints = Hints {
+            deadline: Instant::now() + Duration::from_secs(/*secs*/ 30),
+            remaining,
+            request: |_: &File, offset, len: NonZeroU64| {
+                observed.push((offset, len.get()));
+                Err(rustix::io::Errno::IO)
+            },
+        };
+        hints.chats(root, &index, &totals, read_budget);
+        observed
+    };
+    // Four header bytes plus the thread and a one-byte payload. Consecutive
+    // blocks in the second file form one range for the largest chat.
+    let marker = (0, MARKER_BYTES);
+    assert_eq!(
+        requests(HINT_BUDGET, DIRECTORY_READ_BUDGET),
+        [marker, (18, 8), marker, (0, 16), marker, (9, 9)]
+    );
+    assert_eq!(
+        requests(2 * MARKER_BYTES + 11, DIRECTORY_READ_BUDGET),
+        [marker, (18, 8), marker, (0, 3)]
+    );
+    assert!(requests(HINT_BUDGET, blocks::TRAILER).is_empty());
     Ok(())
 }

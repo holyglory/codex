@@ -40,6 +40,8 @@ pub(crate) use maintenance::maintain;
 pub(crate) use proof::exact_record_ids;
 use storage::Run;
 pub(crate) use storage::valid_name as is_clustered_file;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+pub(crate) use warm::prefetch_existing;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Index {

@@ -123,15 +123,28 @@ struct Batch {
     last: i64,
 }
 
+enum Publication {
+    EachRun,
+    OnCompletion { staged: usize },
+}
+
 struct Builder<'a> {
     writer: Writer<'a>,
     index: Index,
     connection: Option<Connection>,
     started: Instant,
     covered: HashSet<String>,
+    publication: Publication,
 }
 
 impl Builder<'_> {
+    fn checkpoint(&mut self) -> Result<()> {
+        if matches!(self.publication, Publication::OnCompletion { staged: 1.. }) {
+            self.writer.publish(&mut self.index)?;
+        }
+        Ok(())
+    }
+
     fn flush(&mut self, family: Family, mut batch: Batch) -> Result<()> {
         let connection = match self.connection.as_ref() {
             Some(connection) => connection,
@@ -238,8 +251,16 @@ impl Builder<'_> {
         let runs = family.runs(&mut self.index);
         runs.retain(|old| !batch.files.contains(&old.file));
         runs.push(run);
-        // Each run is independently usable even if the worker dies while
-        // sorting the next one. Never contend with the journal publisher.
+        // A normal append still needs its page prefix, typed supplements
+        // and blocks. Keep the previous complete generation visible while
+        // building those. Bound the work at risk on a long catch-up pass.
+        if let Publication::OnCompletion { staged } = &mut self.publication {
+            *staged += 1;
+            if *staged < FAN_IN && !self.writer.full() {
+                return Ok(());
+            }
+            self.publication = Publication::EachRun;
+        }
         self.writer.publish(&mut self.index)
     }
 
@@ -362,6 +383,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         return Err(invalid("clustered review frontier mismatch"));
     }
     let previous = storage::digest(&index)?;
+    let previous_runs = index.operations.len() + index.contributions.len();
     let mut pins = Vec::new();
     let remaining = index.uncovered_operations(root, &descriptor, &mut pins);
     let current = descriptor.watermark.sequence.saturating_sub(1) / REVIEW_PARTITION_SIZE;
@@ -409,17 +431,34 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     // release all other pins before doing the expensive work.
     pin.release_projection();
     drop(pins);
+    // A rebuild has no matching, complete prefix to serve. Preserve each
+    // independent run if the worker is interrupted rebuilding the rest.
+    let publication = if previous_runs != 0
+        && index.operations.len() + index.contributions.len() == previous_runs
+        && (pages.is_empty() || index.prefix.is_some())
+        && tail.len() <= MAX_PARQUET_FILES
+    {
+        Publication::OnCompletion { staged: 0 }
+    } else {
+        Publication::EachRun
+    };
     let mut builder = Builder {
         writer,
         index,
         started,
         connection: None,
         covered: HashSet::new(),
+        publication,
     };
     if builder.build(Family::Operations, operations)?
         || builder.build(Family::Contributions, contributions(root, &tail))?
     {
+        builder.checkpoint()?;
         return Ok(true);
+    }
+    #[cfg(test)]
+    if let Some(observe) = super::tests::AFTER_PRIMARY.take() {
+        observe()?;
     }
     if let Some(cutoff) = manifest.value.raw_admission_cutoff_at_ms
         && manifest.value.retired_observations != 0
@@ -434,6 +473,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         // Start a fresh bounded pass if the last sort used our scan budget.
         // The worker never needs both DuckDB sort buffers and all ID hashes.
         if started.elapsed() >= PASS && !builder.writer.full() {
+            builder.checkpoint()?;
             return Ok(true);
         }
         drop(builder.connection.take());
@@ -470,6 +510,20 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
                 .index
                 .refresh_blocks(&mut builder.writer, started, PASS)
         });
+    if pending_supplements.is_err()
+        && matches!(
+            builder.publication,
+            Publication::OnCompletion { staged: 1.. }
+        )
+    {
+        // The published generation still covers the old inputs. Discard
+        // staged outputs only against that on-disk generation, never the
+        // candidate whose optional copies could not be completed.
+        if let Some(published) = storage::load(root) {
+            builder.writer.sweep(&published)?;
+        }
+        return Ok(false);
+    }
     tail.retain(|fragment| !builder.covered.contains(&fragment.file));
     if !pages.is_empty()
         && tail.len() <= MAX_PARQUET_FILES
@@ -511,7 +565,12 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         // snapshot and writer before touching any optional read-ahead.
         drop(pin);
         drop(builder.writer);
-        super::warm::prefetch(root, &builder.index, started + PASS);
+        super::warm::prefetch(
+            root,
+            &builder.index,
+            &manifest.value.thread_totals,
+            started + PASS,
+        );
         return Ok(false);
     }
     Ok(

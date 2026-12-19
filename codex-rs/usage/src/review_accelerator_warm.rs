@@ -1,5 +1,8 @@
 //! Best-effort page-cache hints for the immutable files shared by many
 //! historical reads. Never scan chat payloads or depend on cache residency.
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -12,17 +15,40 @@ use rustix::fs::fadvise;
 
 use super::Index;
 use super::Run;
+use super::blocks;
+use crate::UsageTotals;
+use crate::review_state::invalid;
 
-const TIME_LIMIT: Duration = Duration::from_millis(/*millis*/ 500);
+const TIME_LIMIT: Duration = Duration::from_millis(/*millis*/ 2500);
 const MAX_FILES_PER_KIND: usize = 256;
+const MAX_CHATS: usize = 16;
+const HINT_BUDGET: u64 = 256 << 20;
 const FILTER_BUDGET: u64 = 128 << 20;
 const DIRECTORY_BUDGET: u64 = 8 << 20;
-const MARKER_BYTES: NonZeroU64 = NonZeroU64::new(4 << 10).unwrap();
+const DIRECTORY_READ_BUDGET: u64 = 8 << 20;
+const MARKER_BYTES: u64 = 4 << 10;
 const CHUNK_BYTES: u64 = 128 << 10;
 
-pub(super) fn prefetch(root: &Path, index: &Index, pass_deadline: Instant) {
-    let deadline = pass_deadline.min(Instant::now() + TIME_LIMIT);
-    let will_need = |file: &File, offset, len| fadvise(file, offset, Some(len), Advice::WillNeed);
+/// Hint from the last successful publication while the startup worker has
+/// recent activity metadata. Never wait for new publication or run a review.
+pub(crate) fn prefetch_existing(root: &Path, totals: &BTreeMap<String, UsageTotals>) {
+    let deadline = Instant::now() + TIME_LIMIT;
+    if let Some(index) = super::storage::load(root) {
+        prefetch(root, &index, totals, deadline);
+    }
+}
+
+pub(super) fn prefetch(
+    root: &Path,
+    index: &Index,
+    totals: &BTreeMap<String, UsageTotals>,
+    pass_deadline: Instant,
+) {
+    let mut hints = Hints {
+        deadline: pass_deadline.min(Instant::now() + TIME_LIMIT),
+        remaining: HINT_BUDGET,
+        request: |file: &File, offset, len| fadvise(file, offset, Some(len), Advice::WillNeed),
+    };
     // Both the record and operation filters receive scattered probes. Let
     // the kernel skip cached pages and reduce read-ahead under pressure.
     let filters = index
@@ -33,52 +59,156 @@ pub(super) fn prefetch(root: &Path, index: &Index, pass_deadline: Instant) {
             let run = &proof.filter;
             (run, 0..run.data_bytes())
         });
-    advise(root, filters, FILTER_BUDGET, deadline, will_need);
+    hints.advise(root, filters, FILTER_BUDGET);
 
-    // Match the small and large tail reads in blocks::read_blocks. The
-    // marker for each typed supplement was already read during refresh.
+    // Keep the shared metadata ahead of any chat-specific payloads.
     let directories = index.blocks.values().map(|run| {
         let end = run.data_bytes();
-        let tail = if end <= 8 << 20 { 16 << 10 } else { 128 << 10 };
-        (run, end.saturating_sub(tail)..end)
+        (run, end - blocks::directory_tail(end)..end)
     });
-    advise(root, directories, DIRECTORY_BUDGET, deadline, will_need);
+    hints.advise(root, directories, DIRECTORY_BUDGET);
+    hints.chats(root, index, totals, DIRECTORY_READ_BUDGET);
 }
 
-fn advise<'a>(
-    root: &Path,
-    ranges: impl Iterator<Item = (&'a Run, Range<u64>)>,
-    mut remaining: u64,
+struct Hints<F> {
     deadline: Instant,
-    mut request: impl FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>,
-) {
-    for (run, range) in ranges.take(MAX_FILES_PER_KIND) {
-        if remaining == 0 || Instant::now() >= deadline || crate::read_cancel::check().is_err() {
-            return;
-        }
-        // A concurrent sweep can win between files. Pin and recheck both
-        // stamps for this one run only, exactly as the foreground reader does.
-        let Some(pin) = run.pin(root) else { continue };
-        let _ = request(&pin, /*offset*/ 0, MARKER_BYTES);
-        let Ok(file) = File::open(root.join("segments").join(&run.file)) else {
-            continue;
-        };
+    remaining: u64,
+    request: F,
+}
+
+impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
+    fn available(&self) -> bool {
+        self.remaining > 0 && Instant::now() < self.deadline && crate::read_cancel::check().is_ok()
+    }
+
+    fn issue(&mut self, file: &File, range: Range<u64>) -> u64 {
+        let before = self.remaining;
         let mut offset = range.start;
-        while offset < range.end {
-            if Instant::now() >= deadline || crate::read_cancel::check().is_err() {
-                return;
-            }
+        while offset < range.end && self.available() {
             // A zero length means the rest of the file to posix_fadvise.
             // Charge attempted bytes even if a filesystem declines the hint.
-            let Some(len) = NonZeroU64::new(remaining.min(CHUNK_BYTES).min(range.end - offset))
+            let Some(len) =
+                NonZeroU64::new(self.remaining.min(CHUNK_BYTES).min(range.end - offset))
             else {
-                return;
+                break;
             };
-            remaining -= len.get();
-            if request(&file, offset, len).is_err() {
+            self.remaining -= len.get();
+            if (self.request)(file, offset, len).is_err() {
                 break;
             }
             offset += len.get();
+        }
+        before - self.remaining
+    }
+
+    fn advise<'a>(
+        &mut self,
+        root: &Path,
+        ranges: impl Iterator<Item = (&'a Run, Range<u64>)>,
+        mut budget: u64,
+    ) {
+        for (run, range) in ranges.take(MAX_FILES_PER_KIND) {
+            if budget == 0 || !self.available() {
+                return;
+            }
+            // A concurrent sweep can win between files. Pin and recheck both
+            // stamps for this one run only, exactly as the foreground reader does.
+            let Some(pin) = run.pin(root) else { continue };
+            self.issue(&pin, 0..MARKER_BYTES);
+            if !self.available() {
+                return;
+            }
+            let Ok(file) = File::open(root.join("segments").join(&run.file)) else {
+                continue;
+            };
+            let end = range.end.min(range.start.saturating_add(budget));
+            budget -= self.issue(&file, range.start..end);
+        }
+    }
+
+    fn chats(
+        &mut self,
+        root: &Path,
+        index: &Index,
+        totals: &BTreeMap<String, UsageTotals>,
+        mut read_budget: u64,
+    ) {
+        if index.blocks.is_empty() || !self.available() {
+            return;
+        }
+        let mut largest = BinaryHeap::with_capacity(MAX_CHATS + 1);
+        for (thread, total) in totals {
+            if !self.available() {
+                return;
+            }
+            if total.records > 0 {
+                largest.push(Reverse((total.records, thread)));
+                if largest.len() > MAX_CHATS {
+                    largest.pop();
+                }
+            }
+        }
+        let mut chats = Vec::new();
+        for Reverse((_, thread)) in largest.into_sorted_vec() {
+            let key = blocks::thread_key(thread);
+            if !chats.iter().any(|(seen, _)| *seen == key) {
+                chats.push((key, Vec::new()));
+            }
+        }
+        if chats.is_empty() {
+            return;
+        }
+
+        // Read each directory once. Bound both the reads and the number of
+        // addresses saved, then spend the remaining hints largest chat first.
+        let mut ranges: Vec<(usize, Range<u64>)> = Vec::new();
+        'runs: for run in index.blocks.values().take(MAX_FILES_PER_KIND) {
+            if read_budget < blocks::TRAILER || !self.available() {
+                break;
+            }
+            let Some(_pin) = run.pin(root) else { continue };
+            let Ok(mut file) = File::open(root.join("segments").join(&run.file)) else {
+                continue;
+            };
+            let Ok(directory) =
+                blocks::read_directory(&mut file, run.data_bytes(), blocks::TRAILER, |bytes| {
+                    if !self.available() || bytes > read_budget {
+                        return Err(invalid("review directory prefetch budget exhausted"));
+                    }
+                    read_budget -= bytes;
+                    Ok(())
+                })
+            else {
+                continue;
+            };
+            ranges.clear();
+            for (rank, (key, _)) in chats.iter().enumerate() {
+                let found = directory.visit(key, |range, _| {
+                    if !self.available() {
+                        return Err(invalid("review block prefetch stopped"));
+                    }
+                    if let Some((previous, last)) = ranges.last_mut()
+                        && *previous == rank
+                        && last.end == range.start
+                    {
+                        last.end = range.end;
+                    } else {
+                        ranges.push((rank, range));
+                    }
+                    Ok(())
+                });
+                if found.is_err() {
+                    continue 'runs;
+                }
+            }
+            // Commit addresses only after validating all matches in this run.
+            for (rank, range) in ranges.drain(..) {
+                chats[rank].1.push((run, range));
+            }
+        }
+        for (_, ranges) in chats {
+            // The original pin is gone. Revalidate before issuing any hint.
+            self.advise(root, ranges.into_iter(), self.remaining);
         }
     }
 }

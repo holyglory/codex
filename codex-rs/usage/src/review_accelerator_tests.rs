@@ -10,6 +10,14 @@ use crate::UsageReader;
 use crate::review_compaction::tests::publish;
 use crate::review_projection::load_review_projection;
 
+type Observer = Box<dyn FnOnce() -> Result<()>>;
+thread_local! {
+    // Pause only the maintenance pass on this test's own thread.
+    pub(super) static AFTER_PRIMARY: std::cell::Cell<Option<Observer>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 #[test]
 fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -547,7 +555,34 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         appended.measurement_files(&appended.contributions[1..]),
         None
     );
+    // Open a first-time reader after the new primary file was written,
+    // before its matching measurement and block files have been built.
+    let published = fs::read(root.join("clustered-review.json"))?;
+    let previous = appended.contributions.clone();
     drop(appended);
+    {
+        let reader_root = root.clone();
+        let thread = thread.clone();
+        let expected = expected.clone();
+        AFTER_PRIMARY.set(Some(Box::new(move || {
+            let mid = UsageReader::open_review_at(reader_root)?;
+            let sources = crate::report_sources::Sources::for_window(&mid, all, &thread)?;
+            let selected = sources.clustered.unwrap();
+            assert_eq!(selected.contributions, previous);
+            assert!(
+                selected
+                    .measurement_files(&selected.contributions)
+                    .is_some()
+            );
+            assert_eq!(mid.performance_review(all, &thread)?, expected);
+            Err(crate::review_state::invalid("interrupted append"))
+        })));
+        assert!(matches!(
+            maintain(&root),
+            Err(crate::StorageError::InvalidData(message)) if message == "interrupted append"
+        ));
+    }
+    assert_eq!(fs::read(root.join("clustered-review.json"))?, published);
     assert!(!maintain(&root)?);
     assert_eq!(
         UsageReader::open_at(&root)?.performance_review(all, &thread)?,
