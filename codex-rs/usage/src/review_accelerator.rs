@@ -137,10 +137,7 @@ fn reconcile<'a>(
 ) -> HashSet<&'a str> {
     let mut remaining = available.collect::<HashSet<_>>();
     runs.retain(|run| {
-        let Some(pin) = run.pin(root) else {
-            return false;
-        };
-        let Ok(names) = run.sources(root) else {
+        let Some((pin, names)) = run.pin_sources(root) else {
             return false;
         };
         if !names.iter().all(|name| remaining.contains(name.as_str())) {

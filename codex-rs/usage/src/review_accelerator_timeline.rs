@@ -61,8 +61,8 @@ fn matches(source: &Run, run: &Run) -> bool {
 }
 
 fn pin(root: &Path, source: &str, run: &Run) -> Option<File> {
-    let pin = run.pin(root)?;
-    (run.sources(root).ok()? == [source]).then_some(pin)
+    let (pin, sources) = run.pin_sources(root)?;
+    (sources == [source]).then_some(pin)
 }
 
 #[derive(Default)]

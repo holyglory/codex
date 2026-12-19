@@ -515,7 +515,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             Proof::build(&mut builder.writer, &builder.index.contributions, started);
     }
     drop(builder.connection.take());
-    let pending_filters = builder.index.refresh_operation_proofs(
+    let filters = builder.index.refresh_operation_proofs(
         &mut builder.writer,
         &descriptor.partitions,
         current,
@@ -582,13 +582,28 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         .into_iter()
         .any(|family| merge_inputs(family.runs(&mut builder.index), family).is_some());
     if !more
-        && !pending_filters
+        && !filters.pending
         && matches!(pending_supplements, Ok(false))
         && started.elapsed() < PASS
     {
         // The ordinary append is durable. Optional reductions must not
         // request another pass or postpone the global publisher indefinitely.
         let deadline = (started + PASS).min(Instant::now() + Duration::from_secs(/*secs*/ 4));
+        if filters
+            .coalesce(
+                &mut builder.index,
+                &mut builder.writer,
+                &descriptor.partitions,
+                current,
+                deadline,
+            )
+            .is_err()
+        {
+            // A failed publish may leave the in-memory candidate ahead
+            // of disk. A fresh pass must reload before any further sweep.
+            tracing::debug!("optional operation proof merge deferred");
+            return Ok(false);
+        }
         if builder
             .index
             .refresh_chat_prefixes(
@@ -616,7 +631,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         return Ok(false);
     }
     Ok(
-        (more || pending_filters || pending_supplements.unwrap_or_default())
+        (more || filters.pending || pending_supplements.unwrap_or_default())
             && !builder.writer.full(),
     )
 }

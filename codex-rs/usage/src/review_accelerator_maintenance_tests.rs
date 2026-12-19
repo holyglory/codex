@@ -1,6 +1,142 @@
 use pretty_assertions::assert_eq;
 
 use super::*;
+use crate::UsageJournal;
+use crate::UsagePublisher;
+use crate::review_accelerator::Selection;
+use crate::review_compaction::tests::publish;
+use crate::review_projection::load_review_projection;
+use crate::review_storage::OPERATION_INDEX_COLUMNS;
+use crate::review_storage::write_rows;
+
+#[test]
+fn small_operation_proofs_preserve_readers_and_reject_cross_group_collisions() -> Result<()> {
+    for duplicate in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let journal = UsageJournal::new(root.join("events.jsonl"));
+        let mut publisher = UsagePublisher::open_at(root)?;
+        publish(&journal, &mut publisher, /*index*/ 0)?;
+        let manifest = crate::ManifestStore::new(root.join("manifest.json")).load()?;
+        let mut descriptor = load_review_projection(root, &manifest)?.unwrap();
+        let template = descriptor.partitions[0].clone();
+        // Four immutable appends and an active tail. The last immutable
+        // key can collide with the first, but only across filter groups.
+        let current = 16;
+        for partition in 1..=current {
+            let mut part = template.clone();
+            part.partition = partition;
+            part.operation_index_file = format!("fixture-index-{partition}.parquet");
+            let id = if duplicate && partition == current - 1 {
+                0
+            } else {
+                partition
+            };
+            write_rows(
+                root,
+                &part.operation_index_file,
+                &[serde_json::json!({
+                    "operation_id": format!("operation-{id}"),
+                    "first_sequence": partition * REVIEW_PARTITION_SIZE + 1
+                })],
+                OPERATION_INDEX_COLUMNS,
+            )?;
+            descriptor.partitions.push(part);
+        }
+        let mut writer = Writer::acquire(root)?.unwrap();
+        let mut index = Index::default();
+        let parts = &descriptor.partitions;
+        for end in [4, 8, 12, 16] {
+            let plan = index.refresh_operation_proofs(
+                &mut writer,
+                &parts[..end],
+                current,
+                Instant::now(),
+                PASS,
+            );
+            assert!(!plan.pending);
+        }
+        writer.publish(&mut index)?;
+        let previous = storage::load(root).unwrap();
+        assert_eq!(previous.operation_proofs.len(), 4);
+        let selection = |index: &Index| Selection {
+            operation_proofs: index.operation_proofs.clone(),
+            ..Selection::default()
+        };
+        let old = selection(&previous);
+        let pinned = old.operation_filter(root, &descriptor).unwrap();
+        let expected = (0..=current)
+            .filter(|&id| !duplicate || id != current - 1)
+            .map(|id| format!("operation-{id}"))
+            .collect::<Vec<_>>();
+        let verify = |selected: &Selection| {
+            let mut ids = expected.clone();
+            ids.push("absent".into());
+            selected
+                .operation_filter(root, &descriptor)
+                .unwrap()
+                .retain_candidates(&mut ids);
+            assert_eq!(ids, expected);
+        };
+        let mut merge = |deadline| {
+            let plan =
+                index.refresh_operation_proofs(&mut writer, parts, current, Instant::now(), PASS);
+            assert!(!plan.pending);
+            plan.coalesce(&mut index, &mut writer, parts, current, deadline)
+        };
+        merge(Instant::now())?;
+        assert_eq!(
+            storage::digest(&storage::load(root).unwrap())?,
+            storage::digest(&previous)?
+        );
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| verify(&old));
+            let result = merge(Instant::now() + PASS);
+            reader.join().unwrap();
+            result
+        })?;
+        let published = storage::load(root).unwrap();
+        verify(&selection(&published));
+        let mut ids = expected.clone();
+        ids.push("absent".into());
+        pinned.retain_candidates(&mut ids);
+        assert_eq!(ids, expected);
+        if duplicate {
+            assert_eq!(storage::digest(&published)?, storage::digest(&previous)?);
+            continue;
+        }
+        assert_eq!(published.operation_proofs.len(), 1);
+        let mut sources = parts[..16]
+            .iter()
+            .map(|p| p.operation_index_file.clone())
+            .collect::<Vec<_>>();
+        sources.sort_unstable();
+        let run = &published.operation_proofs[0].filter;
+        assert_eq!(run.sources(root)?, sources);
+        let old_path = segment_path(root, &previous.operation_proofs[0].filter.file)?;
+        assert!(old_path.exists());
+        drop(pinned);
+        writer.sweep(&published)?;
+        assert!(!old_path.exists());
+
+        // Even a same-length edit with the original stamp must fail the
+        // digest check when the locked marker supplies the source list.
+        let marker = root.join("clustered-review").join(&run.file);
+        let times = std::fs::FileTimes::new().set_modified(marker.metadata()?.modified()?);
+        let mut bytes = std::fs::read(&marker)?;
+        let last_suffix = bytes.len() - 3;
+        bytes[last_suffix] ^= 1;
+        std::fs::write(&marker, bytes)?;
+        File::options().write(true).open(marker)?.set_times(times)?;
+        assert!(run.pin(root).is_some());
+        assert!(
+            selection(&published)
+                .operation_filter(root, &descriptor)
+                .is_none()
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> {

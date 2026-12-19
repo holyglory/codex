@@ -43,7 +43,7 @@ const PAGE_ROWS: usize = 8_192;
 const KEY_BYTES: usize = size_of::<u32>();
 const PAGE_BYTES: usize = PAGE_ROWS * KEY_BYTES;
 // Reserve time for the bounded in-memory sort, write and atomic publish.
-const SCAN_DEADLINE: Duration = Duration::from_secs(45);
+pub(super) const SCAN_BUDGET: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Page {
@@ -77,7 +77,7 @@ fn read_keys(
     input: impl ChunkReader + 'static,
     rows: KeyRows,
     column: &str,
-    started: Instant,
+    deadline: Instant,
     hashes: &mut Vec<u64>,
 ) -> Option<()> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(input).ok()?;
@@ -122,7 +122,7 @@ fn read_keys(
     let mut remaining = count;
     for batch in batches {
         check().ok()?;
-        if started.elapsed() >= SCAN_DEADLINE {
+        if Instant::now() >= deadline {
             return None;
         }
         let batch = batch.ok()?;
@@ -152,7 +152,7 @@ pub(super) fn read_tail(
     limit: usize,
     hashes: &mut Vec<u64>,
 ) -> Result<()> {
-    let started = Instant::now();
+    let deadline = Instant::now() + SCAN_BUDGET;
     let initial = hashes.len();
     let result = read_ordered(
         files,
@@ -171,9 +171,9 @@ pub(super) fn read_tail(
             if size <= SMALL_FILE_BYTES {
                 let mut bytes = vec![0; size as usize];
                 input.read_exact(&mut bytes)?;
-                read_keys(Bytes::from(bytes), rows, column, started, &mut keys)
+                read_keys(Bytes::from(bytes), rows, column, deadline, &mut keys)
             } else {
-                read_keys(input, rows, column, started, &mut keys)
+                read_keys(input, rows, column, deadline, &mut keys)
             }
             .ok_or_else(|| invalid("incomplete review key source"))?;
             emit(keys)
@@ -218,7 +218,7 @@ impl Proof {
             "record_id",
             runs.iter().map(|run| run.first).min()?,
             runs.iter().map(|run| run.last).max()?,
-            started,
+            started + SCAN_BUDGET,
         )
     }
 
@@ -228,7 +228,7 @@ impl Proof {
         column: &str,
         first: i64,
         last: i64,
-        started: Instant,
+        deadline: Instant,
     ) -> Option<Self> {
         let count = files
             .clone()
@@ -243,11 +243,16 @@ impl Proof {
             .ok()?;
         let mut sources = Vec::new();
         for (file, rows) in files {
+            check().ok()?;
+            if Instant::now() >= deadline {
+                return None;
+            }
             let input = File::open(segment_path(writer.root, file).ok()?).ok()?;
-            read_keys(input, KeyRows::Exact(rows), column, started, &mut hashes)?;
+            read_keys(input, KeyRows::Exact(rows), column, deadline, &mut hashes)?;
             sources.push(file.to_owned());
         }
         hashes.sort_unstable();
+        check().ok()?;
         if hashes.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }

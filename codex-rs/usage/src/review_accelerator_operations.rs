@@ -12,8 +12,10 @@ use super::Selection;
 use super::blocks::read_ordered;
 use super::proof::KeyRows;
 use super::proof::Proof;
+use super::proof::SCAN_BUDGET;
 use super::proof::read_tail;
 use super::storage::Writer;
+use crate::Result;
 use crate::id_hash;
 use crate::report::ReportProfile;
 use crate::review_projection::ReviewPartition;
@@ -23,15 +25,14 @@ use crate::review_state::REVIEW_PARTITION_SIZE;
 // read its narrow key column directly, together with a few new partitions.
 const GROUP: usize = 256;
 const MAX_TAIL: usize = 4;
+const MIN_FAN_IN: usize = 4;
 
 impl Proof {
     fn addresses(&self, root: &Path) -> Option<(File, Vec<String>)> {
         if !self.covers(i64::MAX) {
             return None;
         }
-        let pin = self.filter.pin(root)?;
-        let sources = self.filter.sources(root).ok()?;
-        Some((pin, sources))
+        self.filter.pin_sources(root)
     }
 
     fn cover_addresses(sources: &[String], remaining: &mut HashSet<&str>) -> bool {
@@ -50,6 +51,63 @@ impl Proof {
         }
         true
     }
+
+    fn build_operations(
+        writer: &mut Writer<'_>,
+        group: &[&ReviewPartition],
+        deadline: Instant,
+    ) -> Option<Self> {
+        let keys = group.iter().map(|p| {
+            (
+                p.operation_index_file.as_str(),
+                u64::from(p.operation_count),
+            )
+        });
+        Self::build_keys(writer, keys, "operation_id", i64::MIN, i64::MAX, deadline)
+    }
+}
+
+/// Keep at most one group of live inputs from the normal reconciliation.
+/// A small append creates its own filter, even when primary runs coalesce.
+#[derive(Default)]
+pub(super) struct OperationProofPlan {
+    pub(super) pending: bool,
+    files: HashSet<String>,
+    sources: HashSet<String>,
+}
+
+impl OperationProofPlan {
+    /// Only run after the ordinary generation is durable. Rebuild from
+    /// full canonical IDs because the filter pages store only low bits.
+    pub(super) fn coalesce(
+        self,
+        index: &mut Index,
+        writer: &mut Writer<'_>,
+        partitions: &[ReviewPartition],
+        current: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.files.len() < MIN_FAN_IN || writer.full() || Instant::now() >= deadline {
+            return Ok(());
+        }
+        let group = partitions
+            .iter()
+            .filter(|p| p.partition != current && self.sources.contains(&p.operation_index_file))
+            .collect::<Vec<_>>();
+        if group.len() != self.sources.len() {
+            return Ok(());
+        }
+        if let Some(proof) = Proof::build_operations(writer, &group, deadline) {
+            index
+                .operation_proofs
+                .retain(|old| !self.files.contains(&old.filter.file));
+            index.operation_proofs.push(proof);
+            writer.publish(index)?;
+        }
+        // A collision, cancellation or partial write leaves the original
+        // generation intact. Pinned old groups survive a successful merge.
+        writer.sweep(index)
+    }
 }
 
 impl Index {
@@ -60,15 +118,30 @@ impl Index {
         current: u64,
         started: Instant,
         budget: Duration,
-    ) -> bool {
+    ) -> OperationProofPlan {
+        let mut plan = OperationProofPlan::default();
         let mut remaining = partitions
             .iter()
             .map(|p| p.operation_index_file.as_str())
             .collect::<HashSet<_>>();
         self.operation_proofs.retain(|proof| {
-            proof
-                .addresses(writer.root)
-                .is_some_and(|(_pin, sources)| Proof::cover_addresses(&sources, &mut remaining))
+            let Some((_pin, sources)) = proof.addresses(writer.root) else {
+                return false;
+            };
+            let before = remaining.len();
+            if !Proof::cover_addresses(&sources, &mut remaining) {
+                return false;
+            }
+            // Merge only disjoint, fully live groups. Each input must
+            // fit a quarter so the minimum fan-in always fits one output.
+            if before - remaining.len() == sources.len()
+                && sources.len() <= GROUP / MIN_FAN_IN
+                && plan.sources.len() + sources.len() <= GROUP
+            {
+                plan.files.insert(proof.filter.file.clone());
+                plan.sources.extend(sources);
+            }
+            true
         });
         let pending = partitions
             .iter()
@@ -81,22 +154,15 @@ impl Index {
                 break;
             }
             if started.elapsed() >= budget {
-                return true;
-            }
-            let keys = group.iter().map(|p| {
-                (
-                    p.operation_index_file.as_str(),
-                    u64::from(p.operation_count),
-                )
-            });
-            let Some(proof) =
-                Proof::build_keys(writer, keys, "operation_id", i64::MIN, i64::MAX, started)
-            else {
+                plan.pending = true;
                 break;
+            }
+            let Some(proof) = Proof::build_operations(writer, group, started + SCAN_BUDGET) else {
+                return OperationProofPlan::default();
             };
             self.operation_proofs.push(proof);
         }
-        false
+        plan
     }
 }
 

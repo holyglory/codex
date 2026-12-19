@@ -109,9 +109,9 @@ impl Selection {
             .replay
             .as_ref()
             .map_or(root, |replay| replay.directory.path());
-        let _pin = entry.run.pin(root)?;
+        let (_pin, sources) = entry.run.pin_sources(root)?;
         files.sort_unstable();
-        if entry.run.sources(root).ok()? != files || entry.run.data_bytes() > MAX_BYTES {
+        if sources != files || entry.run.data_bytes() > MAX_BYTES {
             return None;
         }
         let mut file = File::open(root.join("segments").join(&entry.run.file)).ok()?;

@@ -6,6 +6,7 @@ use std::fs;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io;
+use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::time::SystemTime;
@@ -86,9 +87,27 @@ impl Run {
         (Stamp::read(&root.join("segments").join(&self.file)).ok()? == self.data).then_some(pin)
     }
 
+    /// Read through this request's fresh marker handle while it is locked.
+    /// A retained reader pin can share a file offset with another request.
+    pub(super) fn pin_sources(&self, root: &Path) -> Option<(File, Vec<String>)> {
+        let pin = self.pin(root)?;
+        let sources = self.read_sources(&pin).ok()?;
+        Some((pin, sources))
+    }
+
     pub(super) fn sources(&self, root: &Path) -> Result<Vec<String>> {
-        let bytes = fs::read(root.join(MARKERS).join(&self.file))?;
-        if blake3::hash(&bytes).to_hex().as_str() != self.sources_hash {
+        self.read_sources(&File::open(root.join(MARKERS).join(&self.file))?)
+    }
+
+    fn read_sources(&self, file: &File) -> Result<Vec<String>> {
+        // The committed marker size is bounded by MAX_METADATA. Detect
+        // growth without reading more than a single extra byte.
+        let limit = self.proof.bytes + 1;
+        let mut bytes = Vec::with_capacity(limit as usize);
+        file.take(limit).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != self.proof.bytes
+            || blake3::hash(&bytes).to_hex().as_str() != self.sources_hash
+        {
             return Err(invalid("invalid clustered review source list"));
         }
         let sources: Vec<String> = serde_json::from_slice(&bytes)?;

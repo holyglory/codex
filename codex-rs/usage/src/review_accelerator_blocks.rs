@@ -329,10 +329,9 @@ impl Index {
                 let key = kind.key(source)?;
                 if let Some(run) = old.remove(&key)
                     && run.rows == source.rows
-                    && run.pin(writer.root).is_some()
                     && run
-                        .sources(writer.root)
-                        .is_ok_and(|v| v == [source.file.as_str()])
+                        .pin_sources(writer.root)
+                        .is_some_and(|(_pin, sources)| sources == [source.file.as_str()])
                 {
                     self.blocks.insert(key, run);
                 } else {
@@ -416,10 +415,10 @@ impl Selection {
                 let run = available
                     .get(file)
                     .ok_or_else(|| invalid("missing review block"))?;
-                let pin = run
-                    .pin(root)
+                let (pin, sources) = run
+                    .pin_sources(root)
                     .ok_or_else(|| invalid("unavailable review block"))?;
-                if run.sources(root)? != [file.as_str()] {
+                if sources != [file.as_str()] {
                     return Err(invalid("invalid review block source"));
                 }
                 emit((run, pin))
