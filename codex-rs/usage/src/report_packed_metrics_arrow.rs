@@ -70,6 +70,16 @@ const COUNTERS: [&str; NUMBERS] = [
     "cost_provenance.costCoverage.componentUnknown",
 ];
 
+pub(super) enum Input {
+    OrderedBlocks,
+    Fresh,
+}
+
+// Bound the result to 2,048 rows and 8 MiB of text. A larger append costs one
+// extra bounded query, then uses the original streaming path.
+pub(super) const BUFFER_ROWS: usize = 2_048;
+pub(super) const ROW_TEXT_BYTES: usize = 4_096;
+
 /// The caller selects an uncorrected, already priced single-thread append,
 /// including coverage evidence. The token predicate belongs to aggregation.
 pub(crate) fn fresh(
@@ -77,6 +87,7 @@ pub(crate) fn fresh(
     rows: &str,
     visit: &mut impl FnMut(BorrowedMetric<'_>) -> Result<()>,
 ) -> Result<()> {
+    check()?;
     // A UNION of fresh and immutable batches can restart DuckDB's batch
     // indices. An order-preserving Arrow collector assumes monotonic indices.
     // These measurements are added by identity, in any arrival order. Only
@@ -93,7 +104,7 @@ pub(crate) fn fresh(
             .execute_batch("SET preserve_insertion_order=false")
             .map_err(query_error)?;
     }
-    let result = stream(connection, rows, |_, row| visit(row.metric()));
+    let result = stream(connection, rows, Input::Fresh, |_, row| visit(row.metric()));
     if ordered {
         connection
             .execute_batch("SET preserve_insertion_order=true")
@@ -105,15 +116,11 @@ pub(crate) fn fresh(
 pub(super) fn stream(
     connection: &Connection,
     rows: &str,
-    mut visit: impl FnMut(&str, Row<'_>) -> Result<()>,
+    input: Input,
+    visit: impl FnMut(&str, Row<'_>) -> Result<()>,
 ) -> Result<()> {
     check()?;
-    // A failed Arrow fetch can look like EOF. Verify the same immutable
-    // slice independently, before accepting any block as complete.
     let source = format!("FROM ({rows}) WHERE thread_id IS NOT NULL");
-    let expected: usize = connection
-        .query_row(&format!("SELECT count(*) {source}"), [], |row| row.get(0))
-        .map_err(query_error)?;
     let mut fields = Vec::new();
     let mut projections = Vec::new();
     let mut project = |expression: &str, data_type| {
@@ -134,11 +141,94 @@ pub(super) fn stream(
     }
     let schema = Arc::new(Schema::new(fields));
     let projection = projections.join(",");
-    let mut statement = connection
-        .prepare(&format!("SELECT {projection} {source}"))
+    let query = format!("SELECT {projection} {source}");
+    if matches!(input, Input::Fresh)
+        && let Some((expected, batches)) = small_append(connection, &query, &schema)?
+    {
+        return consume(expected, batches, visit);
+    }
+
+    // Streaming fetch errors can look like EOF. Count the pinned input
+    // independently when writing ordered blocks or reading a large append.
+    check()?;
+    let expected: usize = connection
+        .query_row(&format!("SELECT count(*) {source}"), [], |row| row.get(0))
         .map_err(query_error)?;
+    check()?;
+    let mut statement = connection.prepare(&query).map_err(query_error)?;
+    let batches = statement.stream_arrow([], schema).map_err(query_error)?;
+    consume(expected, batches, visit)
+}
+
+/// Avoid scanning and pricing the same small append twice. Mask every text
+/// column of a wide row before DuckDB buffers its result. Discard the whole
+/// probe on overflow, before any callback can count a partial or masked row.
+fn small_append(
+    connection: &Connection,
+    query: &str,
+    schema: &Schema,
+) -> Result<Option<(usize, Vec<RecordBatch>)>> {
+    let strings = schema
+        .fields()
+        .iter()
+        .filter(|field| field.data_type() == &DataType::Utf8)
+        .map(|field| field.name());
+    let bytes = strings
+        .clone()
+        .map(|name| format!("coalesce(strlen({name}),0)"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let masked = strings
+        .map(|name| format!("if(too_wide,NULL,{name}) AS {name}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT * REPLACE ({masked}) FROM (
+                SELECT *, ({bytes}) > {ROW_TEXT_BYTES} AS too_wide
+                FROM ({query} LIMIT {BUFFER_ROWS})
+             )"
+        ))
+        .map_err(query_error)?;
+    check()?;
+    // execute() completes a materialized Arrow result. Its return value
+    // counts changed rows, so read the actual cardinality before any fetch.
+    statement.execute([]).map_err(query_error)?;
+    check()?;
+    let expected = statement.row_count();
+    if expected >= BUFFER_ROWS {
+        return Ok(None);
+    }
+    let mut batches = Vec::new();
+    let marker = schema.fields().len();
+    let mut remaining = expected;
+    while let Some(array) = statement.step() {
+        check()?;
+        let mut batch = RecordBatch::from(&array);
+        if batch.num_rows() == 0 || batch.num_rows() > remaining {
+            return Err(invalid("unexpected buffered measurement rows"));
+        }
+        remaining -= batch.num_rows();
+        let too_wide = column::<BooleanArray>(&batch, marker)?;
+        if too_wide.null_count() != 0 {
+            return Err(invalid("missing measurement size flag"));
+        }
+        if too_wide.true_count() != 0 {
+            return Ok(None);
+        }
+        batch.remove_column(marker);
+        batches.push(batch);
+    }
+    Ok(Some((expected, batches)))
+}
+
+pub(super) fn consume(
+    expected: usize,
+    batches: impl IntoIterator<Item = RecordBatch>,
+    mut visit: impl FnMut(&str, Row<'_>) -> Result<()>,
+) -> Result<()> {
     let mut consumed = 0;
-    for batch in statement.stream_arrow([], schema).map_err(query_error)? {
+    for batch in batches {
         check()?;
         if batch.num_rows() > expected - consumed {
             return Err(invalid("unexpected measurement stream rows"));

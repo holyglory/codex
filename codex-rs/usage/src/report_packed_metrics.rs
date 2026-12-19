@@ -126,20 +126,25 @@ pub(crate) fn pack(source: &Path, sink: &mut ThreadWriter) -> Result<()> {
     );
     let mut thread = String::new();
     let mut block = Block::new();
-    arrow::stream(&connection, &source, |id, row| {
-        if id != thread.as_str() {
-            block.flush(sink, &thread)?;
-            id.clone_into(&mut thread);
-        }
-        if !block.push(&row) {
-            block.flush(sink, &thread)?;
-            // A new block must encode even the labels shared by previous rows.
-            if !block.push(&row) {
-                return Err(invalid("measurement exceeds packed block capacity"));
+    arrow::stream(
+        &connection,
+        &source,
+        arrow::Input::OrderedBlocks,
+        |id, row| {
+            if id != thread.as_str() {
+                block.flush(sink, &thread)?;
+                id.clone_into(&mut thread);
             }
-        }
-        Ok(())
-    })?;
+            if !block.push(&row) {
+                block.flush(sink, &thread)?;
+                // A new block must encode even the labels shared by previous rows.
+                if !block.push(&row) {
+                    return Err(invalid("measurement exceeds packed block capacity"));
+                }
+            }
+            Ok(())
+        },
+    )?;
     block.flush(sink, &thread)
 }
 

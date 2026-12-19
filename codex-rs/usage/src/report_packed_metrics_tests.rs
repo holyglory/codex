@@ -38,7 +38,7 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
     );
 
     let mut block = Block::new();
-    arrow::stream(&db, &rows, |thread, row| {
+    arrow::stream(&db, &rows, arrow::Input::OrderedBlocks, |thread, row| {
         assert_eq!(thread, "thread");
         assert!(block.push(&row));
         Ok(())
@@ -98,6 +98,53 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
         }
         assert_eq!(count, 4);
     }
+
+    // A volatile filter counts actual evaluations of this one-row source.
+    // An independent count query would evaluate it a second time.
+    let one = format!("SELECT * FROM ({rows}) LIMIT 1");
+    db.execute_batch("CREATE SEQUENCE fresh_reads")
+        .map_err(query_error)?;
+    let measured = format!("SELECT * FROM ({one}) WHERE nextval('fresh_reads') > 0");
+    let mut visited = 0;
+    fresh(&db, &measured, &mut |_| {
+        visited += 1;
+        Ok(())
+    })?;
+    let reads: u64 = db
+        .query_row("SELECT currval('fresh_reads')", [], |row| row.get(0))
+        .map_err(query_error)?;
+    assert_eq!((visited, reads), (1, 1));
+
+    // A limit-sized result cannot prove it reached EOF. Both it and the
+    // larger append must take the streaming path without counting the probe.
+    let limit = arrow::BUFFER_ROWS;
+    for size in [0, limit - 1, limit, limit + 1] {
+        let repeated = format!("SELECT s.* FROM ({one}) s CROSS JOIN range({size})");
+        let mut count = 0;
+        fresh(&db, &repeated, &mut |metric| {
+            assert_eq!(metric.record_id, "r-α");
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, size);
+    }
+
+    // The last label alone exceeds the byte limit. No earlier row may
+    // reach the visitor until the full append has passed the size check.
+    let chars = arrow::ROW_TEXT_BYTES / 2 + 1;
+    let wide = format!(
+        "SELECT s.* REPLACE (IF(i=2,repeat('λ',{chars}),record_id) AS record_id)
+         FROM ({one}) s CROSS JOIN range(3) r(i)"
+    );
+    let mut ids = Vec::new();
+    fresh(&db, &wide, &mut |metric| {
+        ids.push(metric.record_id.to_owned());
+        Ok(())
+    })?;
+    ids.sort();
+    assert_eq!(ids, ["r-α".to_owned(), "r-α".to_owned(), "λ".repeat(chars)]);
+    // A missing first Arrow batch must not pass as an empty result.
+    assert!(arrow::consume(/*expected*/ 1, std::iter::empty(), |_, _| Ok(())).is_err());
 
     let payload = block.payload();
     for end in 0..payload.len() {
