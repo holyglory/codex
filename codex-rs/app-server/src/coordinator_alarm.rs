@@ -1,5 +1,6 @@
 //! Versioned Coordinator contract. No Coordinator code or database is linked here.
 use super::*;
+use codex_protocol::ThreadId;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,9 +69,15 @@ impl ReviewReminder {
 pub(super) async fn deliver(
     store: &SqliteEventSubscriptionStore,
     service: &EventSubscriptionService,
-    subscriptions: &[Subscription],
     event: &PublishedEvent,
 ) -> Result<(), SourceError> {
+    let Ok(owner) = ThreadId::from_string(&event.labels["owner_thread_id"]) else {
+        return Ok(());
+    };
+    let subscriptions = store
+        .coordinator_subscriptions(owner)
+        .await
+        .map_err(|_| SourceError::Unavailable)?;
     for subscription in subscriptions {
         if event.labels["owner_thread_id"] != subscription.thread_id.to_string()
             || !subscription
@@ -120,6 +127,11 @@ pub(super) async fn deliver(
             .await
             .map_err(|_| SourceError::Unavailable)?;
         service.notify_thread_ready(subscription.thread_id);
+        // A partial write can replay safely under the stable reminder key.
+        store
+            .advance_event_route(subscription.id, event.cursor.sequence)
+            .await
+            .map_err(|_| SourceError::Unavailable)?;
     }
     Ok(())
 }

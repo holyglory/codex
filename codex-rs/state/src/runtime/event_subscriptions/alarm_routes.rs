@@ -108,13 +108,30 @@ impl SqliteEventSubscriptionStore {
         Ok(())
     }
 
-    pub async fn coordinator_subscriptions(&self) -> Result<Vec<Subscription>, StoreError> {
+    /// The source index includes rowid, so the newest registration is a single
+    /// lookup. Compare IDs because SQLite can reuse a deleted rowid.
+    pub async fn latest_coordinator_route(&self) -> Result<Option<String>, StoreError> {
+        sqlx::query_scalar(
+            "SELECT id FROM event_subscriptions WHERE source='devcoordinator'
+             ORDER BY rowid DESC LIMIT 1",
+        )
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(store_error)
+    }
+
+    pub async fn coordinator_subscriptions(
+        &self,
+        thread: ThreadId,
+    ) -> Result<Vec<Subscription>, StoreError> {
         let rows = sqlx::query(
             "SELECT id,thread_id,source,event_types_json,label_filters_json,cursor_sequence,cursor_value,
                     heartbeat_interval_ms,next_heartbeat_at_ms,created_at_ms,updated_at_ms
-             FROM event_subscriptions WHERE source='devcoordinator' ORDER BY id LIMIT ?",
+             FROM event_subscriptions INDEXED BY event_subscriptions_thread_idx
+             WHERE thread_id=? AND source='devcoordinator' ORDER BY created_at_ms,id LIMIT ?",
         )
-        .bind(MAX_TOTAL_SUBSCRIPTIONS as i64)
+        .bind(thread.to_string())
+        .bind(MAX_SUBSCRIPTIONS_PER_THREAD as i64)
         .fetch_all(self.pool.as_ref())
         .await
         .map_err(store_error)?;
@@ -175,24 +192,9 @@ impl SqliteEventSubscriptionStore {
         if exists {
             return Ok(());
         }
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM event_subscriptions WHERE thread_id=?")
-                .bind(thread.to_string())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(store_error)?;
-        if count >= MAX_SUBSCRIPTIONS_PER_THREAD as i64 {
-            return Err(StoreError::ThreadCapacity);
-        }
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_subscriptions")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(store_error)?;
-        if total >= MAX_TOTAL_SUBSCRIPTIONS as i64 {
-            return Err(StoreError::TotalCapacity);
-        }
         sqlx::query("INSERT INTO event_subscriptions(id,thread_id,source,event_types_json,label_filters_json,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?)")
             .bind(Uuid::now_v7().to_string()).bind(thread.to_string()).bind(filter.source).bind(events).bind(labels).bind(now).bind(now).execute(&mut *tx).await.map_err(store_error)?;
+        check_subscription_capacity(&mut tx, thread).await?;
         tx.commit().await.map_err(store_error)?;
         self.source_changed.notify_one();
         Ok(())

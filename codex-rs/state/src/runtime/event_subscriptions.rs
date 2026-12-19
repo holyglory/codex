@@ -3,7 +3,6 @@ use std::sync::Arc;
 use codex_event_subscriptions::EventFilter;
 use codex_event_subscriptions::EventSubscriptionService;
 use codex_event_subscriptions::MAX_SUBSCRIPTIONS_PER_THREAD;
-use codex_event_subscriptions::MAX_TOTAL_SUBSCRIPTIONS;
 use codex_event_subscriptions::SourceCursor;
 use codex_event_subscriptions::StoreError;
 use codex_event_subscriptions::Subscription;

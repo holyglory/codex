@@ -11,6 +11,9 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
+use codex_event_subscriptions::MAX_TOTAL_SUBSCRIPTIONS;
+use codex_state::SqliteConfig;
+use codex_utils_absolute_path::test_support::PathExt;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
@@ -174,6 +177,34 @@ esac
         let _: Value = app.read_response(binding).await?;
         grant_background_wake(&mut app, thread).await?;
     }
+    // Existing installations can have a saved review route for every past chat.
+    // Fill the old shared quota before activating either new owner. These UUIDs
+    // sort before both new routes so a truncated route scan also misses them.
+    let sqlite = SqliteConfig::new_for_testing(home.path().abs());
+    let queue = sqlite.open_read_write_pool(&sqlite.queue_db_path()).await?;
+    let historical_routes = i64::try_from(MAX_TOTAL_SUBSCRIPTIONS)?;
+    let filter = codex_core::coordinator_review_route_filter(owner.as_str().try_into()?);
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?),
+         history(id) AS (SELECT printf('00000000-0000-7000-8000-%012x', n) FROM seq)
+         INSERT INTO event_subscriptions
+             (id,thread_id,source,event_types_json,label_filters_json,created_at_ms,updated_at_ms)
+         SELECT id,id,?,?,json_object('owner_thread_id',id),1,1 FROM history",
+    )
+    .bind(historical_routes)
+    .bind(filter.source)
+    .bind(serde_json::to_string(&filter.event_types)?)
+    .execute(&queue)
+    .await?;
+    sqlx::query(
+        "INSERT INTO event_subscription_pending_wakes
+             (subscription_id,revision,event_pending,updated_at_ms)
+         SELECT id,1,1,1 FROM event_subscriptions WHERE created_at_ms=1 ORDER BY id LIMIT 1",
+    )
+    .execute(&queue)
+    .await?;
+    queue.close().await;
+
     // The Coordinator CLI creates this marker before it advertises native delivery.
     let activations = home
         .path()
@@ -317,5 +348,16 @@ esac
         ])
     );
     app.shutdown_gracefully().await?;
+    let queue = sqlite.open_read_write_pool(&sqlite.queue_db_path()).await?;
+    let preserved: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*),COUNT(w.subscription_id)
+         FROM event_subscriptions s LEFT JOIN event_subscription_pending_wakes w
+             ON s.id=w.subscription_id AND w.event_pending=1
+         WHERE s.created_at_ms=1 AND s.cursor_sequence IS NULL",
+    )
+    .fetch_one(&queue)
+    .await?;
+    queue.close().await;
+    assert_eq!(preserved, (historical_routes, 1));
     Ok(())
 }

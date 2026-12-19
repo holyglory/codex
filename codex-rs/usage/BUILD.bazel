@@ -7,4 +7,8 @@ codex_rust_crate(
         "src/pricing/openai-2026-12-11.json",
     ],
     crate_name = "codex_usage",
+    test_shard_counts = {
+        # The retention and restart tests exercise real DuckDB databases.
+        "usage-unit-tests": 4,
+    },
 )

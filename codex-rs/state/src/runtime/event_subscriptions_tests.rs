@@ -2,8 +2,12 @@ use anyhow::Result;
 use codex_event_subscriptions::AlarmSpec;
 use codex_event_subscriptions::AlarmState;
 use codex_event_subscriptions::AlarmWorkEvent;
+use codex_event_subscriptions::EventFilter;
+use codex_event_subscriptions::MAX_SUBSCRIPTIONS_PER_THREAD;
+use codex_event_subscriptions::MAX_TOTAL_SUBSCRIPTIONS;
 use codex_event_subscriptions::OperationOutcome;
 use codex_event_subscriptions::OperationResult;
+use codex_event_subscriptions::StoreError;
 use codex_event_subscriptions::WakeLifecycle;
 use codex_event_subscriptions::WakePolicy;
 use codex_event_subscriptions::WakePolicyChange;
@@ -11,7 +15,11 @@ use codex_event_subscriptions::WakeScope;
 use codex_protocol::ThreadId;
 use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
+use sqlx::QueryBuilder;
+use sqlx::Row;
+use sqlx::Sqlite;
 
+use super::storage::ACTIVE_SUBSCRIPTION_COUNT;
 use crate::SqliteConfig;
 use crate::StateRuntime;
 
@@ -38,11 +46,90 @@ async fn durable_alarm_dedupes_retries_and_only_acknowledges_delivery() -> Resul
     let unrelated = ThreadId::new();
     let runtime = StateRuntime::init(config.clone(), "test-provider".into()).await?;
     let store = runtime.event_subscriptions();
+    let registration = |thread: ThreadId| EventFilter {
+        source: "devcoordinator".into(),
+        event_types: [
+            "review.reminder".into(),
+            "source.cursor_stale".into(),
+            "source.unavailable".into(),
+        ]
+        .into(),
+        labels: [("owner_thread_id".into(), thread.to_string())].into(),
+    };
+    // Leave four active slots. Include heartbeat-only rows (NULL source) and
+    // an otherwise exact review filter that also requests a heartbeat.
+    let full = ThreadId::new();
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?),
+         ids AS (SELECT n, printf('00000000-0000-4000-8000-%012d', n) AS id FROM seq)
+         INSERT INTO event_subscriptions
+             (id,thread_id,source,event_types_json,label_filters_json,heartbeat_interval_ms,
+              created_at_ms,updated_at_ms)
+         SELECT id, CASE WHEN n<=? THEN ? ELSE id END,
+                CASE WHEN n=1 THEN 'devcoordinator' END,
+                CASE WHEN n=1 THEN ? ELSE '[]' END,
+                CASE WHEN n=1 THEN ? ELSE '{}' END, 60000, 0, 0 FROM ids",
+    )
+    .bind((MAX_TOTAL_SUBSCRIPTIONS - 4) as i64)
+    .bind(MAX_SUBSCRIPTIONS_PER_THREAD as i64)
+    .bind(full.to_string())
+    .bind(serde_json::to_string(&registration(full).event_types)?)
+    .bind(serde_json::to_string(&registration(full).labels)?)
+    .execute(store.pool.as_ref())
+    .await?;
+    assert_eq!(
+        store
+            .set_alarm(full, deadline("full", 100), /*now*/ 0)
+            .await,
+        Err(StoreError::ThreadCapacity)
+    );
+    let mut extra_label = registration(unrelated);
+    extra_label
+        .labels
+        .insert("repository_id".into(), "test".into());
+    let mut other_events = registration(unrelated);
+    other_events.event_types.remove("source.unavailable");
+    for filter in [extra_label, other_events, registration(owner)] {
+        store
+            .ensure_event_route(unrelated, filter, /*now*/ 0)
+            .await?;
+    }
+    let plan = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ")
+        .push(ACTIVE_SUBSCRIPTION_COUNT)
+        .build()
+        .fetch_all(store.pool.as_ref())
+        .await?;
+    assert!(plan.iter().any(|row| {
+        row.get::<String, _>("detail")
+            .contains("event_subscriptions_active_idx")
+    }));
+    store
+        .ensure_event_route(owner, registration(owner), /*now*/ 0)
+        .await?;
     let spec = AlarmSpec {
         expires_at_ms: Some(110),
         ..deadline("review-1", 100)
     };
     let alarm = store.set_alarm(owner, spec.clone(), /*now*/ 0).await?;
+    // At the global limit only an exact owner registration can still attach.
+    for _ in 0..2 {
+        store
+            .ensure_event_route(unrelated, registration(unrelated), /*now*/ 0)
+            .await?;
+    }
+    assert_eq!(store.coordinator_subscriptions(unrelated).await?.len(), 4);
+    assert_eq!(
+        store
+            .ensure_event_route(owner, registration(unrelated), /*now*/ 0)
+            .await,
+        Err(StoreError::TotalCapacity)
+    );
+    assert_eq!(
+        store
+            .set_alarm(owner, deadline("overflow", 100), /*now*/ 0)
+            .await,
+        Err(StoreError::TotalCapacity)
+    );
     assert_eq!(
         store
             .set_alarm(owner, deadline("review-1", 110), /*now*/ 20)

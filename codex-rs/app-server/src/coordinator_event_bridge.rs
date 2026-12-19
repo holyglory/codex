@@ -10,11 +10,9 @@ use chrono::DateTime;
 use codex_event_subscriptions::EventSubscriptionService;
 use codex_event_subscriptions::PublishedEvent;
 use codex_event_subscriptions::SourceCursor;
-use codex_event_subscriptions::Subscription;
 use codex_state::SqliteEventSubscriptionStore;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -105,7 +103,7 @@ async fn run_bridge(
     cancellation: CancellationToken,
     mut activation: activation::Activation,
 ) {
-    let mut recipients = BTreeSet::new();
+    let mut last_route = None;
     let mut cursor = None;
     let mut retry = RETRY_INITIAL;
     let mut last_error = None;
@@ -114,12 +112,12 @@ async fn run_bridge(
         let mut checking_source = false;
         let result = async {
             probe_requested |= store.take_alarm_delivery_probe_request();
-            let mut routes = store
-                .coordinator_subscriptions()
+            let mut latest = store
+                .latest_coordinator_route()
                 .await
                 .map_err(|_| SourceError::Unavailable)?;
             let requests = activation.pending().await?;
-            if routes.is_empty() && !probe_requested && requests.is_empty() {
+            if latest.is_none() && !probe_requested && requests.is_empty() {
                 tokio::select! {
                     _ = cancellation.cancelled() => return Err(SourceError::Cancelled),
                     _ = activation.changed() => return Ok(()),
@@ -133,21 +131,23 @@ async fn run_bridge(
                 Some(source::pending(&cancellation).await?)
             };
             if !requests.is_empty() {
+                // A notification can interrupt the snapshot below, even for
+                // an idempotent activation. Keep replay due until it succeeds.
+                cursor = None;
                 activation.acknowledge(&store, requests).await?;
-                routes = store
-                    .coordinator_subscriptions()
+                latest = store
+                    .latest_coordinator_route()
                     .await
                     .map_err(|_| SourceError::Unavailable)?;
             }
             store.set_alarm_delivery_available(true);
             probe_requested = false;
-            let current: BTreeSet<_> = routes.iter().map(|route| route.id).collect();
-            if current != recipients {
+            if latest != last_route {
                 // A newly attached thread may already have a due reminder.
                 cursor = None;
-                recipients = current;
+                last_route = latest;
             }
-            if routes.is_empty() {
+            if last_route.is_none() {
                 tokio::select! {
                     _ = cancellation.cancelled() => return Err(SourceError::Cancelled),
                     _ = activation.changed() => return Ok(()),
@@ -179,6 +179,7 @@ async fn run_bridge(
                     return Ok(());
                 }
                 _ = store.await_source_change() => {
+                    cursor = None;
                     request_cancel.cancel();
                     let _ = request.await;
                     return Ok(());
@@ -186,14 +187,7 @@ async fn run_bridge(
                 result = &mut request => result?,
             };
             for event in &batch.events {
-                alarm::deliver(&store, &service, &routes, event).await?;
-            }
-            // A partial write is safe to replay. Each reminder carries its stable Coordinator ID.
-            for route in routes {
-                store
-                    .advance_event_route(route.id, batch.cursor)
-                    .await
-                    .map_err(|_| SourceError::Unavailable)?;
+                alarm::deliver(&store, &service, event).await?;
             }
             cursor = Some(batch.cursor);
             Ok(())

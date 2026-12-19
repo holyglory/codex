@@ -1,4 +1,5 @@
 use super::SqliteEventSubscriptionStore;
+use super::storage::check_subscription_capacity;
 use super::storage::parse_thread_id;
 use super::storage::parse_uuid;
 use super::storage::store_error;
@@ -38,22 +39,6 @@ impl SqliteEventSubscriptionStore {
         }
         spec.validate(now).map_err(StoreError::InvalidAlarmSpec)?;
         let encoded = serde_json::to_string(&spec).map_err(|_| StoreError::InvalidData)?;
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM event_subscriptions WHERE thread_id=?")
-                .bind(thread.to_string())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(store_error)?;
-        if count >= codex_event_subscriptions::MAX_SUBSCRIPTIONS_PER_THREAD as i64 {
-            return Err(StoreError::ThreadCapacity);
-        }
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_subscriptions")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(store_error)?;
-        if total >= codex_event_subscriptions::MAX_TOTAL_SUBSCRIPTIONS as i64 {
-            return Err(StoreError::TotalCapacity);
-        }
         let work: i64 = sqlx::query_scalar("SELECT accumulated_ms + CASE WHEN active_count>0 AND runtime_id=? THEN MAX(0,?-observed_at_ms) ELSE 0 END FROM alarm_work WHERE thread_id=?")
             .bind(&self.runtime_id).bind(now).bind(thread.to_string()).fetch_optional(&mut *tx).await.map_err(store_error)?.unwrap_or(0);
         let target = spec
@@ -73,6 +58,7 @@ impl SqliteEventSubscriptionStore {
         sqlx::query("INSERT INTO event_subscriptions(id,thread_id,source,event_types_json,label_filters_json,created_at_ms,updated_at_ms) VALUES(?,?,'codex.alarm','[\"alarm.due\"]',?, ?,?)")
             .bind(id.to_string()).bind(thread.to_string()).bind(serde_json::json!({"alarm_id":id}).to_string()).bind(now).bind(now)
             .execute(&mut *tx).await.map_err(store_error)?;
+        check_subscription_capacity(&mut tx, thread).await?;
         sqlx::query("INSERT INTO alarms(id,thread_id,scope_key,dedupe_key,spec_json,state,created_at_ms,due_at_ms,active_target_ms,expires_at_ms) VALUES(?,?,?,?,?,'armed',?,?,?,?)")
             .bind(id.to_string()).bind(thread.to_string()).bind(scope).bind(&spec.dedupe_key).bind(encoded).bind(now).bind(at).bind(target).bind(spec.expires_at_ms)
             .execute(&mut *tx).await.map_err(store_error)?;
