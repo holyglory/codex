@@ -1302,6 +1302,57 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         .unwrap()
         .retain_candidates(&mut ids);
     assert_eq!(ids, ["operation-7", "alias"]);
+
+    // Keep the original selection pinned across an address replacement
+    // and new partitions that have yet to make it into a filter.
+    let partition_size = crate::review_state::REVIEW_PARTITION_SIZE;
+    let append_index = |snapshot: &mut Descriptor, count: u64| -> Result<String> {
+        let mut part = header.partitions[0].clone();
+        part.partition = snapshot.partitions.len() as u64;
+        part.operation_count = count.try_into().unwrap();
+        part.operation_index_file = format!("tail-{}-{count}.parquet", part.partition);
+        let first = part.partition * partition_size + 1;
+        let end = first + count;
+        crate::review_storage::write_query(
+            &db,
+            &root,
+            &part.operation_index_file,
+            &format!(
+                "SELECT 'tail-' || i::VARCHAR AS operation_id, i::UBIGINT AS first_sequence \
+                 FROM range({first}, {end}) r(i)"
+            ),
+        )?;
+        snapshot.partitions.push(part);
+        Ok(format!("tail-{first}"))
+    };
+    let mut delayed = appended.clone();
+    for uncovered in 2..=17 {
+        ids.push(append_index(&mut delayed, /*count*/ 1)?);
+        if matches!(uncovered, 5 | 16) {
+            let mut candidates = ids.clone();
+            candidates.push("absent".into());
+            narrow
+                .operation_filter(&root, &delayed)
+                .unwrap()
+                .retain_candidates(&mut candidates);
+            assert_eq!(candidates, ids);
+        }
+    }
+    assert!(narrow.operation_filter(&root, &delayed).is_none());
+    delayed.partitions.pop().unwrap();
+    delayed.partitions.last_mut().unwrap().operation_count += 1;
+    assert!(narrow.operation_filter(&root, &delayed).is_none());
+
+    // A replacement plus four full partitions is just over the key
+    // budget. The same full partitions alone must still be readable.
+    let mut dense = appended.clone();
+    for _ in 0..4 {
+        append_index(&mut dense, partition_size)?;
+    }
+    assert!(narrow.operation_filter(&root, &dense).is_none());
+    dense.partitions[0] = header.partitions[0].clone();
+    assert!(narrow.operation_filter(&root, &dense).is_some());
+
     appended.complete_from_sequence = 2;
     assert!(narrow.operation_filter(&root, &appended).is_none());
 

@@ -42,7 +42,12 @@ impl LivePrefixes {
     }
 
     pub(crate) fn prepare(home: &Path) -> Result<Self> {
-        let reader = crate::UsageReader::open_for_review(home)?;
+        // A newly published index may refer to a frontier beyond an
+        // already opened descriptor. Pin the derived files first, then
+        // reconcile them against a fresh canonical snapshot as usual.
+        let root = home.join(crate::USAGE_DIRECTORY_NAME);
+        let mut live = Self::pin_live(&root)?;
+        let reader = crate::UsageReader::open_review_at(root)?;
         let manifest = reader.manifest();
         let file = manifest
             .review_projection_file
@@ -63,7 +68,6 @@ impl LivePrefixes {
             directory: tempfile::tempdir_in(temporary)?,
             verified: std::sync::atomic::AtomicUsize::new(0),
         });
-        let mut live = Self::pin_live(&reader.root)?;
         live.index.replay = Some(std::sync::Arc::clone(&replay));
         // Use the ordinary thresholds, ordering, serialization, quota and
         // publication. All writer operations target the private directory.
@@ -159,6 +163,22 @@ pub(in crate::review_accelerator) fn check_storage(
     let mut original = storage::load(root).unwrap();
     writer.sweep(&original)?;
     assert!(Inputs::prepare(root, &original, descriptor, pages).is_some());
+    // Holding the previous runs open protects their bytes, but a
+    // replacement in the newer snapshot must invalidate that prefix.
+    let held = super::super::PinnedIndex::retain(root, original.clone()).unwrap();
+    let sources = held.index.operations[0].sources(root)?;
+    let mut replaced = descriptor.clone();
+    let part = replaced
+        .partitions
+        .iter_mut()
+        .find(|part| part.file == sources[0])
+        .unwrap();
+    let segments = root.join("segments");
+    let replacement = "replacement-operation-data.parquet";
+    std::fs::copy(segments.join(&part.file), segments.join(replacement))?;
+    part.file = replacement.into();
+    assert!(Inputs::prepare(root, &held.index, &replaced, pages).is_none());
+    drop(held);
     // A partition with both known and unknown starts can still contain a
     // late operation for the very first measurement in the candidate.
     let mut extended = descriptor.clone();

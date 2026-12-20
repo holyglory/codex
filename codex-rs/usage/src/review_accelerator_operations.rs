@@ -21,11 +21,16 @@ use crate::report::ReportProfile;
 use crate::review_projection::ReviewPartition;
 use crate::review_state::REVIEW_PARTITION_SIZE;
 
-// Up to 16 MiB per immutable filter. The active partition keeps changing:
-// read its narrow key column directly, together with a few new partitions.
+// Up to 16 MiB per immutable filter. Publish even small groups promptly.
 const GROUP: usize = 256;
-const MAX_TAIL: usize = 4;
+const MIN_FILTER_FILES: usize = 4;
 const MIN_FAN_IN: usize = 4;
+
+// A pinned reader can see the next active partition, whole unpublished
+// groups and replacements at once. Allow more small files while keeping
+// the same aggregate key budget as four full partitions.
+const MAX_TAIL_FILES: usize = 16;
+const MAX_TAIL_KEYS: usize = 4 * REVIEW_PARTITION_SIZE as usize;
 
 impl Proof {
     fn addresses(&self, root: &Path) -> Option<(File, Vec<String>)> {
@@ -150,7 +155,7 @@ impl Index {
             })
             .collect::<Vec<_>>();
         for group in pending.chunks(GROUP) {
-            if group.len() < MAX_TAIL || writer.full() {
+            if group.len() < MIN_FILTER_FILES || writer.full() {
                 break;
             }
             if started.elapsed() >= budget {
@@ -212,33 +217,39 @@ impl Selection {
                 )
             })
             .ok()?;
-        if groups.is_empty() || remaining.len() > MAX_TAIL {
+        if groups.is_empty() || remaining.len() > MAX_TAIL_FILES {
             return None;
         }
         let mut hashes = Vec::new();
         if !remaining.is_empty() {
-            let files = descriptor
-                .partitions
-                .iter()
-                .filter(|part| remaining.contains(part.operation_index_file.as_str()))
-                .map(|part| {
-                    (
-                        part.operation_index_file.as_str(),
-                        KeyRows::Exact(u64::from(part.operation_count)),
-                    )
-                })
-                .collect::<Vec<_>>();
+            // Budget the entire tail before parallel decoders allocate
+            // buffers. Each footer and decoded batch must match its count.
+            let mut files = Vec::with_capacity(remaining.len());
+            let mut count = 0;
+            for part in &descriptor.partitions {
+                let file = part.operation_index_file.as_str();
+                if !remaining.contains(file) {
+                    continue;
+                }
+                let rows = u64::from(part.operation_count);
+                if !(1..=REVIEW_PARTITION_SIZE).contains(&rows) {
+                    return None;
+                }
+                count += part.operation_count as usize;
+                if count > MAX_TAIL_KEYS {
+                    return None;
+                }
+                files.push((file, KeyRows::Exact(rows)));
+            }
+            hashes.try_reserve_exact(count).ok()?;
             profile
                 .stage("operation_id_tail", || {
-                    read_tail(
-                        root,
-                        &files,
-                        "operation_id",
-                        MAX_TAIL * REVIEW_PARTITION_SIZE as usize,
-                        &mut hashes,
-                    )
+                    read_tail(root, &files, "operation_id", count, &mut hashes)
                 })
                 .ok()?;
+            if hashes.len() != count {
+                return None;
+            }
         }
         Some(OperationFilter {
             root,
