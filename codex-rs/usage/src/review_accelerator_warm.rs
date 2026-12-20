@@ -155,7 +155,11 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
             .map(|run| (run, 0..run.data_bytes()));
         self.advise(root, operations, CHAT_OPERATION_BUDGET);
         if let Some(run) = record {
-            self.advise(root, std::iter::once((run, 0..run.data_bytes())), self.remaining);
+            self.advise(
+                root,
+                std::iter::once((run, 0..run.data_bytes())),
+                self.remaining,
+            );
         }
     }
 

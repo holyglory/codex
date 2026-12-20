@@ -77,7 +77,9 @@ struct Plan<'a> {
 // to its predecessor. Let sparse probes fetch only their actual ranges.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 fn may_span_filter(pages: &[Page], candidates: u64) -> bool {
-    let gaps = candidates.saturating_sub(1).saturating_mul(MAX_GAP_PAGES as u64);
+    let gaps = candidates
+        .saturating_sub(1)
+        .saturating_mul(MAX_GAP_PAGES as u64);
     !pages.is_empty() && candidates.saturating_add(gaps) >= pages.len() as u64
 }
 
@@ -118,7 +120,7 @@ impl super::Selection {
                 && range.start_ms() < cutoff
                 && may_span_filter(&proof.pages, candidates)
                 && proof.covers(cutoff))
-                .then_some(&proof.filter)
+            .then_some(&proof.filter)
         });
         if record.is_none() && self.operation_proofs.is_empty() {
             return Ok(());

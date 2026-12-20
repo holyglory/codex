@@ -1145,9 +1145,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     )?;
     journal.append_record(
         crate::UsageRecord::new_millis(
-            "append-0",
-            /*observed_at_ms*/ 1_120,
-            /*input_tokens*/ 9,
+            "append-0", /*observed_at_ms*/ 1_120, /*input_tokens*/ 9,
             /*output_tokens*/ 1,
         )
         .with_thread("thread-1"),
@@ -1329,7 +1327,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     }
     let huge = huge.select(&root, &scoped, &[], clipped, &thread).unwrap();
     assert!(!huge.contributions.is_empty());
-    assert!(huge.clipped_contribution_sources(&huge.contributions).is_none());
+    assert!(
+        huge.clipped_contribution_sources(&huge.contributions)
+            .is_none()
+    );
     let absent = UsageFilter::default().for_thread("absent");
     let all = TimeRange::all();
     for (original, scoped, filter, range, batches, details) in [
