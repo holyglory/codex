@@ -3,6 +3,7 @@
 mod agent_message_board_notification;
 mod approved_command_prefix_saved;
 mod apps_instructions;
+mod astra_audio_probe;
 mod audio_transcript_provider;
 mod available_plugins_instructions;
 mod base_instructions;
@@ -65,6 +66,7 @@ pub(crate) use approved_command_prefix_saved::ApprovedCommandPrefixSaved;
 pub(crate) use approved_command_prefix_saved::SAVED_PREFIX_KIND;
 pub(crate) use apps_instructions::AppsInstructions;
 pub(crate) use apps_instructions::CatalogAppsInstructions;
+pub(crate) use astra_audio_probe::AstraAudioProbe;
 pub use audio_transcript_provider::AudioTranscriber;
 pub use audio_transcript_provider::AudioTranscriptContext;
 pub use audio_transcript_provider::AudioTranscriptProvider;

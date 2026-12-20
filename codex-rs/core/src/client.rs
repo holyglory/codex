@@ -35,8 +35,11 @@ use std::sync::atomic::Ordering;
 
 #[path = "client_account_routing.rs"]
 mod account_routing;
+#[path = "client_astra_audio.rs"]
+mod astra_audio;
 #[path = "client_model_capacity.rs"]
 mod model_capacity;
+pub(crate) use crate::context::AstraAudioProbe;
 pub(crate) use model_capacity::ForegroundCompactionCapacity;
 pub(crate) use model_capacity::LongCapacityRejections;
 mod response_delivery;
@@ -2227,11 +2230,15 @@ impl ResponsesHttpExecutor<'_> {
             .map(AuthManager::unauthorized_recovery);
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
+        let mut remaining_http_retries = None;
         loop {
-            let client_setup = self
+            let mut client_setup = self
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            if let Some(remaining) = remaining_http_retries {
+                client_setup.api_provider.retry.max_attempts = remaining;
+            }
             if expected_auth_owner.as_ref().is_some_and(|owner| {
                 Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
             }) {
@@ -2353,10 +2360,26 @@ impl ResponsesHttpExecutor<'_> {
             );
             let mut observers = crate::model_request::telemetry(&interceptors);
             observers.push(request_telemetry);
+            let history_len = request.input.len();
+            let injected_audio = self.client.append_astra_audio(
+                client_setup.auth.as_ref(),
+                responses_metadata,
+                &request.model,
+                &mut request.input,
+            );
+            if let Some(input) = tool_metadata::bounded_input(&request, &request.input) {
+                if let Some(recorder) = &self.client.executed_tool_calls {
+                    recorder.invalidate_wire_inventory_loss(&request.input, &input);
+                }
+                request.input = input;
+            }
             let capacity_observer = self.client.model_capacity_observer(
                 client_setup.auth.as_ref(),
                 responses_metadata,
                 &model_info.slug,
+                injected_audio.then(|| {
+                    codex_api::AudioProbe::from_input(&request.input, &request.input[..history_len])
+                }),
             );
             if let Some(observer) = capacity_observer.as_ref() {
                 observers.push(Arc::new(HttpCapacityTelemetry {
@@ -2367,12 +2390,6 @@ impl ResponsesHttpExecutor<'_> {
             let request_telemetry = Arc::new(crate::model_request::RequestTelemetrySet(observers));
             let inference_trace_attempt = inference_trace.start_attempt();
             inference_trace_attempt.add_request_headers(&mut options.extra_headers);
-            if let Some(input) = tool_metadata::bounded_input(&request, &request.input) {
-                if let Some(recorder) = &self.client.executed_tool_calls {
-                    recorder.invalidate_wire_inventory_loss(&request.input, &input);
-                }
-                request.input = input;
-            }
             // Validate each Core dispatch, including after auth recovery. HTTP retries
             // and redirects are part of the same in-flight request.
             if let Some(prediction) = &self.client.prediction_source {
@@ -2477,6 +2494,13 @@ impl ResponsesHttpExecutor<'_> {
                         response_debug_context.request_id.as_deref(),
                         /*output_items*/ &[],
                     );
+                    // A transport retry of the original bytes would omit the newly required clip.
+                    if let Some(remaining) =
+                        model_capacity::retry_http_with_audio_probe(&request_store, &err).await
+                    {
+                        remaining_http_retries = Some(remaining);
+                        continue;
+                    }
                     return Err(err);
                 }
             }
@@ -2591,17 +2615,6 @@ impl ModelClientSession {
                 session_telemetry.clone()
             } else {
                 session_telemetry_for_request(session_telemetry, &request)
-            };
-            let capacity_observer = if warmup {
-                None
-            } else {
-                self.client
-                    .model_capacity_observer(
-                        client_setup.auth.as_ref(),
-                        responses_metadata,
-                        &model_info.slug,
-                    )
-                    .map(|observer| observer.stream_observer(StreamOrigin::Websocket))
             };
             match self
                 .websocket_connection(WebsocketConnectParams {
@@ -2767,6 +2780,15 @@ impl ModelClientSession {
                     original_metadata = recorder.scope_request_metadata(&mut request.input);
                 }
             }
+            // Select the delta against the unmodified prompt, including after a prewarm.
+            let history_len = request.input.len();
+            let injected_audio = !warmup
+                && self.client.append_astra_audio(
+                    client_setup.auth.as_ref(),
+                    responses_metadata,
+                    &request.model,
+                    incremental_items.as_mut().unwrap_or(&mut request.input),
+                );
             let mut request = Arc::new(request);
             let mut ws_payload = ResponseCreateWsRequest {
                 previous_response_id,
@@ -2850,6 +2872,23 @@ impl ModelClientSession {
                 result_body_destination.as_ref(),
                 payload.input,
             );
+            let capacity_observer = if warmup {
+                None
+            } else {
+                self.client
+                    .model_capacity_observer(
+                        client_setup.auth.as_ref(),
+                        responses_metadata,
+                        &model_info.slug,
+                        injected_audio.then(|| {
+                            codex_api::AudioProbe::from_input(
+                                payload.input,
+                                &request.input[..history_len],
+                            )
+                        }),
+                    )
+                    .map(|observer| observer.stream_observer(StreamOrigin::Websocket))
+            };
             let stream_result = websocket_connection
                 .stream_request_with_telemetry_and_observer(
                     ws_request,
@@ -2881,11 +2920,11 @@ impl ModelClientSession {
                 )
                 .await;
             if let Some(original_item_ids) = original_item_ids {
-                for (item, original_item_id) in Arc::make_mut(&mut request)
-                    .input
-                    .iter_mut()
-                    .zip(original_item_ids)
-                {
+                // A full frame borrowed the history copy. Keep the synthetic input out of
+                // the cached prefix used to compute subsequent WebSocket continuations.
+                let input = &mut Arc::make_mut(&mut request).input;
+                input.truncate(history_len);
+                for (item, original_item_id) in input.iter_mut().zip(original_item_ids) {
                     item.set_id(original_item_id);
                 }
             }
