@@ -3372,11 +3372,11 @@ async fn normalize_bounds_delayed_exec_notifications_without_rewriting_history()
         else {
             panic!("expected a standalone tool output");
         };
-        let text = output.text_content().unwrap();
+        let text = output.text_content().expect("standalone text");
         assert!(text.len() <= 960);
-        let (header, body) = text.split_once('\n').unwrap();
+        let (header, body) = text.split_once('\n').expect("header and notice");
         assert!(header.contains(r"call\n"));
-        assert!(body.starts_with(notice.item.id().unwrap().as_str()));
+        assert!(body.starts_with(notice.item.id().expect("source item ID").as_str()));
         assert!(body.ends_with("end"));
         assert!(body.contains("… truncated …"));
     }

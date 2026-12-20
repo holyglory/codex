@@ -28,7 +28,10 @@ async fn check_yielded_notifications(origin: CellOrigin) -> Result<()> {
             if origin == CellOrigin::Compacted {
                 config.model_provider.name = "Local compaction test".to_string();
             }
-            config.features.enable(Feature::CodeMode).unwrap();
+            config
+                .features
+                .enable(Feature::CodeMode)
+                .expect("enable Code Mode");
             for model in &mut config.model_catalog.as_mut().expect("models").models {
                 model.tool_mode = Some(ToolMode::CodeModeOnly);
                 model.use_responses_lite = false;
@@ -217,10 +220,12 @@ async fn check_yielded_notifications(origin: CellOrigin) -> Result<()> {
             .iter_mut()
             .find(|item| item["call_id"] == "call-a")
             .expect("A notification");
-        a.as_object_mut().unwrap().remove("call_id");
+        a.as_object_mut()
+            .expect("notification object")
+            .remove("call_id");
         a["type"] = json!("function_call_output");
         a["id"] = json!(id);
-        let output = a["output"].as_str().unwrap();
+        let output = a["output"].as_str().expect("bounded notification text");
         a["output"] = json!(format!(
             "Delayed exec notify() from call \"call-a\"\n{output}"
         ));
@@ -229,7 +234,7 @@ async fn check_yielded_notifications(origin: CellOrigin) -> Result<()> {
     assert_eq!(
         raw_notifications
             .iter()
-            .map(|item| item["call_id"].as_str().unwrap())
+            .map(|item| item["call_id"].as_str().expect("raw notification call ID"))
             .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from(["call-a", "call-b"])
     );
