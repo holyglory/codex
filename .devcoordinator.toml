@@ -77,8 +77,18 @@ CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0
 PYTHONDONTWRITEBYTECODE = "1"
 INSTA_UPDATE = "no"
 [[test.pricing-focused.check]]
+name = "build-integration-fixtures"
+tier = "release"
+timeout_seconds = 7000
+# Focused package selection omits the MCP servers started by Core and TUI tests.
+command = [
+    "cargo", "build", "--locked", "--manifest-path", "codex-rs/Cargo.toml",
+    "-p", "codex-rmcp-client", "--bin", "test_stdio_server", "--bin", "test_streamable_http_server",
+]
+[[test.pricing-focused.check]]
 name = "account-cli-and-status"
 tier = "release"
+requires = ["build-integration-fixtures"]
 timeout_seconds = 27600
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-cli", "-p", "codex-tui", "--no-tests=fail"]
 [[test.pricing-focused.check]]
@@ -94,6 +104,7 @@ command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storag
 [[test.pricing-focused.check]]
 name = "capture-inheritance-and-public-rpc"
 tier = "release"
+requires = ["build-integration-fixtures"]
 timeout_seconds = 27600
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-p", "codex-code-mode-host", "-p", "codex-login", "-E", "package(codex-login) | test(account_profiles::) | test(pre_sampling_compact_falls_back) | test(session::account_routing) | test(local_usage) | test(usage_stats) | test(hook_transcript_path) | test(pre_tool_use) | test(post_tool_use) | test(review_worker_enforces_memory_deadline_and_abandoned_pipe) | test(automatic_reminders) | test(unified_exec_exports_declared_review_context_and_falls_back_when_unavailable) | test(configured_local_coordinator_mcp_calls_register_only_healthy_bound_work) | test(websocket_wake_policy_requires_authenticated_control) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(step_settings::code_mode_notifications::) | test(code_mode_notify_injects_additional_exec_tool_output_into_active_context) | test(code_mode_wait_id_stays_known_after_compaction) | test(task_finish_preserves_notification_budget_and_queued_user_input) | test(normalize_removes_orphan) | test(normalize_preserves_named_function_call_output_without_call_id) | test(normalize_bounds_delayed_exec_notifications_without_rewriting_history) | test(normalize_rejects_named_exec_output_without_producer_budget) | test(approval_review_contributor_skips_existing_guardian_model_call) | test(recovery_preserves_durable_turn_attribution)"]
 [test.stable177-3-workspace]
