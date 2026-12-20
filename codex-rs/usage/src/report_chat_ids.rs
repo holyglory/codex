@@ -29,6 +29,13 @@ const VACANT: Slot = Slot { hash: 0, id: EMPTY };
 const REGION_SLOTS: usize = 1 << 14;
 const MAX_REGIONS: usize = 64;
 const BUFFER_SLOTS: usize = 8192;
+// Below this point a worker is unlikely to amortize its startup cost.
+const PARALLEL_IDS: usize = 1 << 16;
+
+enum Staging {
+    Single,
+    Shared,
+}
 
 // Bound retained heap per process, independently of the checkpoint file
 // budget. Concurrent readers can always bypass a busy index cache.
@@ -146,7 +153,7 @@ impl Index {
         Ok(())
     }
 
-    fn flush(&mut self, pending: &mut Vec<Slot>) -> Result<()> {
+    fn flush(&mut self, pending: &mut Vec<Slot>, check: &impl Fn() -> Result<()>) -> Result<()> {
         for batch in pending.chunks(4096) {
             check()?;
             for &slot in batch {
@@ -157,7 +164,13 @@ impl Index {
         Ok(())
     }
 
-    fn decode(text: &[u8], ends: &[[u8; 4]]) -> Result<Self> {
+    fn decode(
+        text: &[u8],
+        ends: &[[u8; 4]],
+        staging: Staging,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        check()?;
         let text = std::str::from_utf8(text).map_err(|_| invalid("invalid chat prefix ID text"))?;
         check()?;
         // The size is known. Populate the fixed index without per-name text
@@ -170,9 +183,16 @@ impl Index {
         let mask = ids.slots.len() - 1;
         let width = REGION_SLOTS.max(ids.slots.len() / MAX_REGIONS);
         let regions = ids.slots.len() / width;
+        // Two concurrent dictionaries split the original scratch budget.
+        // Small tables can still use their usual per-region buffers.
+        let slots = if matches!(staging, Staging::Shared) && regions > MAX_REGIONS / 2 {
+            BUFFER_SLOTS / 2
+        } else {
+            BUFFER_SLOTS
+        };
         let mut pending = if regions >= 4 {
             (0..regions)
-                .map(|_| Vec::with_capacity(BUFFER_SLOTS))
+                .map(|_| Vec::with_capacity(slots))
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -196,8 +216,8 @@ impl Index {
                 let home = slot.hash as usize & mask;
                 let buffer = &mut pending[home >> width.trailing_zeros()];
                 buffer.push(slot);
-                if buffer.len() == BUFFER_SLOTS {
-                    ids.flush(buffer)?;
+                if buffer.len() == slots {
+                    ids.flush(buffer, check)?;
                 }
             }
             start = end;
@@ -206,7 +226,7 @@ impl Index {
             return Err(invalid("incomplete chat prefix ID text"));
         }
         for buffer in &mut pending {
-            ids.flush(buffer)?;
+            ids.flush(buffer, check)?;
         }
         Ok(ids)
     }
@@ -217,7 +237,7 @@ impl Index {
             + self.text.capacity()
     }
 
-    fn load(cache: &IndexCache, text: &[u8], ends: &[[u8; 4]]) -> Result<Arc<Self>> {
+    fn cached(cache: &IndexCache, text: &[u8], ends: &[[u8; 4]]) -> Result<Option<Arc<Self>>> {
         let same_size = |index: &Arc<Self>| {
             index.text.len() == text.len() && index.offsets.len() == ends.len() + 1
         };
@@ -244,15 +264,21 @@ impl Index {
             }
             if equal && let Some(index) = entries.remove(i) {
                 entries.push_front(Arc::clone(&index));
-                return Ok(index);
+                return Ok(Some(index));
             }
         }
-        let index = Arc::new(Self::decode(text, ends)?);
+        Ok(None)
+    }
+
+    fn remember(self, cache: &IndexCache) -> Result<Arc<Self>> {
+        let index = Arc::new(self);
         check()?;
         if index.allocated() <= MAX_INDEX_BYTES
             && let Ok(mut entries) = cache.try_lock()
         {
-            entries.retain(|entry| !same_size(entry));
+            entries.retain(|entry| {
+                entry.text.len() != index.text.len() || entry.offsets.len() != index.offsets.len()
+            });
             let mut bytes =
                 index.allocated() + entries.iter().map(|e| e.allocated()).sum::<usize>();
             while (entries.len() >= MAX_INDEXES || bytes > MAX_INDEX_BYTES)
@@ -263,6 +289,18 @@ impl Index {
             entries.push_front(Arc::clone(&index));
         }
         Ok(index)
+    }
+
+    fn load(
+        cache: &IndexCache,
+        text: &[u8],
+        ends: &[[u8; 4]],
+        staging: Staging,
+    ) -> Result<Arc<Self>> {
+        if let Some(index) = Self::cached(cache, text, ends)? {
+            return Ok(index);
+        }
+        Self::decode(text, ends, staging, &check)?.remember(cache)
     }
 }
 
@@ -342,15 +380,64 @@ impl Ids {
         put(out, ends.as_flattened())
     }
 
-    pub(super) fn restore(input: &mut &[u8], count: usize) -> Result<Self> {
+    fn encoded<'a>(input: &mut &'a [u8], count: usize) -> Result<(&'a [u8], &'a [[u8; 4]])> {
         let text = take(input)?;
         let (ends, extra) = take(input)?.as_chunks::<4>();
         if !extra.is_empty() || ends.len() != count {
             return Err(invalid("invalid chat prefix ID count"));
         }
-        Ok(Self {
-            prefix: Some(Index::load(&INDEXES, text, ends)?),
+        Ok((text, ends))
+    }
+
+    fn restored(prefix: Arc<Index>) -> Self {
+        Self {
+            prefix: Some(prefix),
             tail: Index::with_capacity(/*expected*/ 128, /*text_bytes*/ 8192),
+        }
+    }
+
+    fn restore(input: &mut &[u8], count: usize, staging: Staging) -> Result<Self> {
+        let (text, ends) = Self::encoded(input, count)?;
+        Ok(Self::restored(Index::load(&INDEXES, text, ends, staging)?))
+    }
+
+    /// Build a large, uncached operation index while the caller restores
+    /// response IDs and checks the packed links. Keep cache access on the
+    /// caller so the two dictionaries never contend with each other.
+    pub(super) fn restore_pair<T>(
+        input: &mut &[u8],
+        operations: usize,
+        responses: usize,
+        restore_links: impl FnOnce(Self, usize) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        let (text, ends) = Self::encoded(input, operations)?;
+        let links = |staging| -> Result<T> {
+            let result = restore_links(Self::restore(input, responses, staging)?, text.len())?;
+            check()?;
+            Ok(result)
+        };
+        if let Some(index) = Index::cached(&INDEXES, text, ends)? {
+            return Ok((Self::restored(index), links(Staging::Single)?));
+        }
+        let cancelled = crate::read_cancel::scoped_check();
+        std::thread::scope(|scope| {
+            if operations >= PARALLEL_IDS
+                && let Ok(worker) = std::thread::Builder::new()
+                    .name("usage-review-ids".into())
+                    .spawn_scoped(scope, || {
+                        Index::decode(text, ends, Staging::Shared, &cancelled)
+                    })
+            {
+                let result = links(Staging::Shared);
+                let index = worker
+                    .join()
+                    .map_err(|_| invalid("chat prefix ID reader failed"))??;
+                let result = result?;
+                return Ok((Self::restored(index.remember(&INDEXES)?), result));
+            }
+            // Small inputs and unavailable workers use the same local build.
+            let index = Index::decode(text, ends, Staging::Single, &check)?.remember(&INDEXES)?;
+            Ok((Self::restored(index), links(Staging::Single)?))
         })
     }
 }

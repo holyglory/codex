@@ -164,6 +164,76 @@ impl Operations {
             return Err(invalid("invalid chat prefix counters"));
         }
         operations.metrics = metrics;
+        // Locate both ID sections without decoding the group JSON yet.
+        // Only the operation index needs the extra reader. The caller can
+        // validate every group and numeric link independently of its names.
+        let mut statistics = *input;
+        for _ in 0..groups {
+            take(input)?;
+        }
+        let (direct, extra) = take(input)?.as_chunks::<6>();
+        let responses = take(input)?;
+        if !extra.is_empty()
+            || direct.len() > MAX_IDS
+            || responses.len() > MAX_IDS
+            || direct.len() < operations.corrections.len()
+        {
+            return Err(invalid("invalid chat prefix dictionaries"));
+        }
+        let (operation_ids, first_missing) = Ids::restore_pair(
+            input,
+            direct.len(),
+            responses.len(),
+            |response_ids, operation_bytes| {
+                let mut remaining = operations.restore_groups(&mut statistics, groups, observed)?;
+                // Every name contributes its length once. Correction names
+                // are already charged and must match exactly after the join.
+                operations.bytes += operation_bytes
+                    .checked_sub(operations.operation_ids.text_bytes())
+                    .ok_or_else(|| invalid("invalid chat prefix correction ID"))?;
+                operations.bytes += response_ids.text_bytes();
+                operations.response_ids = response_ids;
+                operations.restore_links(direct, responses, &mut remaining, bytes)
+            },
+        )?;
+        for id in 0..operations.corrections.len() as u32 {
+            if id.is_multiple_of(4096) {
+                check()?;
+            }
+            if operations.operation_ids.name(id) != operation_ids.name(id) {
+                return Err(invalid("invalid chat prefix correction ID"));
+            }
+        }
+        operations.operation_ids = operation_ids;
+        // A missing ID needs its exact validated text for late work lookup.
+        // These are normally reserved after the observed operations. Revisit
+        // only that suffix instead of allocating a second list of indices.
+        for (index, &[_, _, c, d, e, f]) in direct.iter().enumerate().skip(first_missing) {
+            if index.is_multiple_of(4096) {
+                check()?;
+            }
+            if u32::from_le_bytes([c, d, e, f]) & MISSING != 0 {
+                let name = operations.operation_ids.name(index as u32);
+                operations.bytes += name.len();
+                if operations.bytes > bytes || operations.missing.len() >= metrics {
+                    return Err(invalid("chat prefix operation budget exceeded"));
+                }
+                operations.missing.insert(name.to_owned());
+            }
+        }
+        if operations.observed != observed || operations.bytes != bytes {
+            return Err(invalid("inconsistent chat prefix counters"));
+        }
+        check()?;
+        Ok(operations)
+    }
+
+    fn restore_groups(
+        &mut self,
+        input: &mut &[u8],
+        groups: usize,
+        observed: usize,
+    ) -> Result<Vec<(u64, bool)>> {
         // Keep the remaining count and model flag together. Repeated
         // operations need neither the group labels nor the full ID strings.
         let mut remaining = Vec::with_capacity(groups);
@@ -175,42 +245,26 @@ impl Operations {
             if counts[0] == 0
                 || counts[0] > observed as u64
                 || counts[2..].iter().any(|&count| count > counts[0])
-                || operations
-                    .statistics
-                    .group(dimensions, &mut operations.bytes)
-                    != Some(index as u32)
+                || self.statistics.group(dimensions, &mut self.bytes) != Some(index as u32)
             {
                 return Err(invalid("invalid chat prefix statistics"));
             }
             remaining.push((counts[0], dimensions[3] == Some("model_request")));
-            operations.statistics.groups[index].counts = counts;
+            self.statistics.groups[index].counts = counts;
         }
-        let (direct, extra) = take(input)?.as_chunks::<6>();
-        let responses = take(input)?;
-        if !extra.is_empty()
-            || direct.len() > MAX_IDS
-            || responses.len() > MAX_IDS
-            || direct.len() < operations.corrections.len()
-        {
-            return Err(invalid("invalid chat prefix dictionaries"));
-        }
-        let operation_ids = Ids::restore(input, direct.len())?;
-        let response_ids = Ids::restore(input, responses.len())?;
-        for id in 0..operations.corrections.len() as u32 {
-            if operations.operation_ids.name(id) != operation_ids.name(id) {
-                return Err(invalid("invalid chat prefix correction ID"));
-            }
-        }
-        // Every name contributes its length once, including IDs reserved by
-        // metrics. Corrections paid for their reserved names above. Only an
-        // observed correction or a repeated response incurs another charge.
-        operations.bytes += operation_ids.text_bytes() - operations.operation_ids.text_bytes();
-        operations.bytes += response_ids.text_bytes();
-        operations.operation_ids = operation_ids;
-        operations.response_ids = response_ids;
+        Ok(remaining)
+    }
+
+    fn restore_links(
+        &mut self,
+        direct: &[[u8; 6]],
+        responses: &[u8],
+        remaining: &mut [(u64, bool)],
+        bytes: usize,
+    ) -> Result<usize> {
         // Leave space for a small journal tail without reallocating and
         // copying the entire immutable prefix on its first insertion.
-        operations.responses.reserve(responses.len() + 256);
+        self.responses.reserve(responses.len() + 256);
         for (index, &flags) in responses.iter().enumerate() {
             if index.is_multiple_of(4096) {
                 check()?;
@@ -218,7 +272,7 @@ impl Operations {
             if !matches!(flags, 0 | 2 | 3) {
                 return Err(invalid("invalid chat prefix response flags"));
             }
-            operations.responses.push(Response {
+            self.responses.push(Response {
                 unique: None,
                 total: flags & 1 != 0,
                 referenced: flags & 2 != 0,
@@ -226,8 +280,9 @@ impl Operations {
         }
 
         let mut seen = vec![false; responses.len()];
-        operations.direct.clear();
-        operations.direct.reserve(direct.len() + 1024);
+        self.direct.clear();
+        self.direct.reserve(direct.len() + 1024);
+        let mut first_missing = direct.len();
         for (index, &[a, b, c, d, e, f]) in direct.iter().enumerate() {
             if index.is_multiple_of(4096) {
                 check()?;
@@ -249,18 +304,18 @@ impl Operations {
                 }
                 *count -= 1;
                 model = *is_model;
-                operations.observed += 1;
-                if index < operations.corrections.len() {
-                    operations.bytes += operations.operation_ids.byte_len(index as u32);
+                self.observed += 1;
+                if index < self.corrections.len() {
+                    self.bytes += self.operation_ids.byte_len(index as u32);
                 }
                 if let Some(id) = response {
-                    let entry = operations
+                    let entry = self
                         .responses
                         .get_mut(id as usize)
                         .ok_or_else(|| invalid("invalid chat prefix response link"))?;
                     if seen[id as usize] {
                         entry.unique = None;
-                        operations.bytes += operations.response_ids.byte_len(id);
+                        self.bytes += self.response_ids.byte_len(id);
                     } else {
                         entry.unique = Some(index as u32);
                         seen[id as usize] = true;
@@ -270,20 +325,18 @@ impl Operations {
                 if group != 0
                     || response.is_some()
                     || total
-                    || (!referenced && (missing || index >= operations.corrections.len()))
+                    || (!referenced && (missing || index >= self.corrections.len()))
                 {
                     return Err(invalid("invalid chat prefix reserved ID"));
                 }
                 if missing {
-                    let name = operations.operation_ids.name(index as u32);
-                    operations.bytes += name.len();
-                    operations.missing.insert(name.to_owned());
+                    first_missing = first_missing.min(index);
                 }
             }
-            if operations.bytes > bytes || operations.missing.len() > metrics {
+            if self.bytes > bytes {
                 return Err(invalid("chat prefix operation budget exceeded"));
             }
-            operations.direct.push(Operation {
+            self.direct.push(Operation {
                 observed,
                 group,
                 response,
@@ -292,19 +345,15 @@ impl Operations {
                 referenced,
             });
         }
-        for (matched, response) in seen.into_iter().zip(&operations.responses) {
+        for (matched, response) in seen.into_iter().zip(&self.responses) {
             if !matched && !response.referenced {
                 return Err(invalid("invalid chat prefix reserved response"));
             }
         }
-        if operations.observed != observed
-            || operations.bytes != bytes
-            || remaining.iter().any(|&(n, _)| n != 0)
-        {
+        if remaining.iter().any(|&(n, _)| n != 0) {
             return Err(invalid("inconsistent chat prefix counters"));
         }
-        check()?;
-        Ok(operations)
+        Ok(first_missing)
     }
 }
 

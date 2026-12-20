@@ -18,7 +18,11 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
          ) c(record_id, operation_id, source_sequence, observed_at_ms, phase, activity, classification)",
     ).map_err(query_error)?;
     let range = TimeRange::all();
-    let mut prefix = Operations::for_prefix(&db, range, /*expected_operations*/ 6)?;
+    // Cross the cold index worker threshold with ordinary, unpriced tool
+    // operations. Repeated responses and both reserved corrections must
+    // still contribute exactly their original byte charges.
+    let tools = 1_u64 << 16;
+    let mut prefix = Operations::for_prefix(&db, range, tools + 6)?;
     let add = |ops: &mut Operations, kind: &str, operation_id: &str, response_id: &str| {
         let row = BorrowedOperation {
             operation_id,
@@ -50,6 +54,9 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
     add(&mut prefix, "model_request", "collision-a", "shared")?;
     add(&mut prefix, "model_request", "collision-b", "shared")?;
     add(&mut prefix, "model_request", "later", "later-response")?;
+    for i in 0..tools {
+        add(&mut prefix, "tool", &format!("bulk-{i}"), "tool-response")?;
+    }
     let token = BorrowedMetric {
         record_id: "r",
         observed_at_ms: 20,
@@ -110,6 +117,14 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
             assert_eq!(d.activity, "research");
             Ok(())
         },
+    )?;
+    prefix.observe_token(
+        &BorrowedMetric {
+            operation_id: Some("late-missing"),
+            response_id: None,
+            ..token
+        },
+        |_| Ok(()),
     )?;
     prefix.track_metric(&BorrowedMetric {
         operation_id: Some("gap"),
@@ -177,7 +192,8 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
         missing.append(ids);
         Ok(false)
     })?;
-    assert_eq!(missing, ["missing"]);
+    missing.sort_unstable();
+    assert_eq!(missing, ["late-missing", "missing"]);
     assert_eq!(uncovered, Some(1));
     let counts: (u64, u64) = db
         .query_row(
@@ -187,7 +203,18 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(query_error)?;
-    assert_eq!(counts, (7, 70));
+    assert_eq!(counts, (tools + 7, (tools + 7) * 10));
+    // A changed final ID defeats the warm cache, and the worker must
+    // reject the duplicate even if every numeric link has validated.
+    let mut duplicate = saved.clone();
+    let last = format!("bulk-{}", tools - 1);
+    let offset = duplicate
+        .windows(last.len())
+        .rposition(|name| name == last.as_bytes())
+        .unwrap();
+    duplicate[offset + last.len() - 1] -= 1;
+    assert!(Operations::restore_prefix(&db, range, &mut duplicate.as_slice()).is_err());
+    assert_eq!(restore()?.bytes, prefix.bytes);
     assert!(Operations::restore_prefix(&db, range, &mut &saved[..saved.len() - 1]).is_err());
     db.execute_batch(
         "UPDATE selected_classifications SET source_sequence=3 WHERE operation_id='direct'",
