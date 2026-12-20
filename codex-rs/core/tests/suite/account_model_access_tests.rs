@@ -296,7 +296,7 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
     ];
     let mut created = responses::ev_response_created("primary");
     created["response"]["model"] = json!(ASTRA);
-    let builder = failover_builder(Arc::clone(&home), &server).with_model(ASTRA);
+    let mut builder = failover_builder(Arc::clone(&home), &server).with_model(ASTRA);
     let ws = if matches!(transport, RejectedAudio::WebSocket) {
         Some(responses::start_websocket_server(vec![
             vec![
@@ -360,20 +360,27 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
     Ok(())
 }
 
+#[test_case::test_case(None; "backoff")]
+#[test_case::test_case(Some("1"); "retry_after")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn astra_rearms_only_after_capacity_and_at_the_next_turn() -> Result<()> {
+async fn astra_rearms_only_after_capacity_and_at_the_next_turn(
+    retry_after: Option<&'static str>,
+) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
+    let mut overload = ResponseTemplate::new(/*s*/ 503)
+        .set_body_json(json!({"error":{"code":"server_is_overloaded"}}));
+    if let Some(value) = retry_after {
+        overload = overload.insert_header("Retry-After", value);
+    }
     let mock = responses::mount_response_sequence(&server, vec![
         responses::sse_response(responses::sse(vec![
             responses::ev_response_created("list"),
             responses::ev_function_call("accounts", "account_management", r#"{"action":"list"}"#),
             responses::ev_completed("list"),
         ])),
-        ResponseTemplate::new(/*s*/ 503)
-            .insert_header("Retry-After", "1")
-            .set_body_json(json!({"error":{"code":"server_is_overloaded"}})),
+        overload,
         answer("retried"),
         answer("following"),
     ]).await;
@@ -404,11 +411,13 @@ enum InvalidInput {
     OtherModel,
     Pinned,
     BothAccounts,
+    PartialOutput,
 }
 
 #[test_case::test_case(InvalidInput::UnrelatedField; "unrelated_invalid_value")]
 #[test_case::test_case(InvalidInput::OtherModel; "different_model")]
 #[test_case::test_case(InvalidInput::Pinned; "pinned_account")]
+#[test_case::test_case(InvalidInput::PartialOutput; "never_replay_started_output")]
 #[test_case::test_case(InvalidInput::BothAccounts; "all_accounts_reject")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
@@ -424,11 +433,17 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
     } else {
         (None, "Invalid value: 'input_audio'. Only 'input_text' is supported.")
     };
-    let reject = ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error": {
+    let error = json!({
         "type":"invalid_request_error","code":"invalid_value","param":param,"message":message
-    }}));
+    });
+    let reject = ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error":error}));
     let script = match case {
         InvalidInput::BothAccounts => vec![reject.clone(), reject],
+        InvalidInput::PartialOutput => vec![responses::sse_response(responses::sse(vec![
+            responses::ev_response_created("started"),
+            responses::ev_assistant_message("partial", "Already generated output"),
+            json!({"type":"response.failed","response":{"id":"started","model":ASTRA,"error":error}}),
+        ]))],
         InvalidInput::UnrelatedField | InvalidInput::OtherModel | InvalidInput::Pinned => vec![reject],
     };
     let mock = responses::mount_response_sequence(&server,script).await;
@@ -442,7 +457,7 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
     assert_eq!(error_summaries(&events).len(),1);
     test.codex.shutdown_and_wait().await?;
     let failed: usize = match case {
-        InvalidInput::Pinned => 1,
+        InvalidInput::Pinned | InvalidInput::PartialOutput => 1,
         InvalidInput::BothAccounts => 2,
         InvalidInput::OtherModel | InvalidInput::UnrelatedField => 0,
     };
