@@ -853,7 +853,7 @@ async fn pending_dot_open_respects_escape_and_account_changes() -> Result<()> {
     app.chat_widget.local_settings.tui.animations = false;
     app.chat_widget
         .apply_external_edit("unfinished draft".into());
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut server = start_dot_fixture_server(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
     app.request_dot(
@@ -951,7 +951,7 @@ async fn ctrl_slash_cycles_through_docked_agents_and_recovers_from_dot_open_fail
     app.config.features.enable(Feature::TuiDots)?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut server = start_dot_fixture_server(&app.config).await?;
     let started = server.start_thread(&app.config).await?;
     let parent = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
@@ -997,6 +997,14 @@ async fn ctrl_slash_cycles_through_docked_agents_and_recovers_from_dot_open_fail
 
     server.shutdown().await?;
     Ok(())
+}
+
+pub(super) async fn start_dot_fixture_server(config: &Config) -> Result<AppServerSession> {
+    // The embedded server refreshes models on startup. Keep that unrelated
+    // request from attempting to refresh the synthetic ChatGPT login.
+    let mut config = config.clone();
+    config.model_catalog = Some(codex_models_manager::bundled_models_response()?);
+    crate::start_embedded_app_server_for_picker(&config).await
 }
 
 pub(super) fn seed_dot_login(app: &App) -> String {
@@ -3022,7 +3030,7 @@ pub(super) fn install_fixture_dot(app: &mut App, tui: &mut tui::Tui, client: Cli
 pub(super) async fn connect_fixture_dot(app: &mut App) -> Result<(AppServerSession, Client)> {
     app.config.chatgpt_base_url = "http://127.0.0.1:1".into();
     let _ = seed_dot_login(app);
-    let server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let server = start_dot_fixture_server(&app.config).await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .expect("connect with fixture login");
@@ -3067,7 +3075,7 @@ async fn only_visible_room_files_request_a_preview_and_stale_results_are_ignored
         .await;
     app.config.chatgpt_base_url = format!("{}/backend-api", http.uri());
     seed_dot_login(&app);
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut server = start_dot_fixture_server(&app.config).await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .unwrap();
@@ -3277,7 +3285,7 @@ async fn reconnect_retains_the_publication_identity_of_a_replaced_image() -> Res
     }
     app.config.chatgpt_base_url = http.uri();
     seed_dot_login(&app);
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut server = start_dot_fixture_server(&app.config).await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .expect("connect with fixture login");
