@@ -213,7 +213,12 @@ fn visit(
         return None;
     }
     for &hash in wanted {
-        if keys.binary_search(&(hash as u32).to_be_bytes()).is_ok() {
+        // Pages sort the low words in big-endian order. Compare integers
+        // directly, but always return the caller's full candidate hash.
+        if keys
+            .binary_search_by_key(&(hash as u32), |key| u32::from_be_bytes(*key))
+            .is_ok()
+        {
             candidate(hash)?;
         }
     }

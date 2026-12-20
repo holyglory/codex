@@ -20,9 +20,9 @@ fn small_operation_proofs_preserve_readers_and_reject_cross_group_collisions() -
         let manifest = crate::ManifestStore::new(root.join("manifest.json")).load()?;
         let mut descriptor = load_review_projection(root, &manifest)?.unwrap();
         let template = descriptor.partitions[0].clone();
-        // Four immutable appends and an active tail. The last immutable
-        // key can collide with the first, but only across filter groups.
-        let current = 16;
+        // Nine filters span two marker batches. The final immutable key
+        // can collide with the first across batches, before the active tail.
+        let current = 36;
         for partition in 1..=current {
             let mut part = template.clone();
             part.partition = partition;
@@ -46,7 +46,7 @@ fn small_operation_proofs_preserve_readers_and_reject_cross_group_collisions() -
         let mut writer = Writer::acquire(root)?.unwrap();
         let mut index = Index::default();
         let parts = &descriptor.partitions;
-        for end in [4, 8, 12, 16] {
+        for end in (4..parts.len()).step_by(4) {
             let plan = index.refresh_operation_proofs(
                 &mut writer,
                 &parts[..end],
@@ -58,17 +58,19 @@ fn small_operation_proofs_preserve_readers_and_reject_cross_group_collisions() -
         }
         writer.publish(&mut index)?;
         let previous = storage::load(root).unwrap();
-        assert_eq!(previous.operation_proofs.len(), 4);
+        assert_eq!(previous.operation_proofs.len(), 9);
         let selection = |index: &Index| Selection {
             operation_proofs: index.operation_proofs.clone(),
             ..Selection::default()
         };
         let old = selection(&previous);
         let pinned = old.operation_filter(root, &descriptor).unwrap();
-        let expected = (0..=current)
+        let mut expected = (0..=current)
             .filter(|&id| !duplicate || id != current - 1)
             .map(|id| format!("operation-{id}"))
             .collect::<Vec<_>>();
+        // Repeated probes must preserve both positions for exact lookup.
+        expected.push("operation-0".into());
         let verify = |selected: &Selection| {
             let mut ids = expected.clone();
             ids.push("absent".into());
@@ -106,7 +108,7 @@ fn small_operation_proofs_preserve_readers_and_reject_cross_group_collisions() -
             continue;
         }
         assert_eq!(published.operation_proofs.len(), 1);
-        let mut sources = parts[..16]
+        let mut sources = parts[..current as usize]
             .iter()
             .map(|p| p.operation_index_file.clone())
             .collect::<Vec<_>>();

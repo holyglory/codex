@@ -71,6 +71,13 @@ fn dense_probes_share_bounded_reads_and_keep_page_boundaries() {
     let mut queries = Vec::new();
     let mut expected = Vec::new();
     for (index, page) in pages.iter().enumerate() {
+        if index == 1 {
+            // Immediately above page zero's last key, this full hash routes
+            // to page one and collides with its final low word.
+            let alias = u64::from(page.last as u32);
+            queries.push(alias);
+            expected.push(alias);
+        }
         if index != 2 {
             queries.extend([page.last - 1, page.last, page.last]);
             expected.extend([page.last, page.last]);

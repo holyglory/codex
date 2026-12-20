@@ -9,7 +9,7 @@ use std::time::Instant;
 use super::Descriptor;
 use super::Index;
 use super::Selection;
-use super::blocks::read_ordered;
+use super::blocks::read_markers;
 use super::proof::KeyRows;
 use super::proof::Proof;
 use super::proof::SCAN_BUDGET;
@@ -40,19 +40,19 @@ impl Proof {
         self.filter.pin_sources(root)
     }
 
-    fn cover_addresses(sources: &[String], remaining: &mut HashSet<&str>) -> bool {
+    fn cover_addresses(&self, sources: &[impl AsRef<str>], remaining: &mut HashSet<&str>) -> bool {
         // A retired file can only add false positives. Replace the group
         // once most of its inputs are obsolete to bound stale storage.
         if sources
             .iter()
-            .filter(|name| remaining.contains(name.as_str()))
+            .filter(|name| remaining.contains(name.as_ref()))
             .count()
-            < sources.len().div_ceil(2)
+            < self.filter.source_count.div_ceil(2)
         {
             return false;
         }
         for name in sources {
-            remaining.remove(name.as_str());
+            remaining.remove(name.as_ref());
         }
         true
     }
@@ -134,7 +134,7 @@ impl Index {
                 return false;
             };
             let before = remaining.len();
-            if !Proof::cover_addresses(&sources, &mut remaining) {
+            if !proof.cover_addresses(&sources, &mut remaining) {
                 return false;
             }
             // Merge only disjoint, fully live groups. Each input must
@@ -197,18 +197,31 @@ impl Selection {
             return None;
         }
         let mut groups = Vec::new();
-        // Overlap the independent marker opens. Reconcile replacements and
-        // retired addresses in the same order as the pinned descriptor.
-        let proofs = self.operation_proofs.iter().collect::<Vec<_>>();
+        // Queue only references into the pinned inventory, never batches of
+        // decoded marker strings. Retired addresses still count toward the
+        // original group size when reconciling proofs in descriptor order.
+        let inventory = remaining.clone();
         let profile = ReportProfile::preparation();
         profile
             .stage("operation_proof_sources", || {
-                read_ordered(
-                    &proofs,
-                    |&proof, emit| emit((proof, proof.addresses(root))),
-                    |(proof, entry)| {
-                        if let Some((pin, sources)) = entry
-                            && Proof::cover_addresses(&sources, &mut remaining)
+                read_markers(
+                    &self.operation_proofs,
+                    |proof| {
+                        // Keep each queued result within the writer's bound.
+                        if proof.filter.source_count > GROUP {
+                            return Ok(None);
+                        }
+                        Ok(proof.addresses(root).map(|(pin, sources)| {
+                            let live = sources
+                                .iter()
+                                .filter_map(|name| inventory.get(name.as_str()).copied())
+                                .collect::<Vec<_>>();
+                            (proof, pin, live)
+                        }))
+                    },
+                    |entry| {
+                        if let Some((proof, pin, live)) = entry
+                            && proof.cover_addresses(&live, &mut remaining)
                         {
                             groups.push((proof, pin));
                         }
@@ -263,6 +276,9 @@ impl OperationFilter<'_> {
     pub(crate) fn retain_candidates(&self, ids: &mut Vec<String>) {
         let mut hashes = ids.iter().map(|id| id_hash(id)).collect::<Vec<_>>();
         hashes.sort_unstable();
+        // A hit retains every original ID with this hash for exact lookup.
+        // Only the operation candidate set can share a probe on collision.
+        hashes.dedup();
         let mut possible = HashSet::new();
         let proofs = self.groups.iter().map(|(proof, _pin)| *proof);
         let profile = ReportProfile::preparation();
