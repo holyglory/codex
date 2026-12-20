@@ -440,7 +440,7 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     let compare = |filter: &UsageFilter| -> Result<bool> {
         let reader = UsageReader::open_at(root)?;
         assert_eq!(reader.manifest().retired_observations, HISTORY as u64 + 1);
-        let range = TimeRange::from_millis(/*start_ms*/ 0, 10 * DAY)?;
+        let range = TimeRange::from_millis(/*start_ms*/ 0, 11 * DAY)?;
         let db = crate::duckdb_connection::open_read_in_memory(
             crate::duckdb_connection::ReadBudget::Report,
         )
@@ -474,7 +474,7 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     let proof = storage::load(root).unwrap().proof.unwrap();
     assert!(proof.covers(11 * DAY));
     let file = root.join("segments").join(&proof.filter.file);
-    let selected = proof.select(root, /*append_start*/ 1, &[]).unwrap();
+    let selected = proof.select(root, &[]).unwrap();
     fs::write(&file, b"incomplete")?;
     assert!(!compare(&both)?);
     assert!(!maintain(root)?);
@@ -489,13 +489,29 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     assert!(compare(&both)?);
     publisher.publish_batch(limits)?;
     assert!(compare(&both)?);
+    // At this earlier, fixed endpoint the newest publication disappears
+    // from the scan. Count reuse must still check its IDs against history.
+    let before_append = || -> Result<bool> {
+        let reader = UsageReader::open_at(root)?;
+        let range = TimeRange::from_millis(/*start_ms*/ 0, 10 * DAY)?;
+        let sources = crate::report_sources::Sources::for_window(&reader, range, &both)?;
+        let selected = sources.clustered.unwrap();
+        let excluded = selected.bounded_contribution_tail().unwrap().last().unwrap();
+        assert_eq!(excluded.min_observed_at_ms, range.end_ms());
+        assert!(!selected.contributions.contains(&excluded.file));
+        Ok(exact_record_ids(&reader, &selected))
+    };
+    journal.append_record(token("fresh", 10 * DAY, "second"))?;
+    publisher.publish_batch(limits)?;
+    assert!(before_append()?);
     // An expired ID can legitimately be admitted again. Its newer copy
     // only wins where the older copy is outside the requested dimensions.
-    journal.append_record(token("reused", 8 * DAY, "second"))?;
+    journal.append_record(token("reused", 10 * DAY, "second"))?;
     assert!(!compare(&both)?);
     publisher.publish_batch(limits)?;
     assert!(!compare(&UsageFilter::default().for_thread("second"))?);
-    for n in 0..6 {
+    assert!(!before_append()?);
+    for n in 0..5 {
         journal.append_record(token(&format!("more-{n}"), 8 * DAY, "first"))?;
         publisher.publish_batch(limits)?;
     }
@@ -636,6 +652,29 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let expected = reader.performance_review(all, &thread)?;
     let appended = selection(&root, &current, all, &thread).unwrap();
     assert_eq!(appended.contributions.len(), 9);
+    // The first read ends exactly where the append starts. Retain the
+    // immutable generation even though all eight new files were pruned.
+    let fixed = TimeRange::from_millis(/*start_ms*/ 0, /*end_ms*/ 1_180)?;
+    let bounded = UsageReader::open_for_review(directory.path())?;
+    let check_fixed = || -> Result<()> {
+        let sources = crate::report_sources::Sources::for_window(&bounded, fixed, &thread)?;
+        let selected = sources.clustered.unwrap();
+        assert!(!selected.full_contribution_window());
+        assert_eq!(selected.contributions, first.contributions);
+        assert_eq!(
+            selected.bounded_contribution_tail(),
+            Some(&current.contribution_fragments[8..])
+        );
+        Ok(())
+    };
+    check_fixed()?;
+    assert!(bounded.review_index.as_ref().unwrap().get().is_some());
+    let mut invalid = current.clone();
+    let fragment = invalid.contribution_fragments.last_mut().unwrap();
+    fragment.max_observed_at_ms = fragment.min_observed_at_ms - 1;
+    let invalid = selection(&root, &invalid, fixed, &thread).unwrap();
+    assert_eq!(invalid.bounded_contribution_tail(), None);
+    drop(invalid);
     let mut mixed = projected;
     mixed.extend_from_slice(&appended.contributions[1..]);
     assert_eq!(
@@ -675,6 +714,16 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     }
     assert_eq!(fs::read(root.join("clustered-review.json"))?, published);
     assert!(!maintain(&root)?);
+    check_fixed()?;
+    // The same lease must recompute bounds when a different window cuts
+    // into the first run. A new reader sees the newly clustered append.
+    let narrower = crate::report_sources::Sources::for_window(&bounded, window, &thread)?;
+    assert_eq!(narrower.clustered.unwrap().bounded_contribution_tail(), None);
+    assert_eq!(
+        bounded.performance_review(fixed, &thread)?,
+        reader.performance_review(fixed, &thread)?
+    );
+    drop(bounded);
     assert_eq!(
         UsageReader::open_at(&root)?.performance_review(all, &thread)?,
         expected

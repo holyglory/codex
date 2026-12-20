@@ -61,7 +61,6 @@ pub(super) struct Proof {
 
 pub(super) struct Selected {
     proof: Proof,
-    append_start: usize,
     _pin: File,
 }
 
@@ -298,19 +297,13 @@ impl Proof {
         })
     }
 
-    pub(super) fn select(
-        mut self,
-        root: &Path,
-        append_start: usize,
-        tail: &[Fragment],
-    ) -> Option<Selected> {
+    pub(super) fn select(mut self, root: &Path, tail: &[Fragment]) -> Option<Selected> {
         for fragment in tail {
             self.through = self.through.min(fragment.min_observed_at_ms);
         }
         let pin = self.filter.pin(root)?;
         Some(Selected {
             proof: self,
-            append_start,
             _pin: pin,
         })
     }
@@ -318,10 +311,10 @@ impl Proof {
     /// Every appended row is still admitted at the reader's cutoff, so
     /// publication and journal reconciliation already cover append-to-append
     /// reuse. Check for reuse of an older ID across the index boundary.
-    pub(super) fn excludes_append(
+    pub(super) fn excludes_append<'a>(
         &self,
         root: &Path,
-        files: &[String],
+        files: impl IntoIterator<Item = &'a String>,
         journal: &[UsageRecord],
     ) -> Option<()> {
         let mut hashes = journal
@@ -329,11 +322,11 @@ impl Proof {
             .map(|row| id_hash(&row.id))
             .collect::<Vec<_>>();
         let profile = ReportProfile::preparation();
-        if !files.is_empty() {
-            let sources = files
-                .iter()
-                .map(|file| (file.as_str(), KeyRows::Append))
-                .collect::<Vec<_>>();
+        let sources = files
+            .into_iter()
+            .map(|file| (file.as_str(), KeyRows::Append))
+            .collect::<Vec<_>>();
+        if !sources.is_empty() {
             profile
                 .stage("record_id_tail", || {
                     read_tail(root, &sources, "record_id", MAX_APPEND_ROWS, &mut hashes)
@@ -355,28 +348,25 @@ impl Proof {
     }
 }
 
-/// Check the still-unclustered suffix and the already reconciled journal
-/// before ReportQuery takes the selected file vectors. Never use a partial
-/// proof to suppress the normal first-write winner selection.
+/// Check the entire unclustered append and the reconciled journal. Even a
+/// wholly excluded fragment can reuse a historical ID, invalidating a count
+/// derived from lifetime totals. Never rely on the time-pruned query files.
 pub(crate) fn exact_record_ids(reader: &UsageReader, selected: &Selection) -> bool {
-    let Some(Selected {
-        proof,
-        append_start,
-        ..
-    }) = &selected.proof
-    else {
+    let Some(tail) = &selected.contribution_tail else {
+        return false;
+    };
+    let Some(Selected { proof, .. }) = &tail.proof else {
         return false;
     };
     let Some(cutoff) = reader.manifest.raw_admission_cutoff_at_ms else {
         return false;
     };
     proof.covers(cutoff)
-        && selected
-            .contributions
-            .get(*append_start..)
-            .is_some_and(|files| {
-                proof
-                    .excludes_append(&reader.root, files, &reader.records)
-                    .is_some()
-            })
+        && proof
+            .excludes_append(
+                &reader.root,
+                tail.fragments.iter().map(|fragment| &fragment.file),
+                &reader.records,
+            )
+            .is_some()
 }

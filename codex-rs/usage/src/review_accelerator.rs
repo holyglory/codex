@@ -118,7 +118,7 @@ pub(crate) struct Selection {
     pub(crate) operations: Vec<String>,
     pub(crate) contributions: Vec<String>,
     pins: Vec<File>,
-    proof: Option<proof::Selected>,
+    contribution_tail: Option<ContributionTail>,
     operation_proofs: Vec<proof::Proof>,
     measurements: measurements::Inputs,
     timelines: timeline::Inputs,
@@ -128,6 +128,14 @@ pub(crate) struct Selection {
     replay: Option<std::sync::Arc<prefix::tests::Replay>>,
     classifications: Option<String>,
     full_contribution_window: bool,
+}
+
+/// Keep the entire canonical append together with its proof. The query's
+/// file list can omit fragments outside its range and is consumed separately.
+struct ContributionTail {
+    fragments: Vec<Fragment>,
+    base_in_window: bool,
+    proof: Option<proof::Selected>,
 }
 
 /// A replacement or retirement invalidates only runs using that input. The
@@ -232,7 +240,7 @@ impl Index {
         } else {
             self.paged_tail(root, pages, &mut selected.pins)?
         };
-        selected.finish(root, self, descriptor, &tail, range, filter)
+        selected.finish(root, self, descriptor, tail, range, filter)
     }
 }
 
@@ -339,7 +347,7 @@ pub(crate) fn for_reader(
     let selected = index
         .clone()
         .select(root, descriptor, pages, range, filter)?;
-    if selected.full_contribution_window()
+    if (selected.full_contribution_window() || selected.bounded_contribution_tail().is_some())
         && let Some(pinned) = PinnedIndex::retain(root, index)
     {
         // A racing first request can win. Never hold a lock across I/O
@@ -377,12 +385,19 @@ impl Selection {
         self.full_contribution_window
     }
 
+    /// Only a nonempty clustered base wholly within the window permits
+    /// subtracting excluded rows from lifetime totals using the append alone.
+    pub(crate) fn bounded_contribution_tail(&self) -> Option<&[Fragment]> {
+        let tail = self.contribution_tail.as_ref()?;
+        tail.base_in_window.then_some(tail.fragments.as_slice())
+    }
+
     fn finish(
         mut self,
         root: &Path,
         mut index: Index,
         descriptor: &Descriptor,
-        tail: &[Fragment],
+        tail: Vec<Fragment>,
         range: TimeRange,
         filter: &UsageFilter,
     ) -> Option<Self> {
@@ -398,10 +413,12 @@ impl Selection {
         if self.pins.is_empty() {
             return None;
         }
-        self.full_contribution_window = !(index.contributions.is_empty() && tail.is_empty())
-            && index.contributions.iter().all(|run| {
-                range.start_ms() <= run.first && run.first <= run.last && run.last < range.end_ms()
-            })
+        let runs_in_window = index.contributions.iter().all(|run| {
+            range.start_ms() <= run.first && run.first <= run.last && run.last < range.end_ms()
+        });
+        let base_in_window = runs_in_window && !index.contributions.is_empty();
+        self.full_contribution_window = runs_in_window
+            && !(index.contributions.is_empty() && tail.is_empty())
             && tail.iter().all(|fragment| {
                 range.start_ms() <= fragment.min_observed_at_ms
                     && fragment.min_observed_at_ms <= fragment.max_observed_at_ms
@@ -437,15 +454,10 @@ impl Selection {
             .into_iter()
             .map(|run| run.file)
             .collect();
-        if tail.len() <= MAX_PARQUET_FILES {
-            self.proof = index
-                .proof
-                .and_then(|proof| proof.select(root, self.contributions.len(), tail));
-        }
         if tail.len() > MAX_PARQUET_FILES {
             // Recover existing validated compactions for the unbuilt suffix.
             // Never reopen hundreds of thousands of fragments unnecessarily.
-            if let Some(files) = crate::review_compaction::select_fragments(root, tail, range) {
+            if let Some(files) = crate::review_compaction::select_fragments(root, &tail, range) {
                 self.contributions
                     .extend(files.into_iter().map(|(file, _)| file));
                 return Some(self);
@@ -459,6 +471,15 @@ impl Selection {
                 })
                 .map(|f| f.file.clone()),
         );
+        if tail.len() <= MAX_PARQUET_FILES
+            && tail.iter().all(|f| f.min_observed_at_ms <= f.max_observed_at_ms)
+        {
+            self.contribution_tail = Some(ContributionTail {
+                proof: index.proof.and_then(|proof| proof.select(root, &tail)),
+                fragments: tail,
+                base_in_window,
+            });
+        }
         Some(self)
     }
 }
