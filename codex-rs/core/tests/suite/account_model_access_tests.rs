@@ -235,24 +235,24 @@ fn assert_astra_probe(request: &Value) {
     use base64::engine::general_purpose::STANDARD;
 
     assert_eq!(request["model"], ASTRA);
-    let inputs = request["input"].as_array().unwrap();
+    let inputs = request["input"].as_array().expect("Responses input array");
     let message = inputs.last().expect("expected the audio probe");
     assert_eq!(message["role"], "user");
-    let content = message["content"].as_array().unwrap();
+    let content = message["content"].as_array().expect("audio message content array");
     assert_eq!(content.len(), 1);
     assert_eq!(content[0]["type"], "input_audio");
     let encoded = content[0]["audio_url"]
         .as_str()
         .and_then(|url| url.strip_prefix("data:audio/wav;base64,"))
         .expect("inline WAV");
-    let wav = STANDARD.decode(encoded).unwrap();
+    let wav = STANDARD.decode(encoded).expect("base64 WAV payload");
     assert!(wav.len() >= 44);
     assert_eq!(&wav[..4], b"RIFF");
     assert_eq!(&wav[8..16], b"WAVEfmt ");
     assert_eq!(&wav[20..24], &[1, 0, 1, 0]);
     assert_eq!(&wav[32..40], b"\x02\x00\x10\x00data");
-    let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
-    let bytes = u32::from_le_bytes(wav[40..44].try_into().unwrap());
+    let rate = u32::from_le_bytes(wav[24..28].try_into().expect("four-byte WAV sample rate"));
+    let bytes = u32::from_le_bytes(wav[40..44].try_into().expect("four-byte WAV data length"));
     assert!(rate > 0);
     assert_eq!(bytes * 5, rate * 2);
     assert_eq!(wav.len(), 44 + bytes as usize);
