@@ -18,6 +18,7 @@ use rustix::fs::fadvise;
 use super::Index;
 use super::Run;
 use super::blocks;
+use super::proof::Proof;
 use crate::UsageTotals;
 use crate::review_state::invalid;
 
@@ -26,6 +27,9 @@ const MAX_FILES_PER_KIND: usize = 256;
 const MAX_CHATS: usize = 16;
 const HINT_BUDGET: u64 = 256 << 20;
 const FILTER_BUDGET: u64 = 128 << 20;
+const CHAT_HINT_TIME: Duration = Duration::from_millis(/*millis*/ 8);
+const CHAT_OPERATION_BUDGET: u64 = 32 << 20;
+const MAX_CHAT_OPERATION_FILES: usize = 16;
 const SUFFIX_BUDGET: u64 = 32 << 20;
 const MAX_SUFFIX_PARTITIONS: usize = 6;
 const DIRECTORY_BUDGET: u64 = 8 << 20;
@@ -51,6 +55,17 @@ pub(crate) fn prefetch_existing(root: &Path, totals: &BTreeMap<String, UsageTota
     if let Some(index) = super::storage::load(root) {
         prefetch(root, &index, totals, &[], deadline);
     }
+}
+
+/// Queue reads in the kernel only. A foreground request cannot spend the
+/// maintenance time budget, wait for a worker or depend on hint success.
+pub(super) fn hint_chat_proofs(root: &Path, record: Option<&Run>, operations: &[Proof]) {
+    let mut hints = Hints {
+        deadline: Instant::now() + CHAT_HINT_TIME,
+        remaining: FILTER_BUDGET,
+        request: |file: &File, offset, len| fadvise(file, offset, Some(len), Advice::WillNeed),
+    };
+    hints.chat_filters(root, record, operations.iter().map(|proof| &proof.filter));
 }
 
 pub(super) fn prefetch(
@@ -125,6 +140,23 @@ struct Hints<F> {
 impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
     fn available(&self) -> bool {
         self.remaining > 0 && Instant::now() < self.deadline && crate::read_cancel::check().is_ok()
+    }
+
+    fn chat_filters<'a>(
+        &mut self,
+        root: &Path,
+        record: Option<&Run>,
+        operations: impl Iterator<Item = &'a Run>,
+    ) {
+        // The record probe will start its own reads next. Give the smaller
+        // operation filters an early start without crowding out that probe.
+        let operations = operations
+            .take(MAX_CHAT_OPERATION_FILES)
+            .map(|run| (run, 0..run.data_bytes()));
+        self.advise(root, operations, CHAT_OPERATION_BUDGET);
+        if let Some(run) = record {
+            self.advise(root, std::iter::once((run, 0..run.data_bytes())), self.remaining);
+        }
     }
 
     fn issue(&mut self, file: &File, range: Range<u64>) -> u64 {

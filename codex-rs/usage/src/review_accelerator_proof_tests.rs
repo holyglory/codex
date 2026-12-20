@@ -84,6 +84,8 @@ fn dense_probes_share_bounded_reads_and_keep_page_boundaries() {
         }
     }
     queries.push(u64::MAX);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    assert!(may_span_filter(&pages, queries.len() as u64));
     let mut reads = Vec::new();
     let limit = MAX_READ_PAGES * PAGE_BYTES;
     let size = bytes.len() as u64;
@@ -107,6 +109,8 @@ fn sparse_probes_skip_distant_pages_and_reject_late_damage() {
     let (pages, mut bytes) = filter(last);
     let size = bytes.len() as u64;
     let queries = [pages[0].last, pages[last].last];
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    assert!(!may_span_filter(&pages, queries.len() as u64));
     let mut reads = Vec::new();
     assert_eq!(
         collect(&pages, size, &bytes, &queries, &mut reads),
@@ -134,6 +138,14 @@ fn sparse_probes_skip_distant_pages_and_reject_late_damage() {
 fn consecutive_probes_recheck_each_file_and_search_new_keys_in_verified_bytes() {
     let (pages, data) = filter(/*full_pages*/ 2);
     let cache = Mutex::default();
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        // Two requests can enter before the first has verified any bytes.
+        // Only one should queue the optional read-ahead.
+        let mut cold = VerifiedPages::default();
+        assert!(cold.claim_hints());
+        assert!(!cold.claim_hints());
+    }
     let reads = AtomicUsize::new(0);
     let lookup = |queries: &[u64], confirm: &mut dyn FnMut() -> Option<()>| {
         let mut plan = Plan {
@@ -171,6 +183,8 @@ fn consecutive_probes_recheck_each_file_and_search_new_keys_in_verified_bytes() 
         Some(())
     };
     assert_eq!(lookup(&[a, b], &mut confirm), Some(vec![a, b, a, b]));
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    assert!(!cache.lock().unwrap().claim_hints());
     assert_eq!(reads.swap(/*val*/ 0, Ordering::Relaxed), 2);
     assert_eq!(lookup(&[a - 1, b], &mut confirm), Some(vec![b, b]));
     assert_eq!(reads.swap(/*val*/ 0, Ordering::Relaxed), 0);

@@ -9,31 +9,32 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let mut writer = storage::Writer::acquire(root)?.unwrap();
-    let run = writer.write_run(
-        storage::Contents::IdFilter,
-        &mut ["source.parquet".into()],
-        /*rows*/ 1,
-        /*first*/ 1,
-        /*last*/ 1,
-        |path| {
-            crate::storage_file::create_new(path)?.set_len(3 * CHUNK_BYTES)?;
-            Ok(())
-        },
-    )?;
+    let mut filter = |source: &str, bytes| {
+        writer.write_run(
+            storage::Contents::IdFilter,
+            &mut [source.into()],
+            /*rows*/ 1,
+            /*first*/ 1,
+            /*last*/ 1,
+            |path| {
+                crate::storage_file::create_new(path)?.set_len(bytes)?;
+                Ok(())
+            },
+        )
+    };
+    let run = filter("source.parquet", CHAT_OPERATION_BUDGET + CHUNK_BYTES)?;
+    let records = filter("records.parquet", CHUNK_BYTES)?;
     drop(writer);
 
     // Record requested ranges without making any assumptions about how
     // much data a particular filesystem decides to keep in cache.
-    let hints = |deadline, after_marker: &mut dyn FnMut()| {
+    let hints = |deadline| {
         let mut observed = Vec::new();
         let mut hints = Hints {
             deadline,
             remaining: HINT_BUDGET,
             request: |_: &File, offset, len: NonZeroU64| {
                 observed.push((offset, len.get()));
-                if observed.len() == 1 {
-                    after_marker();
-                }
                 Ok(())
             },
         };
@@ -44,20 +45,47 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
         );
         observed
     };
-    assert!(hints(Instant::now(), &mut || {}).is_empty());
+    assert!(hints(Instant::now()).is_empty());
     let deadline = Instant::now() + Duration::from_secs(/*secs*/ 30);
     assert_eq!(
-        hints(deadline, &mut || {}),
+        hints(deadline),
         [
             (0, MARKER_BYTES),
             (CHUNK_BYTES, CHUNK_BYTES),
             (2 * CHUNK_BYTES, 7),
         ]
     );
+    // Both families share one foreground allowance. The oversized operation
+    // filter must leave space for the record probe, charging both markers.
+    let chat = |remaining, after_marker: &mut dyn FnMut()| {
+        let mut requested = Vec::new();
+        let mut hints = Hints {
+            deadline,
+            remaining,
+            request: |_: &File, offset, len: NonZeroU64| {
+                requested.push((offset, len.get()));
+                if requested.len() == 1 {
+                    after_marker();
+                }
+                Ok(())
+            },
+        };
+        hints.chat_filters(root, Some(&records), std::iter::once(&run));
+        requested
+    };
+    let mut expected = vec![(0, MARKER_BYTES)];
+    expected.extend(
+        (0..CHAT_OPERATION_BUDGET / CHUNK_BYTES).map(|index| (index * CHUNK_BYTES, CHUNK_BYTES)),
+    );
+    expected.extend([(0, MARKER_BYTES), (0, 7)]);
+    assert_eq!(
+        chat(CHAT_OPERATION_BUDGET + 2 * MARKER_BYTES + 7, &mut || {}),
+        expected
+    );
     let (started, ready) = std::sync::mpsc::sync_channel(/*bound*/ 0);
     let (resume, wait) = std::sync::mpsc::sync_channel(/*bound*/ 0);
     let (guard, read) = crate::cancellable_read(move || {
-        hints(deadline, &mut || {
+        chat(FILTER_BUDGET, &mut || {
             started.send(()).unwrap();
             wait.recv().unwrap();
         })
@@ -70,7 +98,11 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
         assert_eq!(worker.join().unwrap(), Some(vec![(0, MARKER_BYTES)]));
     });
     std::fs::write(root.join("segments").join(&run.file), b"replaced")?;
-    assert!(hints(deadline, &mut || {}).is_empty());
+    assert!(hints(deadline).is_empty());
+    assert_eq!(
+        chat(FILTER_BUDGET, &mut || {}),
+        [(0, MARKER_BYTES), (0, CHUNK_BYTES)]
+    );
     Ok(())
 }
 

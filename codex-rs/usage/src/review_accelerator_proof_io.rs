@@ -27,13 +27,26 @@ const MAX_GAP_PAGES: usize = 8;
 // per process, with no files, pins or query-specific answers in the cache.
 const MAX_CACHED_PAGES: usize = (128 << 20) / PAGE_BYTES;
 
+static CACHE: LazyLock<Mutex<VerifiedPages>> = LazyLock::new(Mutex::default);
+
 #[derive(Default)]
 struct VerifiedPages {
     pages: HashMap<String, Arc<[u8]>>,
     order: VecDeque<String>,
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    hinted: bool,
 }
 
 impl VerifiedPages {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    fn claim_hints(&mut self) -> bool {
+        if self.hinted || !self.pages.is_empty() {
+            return false;
+        }
+        self.hinted = true;
+        true
+    }
+
     fn insert(&mut self, checksum: &str, bytes: &[u8]) {
         if self.pages.contains_key(checksum) {
             return;
@@ -60,6 +73,63 @@ struct Plan<'a> {
     ranges: Vec<Range<'a>>,
 }
 
+// Each candidate can require one page plus at most one coalesced gap
+// to its predecessor. Let sparse probes fetch only their actual ranges.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn may_span_filter(pages: &[Page], candidates: u64) -> bool {
+    let gaps = candidates.saturating_sub(1).saturating_mul(MAX_GAP_PAGES as u64);
+    !pages.is_empty() && candidates.saturating_add(gaps) >= pages.len() as u64
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+impl super::Selection {
+    /// Operation aliases are known only after the chat fold. Let their
+    /// immutable filters start arriving while this worker checks record IDs.
+    /// Advice is opportunistic and never contributes to a proof.
+    pub(crate) fn hint_cold_chat_proofs(
+        &self,
+        reader: &crate::UsageReader,
+        thread: &str,
+        range: crate::TimeRange,
+        profile: &crate::report::ReportProfile<'_>,
+    ) -> crate::Result<()> {
+        if self.bounded_contribution_tail().is_none()
+            || reader
+                .manifest
+                .thread_totals
+                .get(thread)
+                .is_none_or(|row| row.records < 200_000)
+            || check().is_err()
+            || !CACHE.try_lock().is_ok_and(|mut cache| cache.claim_hints())
+        {
+            return Ok(());
+        }
+        let record = self.contribution_tail.as_ref().and_then(|tail| {
+            let proof = &tail.proof.as_ref()?.proof;
+            let cutoff = reader.manifest.raw_admission_cutoff_at_ms?;
+            // Fragments have no row counts. The difference can include
+            // already clustered appends, so use it only to size advice.
+            let mut candidates = reader.records.len() as u64;
+            if !tail.fragments.is_empty() {
+                let published = reader.manifest.snapshot_totals.records;
+                candidates = candidates.saturating_add(published.saturating_sub(proof.filter.rows));
+            }
+            (reader.manifest.retired_observations != 0
+                && range.start_ms() < cutoff
+                && may_span_filter(&proof.pages, candidates)
+                && proof.covers(cutoff))
+                .then_some(&proof.filter)
+        });
+        if record.is_none() && self.operation_proofs.is_empty() {
+            return Ok(());
+        }
+        profile.stage("chat_proof_hints", || {
+            super::super::warm::hint_chat_proofs(&reader.root, record, &self.operation_proofs);
+            Ok(())
+        })
+    }
+}
+
 impl Proof {
     pub(in crate::review_accelerator) fn probe<'a>(
         root: &Path,
@@ -67,7 +137,6 @@ impl Proof {
         hashes: &[u64],
         mut candidate: impl FnMut(u64) -> Option<()>,
     ) -> Option<()> {
-        static CACHE: LazyLock<Mutex<VerifiedPages>> = LazyLock::new(Mutex::default);
         let mut plan = Plan {
             cache: &CACHE,
             ranges: Vec::new(),

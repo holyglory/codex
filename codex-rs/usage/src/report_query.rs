@@ -230,6 +230,24 @@ impl ReportQuery {
         } else {
             None
         };
+        let complete_contributions = reader.manifest.retired_review_contributions == 0
+            && descriptor.as_ref().is_some_and(|value| {
+                value.complete_from_sequence == 1
+                    && value.retired_contribution_rows == 0
+                    && value.contribution_rollup_files.is_empty()
+            });
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+        if !background
+            && matches!(materialization, Materialization::Foreground)
+            && uncorrected
+            && complete_contributions
+            && let Some(selected) = &clustered
+            && selected.operations.len() <= MAX_PARQUET_FILES
+            && let Some(thread) = filter.thread_id.as_deref()
+            && reader.can_read_metadata_summary(filter)
+        {
+            selected.hint_cold_chat_proofs(reader, thread, range, &profile)?;
+        }
         let exact_record_ids = profile.stage("record_id_coverage", || {
             Ok(reader.manifest.retired_observations == 0
                 || reader
@@ -311,12 +329,6 @@ impl ReportQuery {
                         && value.retired_operation_rows == 0
                         && value.operation_rollup_files.is_empty()))
         });
-        let complete_contributions = reader.manifest.retired_review_contributions == 0
-            && descriptor.as_ref().is_some_and(|value| {
-                value.complete_from_sequence == 1
-                    && value.retired_contribution_rows == 0
-                    && value.contribution_rollup_files.is_empty()
-            });
         let weighted_contributions = descriptor.as_ref().is_some_and(|value| {
             value.complete_from_sequence == 1
                 && value.retired_contribution_rows > 0
