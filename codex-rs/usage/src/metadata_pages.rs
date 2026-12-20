@@ -21,10 +21,12 @@ use crate::Result;
 use crate::UsageManifest;
 use crate::projection_storage::check_reserve;
 use crate::review_projection::ReviewContributionFragment;
-use crate::review_projection::ReviewPartition;
 use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_state::invalid;
 use crate::storage_file;
+
+#[path = "metadata_pages_routing.rs"]
+mod routing;
 
 const PAGED_MANIFEST: u32 = 4;
 const PAGED_REVIEW: u32 = 2;
@@ -151,40 +153,6 @@ fn verified_page(directory: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// The same Bloom filters and membership bitmaps survive many publications.
-// Recheck the page digest even on a hit. Cache only the last snapshot's parsed
-// partitions and never hold the cache lock while accessing the filesystem.
-fn routing_pages(directory: &Path, names: &[String]) -> Result<Vec<ReviewPartition>> {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::Mutex;
-
-    type Pages = BTreeMap<String, Arc<Vec<ReviewPartition>>>;
-    static CACHE: std::sync::LazyLock<Mutex<Arc<Pages>>> =
-        std::sync::LazyLock::new(|| Mutex::new(Arc::new(BTreeMap::new())));
-    const MAX_BYTES: usize = 32 << 20;
-    let previous = CACHE.lock().ok().map(|cache| Arc::clone(&cache));
-    let mut next = Pages::new();
-    let mut total = 0_usize;
-    let mut result = Vec::new();
-    for name in names {
-        let bytes = verified_page(directory, name)?;
-        let rows = match previous.as_ref().and_then(|pages| pages.get(name)) {
-            Some(rows) => Arc::clone(rows),
-            None => Arc::new(serde_json::from_slice(&bytes)?),
-        };
-        result.extend(rows.iter().cloned());
-        total = total.saturating_add(bytes.len());
-        if total <= MAX_BYTES && next.len() < 512 {
-            next.insert(name.clone(), rows);
-        }
-    }
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = Arc::new(next);
-    }
-    Ok(result)
-}
-
 fn read<T: DeserializeOwned>(
     directory: &Path,
     names: &[String],
@@ -303,7 +271,7 @@ pub(crate) fn review_header(
         let [contributions, partitions] = index.metadata_pages.as_slice() else {
             return Err(invalid("invalid review page index"));
         };
-        descriptor.partitions = routing_pages(&root.join(REVIEW_PAGES), partitions)?;
+        descriptor.partitions = routing::load(&root.join(REVIEW_PAGES), partitions)?;
         descriptor.version = 1;
         pages.clone_from(contributions);
     }

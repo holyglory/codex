@@ -309,6 +309,21 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     for i in 0..16_384 {
         extend(&mut manifest, &mut review, i);
     }
+    // Span multiple decode groups even at the writer's largest page size.
+    // Distinct Bloom words expose any mix-up between pages and their keys.
+    review.partitions = (0..161)
+        .map(|partition| crate::review_projection::ReviewPartition {
+            partition,
+            file: format!("operations-{partition}.parquet"),
+            operation_index_file: format!("index-{partition}.parquet"),
+            membership_file: format!("members-{partition}.parquet"),
+            operation_count: 2048,
+            open_operations: 0,
+            bounds: Default::default(),
+            operation_id_bloom: vec![u64::MAX - partition; 256],
+            operation_sequences: None,
+        })
+        .collect();
     let publish =
         |manifest: &mut UsageManifest, review: &ReviewProjectionDescriptor| -> Result<()> {
             let slot = ProjectionSlot::reserve(root, manifest)?;
@@ -320,8 +335,20 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     assert_eq!(first.manifest(), &manifest);
     let lazy = UsageReader::open_review_at(root.to_owned())?;
     assert!(lazy.manifest().segment_files.is_empty());
-    let (mut eager, pages) =
-        metadata_pages::review_header(root, manifest.review_projection_file.as_deref().unwrap())?;
+    let file = lazy.manifest().review_projection_file.as_deref().unwrap();
+    // A later group with a valid digest but a different schema must fail the
+    // entire cold read. Reopening the original descriptor must still succeed.
+    let mut bad_header: serde_json::Value =
+        serde_json::from_slice(&fs::read(segment_path(root, file)?)?)?;
+    bad_header["metadataPages"][1][8] = bad_header["metadataPages"][0][0].clone();
+    let wrong = "wrong-routing-page.json";
+    fs::write(segment_path(root, wrong)?, serde_json::to_vec(&bad_header)?)?;
+    assert!(matches!(
+        metadata_pages::review_header(root, wrong),
+        Err(crate::StorageError::Json(_))
+    ));
+    fs::remove_file(segment_path(root, wrong)?)?;
+    let (mut eager, pages) = metadata_pages::review_header(root, file)?;
     eager.contribution_fragments = metadata_pages::review_fragments(root, &pages)?;
     assert_eq!(eager, review);
     let initial = metadata_files(root)?;
@@ -361,7 +388,14 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     );
     drop(lazy);
     drop(first);
+    // Interleave a freshly decoded page with unchanged cached pages.
+    review.partitions[80].open_operations = 1;
     publish(&mut manifest, &review)?;
+    let file = manifest.review_projection_file.as_deref().unwrap();
+    assert_eq!(
+        metadata_pages::review_header(root, file)?.0.partitions,
+        review.partitions
+    );
     assert_eq!(load_review_projection(root, &store.load()?)?, Some(review));
     let bytes = fs::read(store.path())?;
     let index: serde_json::Value = serde_json::from_slice(&bytes)?;
