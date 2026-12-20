@@ -435,7 +435,10 @@ pub(crate) fn process_responses_event_with_headers(
     // Inspect the structured parameter before ordinary stream mapping drops
     // it or classifies an unknown response.failed code as retryable.
     let provider_error = match event.kind() {
-        "response.failed" => event.response.as_ref().and_then(|response| response.get("error")),
+        "response.failed" => event
+            .response
+            .as_ref()
+            .and_then(|response| response.get("error")),
         "error" => event.error.as_ref(),
         _ => None,
     };

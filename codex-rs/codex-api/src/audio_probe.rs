@@ -25,13 +25,20 @@ impl AudioProbe {
             let ResponseItem::Message { role, content, .. } = item else {
                 return None;
             };
-            (role == "user" && matches!(content.as_slice(),
-                [ContentItem::InputAudio { audio: AudioReference::Inline { .. } }]))
-                .then_some(before.len())
+            (role == "user"
+                && matches!(
+                    content.as_slice(),
+                    [ContentItem::InputAudio {
+                        audio: AudioReference::Inline { .. }
+                    }]
+                ))
+            .then_some(before.len())
         });
         Self {
             index,
-            only_audio: !full_input.iter().any(|item| item.audio_parts().next().is_some()),
+            only_audio: !full_input
+                .iter()
+                .any(|item| item.audio_parts().next().is_some()),
             rejected: AtomicBool::new(false),
         }
     }
@@ -45,7 +52,8 @@ impl AudioProbe {
             status: StatusCode::BAD_REQUEST,
             body: Some(body),
             ..
-        }) = error else {
+        }) = error
+        else {
             return None;
         };
         let body = serde_json::from_str::<Value>(body).ok()?;
@@ -72,15 +80,27 @@ impl AudioProbe {
             None | Some(Value::Null) if self.only_audio => {
                 let message = error.get("message")?.as_str()?.to_ascii_lowercase();
                 // A list of supported values can mention audio while rejecting an image.
-                let invalid = message.split(" supported values").next().unwrap_or_default();
+                let invalid = message
+                    .split(" supported values")
+                    .next()
+                    .unwrap_or_default();
                 let mut words = invalid.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-                let audio_input = words.clone().any(|word| matches!(word, "input_audio" | "audio_url"));
-                let unsupported = ["not support", "unsupported", "doesn't support", "not currently supported"]
-                    .into_iter()
-                    .any(|phrase| invalid.contains(phrase));
+                let audio_input = words
+                    .clone()
+                    .any(|word| matches!(word, "input_audio" | "audio_url"));
+                let unsupported = [
+                    "not support",
+                    "unsupported",
+                    "doesn't support",
+                    "not currently supported",
+                ]
+                .into_iter()
+                .any(|phrase| invalid.contains(phrase));
                 (audio_input && (unsupported || invalid.contains("invalid value")))
-                    || (unsupported && words.any(|word| word == "audio")
-                        && !invalid.contains("output") && !invalid.contains("format"))
+                    || (unsupported
+                        && words.any(|word| word == "audio")
+                        && !invalid.contains("output")
+                        && !invalid.contains("format"))
             }
             _ => false,
         };

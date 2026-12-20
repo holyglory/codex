@@ -1241,7 +1241,8 @@ async fn run_websocket_response_stream(
                                 .ok()
                                 .and_then(ResponsesStreamEvent::error_request_id),
                         ));
-                        if let Some(rejection) = observer.audio_probe()
+                        if let Some(rejection) = observer
+                            .audio_probe()
                             .and_then(|probe| probe.http_rejection(&error))
                         {
                             return Err(rejection);
@@ -1331,8 +1332,10 @@ async fn run_websocket_response_stream(
                 });
                 // Preserve terminal usage before any accompanying notification can block.
                 let probe = observer.and_then(|observer| observer.audio_probe());
-                let event = match process_responses_event_with_headers(event, /*stream_headers*/ None, probe)
-                    .map_err(super::super::sse::responses::ResponsesEventError::into_api_error)
+                let event = match process_responses_event_with_headers(
+                    event, /*stream_headers*/ None, probe,
+                )
+                .map_err(super::super::sse::responses::ResponsesEventError::into_api_error)
                 {
                     Ok(Some(event @ ResponseEvent::Completed { .. })) => {
                         if let Some(observer) = observer
@@ -1719,9 +1722,11 @@ mod tests {
             let api_error = map_wrapped_websocket_error_event(wrapped, payload.clone())
                 .unwrap_or_else(|| {
                     let event = serde_json::from_str(&payload).expect("Responses stream event");
-                    process_responses_event_with_headers(event, /*stream_headers*/ None, /*probe*/ None)
-                        .expect_err("usage limit terminates the stream")
-                        .into_api_error()
+                    process_responses_event_with_headers(
+                        event, /*stream_headers*/ None, /*probe*/ None,
+                    )
+                    .expect_err("usage limit terminates the stream")
+                    .into_api_error()
                 });
             let error = crate::api_bridge::map_api_error(api_error);
             let codex_protocol::error::CodexErrorDetails::UsageLimitReached(limit) =

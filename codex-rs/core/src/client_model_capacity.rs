@@ -112,8 +112,14 @@ pub(super) async fn retry_http_with_audio_probe(
     if !matches!(error.details(), CodexErrorDetails::ServerOverloaded) {
         return None;
     }
-    let delay = retry.retry_at.saturating_duration_since(tokio::time::Instant::now());
-    codex_client::record_retry!(retry.attempt, delay, codex_client::RetryOperation::HttpRequest);
+    let delay = retry
+        .retry_at
+        .saturating_duration_since(tokio::time::Instant::now());
+    codex_client::record_retry!(
+        retry.attempt,
+        delay,
+        codex_client::RetryOperation::HttpRequest
+    );
     let wait = crate::usage_capture::retry_wait(store, "http_retry");
     tokio::time::sleep_until(retry.retry_at).await;
     if let Some(wait) = wait {
@@ -144,7 +150,10 @@ impl ModelClient {
             && !self.state.session_source.is_internal()
             && !crate::guardian::is_basic_session_source(&self.state.session_source)
             && self.model_capacity_router.is_some()
-            && self._auth_lease.as_ref().is_some_and(|lease| lease.account_id().is_some())
+            && self
+                ._auth_lease
+                .as_ref()
+                .is_some_and(|lease| lease.account_id().is_some())
             && metadata.turn_id.is_some()
     }
 
@@ -165,8 +174,9 @@ impl ModelClient {
         if let Some(probe) = &audio_probe {
             store.insert_arc(Arc::clone(probe));
         }
-        let probe_on_capacity = (audio_probe.is_none() && self.astra_probe_eligible(auth, metadata, model))
-            .then_some(store);
+        let probe_on_capacity = (audio_probe.is_none()
+            && self.astra_probe_eligible(auth, metadata, model))
+        .then_some(store);
         Some(Arc::new(ModelCapacityObserver {
             long_rejections: {
                 let streak = Arc::clone(&self.state.long_capacity_rejections);
@@ -201,16 +211,26 @@ impl RequestTelemetry for HttpCapacityTelemetry {
                 self.observer.long_rejections.reset();
                 return;
             };
-            let retry = self.retry.retry_on.should_retry(error, attempt, self.retry.max_attempts);
+            let retry = self
+                .retry
+                .retry_on
+                .should_retry(error, attempt, self.retry.max_attempts);
             let overloaded = matches!(outcome, ResponsesOutcome::ServerOverloaded { .. });
-            self.observer.record(outcome, "http", "http_response", retry);
-            if retry && overloaded && !self.observer.long_rejections.reached_threshold()
+            self.observer
+                .record(outcome, "http", "http_response", retry);
+            if retry
+                && overloaded
+                && !self.observer.long_rejections.reached_threshold()
                 && let Some(store) = &self.observer.probe_on_capacity
             {
                 let attempt = attempt + 1;
-                let retry_at = error.retry_after().map(RetryAfter::deadline).unwrap_or_else(|| {
-                    tokio::time::Instant::now() + codex_client::backoff(self.retry.base_delay, attempt)
-                });
+                let retry_at = error
+                    .retry_after()
+                    .map(RetryAfter::deadline)
+                    .unwrap_or_else(|| {
+                        tokio::time::Instant::now()
+                            + codex_client::backoff(self.retry.base_delay, attempt)
+                    });
                 store.insert(RetryWithAudioProbe {
                     retry_at,
                     attempt,
@@ -240,7 +260,10 @@ impl ModelCapacityObserver {
         self: Arc<Self>,
         origin: StreamOrigin,
     ) -> ResponsesOutcomeObserver {
-        Arc::new(StreamObserver { observer: self, origin })
+        Arc::new(StreamObserver {
+            observer: self,
+            origin,
+        })
     }
 
     fn record(
@@ -313,7 +336,8 @@ impl ResponsesObserver for StreamObserver {
             StreamOrigin::Sse => ("http", "sse_event"),
             StreamOrigin::Websocket => ("websocket", "websocket_event"),
         };
-        self.observer.record(outcome, transport, origin, /*http_retry*/ false);
+        self.observer
+            .record(outcome, transport, origin, /*http_retry*/ false);
     }
 
     fn audio_probe(&self) -> Option<&AudioProbe> {

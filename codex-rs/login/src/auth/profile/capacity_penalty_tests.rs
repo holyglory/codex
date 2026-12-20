@@ -144,12 +144,14 @@ fn a_non_capacity_result_breaks_the_streak_without_removing_penalties() {
     assert_eq!(next.consecutive, 1);
 
     // A rejected probe costs a single penalty immediately. It is not a third overload.
-    let rejected = store.record(
-        thread_id,
-        &account_id,
-        ModelCapacityOutcome::AudioProbeRejected,
-        /*now*/ 14,
-    ).expect("probe rejection");
+    let rejected = store
+        .record(
+            thread_id,
+            &account_id,
+            ModelCapacityOutcome::AudioProbeRejected,
+            /*now*/ 14,
+        )
+        .expect("probe rejection");
     assert_eq!(
         rejected,
         ModelCapacityObservation {
@@ -159,14 +161,20 @@ fn a_non_capacity_result_breaks_the_streak_without_removing_penalties() {
             next_expiry_at: Some(14 + PENALTY_DURATION_SECONDS),
         }
     );
-    let resumed = CapacityPenaltyStore::new(home.path()).record(
-        thread_id,
-        &account_id,
-        ModelCapacityOutcome::AtCapacity,
-        /*now*/ 15,
-    ).expect("new streak after probe rejection");
+    let resumed = CapacityPenaltyStore::new(home.path())
+        .record(
+            thread_id,
+            &account_id,
+            ModelCapacityOutcome::AtCapacity,
+            /*now*/ 15,
+        )
+        .expect("new streak after probe rejection");
     assert_eq!(
         resumed,
-        ModelCapacityObservation { consecutive: 1, penalty_applied: false, ..rejected }
+        ModelCapacityObservation {
+            consecutive: 1,
+            penalty_applied: false,
+            ..rejected
+        }
     );
 }

@@ -65,13 +65,20 @@ impl Session {
         let Some(account_id) = lease.account_id().filter(|id| Some(*id) == sending_account) else {
             return false;
         };
-        let observation = self.services.thread_extension_data.get::<SharedProfileAuthRouter>()
-            .and_then(|router| router.record_model_capacity_outcome(
-                self.thread_id,
-                account_id,
-                ModelCapacityOutcome::AudioProbeRejected,
-                chrono::Utc::now().timestamp(),
-            ).ok());
+        let observation = self
+            .services
+            .thread_extension_data
+            .get::<SharedProfileAuthRouter>()
+            .and_then(|router| {
+                router
+                    .record_model_capacity_outcome(
+                        self.thread_id,
+                        account_id,
+                        ModelCapacityOutcome::AudioProbeRejected,
+                        chrono::Utc::now().timestamp(),
+                    )
+                    .ok()
+            });
         tracing::info!(
             event.name = "codex.audio_probe_rejection",
             error.kind = "invalid_value",

@@ -238,7 +238,9 @@ fn assert_astra_probe(request: &Value) {
     let inputs = request["input"].as_array().expect("Responses input array");
     let message = inputs.last().expect("expected the audio probe");
     assert_eq!(message["role"], "user");
-    let content = message["content"].as_array().expect("audio message content array");
+    let content = message["content"]
+        .as_array()
+        .expect("audio message content array");
     assert_eq!(content.len(), 1);
     assert_eq!(content[0]["type"], "input_audio");
     let encoded = content[0]["audio_url"]
@@ -258,9 +260,12 @@ fn assert_astra_probe(request: &Value) {
     assert_eq!(wav.len(), 44 + bytes as usize);
     assert!(wav[44..].iter().all(|&sample| sample == 0));
     assert_eq!(
-        inputs.iter().filter(|item| item["content"].as_array().is_some_and(|spans|
-            spans.iter().any(|span| span["type"] == "input_audio")
-        )).count(),
+        inputs
+            .iter()
+            .filter(|item| item["content"]
+                .as_array()
+                .is_some_and(|spans| spans.iter().any(|span| span["type"] == "input_audio")))
+            .count(),
         1,
     );
 }
@@ -298,13 +303,22 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
     created["response"]["model"] = json!(ASTRA);
     let mut builder = failover_builder(Arc::clone(&home), &server).with_model(ASTRA);
     let ws = if matches!(transport, RejectedAudio::WebSocket) {
-        Some(responses::start_websocket_server(vec![
-            vec![
-                vec![responses::ev_response_created("prewarm"), responses::ev_completed("prewarm")],
-                vec![created.clone(), json!({"type":"error","status":400,"error":error})],
-            ],
-            vec![accepted.clone()],
-        ]).await)
+        Some(
+            responses::start_websocket_server(vec![
+                vec![
+                    vec![
+                        responses::ev_response_created("prewarm"),
+                        responses::ev_completed("prewarm"),
+                    ],
+                    vec![
+                        created.clone(),
+                        json!({"type":"error","status":400,"error":error}),
+                    ],
+                ],
+                vec![accepted.clone()],
+            ])
+            .await,
+        )
     } else {
         None
     };
@@ -331,32 +345,70 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
     };
     let events = turn_events(&test, "Continue this same turn").await?;
     assert_eq!(error_summaries(&events), Vec::<String>::new());
-    assert!(events.iter().any(|event| matches!(event, EventMsg::TurnComplete(done) if done.error.is_none())));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, EventMsg::TurnComplete(done) if done.error.is_none()))
+    );
     test.codex.shutdown_and_wait().await?;
     let accounts = store.read()?.accounts;
-    assert_eq!(store.turn_outcome_counts(&test.config.sqlite).await?, HashMap::from([
-        (accounts[0].id.clone(), AccountTurnCounts { success: 0, server_overloaded: 1 }),
-        (accounts[1].id.clone(), AccountTurnCounts { success: 1, server_overloaded: 0 }),
-    ]));
+    assert_eq!(
+        store.turn_outcome_counts(&test.config.sqlite).await?,
+        HashMap::from([
+            (
+                accounts[0].id.clone(),
+                AccountTurnCounts {
+                    success: 0,
+                    server_overloaded: 1
+                }
+            ),
+            (
+                accounts[1].id.clone(),
+                AccountTurnCounts {
+                    success: 1,
+                    server_overloaded: 0
+                }
+            ),
+        ])
+    );
     let mut owners = Vec::new();
     if let Some(ws) = ws {
         let requests = ws.connections();
-        assert_eq!(requests.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1]);
-        assert!(!requests[0][0].body_json().to_string().contains("data:audio/"));
+        assert_eq!(
+            requests.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert!(
+            !requests[0][0]
+                .body_json()
+                .to_string()
+                .contains("data:audio/")
+        );
         assert_astra_probe(&requests[0][1].body_json());
         assert_astra_probe(&requests[1][0].body_json());
         owners.extend(ws.handshakes().iter().map(|h| h.header("authorization")));
         ws.shutdown().await;
     }
     // A different chat would choose the higher priority primary without the penalty.
-    let other = failover_builder(home, &server).with_model(ASTRA).build_with_auto_env(&server).await?;
-    assert_eq!(error_summaries(&turn_events(&other, "New chat").await?), Vec::<String>::new());
+    let other = failover_builder(home, &server)
+        .with_model(ASTRA)
+        .build_with_auto_env(&server)
+        .await?;
+    assert_eq!(
+        error_summaries(&turn_events(&other, "New chat").await?),
+        Vec::<String>::new()
+    );
     other.codex.shutdown_and_wait().await?;
     for request in mock.requests() {
         owners.push(request.header("authorization"));
         assert_astra_probe(&request.body_json());
     }
-    assert_eq!(owners, ["a", "b", "b"].map(|id| Some(format!("Bearer {id}-access"))).to_vec());
+    assert_eq!(
+        owners,
+        ["a", "b", "b"]
+            .map(|id| Some(format!("Bearer {id}-access")))
+            .to_vec()
+    );
     Ok(())
 }
 
@@ -374,25 +426,37 @@ async fn astra_rearms_only_after_capacity_and_at_the_next_turn(
     if let Some(value) = retry_after {
         overload = overload.insert_header("Retry-After", value);
     }
-    let mock = responses::mount_response_sequence(&server, vec![
-        responses::sse_response(responses::sse(vec![
-            responses::ev_response_created("list"),
-            responses::ev_function_call("accounts", "account_management", r#"{"action":"list"}"#),
-            responses::ev_completed("list"),
-        ])),
-        overload,
-        answer("retried"),
-        answer("following"),
-    ]).await;
+    let mock = responses::mount_response_sequence(
+        &server,
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_response_created("list"),
+                responses::ev_function_call(
+                    "accounts",
+                    "account_management",
+                    r#"{"action":"list"}"#,
+                ),
+                responses::ev_completed("list"),
+            ])),
+            overload,
+            answer("retried"),
+            answer("following"),
+        ],
+    )
+    .await;
     let test = failover_builder(home, &server)
         .with_model(ASTRA)
         .with_config(|config| {
             config.model_provider.request_max_retries = Some(2);
             config.model_provider.stream_max_retries = Some(0);
         })
-        .build_with_auto_env(&server).await?;
+        .build_with_auto_env(&server)
+        .await?;
     for text in ["List my profiles.", "And now?"] {
-        assert_eq!(error_summaries(&turn_events(&test, text).await?), Vec::<String>::new());
+        assert_eq!(
+            error_summaries(&turn_events(&test, text).await?),
+            Vec::<String>::new()
+        );
     }
     test.codex.shutdown_and_wait().await?;
     let requests = mock.requests();
@@ -401,7 +465,10 @@ async fn astra_rearms_only_after_capacity_and_at_the_next_turn(
         assert_astra_probe(&request.body_json());
     }
     assert!(requests[1].message_input_audio_urls("user").is_empty());
-    assert_eq!(requests[1].function_call_output("accounts"), requests[2].function_call_output("accounts"));
+    assert_eq!(
+        requests[1].function_call_output("accounts"),
+        requests[2].function_call_output("accounts")
+    );
     Ok(())
 }
 
@@ -427,11 +494,21 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
     let store = RegistryStore::new(home.path());
-    let model = if matches!(case, InvalidInput::OtherModel) { "gpt-5.5" } else { ASTRA };
-    let (param, message) = if matches!(case, InvalidInput::UnrelatedField) {
-        (Some("reasoning.effort"), "Invalid value for reasoning.effort")
+    let model = if matches!(case, InvalidInput::OtherModel) {
+        "gpt-5.5"
     } else {
-        (None, "Invalid value: 'input_audio'. Only 'input_text' is supported.")
+        ASTRA
+    };
+    let (param, message) = if matches!(case, InvalidInput::UnrelatedField) {
+        (
+            Some("reasoning.effort"),
+            "Invalid value for reasoning.effort",
+        )
+    } else {
+        (
+            None,
+            "Invalid value: 'input_audio'. Only 'input_text' is supported.",
+        )
     };
     let error = json!({
         "type":"invalid_request_error","code":"invalid_value","param":param,"message":message
@@ -444,17 +521,22 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
             responses::ev_assistant_message("partial", "Already generated output"),
             json!({"type":"response.failed","response":{"id":"started","model":ASTRA,"error":error}}),
         ]))],
-        InvalidInput::UnrelatedField | InvalidInput::OtherModel | InvalidInput::Pinned => vec![reject],
+        InvalidInput::UnrelatedField | InvalidInput::OtherModel | InvalidInput::Pinned => {
+            vec![reject]
+        }
     };
-    let mock = responses::mount_response_sequence(&server,script).await;
-    let test = failover_builder(home,&server).with_model(model)
+    let mock = responses::mount_response_sequence(&server, script).await;
+    let test = failover_builder(home, &server)
+        .with_model(model)
         .with_config(move |config| {
             if matches!(case, InvalidInput::Pinned) {
                 config.process_account = Some("a".to_owned());
             }
-        }).build_with_auto_env(&server).await?;
-    let events = turn_events(&test,"Don't retry invalid settings").await?;
-    assert_eq!(error_summaries(&events).len(),1);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let events = turn_events(&test, "Don't retry invalid settings").await?;
+    assert_eq!(error_summaries(&events).len(), 1);
     test.codex.shutdown_and_wait().await?;
     let failed: usize = match case {
         InvalidInput::Pinned | InvalidInput::PartialOutput => 1,
@@ -462,7 +544,7 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
         InvalidInput::OtherModel | InvalidInput::UnrelatedField => 0,
     };
     let requests = mock.requests();
-    assert_eq!(requests.len(),failed.max(1));
+    assert_eq!(requests.len(), failed.max(1));
     for request in &requests {
         if model == ASTRA {
             assert_astra_probe(&request.body_json());
@@ -470,9 +552,21 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
             assert!(request.message_input_audio_urls("user").is_empty());
         }
     }
-    assert_eq!(store.turn_outcome_counts(&test.config.sqlite).await?,
-        store.read()?.accounts.into_iter().take(failed)
-            .map(|account| (account.id, AccountTurnCounts {success:0,server_overloaded:1}))
-            .collect::<HashMap<_,_>>());
+    assert_eq!(
+        store.turn_outcome_counts(&test.config.sqlite).await?,
+        store
+            .read()?
+            .accounts
+            .into_iter()
+            .take(failed)
+            .map(|account| (
+                account.id,
+                AccountTurnCounts {
+                    success: 0,
+                    server_overloaded: 1
+                }
+            ))
+            .collect::<HashMap<_, _>>()
+    );
     Ok(())
 }

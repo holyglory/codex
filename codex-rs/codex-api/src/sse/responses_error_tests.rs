@@ -184,7 +184,8 @@ fn invalid_value_must_identify_the_injected_audio_on_this_request() {
         {"type":"message","role":"user","content":[{"type":"input_audio","file_id":"recording"}]},
         {"type":"message","role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,QQ=="}]}
     ])).unwrap();
-    let message = "Invalid value: 'input_audio'. Supported values are: 'input_text' and 'input_image'.";
+    let message =
+        "Invalid value: 'input_audio'. Supported values are: 'input_text' and 'input_image'.";
     for (param, expected) in [
         (json!("input[1].content[0].type"), true),
         (json!("response.input[1].content[0].audio_url"), true),
@@ -208,21 +209,62 @@ fn invalid_value_must_identify_the_injected_audio_on_this_request() {
                 /*stream_headers*/ None,
                 Some(&probe),
             );
-            let terminal = matches!(result, Err(ResponsesEventError::Api(crate::ApiError::InvalidRequest { .. })));
-            assert_eq!((probe.rejected(), terminal), (expected, expected), "{param}");
+            let terminal = matches!(
+                result,
+                Err(ResponsesEventError::Api(
+                    crate::ApiError::InvalidRequest { .. }
+                ))
+            );
+            assert_eq!(
+                (probe.rejected(), terminal),
+                (expected, expected),
+                "{param}"
+            );
         }
     }
 
     // A delta can contain only the probe even when the previous input includes a recording.
     for (history, error, expected) in [
-        (&input[..1], json!({"code":"invalid_value","message":message}), false),
-        (&input[..1], json!({"code":"invalid_value","param":"input[0].content[0].type"}), true),
-        (&input[..0], json!({"code":"invalid_value","message":message}), true),
-        (&input[..0], json!({"code":"invalid_value","param":null,"message":"This model does not support audio input."}), true),
-        (&input[..0], json!({"code":"invalid_value","message":"Invalid value: 'input_image'. Supported values: 'input_audio'."}), false),
-        (&input[..0], json!({"code":"invalid_value","message":"Invalid value: 'input_audio_format'."}), false),
-        (&input[..0], json!({"code":"invalid_value","message":"Invalid value: 'audio' for output_format."}), false),
-        (&input[..0], json!({"code":"invalid_audio","message":message}), false),
+        (
+            &input[..1],
+            json!({"code":"invalid_value","message":message}),
+            false,
+        ),
+        (
+            &input[..1],
+            json!({"code":"invalid_value","param":"input[0].content[0].type"}),
+            true,
+        ),
+        (
+            &input[..0],
+            json!({"code":"invalid_value","message":message}),
+            true,
+        ),
+        (
+            &input[..0],
+            json!({"code":"invalid_value","param":null,"message":"This model does not support audio input."}),
+            true,
+        ),
+        (
+            &input[..0],
+            json!({"code":"invalid_value","message":"Invalid value: 'input_image'. Supported values: 'input_audio'."}),
+            false,
+        ),
+        (
+            &input[..0],
+            json!({"code":"invalid_value","message":"Invalid value: 'input_audio_format'."}),
+            false,
+        ),
+        (
+            &input[..0],
+            json!({"code":"invalid_value","message":"Invalid value: 'audio' for output_format."}),
+            false,
+        ),
+        (
+            &input[..0],
+            json!({"code":"invalid_audio","message":message}),
+            false,
+        ),
     ] {
         let probe = crate::AudioProbe::from_input(&input[1..], history);
         assert_eq!(probe.rejection(&error).is_some(), expected, "{error}");

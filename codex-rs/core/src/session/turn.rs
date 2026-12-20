@@ -2531,7 +2531,9 @@ async fn run_sampling_request(
             return Err(err);
         }
         if matches!(err.details(), CodexErrorDetails::ServerOverloaded) {
-            retry_state.request_store.insert(crate::client::AstraAudioProbe);
+            retry_state
+                .request_store
+                .insert(crate::client::AstraAudioProbe);
         }
         if retry_state.capacity_failover_requested(&err)
             && !response_progress.blocks_account_switch(&err)
