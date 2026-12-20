@@ -746,7 +746,11 @@ pub(crate) async fn run_turn(
         }
         let model = &step_context.settings.model_info.slug;
         let switch_account = if let Err(error) = &sampling_request_result {
-            if let CodexErrorDetails::UsageLimitReached(limit) = error.details() {
+            if sampling_retry_state.audio_probe_rejected(error) {
+                sess.record_audio_probe_rejection(&turn_context, client_session.local_profile_id())
+                    .await
+                    && !response_progress.output_started()
+            } else if let CodexErrorDetails::UsageLimitReached(limit) = error.details() {
                 sess.record_usage_limit_rejection(&turn_context, limit)
                     .await
                     && !response_progress.blocks_account_switch(error)
@@ -2400,6 +2404,7 @@ async fn run_sampling_request(
         let mut responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
+        crate::client::AstraAudioProbe::start_sampling(&turn_store, &retry_state.request_store);
         responses_metadata.request_store = Some(Arc::clone(&retry_state.request_store));
         if guardian {
             crate::guardian::prepare_guardian_prompt(
@@ -2473,7 +2478,8 @@ async fn run_sampling_request(
                 CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::Fatal(_) => {
                     return Err(err);
                 }
-                _ if is_terminal_sampling_outcome(&err)
+                _ if retry_state.audio_probe_rejected(&err)
+                    || is_terminal_sampling_outcome(&err)
                     || super::account_routing::is_model_access_rejection(
                         &err,
                         &step_context.settings.model_info.slug,
@@ -2524,6 +2530,9 @@ async fn run_sampling_request(
                 .insert(rejected_audio::RejectedAudioFileIds(ids));
             return Err(err);
         }
+        if matches!(err.details(), CodexErrorDetails::ServerOverloaded) {
+            retry_state.request_store.insert(crate::client::AstraAudioProbe);
+        }
         if retry_state.capacity_failover_requested(&err)
             && !response_progress.blocks_account_switch(&err)
             && let Some(next_turn) = Box::pin(
@@ -2535,7 +2544,7 @@ async fn run_sampling_request(
             sess.publish_failover_turn_auth(&turn_context, &Arc::new(next_turn))
                 .or_cancel(&cancellation_token)
                 .await??;
-            sess.record_account_capacity_failover(&turn_context, client_session.local_profile_id())
+            sess.record_failed_account_turn(&turn_context, client_session.local_profile_id())
                 .await;
             tracing::info!(turn_id = %turn_context.sub_id,
                 "Switching accounts after two consecutive long model-capacity rejections");

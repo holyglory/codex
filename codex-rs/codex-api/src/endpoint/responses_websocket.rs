@@ -19,7 +19,7 @@ use crate::responses_outcome::ResponsesOutcome;
 use crate::responses_outcome::ResponsesOutcomeObserver;
 use crate::safety_buffering::treatment_from_headers;
 use crate::sse::ResponsesStreamEvent;
-use crate::sse::process_responses_event;
+use crate::sse::process_responses_event_with_headers;
 use crate::telemetry::RequestAttemptGuard;
 use crate::telemetry::WebsocketTelemetry;
 use bytes::Bytes;
@@ -1233,7 +1233,7 @@ async fn run_websocket_response_stream(
                         && interruption.is_none()
                         && matches!(&error, ApiError::Transport(TransportError::Http { .. }))
                     {
-                        observer(ResponsesOutcome::from_stream_failure(
+                        observer.observe(ResponsesOutcome::from_stream_failure(
                             &error,
                             /*status*/ None,
                             event
@@ -1241,6 +1241,11 @@ async fn run_websocket_response_stream(
                                 .ok()
                                 .and_then(ResponsesStreamEvent::error_request_id),
                         ));
+                        if let Some(rejection) = observer.audio_probe()
+                            .and_then(|probe| probe.http_rejection(&error))
+                        {
+                            return Err(rejection);
+                        }
                     }
                     return Err(error);
                 }
@@ -1325,14 +1330,15 @@ async fn run_websocket_response_stream(
                     .then(|| event.error_request_id())
                 });
                 // Preserve terminal usage before any accompanying notification can block.
-                let event = match process_responses_event(event)
+                let probe = observer.and_then(|observer| observer.audio_probe());
+                let event = match process_responses_event_with_headers(event, /*stream_headers*/ None, probe)
                     .map_err(super::super::sse::responses::ResponsesEventError::into_api_error)
                 {
                     Ok(Some(event @ ResponseEvent::Completed { .. })) => {
                         if let Some(observer) = observer
                             && is_success
                         {
-                            observer(ResponsesOutcome::Other);
+                            observer.observe(ResponsesOutcome::Other);
                         }
                         *completion = Some(event);
                         Ok(None)
@@ -1362,7 +1368,7 @@ async fn run_websocket_response_stream(
                         if let Some(observer) = observer
                             && let Some(request_id) = failure
                         {
-                            observer(ResponsesOutcome::from_stream_failure(
+                            observer.observe(ResponsesOutcome::from_stream_failure(
                                 &error, /*status*/ None, request_id,
                             ));
                         }
@@ -1713,7 +1719,7 @@ mod tests {
             let api_error = map_wrapped_websocket_error_event(wrapped, payload.clone())
                 .unwrap_or_else(|| {
                     let event = serde_json::from_str(&payload).expect("Responses stream event");
-                    process_responses_event(event)
+                    process_responses_event_with_headers(event, /*stream_headers*/ None, /*probe*/ None)
                         .expect_err("usage limit terminates the stream")
                         .into_api_error()
                 });

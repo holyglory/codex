@@ -1,4 +1,5 @@
 pub(crate) mod api_bridge;
+mod audio_probe;
 pub(crate) mod auth;
 pub(crate) mod common;
 pub(crate) mod endpoint;
@@ -28,6 +29,7 @@ pub use codex_client::ReqwestTransport;
 pub use codex_client::TransportError;
 
 pub use crate::api_bridge::map_api_error;
+pub use crate::audio_probe::AudioProbe;
 pub use crate::auth::AgentIdentityTelemetry;
 pub use crate::auth::AuthError;
 pub use crate::auth::AuthHeaderTelemetry;
@@ -110,6 +112,7 @@ pub use crate::provider::is_azure_responses_provider;
 pub use crate::requests::Compression;
 pub use crate::responses_outcome::ResponsesOutcome;
 pub use crate::responses_outcome::ResponsesOutcomeObserver;
+pub use crate::responses_outcome::ResponsesObserver;
 pub use crate::search::AllowedCaller;
 pub use crate::search::ApproximateLocation;
 pub use crate::search::ClickOperation;

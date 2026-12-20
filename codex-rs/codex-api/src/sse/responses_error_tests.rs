@@ -1,6 +1,8 @@
 //! Regression coverage for retry advice carried by failed Responses events.
 
-use super::process_responses_event;
+use super::ResponsesEventError;
+use super::ResponsesStreamEvent;
+use super::process_responses_event_with_headers;
 use super::spawn_response_stream;
 use crate::api_bridge::map_api_error;
 use crate::common::ResponseEvent;
@@ -23,6 +25,12 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
+
+fn process_responses_event(
+    event: ResponsesStreamEvent,
+) -> Result<Option<ResponseEvent>, ResponsesEventError> {
+    process_responses_event_with_headers(event, /*stream_headers*/ None, /*probe*/ None)
+}
 
 #[test]
 fn managed_usage_limit_recognizes_exact_add_credits_message_at_provider_boundary() {
@@ -167,6 +175,57 @@ async fn managed_usage_limit_terminates_stream_with_provider_metadata() {
         );
         assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
         assert!(stream.next().await.is_none());
+    }
+}
+
+#[test]
+fn invalid_value_must_identify_the_injected_audio_on_this_request() {
+    let input = serde_json::from_value::<Vec<codex_protocol::models::ResponseItem>>(json!([
+        {"type":"message","role":"user","content":[{"type":"input_audio","file_id":"recording"}]},
+        {"type":"message","role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,QQ=="}]}
+    ])).unwrap();
+    let message = "Invalid value: 'input_audio'. Supported values are: 'input_text' and 'input_image'.";
+    for (param, expected) in [
+        (json!("input[1].content[0].type"), true),
+        (json!("response.input[1].content[0].audio_url"), true),
+        (json!("input.1.content.0"), true),
+        (json!(["input", 1, "content", 0, "type"]), true),
+        (json!("input[0].content[0].type"), false),
+        (json!("input[10].content[0].type"), false),
+        (json!("input[1].content[1].type"), false),
+        (json!("input[1].content[0].type.extra"), false),
+        (json!("text.verbosity"), false),
+        (json!(null), false),
+    ] {
+        let error = json!({"code":"invalid_value","param":param,"message":message});
+        for event in [
+            json!({"type":"error","error":error}),
+            json!({"type":"response.failed","response":{"error":error}}),
+        ] {
+            let probe = crate::AudioProbe::from_input(&input, &input[..1]);
+            let result = process_responses_event_with_headers(
+                serde_json::from_value(event).unwrap(),
+                /*stream_headers*/ None,
+                Some(&probe),
+            );
+            let terminal = matches!(result, Err(ResponsesEventError::Api(crate::ApiError::InvalidRequest { .. })));
+            assert_eq!((probe.rejected(), terminal), (expected, expected), "{param}");
+        }
+    }
+
+    // A delta can contain only the probe even when the previous input includes a recording.
+    for (history, error, expected) in [
+        (&input[..1], json!({"code":"invalid_value","message":message}), false),
+        (&input[..1], json!({"code":"invalid_value","param":"input[0].content[0].type"}), true),
+        (&input[..0], json!({"code":"invalid_value","message":message}), true),
+        (&input[..0], json!({"code":"invalid_value","param":null,"message":"This model does not support audio input."}), true),
+        (&input[..0], json!({"code":"invalid_value","message":"Invalid value: 'input_image'. Supported values: 'input_audio'."}), false),
+        (&input[..0], json!({"code":"invalid_value","message":"Invalid value: 'input_audio_format'."}), false),
+        (&input[..0], json!({"code":"invalid_value","message":"Invalid value: 'audio' for output_format."}), false),
+        (&input[..0], json!({"code":"invalid_audio","message":message}), false),
+    ] {
+        let probe = crate::AudioProbe::from_input(&input[1..], history);
+        assert_eq!(probe.rejection(&error).is_some(), expected, "{error}");
     }
 }
 
@@ -357,7 +416,7 @@ async fn terminal_failure_with_retry_header_ends_stream_immediately() {
                 Duration::from_secs(60),
                 /*telemetry*/ None,
                 /*turn_state*/ None,
-                Some(Arc::new(move |outcome| {
+                Some(Arc::new(move |outcome: ResponsesOutcome| {
                     outcome_tx.send(outcome).expect("observe terminal outcome");
                 })),
             );

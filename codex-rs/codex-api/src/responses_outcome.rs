@@ -1,5 +1,6 @@
 //! Content-free terminal outcomes from actual Responses requests.
 
+use crate::AudioProbe;
 use crate::error::ApiError;
 use crate::error::SERVER_OVERLOADED_CODE;
 use codex_client::TransportError;
@@ -20,8 +21,24 @@ pub enum ResponsesOutcome {
     },
 }
 
-/// Receives the terminal outcome of a generation with no request or response content.
-pub type ResponsesOutcomeObserver = Arc<dyn Fn(ResponsesOutcome) + Send + Sync>;
+/// Observes one generation without exposing request or response content.
+/// Plain callbacks observe outcomes. A request-aware observer can additionally
+/// identify the injected audio before the transport drops structured error fields.
+pub trait ResponsesObserver: Send + Sync {
+    fn observe(&self, outcome: ResponsesOutcome);
+
+    fn audio_probe(&self) -> Option<&AudioProbe> {
+        None
+    }
+}
+
+impl<F: Fn(ResponsesOutcome) + Send + Sync> ResponsesObserver for F {
+    fn observe(&self, outcome: ResponsesOutcome) {
+        self(outcome);
+    }
+}
+
+pub type ResponsesOutcomeObserver = Arc<dyn ResponsesObserver>;
 
 impl ResponsesOutcome {
     /// Classifies an HTTP rejection before any underlying transport retry takes place.

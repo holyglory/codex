@@ -20,6 +20,9 @@ const MAX_REJECTED_MODELS: usize = 64;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelCapacityOutcome {
     AtCapacity,
+    /// A failed compatibility check applies one immediate penalty, without
+    /// adding fictitious overload observations to the chat's streak.
+    AudioProbeRejected,
     Other,
 }
 
@@ -148,9 +151,11 @@ impl CapacityPenaltyStore {
         let mut consecutive = 0;
         let mut penalty_applied = false;
         match outcome {
-            ModelCapacityOutcome::AtCapacity => {
-                consecutive = previous_streak.saturating_add(1).min(3);
-                if consecutive == 3 {
+            ModelCapacityOutcome::AtCapacity | ModelCapacityOutcome::AudioProbeRejected => {
+                if outcome == ModelCapacityOutcome::AtCapacity {
+                    consecutive = previous_streak.saturating_add(1).min(3);
+                }
+                if consecutive == 3 || outcome == ModelCapacityOutcome::AudioProbeRejected {
                     account
                         .penalties
                         .push(now.saturating_add(PENALTY_DURATION_SECONDS));

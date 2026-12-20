@@ -203,7 +203,14 @@ impl<T: HttpTransport> ResponsesClient<T> {
                     req.compression = request_compression;
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                self.outcome_observer
+                    .as_ref()
+                    .and_then(|observer| observer.audio_probe())
+                    .and_then(|probe| probe.http_rejection(&error))
+                    .unwrap_or(error)
+            })?;
 
         Ok(spawn_response_stream(
             stream_response,

@@ -94,7 +94,7 @@ impl Session {
             )
         {
             let lease = turn.extension_data.get::<AuthManagerLease>();
-            self.record_account_capacity_failover(
+            self.record_failed_account_turn(
                 turn,
                 lease.as_deref().and_then(AuthManagerLease::account_id),
             )

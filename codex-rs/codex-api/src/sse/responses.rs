@@ -427,16 +427,23 @@ fn reasoning_removals(response: &Value) -> Option<BTreeMap<ReasoningRemovalReaso
     Some(counts)
 }
 
-pub fn process_responses_event(
-    event: ResponsesStreamEvent,
-) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
-    process_responses_event_with_headers(event, /*stream_headers*/ None)
-}
-
-fn process_responses_event_with_headers(
+pub(crate) fn process_responses_event_with_headers(
     event: ResponsesStreamEvent,
     stream_headers: Option<&HeaderMap>,
+    probe: Option<&crate::AudioProbe>,
 ) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
+    // Inspect the structured parameter before ordinary stream mapping drops
+    // it or classifies an unknown response.failed code as retryable.
+    let provider_error = match event.kind() {
+        "response.failed" => event.response.as_ref().and_then(|response| response.get("error")),
+        "error" => event.error.as_ref(),
+        _ => None,
+    };
+    if let Some((probe, error)) = probe.zip(provider_error)
+        && let Some(error) = probe.rejection(error)
+    {
+        return Err(ResponsesEventError::Api(error));
+    }
     let response_error_headers = || {
         let mut headers = stream_headers.cloned();
         for event_headers in [
@@ -793,14 +800,17 @@ async fn process_sse_with_treatment(
             )
             .then(|| (*status, event.error_request_id()))
         });
-        match process_responses_event_with_headers(event, stream_headers) {
+        let probe = outcome_observer
+            .as_ref()
+            .and_then(|(observer, _)| observer.audio_probe());
+        match process_responses_event_with_headers(event, stream_headers, probe) {
             Ok(Some(event)) => {
                 let is_completed = matches!(event, ResponseEvent::Completed { .. });
                 if is_completed
                     && is_success
                     && let Some((observer, _)) = outcome_observer.as_ref()
                 {
-                    observer(ResponsesOutcome::Other);
+                    observer.observe(ResponsesOutcome::Other);
                 }
                 if tx_event.send(Ok(event)).await.is_err() {
                     return;
@@ -823,7 +833,7 @@ async fn process_sse_with_treatment(
                 if let Some((observer, _)) = outcome_observer.as_ref()
                     && let Some(outcome) = outcome
                 {
-                    observer(outcome);
+                    observer.observe(outcome);
                 }
                 let _ = tx_event.send(Err(error)).await;
                 return;

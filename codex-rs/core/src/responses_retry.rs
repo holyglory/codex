@@ -79,10 +79,14 @@ impl ResponseProgress {
 
     pub(crate) fn blocks_account_switch(&self, error: &CodexErr) -> bool {
         if matches!(error.details(), CodexErrorDetails::ServerOverloaded) {
-            self.output_started
+            self.output_started()
         } else {
             self.accepted
         }
+    }
+
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
     }
 }
 
@@ -115,6 +119,11 @@ pub(crate) struct ResponsesStreamRetryState {
 }
 
 impl ResponsesStreamRetryState {
+    pub(crate) fn audio_probe_rejected(&self, error: &CodexErr) -> bool {
+        matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
+            && self.request_store.get::<codex_api::AudioProbe>().is_some_and(|probe| probe.rejected())
+    }
+
     pub(crate) fn capacity_failover_requested(&self, error: &CodexErr) -> bool {
         let streak = self
             .request_store
@@ -128,6 +137,7 @@ impl ResponsesStreamRetryState {
     }
 
     pub(crate) fn reset_for_account_switch(&mut self) {
+        self.request_store.remove::<codex_api::AudioProbe>();
         self.retries = 0;
         self.connection_retries = 0;
         self.connection_retry_delay = INITIAL_CONNECTION_RETRY_DELAY;
