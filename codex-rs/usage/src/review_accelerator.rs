@@ -472,7 +472,9 @@ impl Selection {
                 .map(|f| f.file.clone()),
         );
         if tail.len() <= MAX_PARQUET_FILES
-            && tail.iter().all(|f| f.min_observed_at_ms <= f.max_observed_at_ms)
+            && tail
+                .iter()
+                .all(|f| f.min_observed_at_ms <= f.max_observed_at_ms)
         {
             self.contribution_tail = Some(ContributionTail {
                 proof: index.proof.and_then(|proof| proof.select(root, &tail)),

@@ -49,7 +49,9 @@ pub(super) fn in_window(
         .iter()
         .filter(|row| filter.matches(row) && !range.contains_millis(row.effective_observed_at_ms()))
         .count() as u64;
-    Ok(all.checked_sub(published).and_then(|n| n.checked_sub(journal)))
+    Ok(all
+        .checked_sub(published)
+        .and_then(|n| n.checked_sub(journal)))
 }
 
 fn append_exclusions(

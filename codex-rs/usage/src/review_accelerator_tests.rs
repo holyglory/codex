@@ -496,7 +496,11 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
         let range = TimeRange::from_millis(/*start_ms*/ 0, 10 * DAY)?;
         let sources = crate::report_sources::Sources::for_window(&reader, range, &both)?;
         let selected = sources.clustered.unwrap();
-        let excluded = selected.bounded_contribution_tail().unwrap().last().unwrap();
+        let excluded = selected
+            .bounded_contribution_tail()
+            .unwrap()
+            .last()
+            .unwrap();
         assert_eq!(excluded.min_observed_at_ms, range.end_ms());
         assert!(!selected.contributions.contains(&excluded.file));
         Ok(exact_record_ids(&reader, &selected))
@@ -718,7 +722,10 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     // The same lease must recompute bounds when a different window cuts
     // into the first run. A new reader sees the newly clustered append.
     let narrower = crate::report_sources::Sources::for_window(&bounded, window, &thread)?;
-    assert_eq!(narrower.clustered.unwrap().bounded_contribution_tail(), None);
+    assert_eq!(
+        narrower.clustered.unwrap().bounded_contribution_tail(),
+        None
+    );
     assert_eq!(
         bounded.performance_review(fixed, &thread)?,
         reader.performance_review(fixed, &thread)?
