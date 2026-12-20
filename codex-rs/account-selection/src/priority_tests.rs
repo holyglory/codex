@@ -2,7 +2,7 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn equal_priority_requires_at_least_ten_minutes_of_reset_advantage() {
+fn equal_priority_prefers_even_a_small_reset_advantage() {
     let current = account("current", /*priority*/ 1_000);
     let peer = account("peer", /*priority*/ 1_000);
     let mut registry = AccountRegistry::default();
@@ -15,9 +15,9 @@ fn equal_priority_requires_at_least_ten_minutes_of_reset_advantage() {
         (Some(2_000), Some(3_000), &peer.id),
         (Some(3_000), Some(2_000), &current.id),
         (Some(2_000), Some(2_000), &current.id),
-        (Some(2_000), Some(2_599), &current.id),
-        (Some(2_000), Some(2_600), &peer.id),
-        (Some(2_000), Some(2_601), &peer.id),
+        (Some(2_000), Some(2_001), &peer.id),
+        (Some(2_000), Some(2_060), &peer.id),
+        (Some(2_000), Some(2_599), &peer.id),
         (None, Some(3_000), &peer.id),
         (Some(2_000), None, &current.id),
         (None, None, &current.id),
@@ -70,7 +70,7 @@ fn reset_ranking_uses_the_next_used_main_quota_window() {
             resets_at: Some(3_000),
         });
         let mut auxiliary = snapshot("spark", /*used_percent*/ 25.0);
-        auxiliary.primary.as_mut().expect("primary").resets_at = Some(9_000);
+        auxiliary.primary.as_mut().expect("primary").resets_at = Some(605_900);
         let mut cache = AccountLimitCache::default();
         cache
             .update(
@@ -142,7 +142,7 @@ fn later_resets_do_not_override_priority_eligibility_or_pins() {
             /*observed_at*/ 1_000,
             vec![peer_limits],
         )
-        .expect("cache peer within margin");
+        .expect("cache higher-priority peer");
     assert_eq!(
         select_account(
             &higher,
@@ -190,51 +190,108 @@ fn later_resets_do_not_override_priority_eligibility_or_pins() {
 }
 
 #[test]
-fn least_busy_selection_stays_within_the_assigned_pool() {
-    let first = account("first", /*priority*/ 1_000);
-    let second = account("second", /*priority*/ 1_000);
-    let third = account("third", /*priority*/ 1_000);
-    let outside = account("outside", /*priority*/ 1_000);
+fn full_week_precedes_a_higher_priority_saved_assignment_only_while_fresh() {
+    let high = account("high", /*priority*/ 1_000);
+    let low = account("ja-vr-ae", /*priority*/ 1);
     let mut registry = AccountRegistry::default();
     registry.auto_selection.enabled = true;
-    for candidate in [&first, &second, &third, &outside] {
-        registry
-            .add_account(candidate.clone())
-            .expect("add account");
-    }
-    let authenticated = HashSet::from([
-        first.id.clone(),
-        second.id.clone(),
-        third.id.clone(),
-        outside.id.clone(),
-    ]);
-    let mut cache = AccountLimitCache::default();
-    for candidate in [&first, &second, &third, &outside] {
+    registry.accounts = vec![high.clone(), low.clone()];
+    let authenticated = HashSet::from([high.id.clone(), low.id.clone()]);
+    let running = HashMap::from([(low.id.clone(), 2)]);
+    for (used, observed_at, advertised, expected) in [
+        (10.0, 1_100, 604_739, &high.id),
+        (10.0, 1_100, 604_740, &low.id),
+        (10.0, 1_100, 604_741, &low.id),
+        (10.0, 1_100, 604_900, &low.id),
+        (10.0, 1_000, 604_800, &high.id),
+        (0.0, 1_000, 604_799, &high.id),
+        (0.0, 800, 604_800, &low.id),
+        (0.0, 799, 604_800, &high.id),
+        (100.0, 1_100, 604_800, &high.id),
+    ] {
+        let mut cache = AccountLimitCache::default();
         cache
-            .update(candidate.id.clone(), 1_000, vec![snapshot("codex", 10.0)])
-            .expect("cache limits");
+            .update(
+                high.id.clone(),
+                /*observed_at*/ 1_000,
+                vec![snapshot("codex", 10.0)],
+            )
+            .expect("cache high");
+        let mut weekly = snapshot("codex", used);
+        let window = weekly.primary.as_mut().expect("primary");
+        window.window_minutes = Some(10_080);
+        window.resets_at = Some(observed_at + advertised);
+        cache
+            .update(low.id.clone(), observed_at, vec![weekly])
+            .expect("cache low");
+        for max_accounts in [1, 5] {
+            let selection = select_account_with_constraints(
+                &registry,
+                &cache,
+                request(Some(&high.id), /*pinned*/ None, &authenticated),
+                SelectionConstraints {
+                    assigned_account_id: Some(&high.id),
+                    max_accounts: Some(max_accounts),
+                    running_turns: Some(&running),
+                    ..SelectionConstraints::default()
+                },
+            )
+            .expect("selection");
+            assert_eq!(
+                &selection.account_id, expected,
+                "usage {used}, observation {observed_at}, reset {advertised}, cap {max_accounts}"
+            );
+        }
     }
-    let assigned = HashSet::from([first.id.clone(), second.id.clone(), third.id.clone()]);
-    let running = HashMap::from([
-        (first.id, 3),
-        (second.id, 2),
-        (third.id.clone(), 0),
-        (outside.id, 0),
-    ]);
-    let selection = select_account_with_constraints(
-        &registry,
-        &cache,
-        request(None, None, &authenticated),
-        SelectionConstraints {
-            assigned_account_ids: Some(&assigned),
-            running_turns: Some(&running),
-            penalty_counts: None,
-            max_accounts: Some(3),
-            usage_threshold_percent: Some(90),
-        },
-    )
-    .expect("selection");
-    assert_eq!(selection.account_id, third.id);
+}
+
+#[test]
+fn pool_membership_precedes_load_and_is_independent_of_weekly_probe_order() {
+    let mut accounts =
+        ["a", "b", "c", "d", "e", "f"].map(|alias| account(alias, /*priority*/ 1_000));
+    accounts.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut registry = AccountRegistry::default();
+    registry.auto_selection.enabled = true;
+    registry.accounts = accounts.iter().rev().cloned().collect();
+    let authenticated = accounts.iter().map(|account| account.id.clone()).collect();
+    let mut running = HashMap::new();
+    let mut weekly = AccountLimitCache::default();
+    let mut ordinary = AccountLimitCache::default();
+    for (index, account) in accounts.iter().enumerate() {
+        running.insert(account.id.clone(), 5 - index);
+        let offset = i64::try_from(index).expect("index");
+        let observed_at = 1_000 + offset;
+        let mut limits = snapshot("codex", /*used_percent*/ 0.0);
+        let window = limits.primary.as_mut().expect("primary");
+        window.window_minutes = Some(10_080);
+        window.resets_at = Some(observed_at + 604_800);
+        weekly
+            .update(account.id.clone(), observed_at, vec![limits])
+            .expect("cache weekly");
+        let mut limits = snapshot("codex", /*used_percent*/ 10.0);
+        limits.primary.as_mut().expect("primary").resets_at = Some(3_000 - offset);
+        ordinary
+            .update(account.id.clone(), observed_at, vec![limits])
+            .expect("cache ordinary");
+    }
+    for cache in [&weekly, &ordinary] {
+        for (limit, assigned, expected) in [(1, 5, 0), (5, 5, 4), (5, 1, 1)] {
+            let saved = &accounts[assigned].id;
+            let selection = select_account_with_constraints(
+                &registry,
+                cache,
+                request(Some(saved), /*pinned*/ None, &authenticated),
+                SelectionConstraints {
+                    assigned_account_id: Some(saved),
+                    running_turns: Some(&running),
+                    max_accounts: Some(limit),
+                    ..SelectionConstraints::default()
+                },
+            )
+            .expect("selection");
+            assert_eq!(selection.account_id, accounts[expected].id);
+        }
+    }
 }
 
 #[test]
@@ -261,7 +318,7 @@ fn thresholded_account_with_running_turn_is_skipped() {
         &cache,
         request(None, None, &authenticated),
         SelectionConstraints {
-            assigned_account_ids: None,
+            assigned_account_id: None,
             running_turns: Some(&running),
             penalty_counts: None,
             max_accounts: None,
@@ -293,7 +350,7 @@ fn a_busy_current_account_does_not_override_a_less_busy_peer() {
         &cache,
         request(Some(&current.id), None, &authenticated),
         SelectionConstraints {
-            assigned_account_ids: None,
+            assigned_account_id: None,
             running_turns: Some(&running),
             penalty_counts: None,
             max_accounts: None,
@@ -325,7 +382,7 @@ fn lower_penalty_precedes_priority() {
         &cache,
         request(Some(&current.id), None, &authenticated),
         SelectionConstraints {
-            assigned_account_ids: None,
+            assigned_account_id: None,
             running_turns: None,
             penalty_counts: Some(&penalties),
             max_accounts: None,

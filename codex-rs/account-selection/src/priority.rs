@@ -1,5 +1,7 @@
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
+use codex_account_registry::AccountId;
 use codex_account_registry::AccountMetadata;
 use codex_account_registry::AccountRegistry;
 
@@ -8,9 +10,28 @@ use super::AutomaticCapacity;
 use super::DEFAULT_LIMIT_ID;
 use super::SelectionConstraints;
 use super::SelectionRequest;
+use super::snapshot_observed_at;
 use super::supports_automatic_selection;
 
-const MIN_RESET_ADVANTAGE_SECONDS: i64 = 10 * 60;
+const WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
+const FULL_WEEK_THRESHOLD: i64 = WEEK_SECONDS - 60;
+
+/// Only accounts in the same tier compete on concurrent load.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Tier {
+    penalty: Reverse<usize>,
+    full_week: bool,
+    priority: u32,
+    included: bool,
+}
+
+struct Candidate<'a> {
+    account: &'a AccountMetadata,
+    capacity: AutomaticCapacity,
+    tier: Tier,
+    reset_in: Option<i64>,
+    running: usize,
+}
 
 pub(super) fn select_by_priority<'a>(
     registry: &'a AccountRegistry,
@@ -18,132 +39,191 @@ pub(super) fn select_by_priority<'a>(
     request: &SelectionRequest<'_>,
     constraints: SelectionConstraints<'_>,
 ) -> Option<&'a AccountMetadata> {
-    let limit_id = request.relevant_limit_id.unwrap_or(DEFAULT_LIMIT_ID);
-    let pool_is_full = constraints.max_accounts.is_some_and(|max_accounts| {
-        constraints
-            .assigned_account_ids
-            .is_some_and(|assigned| max_accounts > 0 && assigned.len() >= max_accounts)
+    let candidates = candidates(registry, cache, request, constraints);
+    let mut eligible = candidates
+        .iter()
+        .filter(|candidate| match candidate.capacity {
+            AutomaticCapacity::Included => true,
+            AutomaticCapacity::Credits => !candidates.iter().any(|peer| {
+                peer.account.priority == candidate.account.priority
+                    && matches!(peer.capacity, AutomaticCapacity::Unknown(_))
+            }),
+            AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => false,
+        })
+        .collect::<Vec<_>>();
+
+    // Neither existing leases nor a saved assignment may displace a better ranked account.
+    eligible.sort_unstable_by_key(|candidate| {
+        (
+            Reverse(candidate.tier),
+            Reverse(candidate.reset_in),
+            &candidate.account.id,
+        )
     });
-    let candidates = registry
+    let best = eligible.first()?.tier;
+    eligible
+        .into_iter()
+        .take(
+            constraints
+                .max_accounts
+                .filter(|limit| *limit != 0)
+                .unwrap_or(usize::MAX),
+        )
+        .take_while(|candidate| candidate.tier == best)
+        .min_by_key(|candidate| {
+            let id = &candidate.account.id;
+            let assigned = constraints.assigned_account_id == Some(id)
+                && best.included
+                && best.penalty == Reverse(0);
+            (
+                !assigned,
+                candidate.running,
+                Reverse(candidate.reset_in),
+                request.current_account_id != Some(id),
+            )
+        })
+        .map(|candidate| candidate.account)
+}
+
+/// Choose an unobserved account that could still win, even if a chat has a saved assignment.
+/// A probe can reveal a full week of included capacity at any ordinary priority.
+pub fn next_probe_target(
+    registry: &AccountRegistry,
+    cache: &AccountLimitCache,
+    request: &SelectionRequest<'_>,
+    constraints: SelectionConstraints<'_>,
+    attempted: &HashSet<AccountId>,
+) -> Option<AccountId> {
+    let candidates = candidates(registry, cache, request, constraints);
+    let best = candidates
+        .iter()
+        .filter(|candidate| candidate.tier.included)
+        .map(|candidate| candidate.tier)
+        .max();
+    candidates
+        .iter()
+        .filter(|candidate| {
+            let possible = Tier {
+                full_week: true,
+                included: true,
+                ..candidate.tier
+            };
+            matches!(candidate.capacity, AutomaticCapacity::Unknown(_))
+                && !attempted.contains(&candidate.account.id)
+                && best.is_none_or(|best| possible >= best)
+        })
+        .max_by_key(|candidate| {
+            (
+                request.current_account_id == Some(&candidate.account.id),
+                candidate.account.priority,
+                Reverse(&candidate.account.id),
+            )
+        })
+        .map(|candidate| candidate.account.id.clone())
+}
+
+fn candidates<'a>(
+    registry: &'a AccountRegistry,
+    cache: &AccountLimitCache,
+    request: &SelectionRequest<'_>,
+    constraints: SelectionConstraints<'_>,
+) -> Vec<Candidate<'a>> {
+    registry
         .accounts
         .iter()
         .filter(|account| {
             account.enabled
                 && request.authenticated_accounts.contains(&account.id)
                 && supports_automatic_selection(account.auth_mode)
-                && (!pool_is_full
-                    || constraints
-                        .assigned_account_ids
-                        .is_some_and(|assigned| assigned.contains(&account.id)))
-                && !(constraints
-                    .usage_threshold_percent
-                    .zip(constraints.running_turns)
-                    .is_some_and(|(threshold, running)| {
-                        running.get(&account.id).copied().unwrap_or_default() > 0
-                            && cache.usage_above_threshold(
-                                &account.id,
-                                request.relevant_limit_id,
-                                request.now,
-                                request.max_limit_age_seconds,
-                                threshold,
-                            )
-                    }))
         })
-        .map(|account| {
-            (
-                account,
-                cache.automatic_capacity(
-                    account,
+        .filter_map(|account| {
+            let running = constraints
+                .running_turns
+                .and_then(|counts| counts.get(&account.id).copied())
+                .unwrap_or_default();
+            if running > 0
+                && let Some(threshold) = constraints.usage_threshold_percent
+                && cache.usage_above_threshold(
+                    &account.id,
                     request.relevant_limit_id,
                     request.now,
                     request.max_limit_age_seconds,
-                ),
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut current = None;
-    let (selected, penalty, included, reset, running) = candidates
-        .iter()
-        .filter(|(account, capacity)| match capacity {
-            AutomaticCapacity::Included => true,
-            AutomaticCapacity::Credits => !candidates.iter().any(|(peer, capacity)| {
-                peer.priority == account.priority
-                    && matches!(capacity, AutomaticCapacity::Unknown(_))
-            }),
-            AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => false,
-        })
-        .map(|(account, capacity)| {
-            let account = *account;
+                    threshold,
+                )
+            {
+                return None;
+            }
             let penalty = constraints
                 .penalty_counts
                 .and_then(|counts| counts.get(&account.id).copied())
                 .unwrap_or_default();
-            let included = *capacity == AutomaticCapacity::Included;
-            let running = constraints
-                .running_turns
-                .and_then(|running| running.get(&account.id).copied())
-                .unwrap_or_default();
-            let reset = cache
-                .entries
-                .get(&account.id)
-                .and_then(|cached| {
-                    cached
-                        .snapshots
-                        .iter()
-                        .find(|snapshot| snapshot.limit_id.as_deref() == Some(limit_id))
-                })
-                .and_then(|snapshot| {
-                    // For eligible accounts, used windows determine the next reset before
-                    // unused windows. Missing reset evidence must not select a healthier window.
-                    let windows = [
-                        snapshot
-                            .primary
-                            .as_ref()
-                            .map(|window| (window.used_percent > 0.0, window.resets_at)),
-                        snapshot
-                            .secondary
-                            .as_ref()
-                            .map(|window| (window.used_percent > 0.0, window.resets_at)),
-                        snapshot
-                            .individual_limit
-                            .as_ref()
-                            .map(|limit| (limit.remaining_percent < 100, Some(limit.resets_at))),
-                    ];
-                    let used = windows.iter().flatten().any(|(used, _)| *used);
-                    windows
-                        .into_iter()
-                        .flatten()
-                        .filter(|(is_used, _)| *is_used == used)
-                        .filter_map(|(_, reset)| reset)
-                        .filter(|reset| *reset > request.now)
-                        .min()
-                });
-            if request.current_account_id == Some(&account.id) {
-                current = Some((account, penalty, included, reset, running));
-            }
-            (account, penalty, included, reset, running)
+            let capacity = cache.automatic_capacity(
+                account,
+                request.relevant_limit_id,
+                request.now,
+                request.max_limit_age_seconds,
+            );
+            let included = capacity == AutomaticCapacity::Included;
+            let reset_in = match capacity {
+                AutomaticCapacity::Included | AutomaticCapacity::Credits => {
+                    reset_in(cache, &account.id, request)
+                }
+                AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => None,
+            };
+            Some(Candidate {
+                account,
+                capacity,
+                tier: Tier {
+                    penalty: Reverse(penalty),
+                    full_week: included
+                        && request.relevant_limit_id.unwrap_or(DEFAULT_LIMIT_ID)
+                            == DEFAULT_LIMIT_ID
+                        && reset_in.is_some_and(|seconds| seconds >= FULL_WEEK_THRESHOLD),
+                    priority: account.priority,
+                    included,
+                },
+                reset_in,
+                running,
+            })
         })
-        .max_by_key(|(account, penalty, included, reset, running)| {
+        .collect()
+}
+
+fn reset_in(
+    cache: &AccountLimitCache,
+    account_id: &AccountId,
+    request: &SelectionRequest<'_>,
+) -> Option<i64> {
+    let cached = cache.entries.get(account_id)?;
+    let limit_id = request.relevant_limit_id.unwrap_or(DEFAULT_LIMIT_ID);
+    let snapshot = cached
+        .snapshots
+        .iter()
+        .find(|snapshot| snapshot.limit_id.as_deref() == Some(limit_id))?;
+    // Match the CLI's next reset: exhausted windows first, then used, then unused.
+    let windows = snapshot
+        .primary
+        .iter()
+        .chain(snapshot.secondary.iter())
+        .map(|window| (window.used_percent, window.resets_at))
+        .chain(snapshot.individual_limit.iter().map(|limit| {
             (
-                Reverse(*penalty),
-                account.priority,
-                *included,
-                Reverse(*running),
-                *reset,
-                request.current_account_id == Some(&account.id),
-                Reverse(&account.id),
+                100.0 - f64::from(limit.remaining_percent),
+                Some(limit.resets_at),
             )
-        })?;
-    if let Some((current, current_penalty, current_included, Some(current_reset), current_running)) =
-        current
-        && current_penalty == penalty
-        && current.priority == selected.priority
-        && current_included == included
-        && current_running <= running
-        && let Some(reset) = reset
-        && reset.saturating_sub(current_reset) < MIN_RESET_ADVANTAGE_SECONDS
-    {
-        return Some(current);
+        }));
+    let class = |used: f64| (used >= 100.0, used > 0.0);
+    let preferred = windows.clone().map(|(used, _)| class(used)).max()?;
+    let reset = windows
+        .filter(|(used, _)| class(*used) == preferred)
+        .filter_map(|(_, reset)| reset)
+        .filter(|reset| *reset > request.now)
+        .min()?;
+    // An unused moving week advertises the same duration on every probe. Rank equal
+    // observations together for their cache lifetime, without extending a used window.
+    let observed_at = snapshot_observed_at(cached, request.relevant_limit_id)?;
+    if preferred == class(0.0) && reset.checked_sub(observed_at) == Some(WEEK_SECONDS) {
+        return Some(WEEK_SECONDS);
     }
-    Some(selected)
+    Some(reset.saturating_sub(request.now))
 }

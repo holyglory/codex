@@ -4,6 +4,77 @@ use pretty_assertions::assert_eq;
 #[cfg(unix)]
 #[tokio::test]
 #[serial(codex_auth_env)]
+async fn full_weeks_replace_a_busy_pool_before_retaining_a_saved_chat() {
+    let home = tempdir().expect("home");
+    let mut accounts = ["a", "b", "c", "d", "e", "ja-vr-ae", "peer", "backup"]
+        .map(|alias| seed_chatgpt_account(home.path(), alias));
+    accounts[5].priority = 2;
+    accounts[6].priority = 2;
+    accounts[7].priority = 1;
+    seed_registry(home.path(), accounts.to_vec(), /*default*/ 0);
+    RegistryStore::new(home.path())
+        .compare_and_swap(/*expected_generation*/ 0, |registry| {
+            registry.auto_selection.enabled = true;
+        })
+        .expect("enable auto selection");
+    let shared = SharedProfileAuthRouter::new(config(home.path()));
+    let now = Utc::now().timestamp();
+    let mut turns = Vec::new();
+    for account in &accounts[..5] {
+        shared
+            .record_rate_limits(account.id.clone(), now, vec![limits(10.0)])
+            .expect("cache high priority");
+    }
+    for account in &accounts[..5] {
+        let turn = shared
+            .lease_for_turn_with_external_auth_and_assignment(
+                RouterExternalAuthState::default(),
+                Some(&account.id),
+                /*max_accounts*/ 5,
+                /*usage_threshold_percent*/ 90,
+            )
+            .await
+            .expect("admit initial turn")
+            .expect("lease");
+        assert_eq!(turn.account_id(), &account.id);
+        turns.push(turn);
+    }
+    let mut fresh = HashSet::from([accounts[5].id.clone(), accounts[6].id.clone()]);
+    for account in &accounts[..2] {
+        let next = shared
+            .lease_for_turn_with_external_auth_and_probe_and_assignment(
+                RouterExternalAuthState::default(),
+                Some(&account.id),
+                /*max_accounts*/ 5,
+                /*usage_threshold_percent*/ 90,
+                |lease| {
+                    let id = lease.account_id().expect("probe");
+                    assert!(
+                        fresh.contains(id),
+                        "a known full week beats a worse priority"
+                    );
+                    let mut weekly = limits(0.0);
+                    let window = weekly.primary.as_mut().expect("primary");
+                    window.window_minutes = Some(10_080);
+                    window.resets_at = Some(Utc::now().timestamp() + 604_800);
+                    async move { Some(vec![weekly]) }
+                },
+            )
+            .await
+            .expect("select from fresh profiles")
+            .expect("lease");
+        assert!(next.automatic_switched());
+        assert!(fresh.remove(next.account_id()));
+        turns.push(next);
+    }
+    assert!(fresh.is_empty());
+    let router = shared.require_router().await.expect("router");
+    assert_eq!(router.running_turn_counts().expect("counts").len(), 7);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial(codex_auth_env)]
 async fn selection_probe_compares_all_peers_then_rechecks_resets_on_the_next_turn() {
     let home = tempdir().expect("home");
     let current = seed_chatgpt_account(home.path(), "current");
@@ -17,7 +88,12 @@ async fn selection_probe_compares_all_peers_then_rechecks_resets_on_the_next_tur
     lower.priority = 1;
     seed_registry(
         home.path(),
-        vec![current.clone(), earlier.clone(), later.clone(), lower],
+        vec![
+            current.clone(),
+            earlier.clone(),
+            later.clone(),
+            lower.clone(),
+        ],
         /*default*/ 0,
     );
     RegistryStore::new(home.path())
@@ -60,7 +136,7 @@ async fn selection_probe_compares_all_peers_then_rechecks_resets_on_the_next_tur
     assert!(first.automatic_switched());
     assert_eq!(
         *calls.lock().expect("calls"),
-        vec![earlier.id, later.id.clone()]
+        vec![earlier.id, later.id.clone(), lower.id]
     );
 
     shared.remove_rate_limits(&current.id);
@@ -212,7 +288,7 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
             |_| async { panic!("both allowed profiles have fresh capacity observations") },
         )
         .await
-        .expect("select within the full running pool")
+        .expect("retain the highest eligible priority despite a lower assignment")
         .expect("third lease");
     assert_eq!(third.account_id(), &next.id);
 }

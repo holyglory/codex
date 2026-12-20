@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use codex_account_registry::AccountId;
-use codex_account_registry::AccountMetadata;
 use codex_account_registry::AccountRegistry;
 use codex_account_selection::AccountLimitCache;
 use codex_account_selection::AutomaticCapacity;
@@ -13,6 +12,7 @@ use codex_account_selection::LimitCacheError;
 use codex_account_selection::SelectionConstraints;
 use codex_account_selection::SelectionError;
 use codex_account_selection::SelectionRequest;
+use codex_account_selection::next_probe_target;
 use codex_account_selection::supports_automatic_selection;
 use codex_protocol::protocol::RateLimitSnapshot;
 
@@ -540,15 +540,14 @@ impl SharedProfileAuthRouter {
             return Err(ProfileAuthRouterError::UnknownAccount);
         }
 
-        let pool_is_full = routing.limits.is_some_and(|limits| {
-            limits.max_accounts > 0 && activity.running.len() >= limits.max_accounts
-        });
         let available_accounts: HashSet<_> = authenticated_accounts
             .difference(&activity.limited)
-            .filter(|account_id| !pool_is_full || activity.running.contains_key(*account_id))
             .cloned()
             .collect();
-        if let Some(account_id) = routing.assigned_account_id
+        // Context-only previews can use the chat's profile without admitting a turn.
+        // Every automatic turn, including a resumed chat, must go through ranking.
+        if matches!(disposition, SelectionStateDisposition::Preview)
+            && let Some(account_id) = routing.assigned_account_id
             && available_accounts.contains(account_id)
             && !penalty_counts.contains_key(account_id)
             && let Some(account) = registry
@@ -557,9 +556,6 @@ impl SharedProfileAuthRouter {
                 .find(|account| &account.id == account_id)
             && account.enabled
             && supports_automatic_selection(account.auth_mode)
-            && (routing.limits.is_none()
-                || cache.automatic_capacity(account, None, now, MAX_LIMIT_AGE_SECONDS)
-                    == AutomaticCapacity::Included)
         {
             let mut lease = register(router.lease(&registry, account_id)?)?;
             lease.selection = ProfileSelection::Automatic { switched: false };
@@ -578,9 +574,11 @@ impl SharedProfileAuthRouter {
             max_limit_age_seconds: MAX_LIMIT_AGE_SECONDS,
         };
         let constraints = match routing.limits {
-            Some(_) => SelectionConstraints {
+            Some(limits) => SelectionConstraints {
+                assigned_account_id: routing.assigned_account_id,
                 running_turns: Some(&activity.running),
                 penalty_counts: Some(&penalty_counts),
+                max_accounts: Some(limits.max_accounts),
                 ..SelectionConstraints::default()
             },
             None => SelectionConstraints {
@@ -612,11 +610,7 @@ impl SharedProfileAuthRouter {
                     authenticated_accounts: &authenticated_accounts,
                     ..request
                 };
-                if (pool_is_full
-                    && activity
-                        .running
-                        .keys()
-                        .all(|account_id| activity.limited.contains(account_id)))
+                if (!activity.limited.is_empty() && available_accounts.is_empty())
                     || codex_account_selection::select_account_with_constraints(
                         &registry,
                         &cache,
@@ -657,74 +651,4 @@ impl SharedProfileAuthRouter {
         selected.observed_default_account_id = registry.default_account_id.clone();
         Ok(())
     }
-}
-
-fn next_probe_target(
-    registry: &AccountRegistry,
-    cache: &AccountLimitCache,
-    request: &SelectionRequest<'_>,
-    constraints: SelectionConstraints<'_>,
-    attempted: &HashSet<AccountId>,
-) -> Option<AccountId> {
-    let capacity = |account: &AccountMetadata| {
-        cache.automatic_capacity(
-            account,
-            request.relevant_limit_id,
-            request.now,
-            request.max_limit_age_seconds,
-        )
-    };
-    let rank = |account: &AccountMetadata| {
-        let penalty = constraints
-            .penalty_counts
-            .and_then(|counts| counts.get(&account.id).copied())
-            .unwrap_or_default();
-        (std::cmp::Reverse(penalty), account.priority)
-    };
-    let mut highest_eligible_rank = None;
-    if let Some(current_id) = request.current_account_id
-        && let Some(current) = registry
-            .accounts
-            .iter()
-            .find(|account| &account.id == current_id)
-        && current.enabled
-        && request.authenticated_accounts.contains(current_id)
-        && supports_automatic_selection(current.auth_mode)
-    {
-        match capacity(current) {
-            AutomaticCapacity::Included => highest_eligible_rank = Some(rank(current)),
-            AutomaticCapacity::Unknown(_) if !attempted.contains(current_id) => {
-                return Some(current_id.clone());
-            }
-            AutomaticCapacity::Credits
-            | AutomaticCapacity::Reached(_)
-            | AutomaticCapacity::Unknown(_) => {}
-        }
-    }
-
-    for account in registry.enabled_by_priority() {
-        if Some(&account.id) == request.current_account_id
-            || !request.authenticated_accounts.contains(&account.id)
-            || !supports_automatic_selection(account.auth_mode)
-        {
-            continue;
-        }
-        // The registry is sorted by ordinary priority. A lower-priority account may still
-        // outrank a penalized account. Keep checking while an unknown tier can beat the best
-        // included capacity, including peers that could otherwise trigger credit spending.
-        let account_rank = rank(account);
-        if highest_eligible_rank.is_some_and(|best| account_rank < best) {
-            continue;
-        }
-        match capacity(account) {
-            AutomaticCapacity::Included => highest_eligible_rank = Some(account_rank),
-            AutomaticCapacity::Unknown(_) if !attempted.contains(&account.id) => {
-                return Some(account.id.clone());
-            }
-            AutomaticCapacity::Credits
-            | AutomaticCapacity::Reached(_)
-            | AutomaticCapacity::Unknown(_) => {}
-        }
-    }
-    None
 }

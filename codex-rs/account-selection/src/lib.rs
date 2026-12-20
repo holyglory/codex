@@ -12,6 +12,7 @@ mod automatic;
 mod priority;
 
 pub use automatic::AutomaticCapacity;
+pub use priority::next_probe_target;
 
 const DEFAULT_LIMIT_ID: &str = "codex";
 const MAX_LIMIT_SNAPSHOTS: usize = 64;
@@ -362,12 +363,11 @@ pub struct SelectionRequest<'a> {
 
 /// Optional account-routing constraints used by automatic selection.
 ///
-/// The ordinary selector keeps its previous behavior when this value is left at its default.
-/// `assigned_account_ids` tracks the bounded account pool for new chats, while `running_turns`
-/// lets selection spread work across the least-busy eligible profiles.
+/// `max_accounts` bounds the best eligible profiles considered for this turn. A saved chat
+/// assignment can be retained only within the winning tier of that pool.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SelectionConstraints<'a> {
-    pub assigned_account_ids: Option<&'a HashSet<AccountId>>,
+    pub assigned_account_id: Option<&'a AccountId>,
     pub running_turns: Option<&'a HashMap<AccountId, usize>>,
     pub penalty_counts: Option<&'a HashMap<AccountId, usize>>,
     pub max_accounts: Option<usize>,

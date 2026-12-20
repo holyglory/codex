@@ -181,26 +181,6 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
         )
         .expect("rejection replaces the same-second availability probe");
     let mut excluded = HashSet::from([account_a.id.clone()]);
-    assert!(
-        shared
-            .replace_rejected_turn_with_external_auth_and_probe(
-                RouterExternalAuthState::default(),
-                &first,
-                &excluded,
-                /*max_accounts*/ 1,
-                /*usage_threshold_percent*/ 90,
-                |_| async { panic!("the sibling still occupies the only profile slot") },
-            )
-            .await
-            .expect("replacement with full running pool")
-            .is_none()
-    );
-    assert_eq!(
-        router.running_turn_counts().expect("counts"),
-        HashMap::from([(account_a.id.clone(), 2)])
-    );
-    drop(sibling);
-
     shared.remove_rate_limits(&account_b.id);
     {
         let probing = tokio::sync::Notify::new();
@@ -223,7 +203,7 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
     }
     assert_eq!(
         router.running_turn_counts().expect("counts"),
-        HashMap::from([(account_a.id.clone(), 1)])
+        HashMap::from([(account_a.id.clone(), 2)])
     );
     shared
         .record_rate_limits(account_b.id.clone(), observed_at, vec![limits(10.0)])
@@ -244,6 +224,12 @@ async fn single_account_pool_rotates_on_usage_rejection_and_respects_process_pin
     assert_eq!(second.account_id(), &account_b.id);
     assert!(second.automatic_switched());
     assert_eq!(first.account_id(), Some(&account_a.id));
+    assert_eq!(sibling.account_id(), &account_a.id);
+    assert_eq!(
+        router.running_turn_counts().expect("counts"),
+        HashMap::from([(account_a.id.clone(), 1), (account_b.id.clone(), 1)])
+    );
+    drop(sibling);
     assert_eq!(
         router.running_turn_counts().expect("counts"),
         HashMap::from([(account_b.id.clone(), 1)])
@@ -384,7 +370,7 @@ async fn shared_auto_selection_uses_cache_and_retains_selected_account() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial(codex_auth_env)]
-async fn constrained_selection_spreads_three_active_chats_and_caps_sticky_turns() {
+async fn threshold_blocked_profiles_leave_the_pool_until_their_turns_finish() {
     let home = tempdir().expect("home");
     let accounts = [
         seed_chatgpt_account(home.path(), "first"),
@@ -452,19 +438,18 @@ async fn constrained_selection_spreads_three_active_chats_and_caps_sticky_turns(
     );
     let router = shared.require_router().await.expect("router");
     assert_eq!(router.running_turn_counts().expect("counts").len(), 3);
-    assert!(matches!(
-        shared
-            .lease_for_turn_with_external_auth_and_assignment(
-                RouterExternalAuthState::default(),
-                /*assigned_account_id*/ None,
-                /*max_accounts*/ 3,
-                /*usage_threshold_percent*/ 90,
-            )
-            .await,
-        Err(ProfileAuthRouterError::Selection(
-            SelectionError::TurnCapacityInUse
-        )),
-    ));
+    let fourth = shared
+        .lease_for_turn_with_external_auth_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(first.account_id()),
+            /*max_accounts*/ 3,
+            /*usage_threshold_percent*/ 90,
+        )
+        .await
+        .expect("the fourth profile is still eligible")
+        .expect("fourth lease");
+    assert!(!selected.contains(&fourth.account_id()));
+    assert_eq!(router.running_turn_counts().expect("counts").len(), 4);
 
     let another_router = SharedProfileAuthRouter::new(config(home.path()));
     assert!(matches!(
@@ -498,8 +483,8 @@ async fn constrained_selection_spreads_three_active_chats_and_caps_sticky_turns(
         )),
     ));
     retained_by_tool.release_turn();
-    assert_eq!(router.running_turn_counts().expect("counts").len(), 2);
-    assert_eq!(router.active_lease_counts().expect("leases").len(), 3);
+    assert_eq!(router.running_turn_counts().expect("counts").len(), 3);
+    assert_eq!(router.active_lease_counts().expect("leases").len(), 4);
 
     let management = shared
         .lease_for_account(&assigned)
@@ -525,8 +510,8 @@ async fn constrained_selection_spreads_three_active_chats_and_caps_sticky_turns(
         .expect("retain assigned account")
         .expect("retained lease");
     assert_eq!(resumed.account_id(), &assigned);
-    assert_eq!(router.running_turn_counts().expect("counts").len(), 3);
-    drop((resumed, first, second, third));
+    assert_eq!(router.running_turn_counts().expect("counts").len(), 4);
+    drop((resumed, first, second, third, fourth));
     assert_eq!(
         router.running_turn_counts().expect("counts"),
         HashMap::new()

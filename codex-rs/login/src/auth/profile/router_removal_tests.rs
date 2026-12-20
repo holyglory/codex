@@ -11,7 +11,8 @@ use crate::update_managed_account;
 #[serial(codex_auth_env)]
 async fn persistent_removal_rejects_reactivation_and_routes_assigned_threads_to_fallback() {
     let home = tempdir().expect("home");
-    let a = seed_chatgpt_account(home.path(), "a");
+    let mut a = seed_chatgpt_account(home.path(), "a");
+    a.priority += 1;
     let b = seed_chatgpt_account(home.path(), "b");
     seed_registry(home.path(), vec![a.clone(), b.clone()], /*default*/ 0);
     let store = RegistryStore::new(home.path());
@@ -67,31 +68,28 @@ async fn persistent_removal_rejects_reactivation_and_routes_assigned_threads_to_
         ProfileAuthRouter::open_persistent(config, Some(a.id.clone())).await,
         Err(ProfileAuthRouterError::DisabledAccount)
     ));
-    // Disabling alpha for new turns must not free its running slot early.
-    assert!(matches!(
-        shared
-            .lease_for_turn_with_external_auth_and_assignment(
-                RouterExternalAuthState::default(),
-                Some(&a.id),
-                /*max_accounts*/ 1,
-                /*usage_threshold_percent*/ 90,
-            )
-            .await,
-        Err(ProfileAuthRouterError::Selection(
-            SelectionError::TurnCapacityInUse
-        ))
-    ));
+    // The disabled profile keeps its live lease but leaves the pool for new turns.
     let next = shared
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
             Some(&a.id),
-            /*max_accounts*/ 2,
+            /*max_accounts*/ 1,
             /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("route assigned thread")
         .expect("fallback lease");
     assert_eq!(next.account_id(), &b.id);
+    assert_eq!(turn.account_id(), &a.id);
+    assert_eq!(
+        shared
+            .require_router()
+            .await
+            .expect("router")
+            .running_turn_counts()
+            .expect("counts"),
+        HashMap::from([(a.id.clone(), 1), (b.id.clone(), 1)])
+    );
     drop(turn);
     assert_eq!(store.read().expect("read registry").accounts, vec![b]);
 }

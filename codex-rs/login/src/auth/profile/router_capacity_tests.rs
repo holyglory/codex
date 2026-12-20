@@ -25,7 +25,7 @@ async fn less_penalized_lower_priority_backup_is_probed() {
 
 #[tokio::test]
 #[serial(codex_auth_env)]
-async fn ordinary_priority_avoids_unnecessary_backup_probes() {
+async fn ordinary_priority_probes_a_possible_full_week_backup() {
     exercise_capacity_probe(
         /*current_penalties*/ 0, /*backup_penalties*/ 0, "current",
     )
@@ -117,16 +117,21 @@ async fn exercise_capacity_probe(
         .await
         .expect("probed selection")
         .expect("lease");
-    let expected = if expected_alias == "backup" {
-        (backup.id.clone(), vec![backup.id])
+    let expected_id = if expected_alias == "backup" {
+        backup.id.clone()
     } else {
-        (current.id, Vec::new())
+        current.id
+    };
+    let expected_calls = if backup_penalties <= current_penalties {
+        vec![backup.id]
+    } else {
+        Vec::new()
     };
     assert_eq!(
         (
             lease.account_id().clone(),
             calls.lock().expect("calls").clone()
         ),
-        expected
+        (expected_id, expected_calls)
     );
 }
