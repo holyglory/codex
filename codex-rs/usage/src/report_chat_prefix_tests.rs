@@ -2,6 +2,7 @@ use pretty_assertions::assert_eq;
 
 use super::*;
 use crate::reader_query::query_error;
+use crate::report_query::chat_facets::Totals;
 use crate::report_query::chat_operations::GroupCache;
 use crate::report_query::timeline_scan::BorrowedOperation;
 
@@ -188,22 +189,19 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
         },
     )?;
     let mut missing = Vec::new();
-    let uncovered = restored.finish_tokens(&db, |ids| {
-        missing.append(ids);
-        Ok(false)
-    })?;
+    let (uncovered, groups) = restored
+        .finish_tokens(|ids| {
+            missing.append(ids);
+            Ok(false)
+        })?
+        .expect("complete operation coverage proof");
     missing.sort_unstable();
     assert_eq!(missing, ["late-missing", "missing"]);
-    assert_eq!(uncovered, Some(1));
-    let counts: (u64, u64) = db
-        .query_row(
-            "SELECT SUM(operation_count)::UBIGINT, SUM(interval_sum_ms)::UBIGINT
-         FROM selected_operation_statistics",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(query_error)?;
-    assert_eq!(counts, (tools + 7, (tools + 7) * 10));
+    assert_eq!(uncovered, 1);
+    let facets = Totals::default().finish(groups, "thread")?;
+    let report = facets.operation_facets()?;
+    assert_eq!(report.operation_counts["operations"], tools + 7);
+    assert_eq!(report.operation_counts["interval_sum_ms"], (tools + 7) * 10);
     // A changed final ID defeats the warm cache, and the worker must
     // reject the duplicate even if every numeric link has validated.
     let mut duplicate = saved.clone();

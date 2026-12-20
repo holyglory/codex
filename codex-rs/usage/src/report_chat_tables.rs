@@ -109,7 +109,7 @@ pub(super) fn write(
     connection: &Connection,
     groups: &[Group],
     operation_ids: &Ids,
-    links: Option<&[Match]>,
+    links: &[Match],
 ) -> Result<()> {
     connection
         .execute_batch(
@@ -158,11 +158,9 @@ pub(super) fn write(
         writer.flush().map_err(query_error)?;
     }
     check()?;
-    // Only the explicit link path has to drop its source after the join.
-    let relation = if links.is_some() { "TABLE" } else { "VIEW" };
-    connection.execute_batch(&format!(
-        "CREATE {relation} selected_operation_statistics AS SELECT * EXCLUDE(group_id) FROM chat_groups"
-    )).map_err(query_error)?;
+    connection.execute_batch(
+        "CREATE TABLE selected_operation_statistics AS SELECT * EXCLUDE(group_id) FROM chat_groups"
+    ).map_err(query_error)?;
     let written: usize = connection
         .query_row(
             "SELECT count(*) FROM selected_operation_statistics",
@@ -173,9 +171,6 @@ pub(super) fn write(
     if written != groups.len() {
         return Err(invalid("incomplete chat operation statistics"));
     }
-    let Some(links) = links else {
-        return check();
-    };
     connection
         .execute_batch(
             "CREATE TABLE chat_matches (

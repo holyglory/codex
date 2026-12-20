@@ -80,10 +80,10 @@ struct Match {
     conflict: bool,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Group {
-    dimensions: [Option<Box<str>>; 11],
-    counts: [u64; 8],
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub(super) struct Group {
+    pub(super) dimensions: [Option<Box<str>>; 11],
+    pub(super) counts: [u64; 8],
 }
 
 /// One immutable dimension tuple. Timing also distinguishes the agent, so
@@ -482,12 +482,15 @@ impl Operations {
         })
     }
 
+    /// Packed measurements already resolved their links. Keep only the
+    /// bounded groups once the same late-reference proof has succeeded.
     pub(super) fn finish_tokens(
-        self,
-        connection: &Connection,
+        mut self,
         needs_lookup: impl FnOnce(&mut Vec<String>) -> Result<bool>,
-    ) -> Result<Option<u64>> {
-        self.publish(connection, needs_lookup, /*links*/ None)
+    ) -> Result<Option<(u64, Vec<Group>)>> {
+        Ok(self
+            .model_coverage(needs_lookup)?
+            .map(|uncovered| (uncovered, self.statistics.groups)))
     }
 
     /// Run on the primary connection after pricing is complete.
@@ -503,20 +506,35 @@ impl Operations {
         let Some(links) = tables::read(connection, &mut self)? else {
             return Ok(None);
         };
-        self.publish(connection, needs_lookup, Some(&links))
+        let Some(uncovered) = self.model_coverage(needs_lookup)? else {
+            return Ok(None);
+        };
+        tables::write(
+            connection,
+            &self.statistics.groups,
+            &self.operation_ids,
+            &links,
+        )?;
+        let written: usize = connection
+            .query_row("SELECT count(*) FROM report_slice.token_links", [], |row| {
+                row.get(0)
+            })
+            .map_err(query_error)?;
+        if written != self.metrics {
+            return Err(invalid("incomplete chat token links"));
+        }
+        Ok(Some(uncovered))
     }
 
     /// A late operation can change response uniqueness for unrelated
     /// measurements. Check all missing IDs before publishing any results.
-    fn publish(
-        self,
-        connection: &Connection,
+    fn model_coverage(
+        &mut self,
         needs_lookup: impl FnOnce(&mut Vec<String>) -> Result<bool>,
-        links: Option<&[Match]>,
     ) -> Result<Option<u64>> {
         check()?;
         if self.fallback
-            || (!self.missing.is_empty() && needs_lookup(&mut self.missing.into_iter().collect())?)
+            || (!self.missing.is_empty() && needs_lookup(&mut self.missing.drain().collect())?)
         {
             return Ok(None);
         }
@@ -532,22 +550,6 @@ impl Operations {
             })
             .count() as u64;
         check()?;
-        tables::write(
-            connection,
-            &self.statistics.groups,
-            &self.operation_ids,
-            links,
-        )?;
-        if links.is_some() {
-            let written: usize = connection
-                .query_row("SELECT count(*) FROM report_slice.token_links", [], |row| {
-                    row.get(0)
-                })
-                .map_err(query_error)?;
-            if written != self.metrics {
-                return Err(invalid("incomplete chat token links"));
-            }
-        }
         Ok(Some(uncovered))
     }
 }

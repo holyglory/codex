@@ -16,6 +16,8 @@ use crate::report_query::ReportQuery;
 use crate::review_aggregate::detail_statistics;
 use crate::review_storage::query_rows;
 
+pub(crate) const MAX_WORK_ROWS: usize = 16_384;
+
 /// Captured assignment tuple, without inventing a switch time or revision for
 /// identity-free retained aggregates. A null stream or outcome remains null.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -105,6 +107,22 @@ pub(crate) fn bound_work_effort_from_query(
     {
         return Ok(rows.clone());
     }
+    let rows = if exceptional.is_empty() && let Some(facets) = query.chat_facets() {
+        facets.bound_work_effort()?
+    } else {
+        sql_work_effort(query, range, exceptional)?
+    };
+    if exceptional.is_empty() && rows.len() <= 64 {
+        let _ = query.default_work_effort.set(rows.clone());
+    }
+    Ok(rows)
+}
+
+fn sql_work_effort(
+    query: &ReportQuery,
+    range: TimeRange,
+    exceptional: &BTreeSet<String>,
+) -> Result<Vec<BoundWorkEffort>> {
     let predicate = |column: &str| {
         if exceptional.is_empty() {
             "true".into()
@@ -135,12 +153,8 @@ pub(crate) fn bound_work_effort_from_query(
             query.retained_operation_statistics
         )
     };
-    let work = if exceptional.is_empty() && query.chat_facets().is_some() {
-        "SELECT * FROM chat_work".to_owned()
-    } else {
-        query.ensure_token_detail()?;
-        query.work_measurements()
-    };
+    query.ensure_token_detail()?;
+    let work = query.work_measurements();
     let sql = format!(
         "WITH effort AS (SELECT work_native_project_id,workstream_id,work_outcome_id,thread_id, \
          CASE WHEN kind <> 'wait' THEN operation_count ELSE 0 END::UBIGINT operations,retry_operations,rework_operations, \
@@ -164,11 +178,7 @@ pub(crate) fn bound_work_effort_from_query(
     );
     // Existing model/IPC response bounds still apply. Larger views must be
     // narrowed, never silently truncated or mistaken for complete accounting.
-    let rows = query_rows(&query.connection, &sql, /*max_rows*/ 16_384)?;
-    if exceptional.is_empty() && rows.len() <= 64 {
-        let _ = query.default_work_effort.set(rows.clone());
-    }
-    Ok(rows)
+    query_rows(&query.connection, &sql, MAX_WORK_ROWS)
 }
 
 pub(crate) fn apply_sparse_report(report: &mut Value, sparse: &[BoundWorkEffort]) -> Result<()> {

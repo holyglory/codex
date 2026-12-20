@@ -277,13 +277,13 @@ impl Timeline<'_> {
             },
             |_| intervals.finish(),
         )?;
-        let Some(model_without_total) = profile.stage("packed_statistics", || {
-            operations.finish_tokens(db, |ids| needs_lookup(root, selected, descriptor, ids))
+        let Some((model_without_total, groups)) = profile.stage("packed_statistics", || {
+            operations.finish_tokens(|ids| needs_lookup(root, selected, descriptor, ids))
         })?
         else {
             return Ok(None);
         };
-        let facets = profile.stage("packed_costs", || totals.finish(db, self.thread))?;
+        let facets = profile.stage("packed_costs", || totals.finish(groups, self.thread))?;
         Ok(Some(Evidence {
             #[cfg(test)]
             reused_measurements: covered,

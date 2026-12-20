@@ -7,9 +7,10 @@ use crate::TimeRange;
 use crate::UsageFilter;
 use crate::UsageReader;
 use crate::reader_query::query_error;
-use crate::report_facets::operation_facet;
+use crate::report_facets::OperationFacets;
 use crate::report_metrics::context_metrics;
 use crate::report_query::ReportQuery;
+use crate::report_retries::RetryEvidence;
 use crate::review_storage::query_rows;
 
 impl UsageReader {
@@ -81,50 +82,18 @@ impl UsageReader {
         let exact_token_window = self.manifest.unapplied_retention_corrections == 0
             && self.manifest.unapplied_retention_records == 0
             && (range == TimeRange::all() || self.manifest.retired_review_contributions == 0);
-        let operation_counts = profile.stage("operation_counts", || query_rows::<Value>(&query.connection, &format!(
-            "SELECT COALESCE(sum(operation_count),0)::UBIGINT operations, \
-             COALESCE(sum(operation_count) FILTER (WHERE kind = 'model_request'),0)::UBIGINT model_requests, \
-             COALESCE(sum(operation_count) FILTER (WHERE kind = 'tool'),0)::UBIGINT tools, \
-             COALESCE(sum(operation_count) FILTER (WHERE kind = 'model_warmup'),0)::UBIGINT warmups, \
-             COALESCE(sum(unfinished),0)::UBIGINT unfinished, \
-             COALESCE(sum(unknown_intervals),0)::UBIGINT unknown_intervals, \
-             COALESCE(sum(operation_count) FILTER (WHERE phase IS NULL OR activity IS NULL),0)::UBIGINT unclassified, \
-             COALESCE(sum(operation_count) FILTER (WHERE repository_id IS NULL),0)::UBIGINT without_repository, \
-             COALESCE(sum(interval_sum_ms),0)::UBIGINT interval_sum_ms FROM ({}) WHERE kind <> 'wait'", query.operation_statistics
-        ), 1))?.remove(0);
-        let operations = profile.stage("operation_facets", || query_rows::<Value>(
-            &query.connection,
-            &format!(
-                "SELECT kind category, \
-             sum(operation_count)::UBIGINT count, COALESCE(sum(interval_sum_ms),0)::UBIGINT \"measuredIntervalSumMs\", \
-             sum(unknown_intervals)::UBIGINT \"unknownIntervals\" \
-             FROM ({}) WHERE kind <> 'wait' GROUP BY category ORDER BY category",
-                query.operation_statistics
-            ),
-            128,
-        ))?;
-        let by_operation_activity = profile.stage("operation_activity", || operation_facet(
-            &query.connection,
-            &format!(
-                "SELECT COALESCE(phase,'unknown') phase, COALESCE(activity,'unknown') activity, \
-                 COALESCE(classification,'unknown') provenance, sum(operation_count)::UBIGINT count, \
-                 sum(retry_operations)::UBIGINT \"retryOperations\", sum(rework_operations)::UBIGINT \"reworkOperations\", \
-                 sum(interval_sum_ms)::UBIGINT \"measuredIntervalSumMs\", \
-                 sum(unknown_intervals)::UBIGINT \"unknownIntervals\" \
-                 FROM ({}) WHERE kind <> 'wait' GROUP BY ALL ORDER BY phase,activity,provenance",
-                query.operation_statistics
-            ),
-        ))?;
-        let tools = profile.stage("tool_facets", || operation_facet(
-            &query.connection,
-            &format!(
-                "SELECT COALESCE(tool,'unknown') tool, COALESCE(outcome,'unknown') outcome, \
-                 sum(operation_count)::UBIGINT count, sum(interval_sum_ms)::UBIGINT \"measuredIntervalSumMs\", \
-                 sum(unknown_intervals)::UBIGINT \"unknownIntervals\" FROM ({}) \
-                 WHERE kind='tool' GROUP BY ALL ORDER BY tool,outcome",
-                query.operation_statistics
-            ),
-        ))?;
+        let OperationFacets {
+            operation_counts,
+            operations,
+            by_operation_activity,
+            tools,
+            retries,
+            rework_operations,
+        } = if let Some(chat) = query.chat_facets() {
+            profile.stage("packed_operation_facets", || chat.operation_facets())?
+        } else {
+            OperationFacets::from_sql(&query.connection, &query.operation_statistics, &profile)?
+        };
         // All categories use the same measured observations. Keep the
         // coverage counters and the signed sums in a single aggregate.
         let (token_counts, tokens) = profile.stage("token_counts", || {
@@ -151,23 +120,7 @@ impl UsageReader {
             ),
             32,
         )})?;
-        let retries = profile.stage("retry_evidence", || {
-            crate::report_retries::RetryEvidence::read(query)
-        })?;
-        let links = &retries.links;
-        let rework_operations: u64 = profile.stage("rework_counts", || {
-            query
-                .connection
-                .query_row(
-                    &format!(
-                        "SELECT COALESCE(sum(rework_operations),0)::UBIGINT FROM ({})",
-                        query.operation_statistics
-                    ),
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(query_error)
-        })?;
+        let links = profile.stage("retry_links", || RetryEvidence::links(query))?;
         let model_without_total: u64 = profile.stage("model_total_coverage", || {
             if let Some(timeline) = &query.timeline {
                 return Ok(timeline.model_without_total);

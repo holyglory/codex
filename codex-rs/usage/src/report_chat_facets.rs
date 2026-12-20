@@ -5,19 +5,21 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use duckdb::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+use super::chat_operations::Group;
 use super::chat_operations::Operations;
 use super::chat_operations::TokenDimensions;
 use super::packed_metrics::BorrowedMetric;
 use crate::Result;
-use crate::reader_query::query_error;
 use crate::report_metrics::Costs;
 use crate::report_query::checkpoint::put_json;
 use crate::report_query::checkpoint::take_json;
 use crate::review_state::invalid;
+
+#[path = "report_chat_statistics.rs"]
+mod statistics;
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(super) struct Totals {
@@ -104,6 +106,9 @@ impl<const N: usize> FacetIndex<N> {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Facets {
+    groups: Vec<Group>,
+    work: Vec<(Labels, [u64; 3])>,
+    thread: String,
     pub(crate) totals: [i64; 4],
     pub(crate) tokens: Value,
     pub(crate) context: Value,
@@ -262,7 +267,7 @@ impl Totals {
         Ok(())
     }
 
-    pub(super) fn finish(self, db: &Connection, thread: &str) -> Result<Facets> {
+    pub(super) fn finish(self, groups: Vec<Group>, thread: &str) -> Result<Facets> {
         crate::read_cancel::check()?;
         let costs = self.costs.finish()?;
         let totals = self.all.map(i64::try_from);
@@ -313,21 +318,10 @@ impl Totals {
         let activities=self.activities.sorted().map(|([phase,activity,provenance],[measured,unknown])|json!({
             "phase":phase,"activity":activity,"provenance":provenance,"measuredTokens":measured,"unknownObservations":unknown
         })).collect();
-        db.execute_batch("CREATE TABLE chat_work (
-            work_native_project_id VARCHAR,workstream_id VARCHAR,work_outcome_id VARCHAR,
-            thread_id VARCHAR,provider_total_tokens UBIGINT,provider_total_unknowns UBIGINT,observation_count UBIGINT)")
-            .map_err(query_error)?;
-        let mut writer = db.appender("chat_work").map_err(query_error)?;
-        for ([project, stream, outcome], [measured, unknown, count]) in self.work.sorted() {
-            crate::read_cancel::check()?;
-            writer
-                .append_row(duckdb::params![
-                    project, stream, outcome, thread, measured, unknown, count
-                ])
-                .map_err(query_error)?;
-        }
-        writer.flush().map_err(query_error)?;
         Ok(Facets {
+            groups,
+            work: self.work.rows,
+            thread: thread.to_owned(),
             totals,
             tokens,
             context,

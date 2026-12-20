@@ -366,6 +366,9 @@ fn matches_filter(state: &ReviewOperation, filter: &UsageFilter) -> bool {
 }
 
 fn counts_from_query(query: &ReportQuery) -> Result<ReviewCounts> {
+    if let Some(facets) = query.chat_facets() {
+        return facets.operation_counts();
+    }
     query_rows::<ReviewCounts>(&query.connection, &format!(
                 "SELECT COALESCE(sum(operation_count),0)::UBIGINT operations, \
                  COALESCE(sum(operation_count) FILTER (WHERE kind = 'model_request'),0)::UBIGINT model_requests, \

@@ -1251,6 +1251,13 @@ impl ReportQuery {
                         &predicate,
                         weighted_contributions,
                     )?));
+        // A packed chat keeps its groups in Rust. Keep the equivalent
+        // source over the pinned detail available to explicit SQL readers.
+        let operation_statistics = if evidence.as_ref().is_some_and(|e| e.facets.is_some()) {
+            operation_statistics
+        } else {
+            "SELECT * FROM selected_operation_statistics".into()
+        };
         Ok(Self {
             _registration: registration,
             connection,
@@ -1262,7 +1269,7 @@ impl ReportQuery {
             timeline: evidence,
             deferred,
             loaded: OnceLock::new(),
-            operation_statistics: "SELECT * FROM selected_operation_statistics".into(),
+            operation_statistics,
             retained_operation_statistics,
             lifetime_retained_operation_statistics,
             contributions: "SELECT * FROM selected_contributions".into(),
@@ -1284,8 +1291,8 @@ impl ReportQuery {
         self.timeline.as_ref()?.facets.as_ref()
     }
 
-    /// The common report has additive token facets. Requests overriding
-    /// individual operations need their original, pinned measurement rows.
+    /// The common report has additive operation and token facets. Requests
+    /// overriding individual operations need their pinned measurement rows.
     pub(crate) fn ensure_token_detail(&self) -> Result<()> {
         let Some(sources) = self
             .deferred

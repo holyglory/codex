@@ -5,13 +5,17 @@ use serde_json::json;
 
 use crate::Result;
 use crate::TimeRange;
+use crate::reader_query::query_error;
+use crate::report::ReportProfile;
 use crate::report_query::ReportQuery;
+use crate::report_retries::RetryEvidence;
 use crate::review_state::invalid;
 use crate::review_storage::query_rows;
 
 // Guard malformed unbounded dimensions without replacing named groups by a
 // remainder. Ordinary taxonomies fit in full, even with multiple provenances.
-const MAX_ACTIVITIES: usize = 16_384;
+pub(crate) const MAX_ACTIVITIES: usize = 16_384;
+pub(crate) const MAX_OPERATION_KINDS: usize = 128;
 const HOUR_MS: i64 = crate::HOUR_SECONDS * 1_000;
 const MAX_HOURS: usize = 112 * 24;
 // Closed phase vocabulary from the capture taxonomy. Unknown classifications
@@ -137,9 +141,91 @@ pub(crate) fn token_activity(
     Ok((activities, hours))
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct OperationFacets {
+    pub(crate) operation_counts: Value,
+    pub(crate) operations: Vec<Value>,
+    pub(crate) by_operation_activity: Vec<Value>,
+    pub(crate) tools: Vec<Value>,
+    pub(crate) retries: RetryEvidence,
+    pub(crate) rework_operations: u64,
+}
+
+impl OperationFacets {
+    pub(crate) fn from_sql(
+        connection: &Connection,
+        source: &str,
+        profile: &ReportProfile<'_>,
+    ) -> Result<Self> {
+        let operation_counts = profile.stage("operation_counts", || query_rows::<Value>(connection, &format!(
+            "SELECT COALESCE(sum(operation_count),0)::UBIGINT operations, \
+             COALESCE(sum(operation_count) FILTER (WHERE kind = 'model_request'),0)::UBIGINT model_requests, \
+             COALESCE(sum(operation_count) FILTER (WHERE kind = 'tool'),0)::UBIGINT tools, \
+             COALESCE(sum(operation_count) FILTER (WHERE kind = 'model_warmup'),0)::UBIGINT warmups, \
+             COALESCE(sum(unfinished),0)::UBIGINT unfinished, \
+             COALESCE(sum(unknown_intervals),0)::UBIGINT unknown_intervals, \
+             COALESCE(sum(operation_count) FILTER (WHERE phase IS NULL OR activity IS NULL),0)::UBIGINT unclassified, \
+             COALESCE(sum(operation_count) FILTER (WHERE repository_id IS NULL),0)::UBIGINT without_repository, \
+             COALESCE(sum(interval_sum_ms),0)::UBIGINT interval_sum_ms FROM ({source}) WHERE kind <> 'wait'"
+        ), 1))?.remove(0);
+        let operations = profile.stage("operation_facets", || query_rows::<Value>(
+            connection,
+            &format!(
+                "SELECT kind category, \
+             sum(operation_count)::UBIGINT count, COALESCE(sum(interval_sum_ms),0)::UBIGINT \"measuredIntervalSumMs\", \
+             sum(unknown_intervals)::UBIGINT \"unknownIntervals\" \
+             FROM ({source}) WHERE kind <> 'wait' GROUP BY category ORDER BY category"
+            ),
+            MAX_OPERATION_KINDS,
+        ))?;
+        let by_operation_activity = profile.stage("operation_activity", || operation_facet(
+            connection,
+            &format!(
+                "SELECT COALESCE(phase,'unknown') phase, COALESCE(activity,'unknown') activity, \
+                 COALESCE(classification,'unknown') provenance, sum(operation_count)::UBIGINT count, \
+                 sum(retry_operations)::UBIGINT \"retryOperations\", sum(rework_operations)::UBIGINT \"reworkOperations\", \
+                 sum(interval_sum_ms)::UBIGINT \"measuredIntervalSumMs\", \
+                 sum(unknown_intervals)::UBIGINT \"unknownIntervals\" \
+                 FROM ({source}) WHERE kind <> 'wait' GROUP BY ALL ORDER BY phase,activity,provenance"
+            ),
+        ))?;
+        let tools = profile.stage("tool_facets", || operation_facet(
+            connection,
+            &format!(
+                "SELECT COALESCE(tool,'unknown') tool, COALESCE(outcome,'unknown') outcome, \
+                 sum(operation_count)::UBIGINT count, sum(interval_sum_ms)::UBIGINT \"measuredIntervalSumMs\", \
+                 sum(unknown_intervals)::UBIGINT \"unknownIntervals\" FROM ({source}) \
+                 WHERE kind='tool' GROUP BY ALL ORDER BY tool,outcome"
+            ),
+        ))?;
+        let retries = profile.stage("retry_evidence", || {
+            RetryEvidence::read(connection, source)
+        })?;
+        let rework_operations: u64 = profile.stage("rework_counts", || {
+            connection
+                .query_row(
+                    &format!(
+                        "SELECT COALESCE(sum(rework_operations),0)::UBIGINT FROM ({source})"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(query_error)
+        })?;
+        Ok(Self {
+            operation_counts,
+            operations,
+            by_operation_activity,
+            tools,
+            retries,
+            rework_operations,
+        })
+    }
+}
+
 /// Every named group is independently measurable. The legacy row markers
 /// describe an individual group, including those beyond the first page.
-pub(crate) fn operation_facet(connection: &Connection, groups: &str) -> Result<Vec<Value>> {
+fn operation_facet(connection: &Connection, groups: &str) -> Result<Vec<Value>> {
     query_rows(
         connection,
         &format!("SELECT *, 1::UBIGINT \"mergedGroups\", false remainder FROM ({groups})"),

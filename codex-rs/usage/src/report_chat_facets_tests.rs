@@ -2,6 +2,7 @@ use pretty_assertions::assert_eq;
 
 use super::*;
 use crate::TimeRange;
+use crate::reader_query::query_error;
 
 #[test]
 fn restored_facets_extend_existing_work_preserving_costs_and_unknowns() -> Result<()> {
@@ -76,13 +77,27 @@ fn restored_facets_extend_existing_work_preserving_costs_and_unknowns() -> Resul
         }
     }
     assert_eq!(restored.work.rows, fresh.work.rows);
-    let expected = fresh.finish(&db, "thread")?;
-    db.execute_batch("DROP TABLE chat_work")
-        .map_err(query_error)?;
-    let actual = restored.finish(&db, "thread")?;
+    let expected = fresh.finish(Vec::new(), "thread")?;
+    let actual = restored.finish(Vec::new(), "thread")?;
     assert_eq!(
         actual.costs["totals"]["rateCardRefs"],
         json!(["rateCard@rateCardVersion"])
+    );
+    let work = actual.bound_work_effort()?;
+    assert_eq!(
+        work.iter()
+            .map(|row| (
+                row.context.outcome_id.as_deref(),
+                row.context.thread_id.as_deref(),
+                row.effort.provider_total_tokens,
+                row.effort.token_observations,
+                row.effort.unknown_token_observations,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (Some("α"), Some("thread"), 36, 2, 0),
+            (Some("β"), Some("thread"), 0, 6, 6),
+        ]
     );
     assert_eq!(actual, expected);
     Ok(())

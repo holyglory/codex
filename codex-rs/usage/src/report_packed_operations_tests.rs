@@ -1,7 +1,10 @@
 use pretty_assertions::assert_eq;
 
 use super::*;
+use crate::report::ReportProfile;
+use crate::report_facets::OperationFacets;
 use crate::report_metrics::IntervalAccumulator;
+use crate::report_query::chat_facets::Totals;
 use crate::report_query::chat_operations::GroupCache;
 use crate::report_query::chat_operations::Operations;
 use crate::review_storage::query_error;
@@ -118,6 +121,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
         },
     )?;
     assert_eq!(observed, ["at-start"]);
+    let retry = rows[2].1;
 
     // The correction in the middle must neither reuse nor replace the
     // cached group. The adjacent reverse-ordered and touching spans form
@@ -164,6 +168,29 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
                 ..point()
             },
         ),
+        (
+            9,
+            BorrowedOperation {
+                repository_id: None,
+                classification: None,
+                workstream_id: None,
+                work_outcome_id: None,
+                started_at_ms: Some(110),
+                ended_at_ms: Some(110),
+                ..retry
+            },
+        ),
+        (
+            10,
+            BorrowedOperation {
+                operation_id: "unknown",
+                tool: None,
+                activity: None,
+                outcome: None,
+                work_outcome_id: None,
+                ..point()
+            },
+        ),
     ];
     let db =
         crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
@@ -185,6 +212,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
     )
     .map_err(query_error)?;
     let mut operations = Operations::new(&db, range, rows.len() as u64)?;
+    let mut packed = Operations::new(&db, range, rows.len() as u64)?;
     let mut intervals = IntervalAccumulator::new(range, /*cancellation*/ None);
     for (thread, bytes) in encode(&rows)? {
         decode(
@@ -193,6 +221,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
             &HashSet::new(),
             range,
             &mut |_, row, cache: &mut GroupCache<_>| {
+                packed.observe(row, &mut GroupCache::<()>::default(), |_, _| Ok(()))?;
                 operations.observe(row, cache, |op, timing| {
                     intervals.observe_grouped(op.interval(), timing)
                 })
@@ -206,7 +235,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
         missing.append(ids);
         Ok(false)
     })?;
-    assert_eq!(uncovered, Some(0));
+    assert_eq!(uncovered, Some(1));
     assert_eq!(missing, ["outside"]);
     let links: (u64, u64) = db
         .query_row(
@@ -227,6 +256,44 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
         )
         .map_err(query_error)?;
     assert_eq!(stats, (6, 127, 1, 1));
+    // Both routes saw the same corrected, clipped operations. Compare the
+    // entire ordered output, including missing dimensions and retry counts.
+    let (missing_totals, groups) = packed.finish_tokens(|_| Ok(false))?.unwrap();
+    assert_eq!(Some(missing_totals), uncovered);
+    let facets = Totals::default().finish(groups, "thread")?;
+    assert_eq!(
+        facets.operation_facets()?,
+        OperationFacets::from_sql(
+            &db,
+            "SELECT * FROM selected_operation_statistics",
+            &ReportProfile::preparation(),
+        )?
+    );
+    let work = facets.bound_work_effort()?;
+    let rows_by_work = work
+        .iter()
+        .map(|row| {
+            let effort = &row.effort;
+            (
+                row.context.workstream_id.as_deref(),
+                row.context.outcome_id.as_deref(),
+                effort.operations,
+                effort.retry_operations,
+                effort.rework_operations,
+                effort.execution_interval_sum_ms,
+                effort.unknown_execution_intervals,
+                effort.recorded_wait_ms,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows_by_work,
+        [
+            (Some("stream"), Some("outcome"), 7, 0, 0, 143, 1, 15),
+            (Some("stream"), None, 1, 0, 0, 0, 0, 0),
+            (None, None, 1, 1, 1, 0, 0, 0),
+        ]
+    );
     let report = intervals.finish()?;
     let total = &report.outcomes["totals"];
     assert_eq!(
@@ -250,7 +317,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
         for _ in 0..2 {
             operations.observe(duplicate, &mut cache, |_, _| Ok(()))?;
         }
-        assert_eq!(operations.finish_tokens(&db, |_| Ok(false))?, None);
+        assert_eq!(operations.finish_tokens(|_| Ok(false))?, None);
     }
     Ok(())
 }
