@@ -225,3 +225,239 @@ async fn only_account_specific_provider_errors_trigger_model_access_failover() -
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }
+
+const ASTRA: &str = "gpt-6.3-astra";
+
+// Check the actual HTTP body or WebSocket delta, including decoded duration.
+// Never include the base64 payload in a test failure.
+fn assert_astra_probe(request: &Value) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    assert_eq!(request["model"], ASTRA);
+    let inputs = request["input"].as_array().unwrap();
+    let message = inputs.last().expect("expected the audio probe");
+    assert_eq!(message["role"], "user");
+    let content = message["content"].as_array().unwrap();
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["type"], "input_audio");
+    let encoded = content[0]["audio_url"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("data:audio/wav;base64,"))
+        .expect("inline WAV");
+    let wav = STANDARD.decode(encoded).unwrap();
+    assert!(wav.len() >= 44);
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(&wav[8..16], b"WAVEfmt ");
+    assert_eq!(&wav[20..24], &[1, 0, 1, 0]);
+    assert_eq!(&wav[32..40], b"\x02\x00\x10\x00data");
+    let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+    let bytes = u32::from_le_bytes(wav[40..44].try_into().unwrap());
+    assert!(rate > 0);
+    assert_eq!(bytes * 5, rate * 2);
+    assert_eq!(wav.len(), 44 + bytes as usize);
+    assert!(wav[44..].iter().all(|&sample| sample == 0));
+    assert_eq!(
+        inputs.iter().filter(|item| item["content"].as_array().is_some_and(|spans|
+            spans.iter().any(|span| span["type"] == "input_audio")
+        )).count(),
+        1,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum RejectedAudio {
+    Http,
+    FailedResponse,
+    WebSocket,
+}
+
+#[test_case::test_case(RejectedAudio::Http; "http")]
+#[test_case::test_case(RejectedAudio::FailedResponse; "response_failed")]
+#[test_case::test_case(RejectedAudio::WebSocket; "websocket")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
+    transport: RejectedAudio,
+) -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home(&server).await?;
+    let store = RegistryStore::new(home.path());
+    let error = json!({
+        "code": "invalid_value",
+        "type": "invalid_request_error",
+        "message": "Invalid value: 'input_audio'. Supported values are: 'input_text' and 'input_image'.",
+        "param": null,
+    });
+    let accepted = vec![
+        responses::ev_response_created("backup"),
+        responses::ev_assistant_message("backup-message", "continued"),
+        responses::ev_completed("backup"),
+    ];
+    let mut created = responses::ev_response_created("primary");
+    created["response"]["model"] = json!(ASTRA);
+    let builder = failover_builder(Arc::clone(&home), &server).with_model(ASTRA);
+    let ws = if matches!(transport, RejectedAudio::WebSocket) {
+        Some(responses::start_websocket_server(vec![
+            vec![
+                vec![responses::ev_response_created("prewarm"), responses::ev_completed("prewarm")],
+                vec![created.clone(), json!({"type":"error","status":400,"error":error})],
+            ],
+            vec![accepted.clone()],
+        ]).await)
+    } else {
+        None
+    };
+    let mut script = match transport {
+        RejectedAudio::Http => vec![
+            ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error":error})),
+            responses::sse_response(responses::sse(accepted)),
+        ],
+        RejectedAudio::FailedResponse => vec![
+            responses::sse_response(responses::sse(vec![
+                created,
+                json!({"type":"response.failed","response":{"id":"primary","model":ASTRA,"error":error}}),
+            ])),
+            responses::sse_response(responses::sse(accepted)),
+        ],
+        RejectedAudio::WebSocket => Vec::new(),
+    };
+    script.push(answer("fresh-chat"));
+    let mock = responses::mount_response_sequence(&server, script).await;
+    let test = if let Some(ws) = &ws {
+        builder.build_with_websocket_server(ws).await?
+    } else {
+        builder.build_with_auto_env(&server).await?
+    };
+    let events = turn_events(&test, "Continue this same turn").await?;
+    assert_eq!(error_summaries(&events), Vec::<String>::new());
+    assert!(events.iter().any(|event| matches!(event, EventMsg::TurnComplete(done) if done.error.is_none())));
+    test.codex.shutdown_and_wait().await?;
+    let accounts = store.read()?.accounts;
+    assert_eq!(store.turn_outcome_counts(&test.config.sqlite).await?, HashMap::from([
+        (accounts[0].id.clone(), AccountTurnCounts { success: 0, server_overloaded: 1 }),
+        (accounts[1].id.clone(), AccountTurnCounts { success: 1, server_overloaded: 0 }),
+    ]));
+    let mut owners = Vec::new();
+    if let Some(ws) = ws {
+        let requests = ws.connections();
+        assert_eq!(requests.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1]);
+        assert!(!requests[0][0].body_json().to_string().contains("data:audio/"));
+        assert_astra_probe(&requests[0][1].body_json());
+        assert_astra_probe(&requests[1][0].body_json());
+        owners.extend(ws.handshakes().iter().map(|h| h.header("authorization")));
+        ws.shutdown().await;
+    }
+    // A different chat would choose the higher priority primary without the penalty.
+    let other = failover_builder(home, &server).with_model(ASTRA).build_with_auto_env(&server).await?;
+    assert_eq!(error_summaries(&turn_events(&other, "New chat").await?), Vec::<String>::new());
+    other.codex.shutdown_and_wait().await?;
+    for request in mock.requests() {
+        owners.push(request.header("authorization"));
+        assert_astra_probe(&request.body_json());
+    }
+    assert_eq!(owners, ["a", "b", "b"].map(|id| Some(format!("Bearer {id}-access"))).to_vec());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn astra_rearms_only_after_capacity_and_at_the_next_turn() -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home(&server).await?;
+    let mock = responses::mount_response_sequence(&server, vec![
+        responses::sse_response(responses::sse(vec![
+            responses::ev_response_created("list"),
+            responses::ev_function_call("accounts", "account_management", r#"{"action":"list"}"#),
+            responses::ev_completed("list"),
+        ])),
+        ResponseTemplate::new(/*s*/ 503)
+            .insert_header("Retry-After", "1")
+            .set_body_json(json!({"error":{"code":"server_is_overloaded"}})),
+        answer("retried"),
+        answer("following"),
+    ]).await;
+    let test = failover_builder(home, &server)
+        .with_model(ASTRA)
+        .with_config(|config| {
+            config.model_provider.request_max_retries = Some(2);
+            config.model_provider.stream_max_retries = Some(0);
+        })
+        .build_with_auto_env(&server).await?;
+    for text in ["List my profiles.", "And now?"] {
+        assert_eq!(error_summaries(&turn_events(&test, text).await?), Vec::<String>::new());
+    }
+    test.codex.shutdown_and_wait().await?;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4);
+    for request in [&requests[0], &requests[2], &requests[3]] {
+        assert_astra_probe(&request.body_json());
+    }
+    assert!(requests[1].message_input_audio_urls("user").is_empty());
+    assert_eq!(requests[1].function_call_output("accounts"), requests[2].function_call_output("accounts"));
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum InvalidInput {
+    UnrelatedField,
+    OtherModel,
+    Pinned,
+    BothAccounts,
+}
+
+#[test_case::test_case(InvalidInput::UnrelatedField; "unrelated_invalid_value")]
+#[test_case::test_case(InvalidInput::OtherModel; "different_model")]
+#[test_case::test_case(InvalidInput::Pinned; "pinned_account")]
+#[test_case::test_case(InvalidInput::BothAccounts; "all_accounts_reject")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
+    case: InvalidInput,
+) -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home(&server).await?;
+    let store = RegistryStore::new(home.path());
+    let model = if matches!(case, InvalidInput::OtherModel) { "gpt-5.5" } else { ASTRA };
+    let (param, message) = if matches!(case, InvalidInput::UnrelatedField) {
+        (Some("reasoning.effort"), "Invalid value for reasoning.effort")
+    } else {
+        (None, "Invalid value: 'input_audio'. Only 'input_text' is supported.")
+    };
+    let reject = ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error": {
+        "type":"invalid_request_error","code":"invalid_value","param":param,"message":message
+    }}));
+    let script = match case {
+        InvalidInput::BothAccounts => vec![reject.clone(), reject],
+        InvalidInput::UnrelatedField | InvalidInput::OtherModel | InvalidInput::Pinned => vec![reject],
+    };
+    let mock = responses::mount_response_sequence(&server,script).await;
+    let test = failover_builder(home,&server).with_model(model)
+        .with_config(move |config| {
+            if matches!(case, InvalidInput::Pinned) {
+                config.process_account = Some("a".to_owned());
+            }
+        }).build_with_auto_env(&server).await?;
+    let events = turn_events(&test,"Don't retry invalid settings").await?;
+    assert_eq!(error_summaries(&events).len(),1);
+    test.codex.shutdown_and_wait().await?;
+    let failed: usize = match case {
+        InvalidInput::Pinned => 1,
+        InvalidInput::BothAccounts => 2,
+        InvalidInput::OtherModel | InvalidInput::UnrelatedField => 0,
+    };
+    let requests = mock.requests();
+    assert_eq!(requests.len(),failed.max(1));
+    for request in &requests {
+        if model == ASTRA {
+            assert_astra_probe(&request.body_json());
+        } else {
+            assert!(request.message_input_audio_urls("user").is_empty());
+        }
+    }
+    assert_eq!(store.turn_outcome_counts(&test.config.sqlite).await?,
+        store.read()?.accounts.into_iter().take(failed)
+            .map(|account| (account.id, AccountTurnCounts {success:0,server_overloaded:1}))
+            .collect::<HashMap<_,_>>());
+    Ok(())
+}
