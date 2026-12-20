@@ -1024,7 +1024,9 @@ impl ReportQuery {
                     &connection,
                     &groups,
                     materialization,
-                    if complete_global {
+                    if bounded_global {
+                        selection::OperationWrites::CompressedMemory
+                    } else if complete_global {
                         selection::OperationWrites::Batched
                     } else {
                         selection::OperationWrites::Individual

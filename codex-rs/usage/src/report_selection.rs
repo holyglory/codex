@@ -76,6 +76,7 @@ pub(super) const OPERATION_FACTS: &str = "kind,thread_id,repository_id,tool,phas
 pub(super) enum OperationWrites {
     Individual,
     Batched,
+    CompressedMemory,
 }
 
 /// Keep every scan bounded separately. DuckDB writes full row groups of
@@ -89,9 +90,16 @@ pub(super) fn materialize_clustered_operations(
     source: impl Fn(&[String], bool) -> Result<String>,
     execute: impl Fn(&str) -> Result<()>,
 ) -> Result<Vec<String>> {
-    let statements = match writes {
-        OperationWrites::Individual => 1,
-        OperationWrites::Batched => 4,
+    let (target, statements) = match writes {
+        OperationWrites::Individual => ("selected_operations", 1),
+        OperationWrites::Batched => ("selected_operations", 4),
+        OperationWrites::CompressedMemory => {
+            // These ordinary tables share the worker's bounded buffer
+            // pool and spill directory. Commit each scan independently
+            // so DuckDB can compress it before reading the next group.
+            execute("ATTACH ':memory:' AS operation_batches (COMPRESS)")?;
+            ("operation_batches.operation_facts", 1)
+        }
     };
     let mut details = Vec::with_capacity(groups.len());
     for batch in groups.chunks(statements) {
@@ -105,9 +113,9 @@ pub(super) fn materialize_clustered_operations(
             }
             let rows = source(group, first)?;
             let write = if first {
-                format!("CREATE {} selected_operations AS", materialization.table())
+                format!("CREATE {} {target} AS", materialization.table())
             } else {
-                "INSERT INTO selected_operations BY NAME".into()
+                format!("INSERT INTO {target} BY NAME")
             };
             execute(&format!("{write} SELECT {OPERATION_FACTS} FROM ({rows})"))?;
             details.push(rows);
@@ -117,6 +125,11 @@ pub(super) fn materialize_clustered_operations(
         if batch.len() > 1 {
             execute("COMMIT")?;
         }
+    }
+    if matches!(writes, OperationWrites::CompressedMemory) {
+        execute(
+            "CREATE TEMP VIEW selected_operations AS SELECT * FROM operation_batches.operation_facts",
+        )?;
     }
     Ok(details)
 }
