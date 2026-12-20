@@ -740,14 +740,28 @@ fn contains_bytes(buffer: &[u8], needle: &[u8]) -> bool {
     buffer.windows(needle.len()).any(|window| window == needle)
 }
 
-// The Escape window starts at the initial terminal query. Keep repository
-// discovery in a large checkout out of this keyboard timing measurement.
-async fn prepare_escape_startup(home: &Path) -> Result<std::path::PathBuf> {
-    let workspace = home.join("workspace");
+// Keep both the process cwd and the selected project inside the fixture. The
+// startup probe runs before the embedded server finishes discovering its cwd.
+async fn start_escape_test(home: TempDir, editor: Option<&Path>) -> Result<PtyCodex> {
+    let workspace = home.path().join("workspace");
     std::fs::create_dir(&workspace)?;
     let cwd = workspace.canonicalize()?;
-    prepare_timed_startup(home, &cwd).await?;
-    Ok(cwd)
+    prepare_timed_startup(home.path(), &cwd).await?;
+    let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
+        .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
+    let mut command = Command::new(codex);
+    command
+        .current_dir(&cwd)
+        .env("TERM_PROGRAM", "kitty")
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("CODEX_SQLITE_HOME", home.path());
+    PtyCodex::start_command(
+        command,
+        &cwd,
+        home,
+        &["--no-daemon", "-c", "check_for_update_on_startup=false"],
+        editor,
+    )
 }
 
 // Keep first-run database migrations outside the terminal's response window.

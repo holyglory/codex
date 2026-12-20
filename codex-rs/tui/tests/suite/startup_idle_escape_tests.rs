@@ -4,7 +4,7 @@
 use super::PtyCodex;
 use super::STARTUP_TIMEOUT;
 use super::contains_bytes;
-use super::prepare_escape_startup;
+use super::start_escape_test;
 use anyhow::Result;
 use anyhow::ensure;
 use std::os::fd::AsRawFd;
@@ -23,22 +23,13 @@ async fn startup_color_reply_idle_escape_preserves_x_typing() -> Result<()> {
 }
 
 async fn prepare_idle_escape() -> Result<(PtyCodex, PathBuf, Instant)> {
-    let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
-        .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
     let home = tempfile::tempdir()?;
-    let repo_root = prepare_escape_startup(home.path()).await?;
     let editor = home.path().join("editor.sh");
     codex_utils_cargo_bin::write_executable(
         &editor,
         "#!/bin/sh\ncp \"$1\" \"$0.draft\" && : > \"$0.invoked\"\n",
     )?;
-    let mut terminal = PtyCodex::start_binary(
-        &codex,
-        &repo_root,
-        home,
-        &["--no-daemon", "-c", "check_for_update_on_startup=false"],
-        Some(&editor),
-    )?;
+    let mut terminal = start_escape_test(home, Some(&editor)).await?;
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     while !contains_bytes(&terminal.output, b"\x1b]11;?") {
         terminal.ensure_running()?;

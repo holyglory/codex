@@ -3,7 +3,7 @@
 use super::PtyCodex;
 use super::STARTUP_TIMEOUT;
 use super::contains_bytes;
-use super::prepare_escape_startup;
+use super::start_escape_test;
 use super::write_test_config_with_bundled_models;
 use anyhow::Result;
 use anyhow::ensure;
@@ -76,17 +76,7 @@ async fn startup_color_reply_consumed_inside_paste_does_not_delay_escape() -> Re
 }
 
 async fn prepare_consumed_color_paste() -> Result<(PtyCodex, Instant)> {
-    let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
-        .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
-    let home = tempfile::tempdir()?;
-    let repo_root = prepare_escape_startup(home.path()).await?;
-    let mut terminal = PtyCodex::start_binary(
-        &codex,
-        &repo_root,
-        home,
-        &["--no-daemon", "-c", "check_for_update_on_startup=false"],
-        /*editor*/ None,
-    )?;
+    let mut terminal = start_escape_test(tempfile::tempdir()?, /*editor*/ None).await?;
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     while !contains_bytes(&terminal.output, b"\x1b]11;?") {
         terminal.ensure_running()?;
