@@ -163,7 +163,6 @@ impl GlobalReviewPublisher {
         let database = self.work.0.join("report.duckdb");
         let connection = crate::duckdb_connection::open_background_report(&database, &spill)
             .map_err(query_error)?;
-        let _registration = self.cancellation.register(&connection)?;
         storage_file::protect_existing(&database)?;
         self.cancellation.check()?;
         let report =

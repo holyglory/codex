@@ -93,8 +93,10 @@ impl Materialization {
 }
 
 pub(crate) struct ReportQuery {
-    // Drop the interrupt registration under its lock before disconnecting.
+    // Fields drop in declaration order. Both interrupt guards must take their
+    // locks and unregister before DuckDB starts disconnecting the connection.
     _registration: crate::read_cancel::Registration,
+    _background_registration: Option<crate::global_review_cancel::Registration>,
     pub(crate) connection: Connection,
     // Lazy operation pages may reopen a run after selection and preparation.
     _inputs: Option<crate::review_accelerator::Selection>,
@@ -181,6 +183,12 @@ impl ReportQuery {
         sources: crate::report_sources::Sources,
     ) -> Result<Self> {
         let registration = crate::read_cancel::register(&connection)?;
+        // Keep both guards local until the query takes ownership. On an early
+        // return they drop before the connection parameter.
+        let background_registration = background_cancellation
+            .as_ref()
+            .map(|cancellation| cancellation.register(&connection))
+            .transpose()?;
         let check = || {
             crate::read_cancel::check()?;
             background_cancellation.as_deref().map_or(
@@ -1270,6 +1278,7 @@ impl ReportQuery {
         };
         Ok(Self {
             _registration: registration,
+            _background_registration: background_registration,
             connection,
             _inputs: clustered,
             background_cancellation,

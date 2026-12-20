@@ -109,8 +109,21 @@ pub(crate) struct Registration {
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.cancellation.active.lock() {
-            *active = None;
-        }
+        let mut active = self
+            .cancellation
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // In a report with no other readers, only DuckDB and this slot
+        // hold the interrupt handle. Catch an inverted drop order without
+        // having to race an interrupt against a dangling native pointer.
+        #[cfg(test)]
+        assert!(
+            active
+                .as_ref()
+                .is_some_and(|handle| Arc::strong_count(handle) > 1),
+            "background interrupt registration outlived its DuckDB connection"
+        );
+        *active = None;
     }
 }

@@ -39,6 +39,28 @@ fn unrelated_publication_failure_requests_full_maintenance() {
     });
 }
 
+fn background_query(
+    root: &Path,
+    connection: duckdb::Connection,
+    cancellation: &Arc<crate::global_review_cancel::GlobalReviewCancellation>,
+) -> crate::report_query::ReportQuery {
+    let reader = crate::UsageReader::open_review_at(root.to_owned()).expect("review reader");
+    let query = crate::report_query::ReportQuery::with_connection(
+        &reader,
+        crate::TimeRange::all(),
+        &crate::UsageFilter::default(),
+        connection,
+        crate::report_query::Materialization::Background,
+        Some(Arc::clone(cancellation)),
+    )
+    .expect("materialize a cancellable background report");
+    assert!(
+        cancellation.register(&query.connection).is_err(),
+        "the prepared query must already own the active interrupt registration"
+    );
+    query
+}
+
 #[test]
 fn global_analytics_owner_drop_interrupts_duckdb_and_releases_private_candidate() {
     let directory = tempdir().expect("directory");
@@ -102,14 +124,14 @@ fn global_analytics_owner_drop_interrupts_duckdb_and_releases_private_candidate(
         let connection =
             crate::duckdb_connection::open_background_report(&work.join("report.duckdb"), &spill)
                 .expect("bounded real engine");
-        let registration = worker_cancel
-            .register(&connection)
-            .expect("active connection registration");
+        let query = background_query(&worker_root, connection, &worker_cancel);
+        let interrupt = Arc::downgrade(&query.connection.interrupt_handle());
         started.send(()).expect("query starting");
         let interrupted = worker_cancel
             .check()
             .and_then(|()| {
-                connection
+                query
+                    .connection
                     .query_row(
                         "SELECT sum(i % 17)::BIGINT FROM range(1000000000000) r(i)",
                         [],
@@ -119,8 +141,8 @@ fn global_analytics_owner_drop_interrupts_duckdb_and_releases_private_candidate(
                     .map_err(crate::reader_query::query_error)
             })
             .is_err();
-        drop(connection);
-        drop(registration);
+        drop(query);
+        assert!(interrupt.upgrade().is_none(), "interrupt handle leaked");
         drop(builder);
         completed.send(interrupted).expect("cancellation result");
     });
@@ -178,12 +200,11 @@ fn global_analytics_owner_drop_interrupts_duckdb_and_releases_private_candidate(
             &spill,
         )
         .expect("bounded staged engine");
-        let registration = worker_cancel
-            .register(&connection)
-            .expect("registered idle connection");
+        let query = background_query(&worker_root, connection, &worker_cancel);
         worker_cancel
             .run_stage(|| {
-                connection
+                query
+                    .connection
                     .execute_batch("SELECT 1")
                     .map_err(crate::reader_query::query_error)
             })
@@ -193,7 +214,8 @@ fn global_analytics_owner_drop_interrupts_duckdb_and_releases_private_candidate(
         let refused = worker_cancel
             .run_stage(|| {
                 worker_started.store(true, std::sync::atomic::Ordering::Release);
-                connection
+                query
+                    .connection
                     .query_row(
                         "SELECT sum(i % 17)::BIGINT FROM range(1000000000000) r(i)",
                         [],
@@ -203,8 +225,7 @@ fn global_analytics_owner_drop_interrupts_duckdb_and_releases_private_candidate(
                     .map_err(crate::reader_query::query_error)
             })
             .is_err();
-        drop(connection);
-        drop(registration);
+        drop(query);
         completed_second
             .send(refused)
             .expect("second statement admission result");

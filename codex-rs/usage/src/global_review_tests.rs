@@ -367,10 +367,14 @@ fn global_analytics_failed_candidate_preserves_previous_report_and_cleans_privat
     publish(&root);
     let before = std::fs::read(root.join(PUBLICATION)).expect("completed bytes");
     capture(&root, "second", /*at*/ 2_000, /*total*/ 61);
-    let path = {
-        let mut builder = GlobalReviewPublisher::open_at(&root)
+    let cancellation = GlobalReviewCancellation::for_store(&root);
+    let open = || {
+        GlobalReviewPublisher::open_cancellable(root.clone(), Arc::clone(&cancellation))
             .expect("builder")
-            .expect("new prefix");
+            .expect("new prefix")
+    };
+    let path = {
+        let mut builder = open();
         assert!(
             GlobalReviewPublisher::open_at(&root)
                 .expect("single writer")
@@ -389,7 +393,33 @@ fn global_analytics_failed_candidate_preserves_previous_report_and_cleans_privat
         path
     };
     assert!(!path.exists());
-    publish(&root);
+    {
+        // Force an early return after registration, while building the query.
+        let mut builder = open();
+        let database = builder.work.0.join("report.duckdb");
+        let spill = builder.work.0.join("spill");
+        drop(storage_file::open_read_write(&spill.join(".private")).expect("private spill"));
+        let connection = crate::duckdb_connection::open_background_report(&database, &spill)
+            .expect("background engine");
+        connection
+            .execute_batch("CREATE TABLE selected_classifications (occupied INTEGER)")
+            .expect("inject a table conflict");
+        drop(connection);
+        let error = builder.publish().expect_err("materialization must fail");
+        assert!(
+            error.to_string().contains("selected_classifications"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(root.join(PUBLICATION)).expect("previous report survives SQL failure"),
+            before
+        );
+    }
+    assert_eq!(
+        open().publish().expect("reuse the same cancellation slot"),
+        GlobalReviewPublication::Published
+    );
+    cancellation.cancel();
     assert_eq!(
         GlobalReviewReader::open_at(&root)
             .expect("retry")
