@@ -165,6 +165,46 @@ pub(crate) fn read_ordered<T: Sync, U: Send>(
     })
 }
 
+/// Batch only small marker results such as pins. Eight readers can each
+/// prepare one group while the caller drains another in selection order.
+/// Keep block payloads on the per-file streaming path in `read_ordered`.
+pub(super) fn read_markers<'a, T: Sync, U: Send>(
+    items: &'a [T],
+    read: impl Fn(&'a T) -> Result<U> + Sync,
+    mut visit: impl FnMut(U) -> Result<()>,
+) -> Result<()> {
+    const GROUP: usize = 8;
+    if items.len() <= GROUP {
+        for item in items {
+            check()?;
+            let value = read(item)?;
+            check()?;
+            visit(value)?;
+        }
+        return check();
+    }
+    let check_request = crate::read_cancel::scoped_check();
+    let groups = items.chunks(GROUP).collect::<Vec<_>>();
+    read_ordered(
+        &groups,
+        |&group, emit| {
+            let mut values = Vec::with_capacity(group.len());
+            for item in group {
+                check_request()?;
+                values.push(read(item)?);
+            }
+            emit(values)
+        },
+        |values| {
+            for value in values {
+                check()?;
+                visit(value)?;
+            }
+            Ok(())
+        },
+    )
+}
+
 pub(crate) struct Blocks<'a> {
     root: &'a Path,
     thread: &'a str,
@@ -409,9 +449,9 @@ impl Selection {
         }
         let mut pinned = Vec::with_capacity(files.len());
         let available = &self.blocks.0;
-        read_ordered(
+        read_markers(
             files,
-            |file, emit| {
+            |file| {
                 let run = available
                     .get(file)
                     .ok_or_else(|| invalid("missing review block"))?;
@@ -421,7 +461,7 @@ impl Selection {
                 if sources != [file.as_str()] {
                     return Err(invalid("invalid review block source"));
                 }
-                emit((run, pin))
+                Ok((run, pin))
             },
             |entry| {
                 pinned.push(entry);

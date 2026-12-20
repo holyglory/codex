@@ -66,15 +66,21 @@ pub fn cancellable_read<T>(
 /// Interrupting an idle DuckDB connection has no effect on a future query.
 /// Check the latched signal between batches and at statement boundaries.
 pub(crate) fn check() -> Result<()> {
-    CURRENT.with_borrow(|request| {
-        if request
-            .as_ref()
-            .is_some_and(|r| r.cancelled.load(Ordering::Acquire))
-        {
-            return Err(StorageError::InvalidData("usage read cancelled".into()));
-        }
-        Ok(())
-    })
+    CURRENT.with_borrow(|request| check_request(request.as_deref()))
+}
+
+/// Carry only the caller's cancellation check into scoped reader threads.
+/// Their own thread-local request is empty.
+pub(crate) fn scoped_check() -> impl Fn() -> Result<()> + Sync {
+    let request = CURRENT.with_borrow(Clone::clone);
+    move || check_request(request.as_deref())
+}
+
+fn check_request(request: Option<&Request>) -> Result<()> {
+    if request.is_some_and(|r| r.cancelled.load(Ordering::Acquire)) {
+        return Err(StorageError::InvalidData("usage read cancelled".into()));
+    }
+    Ok(())
 }
 
 /// Preserve blocking locks for maintenance. A foreground read must be able

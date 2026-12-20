@@ -684,12 +684,13 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert_eq!(both.contributions.len(), 2);
     assert_eq!(both.contributions[0], first.contributions[0]);
     let supplements = both.measurement_files(&both.contributions).unwrap();
-    // Cross multiple reader rotations and finish on an uneven group.
-    // Compare the entire byte stream with each file visited on its own.
+    // Cross a full rotation of eight marker groups and end on a partial
+    // group. A three-file pattern makes out-of-order groups observable.
     let files = supplements
         .iter()
+        .chain(supplements.first())
         .cycle()
-        .take(19)
+        .take(67)
         .cloned()
         .collect::<Vec<_>>();
     let mut serial = Vec::new();
@@ -708,6 +709,10 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         Ok(())
     })?;
     assert_eq!(observed, serial);
+    // A missing marker in the final group disqualifies the whole selection.
+    let mut incomplete = files.clone();
+    *incomplete.last_mut().unwrap() = "missing-supplement.parquet".into();
+    assert!(both.blocks(&root, "thread-1", &incomplete).is_none());
     // An abandoned caller must stop queued reads without visiting more
     // blocks or holding up the join of a reader waiting to send.
     let (started, ready) = std::sync::mpsc::sync_channel(/*bound*/ 0);
