@@ -71,7 +71,7 @@ fn same_second_stream_replaces_the_probe_reset_before_the_next_chat_turn() {
         .expect("rank the saved chat")
         .account_id
     };
-    let weekly = |seconds| {
+    let weekly = |seconds: i64| {
         let mut limits = snapshot("codex", /*used_percent*/ 5.0);
         let window = limits.primary.as_mut().expect("weekly");
         window.window_minutes = Some(10_080);
