@@ -198,15 +198,12 @@ impl OperationFacets {
                  WHERE kind='tool' GROUP BY ALL ORDER BY tool,outcome"
             ),
         ))?;
-        let retries = profile.stage("retry_evidence", || {
-            RetryEvidence::read(connection, source)
-        })?;
+        let retries =
+            profile.stage("retry_evidence", || RetryEvidence::read(connection, source))?;
         let rework_operations: u64 = profile.stage("rework_counts", || {
             connection
                 .query_row(
-                    &format!(
-                        "SELECT COALESCE(sum(rework_operations),0)::UBIGINT FROM ({source})"
-                    ),
+                    &format!("SELECT COALESCE(sum(rework_operations),0)::UBIGINT FROM ({source})"),
                     [],
                     |row| row.get(0),
                 )

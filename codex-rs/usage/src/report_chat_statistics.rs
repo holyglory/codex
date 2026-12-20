@@ -94,8 +94,17 @@ impl Facets {
         let mut rework_operations = 0;
         for group in &self.groups {
             check()?;
-            let [_, _, tool, kind, outcome, phase, activity, classification, ..] =
-                group.dimensions.each_ref().map(Option::as_deref);
+            let [
+                _,
+                _,
+                tool,
+                kind,
+                outcome,
+                phase,
+                activity,
+                classification,
+                ..,
+            ] = group.dimensions.each_ref().map(Option::as_deref);
             let [n, ms, unknown, _, rework, retry, observed, linked] = group.counts;
             add(&mut retries, retry)?;
             add(&mut attempts, observed)?;
@@ -126,26 +135,37 @@ impl Facets {
                 "unknown_intervals":counts.unknown_intervals, "unclassified":counts.unclassified,
                 "without_repository":counts.missing_repository, "interval_sum_ms":interval_sum_ms
             }),
-            operations: render(kinds, |kind, [n, ms, unknown]| json!({
-                "category":kind,"count":n,"measuredIntervalSumMs":ms,"unknownIntervals":unknown
-            }))?,
-            by_operation_activity: render(activities, |[phase, activity, provenance], [n, ms, unknown, retry, rework]| json!({
-                "phase":phase,"activity":activity,"provenance":provenance,"count":n,
-                "retryOperations":retry,"reworkOperations":rework,"measuredIntervalSumMs":ms,
-                "unknownIntervals":unknown,"mergedGroups":1,"remainder":false
-            }))?,
-            tools: render(tools, |[tool, outcome], [n, ms, unknown]| json!({
-                "tool":tool,"outcome":outcome,"count":n,"measuredIntervalSumMs":ms,
-                "unknownIntervals":unknown,"mergedGroups":1,"remainder":false
-            }))?,
+            operations: render(kinds, |kind, [n, ms, unknown]| {
+                json!({
+                    "category":kind,"count":n,"measuredIntervalSumMs":ms,"unknownIntervals":unknown
+                })
+            })?,
+            by_operation_activity: render(
+                activities,
+                |[phase, activity, provenance], [n, ms, unknown, retry, rework]| {
+                    json!({
+                        "phase":phase,"activity":activity,"provenance":provenance,"count":n,
+                        "retryOperations":retry,"reworkOperations":rework,"measuredIntervalSumMs":ms,
+                        "unknownIntervals":unknown,"mergedGroups":1,"remainder":false
+                    })
+                },
+            )?,
+            tools: render(tools, |[tool, outcome], [n, ms, unknown]| {
+                json!({
+                    "tool":tool,"outcome":outcome,"count":n,"measuredIntervalSumMs":ms,
+                    "unknownIntervals":unknown,"mergedGroups":1,"remainder":false
+                })
+            })?,
             retries: RetryEvidence {
                 retries,
                 attempts,
                 linked_operations,
-                waits: render(waits, |[reason, outcome], [n, ms, unknown]| json!({
-                    "reason":reason,"outcome":outcome,"count":n,"measuredWaitMs":ms,
-                    "unknownIntervals":unknown
-                }))?,
+                waits: render(waits, |[reason, outcome], [n, ms, unknown]| {
+                    json!({
+                        "reason":reason,"outcome":outcome,"count":n,"measuredWaitMs":ms,
+                        "unknownIntervals":unknown
+                    })
+                })?,
             },
             rework_operations,
         })
@@ -195,7 +215,13 @@ fn work_row<'a, 'b>(
     outcome: Option<&'a str>,
     thread: Option<&str>,
 ) -> Result<&'b mut WorkEffort> {
-    let key = (project, stream.is_none(), stream, outcome.is_none(), outcome);
+    let key = (
+        project,
+        stream.is_none(),
+        stream,
+        outcome.is_none(),
+        outcome,
+    );
     if rows.len() == MAX_WORK_ROWS && !rows.contains_key(&key) {
         return Err(invalid("review row selection exceeds its bounded capacity"));
     }

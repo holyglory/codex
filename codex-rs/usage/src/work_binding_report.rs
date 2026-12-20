@@ -107,7 +107,9 @@ pub(crate) fn bound_work_effort_from_query(
     {
         return Ok(rows.clone());
     }
-    let rows = if exceptional.is_empty() && let Some(facets) = query.chat_facets() {
+    let rows = if exceptional.is_empty()
+        && let Some(facets) = query.chat_facets()
+    {
         facets.bound_work_effort()?
     } else {
         sql_work_effort(query, range, exceptional)?
