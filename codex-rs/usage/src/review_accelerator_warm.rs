@@ -3,7 +3,9 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
+use std::collections::HashSet;
 use std::fs::File;
+use std::fs::Metadata;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::Path;
@@ -24,17 +26,30 @@ const MAX_FILES_PER_KIND: usize = 256;
 const MAX_CHATS: usize = 16;
 const HINT_BUDGET: u64 = 256 << 20;
 const FILTER_BUDGET: u64 = 128 << 20;
+const SUFFIX_BUDGET: u64 = 32 << 20;
+const MAX_SUFFIX_PARTITIONS: usize = 6;
 const DIRECTORY_BUDGET: u64 = 8 << 20;
 const DIRECTORY_READ_BUDGET: u64 = 8 << 20;
 const MARKER_BYTES: u64 = 4 << 10;
 const CHUNK_BYTES: u64 = 128 << 10;
+
+fn same_file(before: &Metadata, after: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return false;
+        }
+    }
+    before.len() == after.len() && before.modified().ok() == after.modified().ok()
+}
 
 /// Hint from the last successful publication while the startup worker has
 /// recent activity metadata. Never wait for new publication or run a review.
 pub(crate) fn prefetch_existing(root: &Path, totals: &BTreeMap<String, UsageTotals>) {
     let deadline = Instant::now() + TIME_LIMIT;
     if let Some(index) = super::storage::load(root) {
-        prefetch(root, &index, totals, deadline);
+        prefetch(root, &index, totals, &[], deadline);
     }
 }
 
@@ -42,6 +57,7 @@ pub(super) fn prefetch(
     root: &Path,
     index: &Index,
     totals: &BTreeMap<String, UsageTotals>,
+    partitions: &[crate::review_projection::ReviewPartition],
     pass_deadline: Instant,
 ) {
     let mut hints = Hints {
@@ -60,6 +76,23 @@ pub(super) fn prefetch(
             (run, 0..run.data_bytes())
         });
     hints.advise(root, filters, FILTER_BUDGET);
+
+    // Keep the newest canonical operation partitions ahead of the first
+    // timeline read. They are intentionally outside the clustered index while
+    // late observations can still replace them. The caller has already
+    // validated this descriptor. Bound the allowance and deduplicate index
+    // files reused by unchanged partitions so this remains a small hint pass.
+    let suffix_files = partitions
+        .iter()
+        .rev()
+        .take(MAX_SUFFIX_PARTITIONS)
+        .flat_map(|partition| {
+            [
+                partition.file.as_str(),
+                partition.operation_index_file.as_str(),
+            ]
+        });
+    hints.suffix(root, suffix_files, SUFFIX_BUDGET);
 
     // Keep the shared metadata ahead of any chat-specific payloads.
     let directories = index.blocks.values().map(|run| {
@@ -136,6 +169,45 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
             };
             let end = range.end.min(range.start.saturating_add(budget));
             budget -= self.issue(&file, range.start..end);
+        }
+    }
+
+    fn suffix<'a>(&mut self, root: &Path, files: impl Iterator<Item = &'a str>, mut budget: u64) {
+        let mut seen = HashSet::new();
+        for file in files {
+            if budget == 0 || !self.available() {
+                return;
+            }
+            if !seen.insert(file) {
+                continue;
+            }
+            let Ok(path) = crate::review_storage::segment_path(root, file) else {
+                continue;
+            };
+            let Ok(path_before) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !path_before.is_file() {
+                continue;
+            }
+            let Ok(input) = File::open(&path) else {
+                continue;
+            };
+            let Ok(before) = input.metadata() else {
+                continue;
+            };
+            if !same_file(&path_before, &before) {
+                continue;
+            }
+            let bytes = before.len();
+            if bytes == 0 {
+                continue;
+            }
+            let end = bytes.min(budget);
+            // Canonical files are immutable. Keep the validated handle through
+            // the hint without holding a store-wide reader lock.
+            let hinted = self.issue(&input, 0..end);
+            budget -= hinted;
         }
     }
 

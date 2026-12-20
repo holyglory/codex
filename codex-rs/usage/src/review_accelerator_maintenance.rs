@@ -637,6 +637,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             root,
             &builder.index,
             &manifest.value.thread_totals,
+            &descriptor.partitions,
             started + PASS,
         );
         return Ok(false);

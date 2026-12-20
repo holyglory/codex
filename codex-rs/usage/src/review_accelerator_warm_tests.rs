@@ -158,3 +158,48 @@ fn largest_chats_get_verified_ranges_across_files_in_record_count_order() -> Res
     assert!(requests(HINT_BUDGET, blocks::TRAILER).is_empty());
     Ok(())
 }
+
+#[test]
+fn suffix_hints_prioritize_recent_unique_files_with_a_small_budget() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    drop(storage::Writer::acquire(root)?.unwrap());
+    for (name, bytes) in [
+        ("latest-operation.parquet", 5),
+        ("latest-index.parquet", 4),
+        ("new-operation.parquet", 3),
+        ("shared-index.parquet", 2),
+        ("old-operation.parquet", 1),
+    ] {
+        let file = crate::storage_file::create_new(&root.join("segments").join(name))?;
+        file.set_len(bytes)?;
+    }
+
+    let mut observed = Vec::new();
+    let mut hints = Hints {
+        deadline: Instant::now() + Duration::from_secs(/*secs*/ 30),
+        remaining: HINT_BUDGET,
+        request: |file: &File, offset, len: NonZeroU64| {
+            observed.push((file.metadata().unwrap().len(), offset, len.get()));
+            Ok(())
+        },
+    };
+    hints.suffix(
+        root,
+        [
+            "latest-operation.parquet",
+            "latest-index.parquet",
+            "new-operation.parquet",
+            "shared-index.parquet",
+            "old-operation.parquet",
+            "shared-index.parquet",
+        ]
+        .into_iter(),
+        /*budget*/ 15,
+    );
+    assert_eq!(
+        observed,
+        [(5, 0, 5), (4, 0, 4), (3, 0, 3), (2, 0, 2), (1, 0, 1)]
+    );
+    Ok(())
+}
