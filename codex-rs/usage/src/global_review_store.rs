@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::fs::TryLockError;
+use std::io::BufWriter;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -219,11 +220,14 @@ impl GlobalReviewPublisher {
         check_reserve(&self.root, MAX_PUBLICATION_BYTES)?;
         let temporary = self.work.0.join("candidate.json");
         let mut file = storage_file::create_new(&temporary)?;
+        // JSON emits many tiny fragments. Keep the byte cap on every
+        // underlying write and surface a failed final flush before sync.
+        let mut writer = BufWriter::new(LimitedWriter {
+            file: &mut file,
+            bytes: 0,
+        });
         serde_json::to_writer(
-            LimitedWriter {
-                file: &mut file,
-                bytes: 0,
-            },
+            &mut writer,
             &Publication {
                 version: 1,
                 source_manifest_identity: self.source_manifest_identity.clone(),
@@ -231,6 +235,8 @@ impl GlobalReviewPublisher {
                 report,
             },
         )?;
+        writer.flush()?;
+        drop(writer);
         file.sync_all()?;
         drop(file);
         check_reserve(&self.root, /*bytes*/ 0)?;

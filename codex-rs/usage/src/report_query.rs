@@ -841,11 +841,41 @@ impl ReportQuery {
         if stream_inserts {
             execute("SET preserve_insertion_order = false")?;
         }
+        let complete_global = background
+            && matches!(materialization, Materialization::Background)
+            && batched_operations
+            && range == TimeRange::all()
+            && filter == &UsageFilter::default()
+            && cluster_input == selection::ClusterInput::Measurements
+            && reader.manifest.retired_review_operations == 0
+            && descriptor.as_ref().is_some_and(|d| {
+                d.retired_operation_rows == 0 && d.operation_rollup_files.is_empty()
+            })
+            && links::overlay_in_window(&states, range);
         let measurement_sources = || {
-            batches
-                .iter()
-                .enumerate()
-                .map(|(index, files)| batch_source(files, index == 0))
+            let build = |(index, files): (usize, &[String])| {
+                if !complete_global || batches.len() != 1 {
+                    return batch_source(files, index == 0);
+                }
+                // The worker reopens this view for each report facet. Keep
+                // the immutable runs lazy, but decode and price the bounded
+                // append just once. The journal belongs only to that append.
+                let prefix = files
+                    .partition_point(|file| crate::review_accelerator::is_clustered_file(file));
+                let (runs, fresh) = files.split_at(prefix);
+                if runs.is_empty() || (fresh.is_empty() && contributions.is_empty()) {
+                    return batch_source(files, /*first_batch*/ true);
+                }
+                let append = batch_source(fresh, /*first_batch*/ true)?;
+                execute(&format!(
+                    "CREATE TABLE report_slice.fresh_measurements AS {append}"
+                ))?;
+                let published = batch_source(runs, /*first_batch*/ false)?;
+                Ok(format!(
+                    "{published} UNION ALL BY NAME SELECT * FROM report_slice.fresh_measurements"
+                ))
+            };
+            batches.iter().copied().enumerate().map(build)
         };
         let prepare_contributions = || {
             profile.stage("selected_contributions", || {
@@ -882,17 +912,6 @@ impl ReportQuery {
         let mut prepared_records = None;
         let mut evidence = None;
         let mut deferred = None;
-        let complete_global = background
-            && matches!(materialization, Materialization::Background)
-            && batched_operations
-            && range == TimeRange::all()
-            && filter == &UsageFilter::default()
-            && cluster_input == selection::ClusterInput::Measurements
-            && reader.manifest.retired_review_operations == 0
-            && descriptor.as_ref().is_some_and(|d| {
-                d.retired_operation_rows == 0 && d.operation_rollup_files.is_empty()
-            })
-            && links::overlay_in_window(&states, range);
         let operation_details = if indexed_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
             let scoped = format!(

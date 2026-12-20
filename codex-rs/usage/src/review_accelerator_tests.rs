@@ -162,6 +162,23 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
     let mut append = token("append");
     append.cache_write_input_tokens = Some(1);
     journal.append_record(append)?;
+    let publish_global = || -> Result<_> {
+        assert_eq!(
+            crate::GlobalReviewPublisher::open_at(root)?
+                .expect("advanced global prefix")
+                .publish()?,
+            crate::GlobalReviewPublication::Published,
+        );
+        Ok(crate::GlobalReviewReader::open_at(root)?.expect("complete global publication"))
+    };
+    // The first append has no fresh Parquet files. Its journal still
+    // carries the request, its correction and the unpriced observation.
+    let journal_only = publish_global()?;
+    assert_eq!(
+        journal_only.report(),
+        &UsageReader::open_at(root)?.performance_review(range, &UsageFilter::default())?
+    );
+    assert_eq!(journal_only.report()["cost"]["unknownObservations"], 1);
     publisher.publish_batch(limits)?;
     journal.append_record(token("tail"))?;
     // The historical endpoint includes every published contribution.
@@ -231,6 +248,18 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
         let filter = UsageFilter::default();
         let range = TimeRange::all();
         let expected = reader.performance_review(range, &filter)?;
+        // Replace the previous publication with the same append now on
+        // disk plus a new journal tail. Reopen and compare every facet.
+        let current = publish_global()?;
+        assert_eq!(
+            current.snapshot().source_watermark,
+            journal_only.snapshot().included_journal_watermark
+        );
+        assert_eq!(
+            current.snapshot().included_journal_watermark,
+            reader.journal_watermark()
+        );
+        assert_eq!(current.report(), &expected);
         let spill = root.join("spill");
         fs::create_dir(&spill)?;
         let db =
@@ -253,6 +282,15 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
             )
             .map_err(crate::review_storage::query_error)?;
         assert_eq!(key, "VARCHAR");
+        let fresh: String = query
+            .connection
+            .query_row(
+                "SELECT string_agg(record_id, ',' ORDER BY record_id) FROM report_slice.fresh_measurements",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(crate::review_storage::query_error)?;
+        assert_eq!(fresh, "append,tail");
         // Compare every cost group, including unknown components and card
         // identities, against the independently grouped SQL report.
         let mut costs = crate::report_metrics::Costs::default();
