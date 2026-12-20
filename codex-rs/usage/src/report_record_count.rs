@@ -1,5 +1,6 @@
-//! Recover the count of all records, including non-measurement events,
-//! without opening historical rows when only the bounded append is clipped.
+//! Recover the count of all records, including non-measurement events.
+//! Use lifetime totals when possible, or project just the chat and time
+//! columns of a bounded set of immutable runs for a clipped window.
 use duckdb::Connection;
 
 use crate::Result;
@@ -21,19 +22,40 @@ pub(super) fn in_window(
     range: TimeRange,
     filter: &UsageFilter,
     selected: &Selection,
-    indexed_chat: Option<&Connection>,
+    indexed_chat: Option<(&Connection, &[String])>,
 ) -> Result<Option<u64>> {
+    // The pinned journal has already been reconciled with published IDs.
+    // Its effective timestamp is also used to build the SQL contribution.
+    let journal = |part| {
+        let inside = matches!(part, WindowPart::Inside);
+        reader
+            .records
+            .iter()
+            .filter(|row| {
+                filter.matches(row)
+                    && range.contains_millis(row.effective_observed_at_ms()) == inside
+            })
+            .count() as u64
+    };
     let published = if selected.full_contribution_window() {
         0
     } else {
-        let (Some(db), Some(thread), Some(tail)) = (
-            indexed_chat,
-            filter.thread_id.as_deref(),
-            selected.bounded_contribution_tail(),
-        ) else {
+        let (Some((db, files)), Some(thread)) = (indexed_chat, filter.thread_id.as_deref()) else {
             return Ok(None);
         };
-        let excluded = append_exclusions(db, reader, range, thread, tail);
+        if let Some((runs, tail)) = selected.clipped_contribution_sources(files) {
+            // Hourly facets need the ordinary SQL rows anyway.
+            if crate::report_facets::hourly(range, /*complete_from_sequence*/ 1) {
+                return Ok(None);
+            }
+            let included = projected_count(db, reader, range, thread, runs, tail);
+            check()?;
+            return Ok(included.and_then(|n| n.checked_add(journal(WindowPart::Inside))));
+        }
+        let Some(tail) = selected.bounded_contribution_tail() else {
+            return Ok(None);
+        };
+        let excluded = append_count(db, reader, range, thread, tail, WindowPart::Outside);
         // An unavailable optional count selects the normal contribution
         // scan. An interrupted scan must instead cancel the whole request.
         check()?;
@@ -42,35 +64,72 @@ pub(super) fn in_window(
         };
         excluded
     };
-    // Both sides use the same journal, already reconciled with published IDs.
     let all = reader.totals(TimeRange::all(), filter)?.records;
-    let journal = reader
-        .records
-        .iter()
-        .filter(|row| filter.matches(row) && !range.contains_millis(row.effective_observed_at_ms()))
-        .count() as u64;
     Ok(all
         .checked_sub(published)
-        .and_then(|n| n.checked_sub(journal)))
+        .and_then(|n| n.checked_sub(journal(WindowPart::Outside))))
 }
 
-fn append_exclusions(
+/// The caller's ID proof can be specific to the requested window. Count
+/// directly inside it, without subtracting older, potentially reused IDs.
+fn projected_count(
+    db: &Connection,
+    reader: &UsageReader,
+    range: TimeRange,
+    thread: &str,
+    runs: &[String],
+    tail: &[ReviewContributionFragment],
+) -> Option<u64> {
+    let fresh = append_count(db, reader, range, thread, tail, WindowPart::Inside)?;
+    // The pinned runs share one validated schema. Push both predicates
+    // through the projection so Parquet can skip unrelated row groups.
+    let source = crate::reader_query::parquet_source(
+        &reader.root.join("segments"),
+        runs,
+        &[("thread_id", "VARCHAR"), ("observed_at_ms", "BIGINT")],
+    )
+    .ok()?;
+    check().ok()?;
+    let rows: u64 = db
+        .query_row(
+            &format!(
+                "SELECT count(*) FROM ({source})
+                 WHERE thread_id = ? AND observed_at_ms >= ? AND observed_at_ms < ?"
+            ),
+            duckdb::params![thread, range.start_ms(), range.end_ms()],
+            |row| row.get(0),
+        )
+        .ok()?;
+    rows.checked_add(fresh)
+}
+
+enum WindowPart {
+    Inside,
+    Outside,
+}
+
+fn append_count(
     db: &Connection,
     reader: &UsageReader,
     range: TimeRange,
     thread: &str,
     tail: &[ReviewContributionFragment],
+    part: WindowPart,
 ) -> Option<u64> {
+    if tail.is_empty() {
+        return Some(0);
+    }
     let mut files = Vec::with_capacity(tail.len());
     let mut bytes = FOOTER_BUDGET;
     for fragment in tail {
         check().ok()?;
         // A window starting at the raw admission cutoff proves uniqueness
         // only after it. Never subtract an older, possibly reused identity.
-        if reader
-            .manifest
-            .raw_admission_cutoff_at_ms
-            .is_some_and(|cutoff| fragment.min_observed_at_ms < cutoff)
+        if matches!(part, WindowPart::Outside)
+            && reader
+                .manifest
+                .raw_admission_cutoff_at_ms
+                .is_some_and(|cutoff| fragment.min_observed_at_ms < cutoff)
         {
             return None;
         }
@@ -82,17 +141,21 @@ fn append_exclusions(
     // the end. Bound the full input before applying thread/time predicates.
     let source = parquet_source(&reader.root, &files).ok()?;
     let limit = REVIEW_PARTITION_SIZE + 1;
-    let (rows, timed, excluded): (u64, u64, u64) = db
+    let predicate = match part {
+        WindowPart::Inside => "observed_at_ms >= ? AND observed_at_ms < ?",
+        WindowPart::Outside => "observed_at_ms < ? OR observed_at_ms >= ?",
+    };
+    check().ok()?;
+    let (rows, timed, count): (u64, u64, u64) = db
         .query_row(
             &format!(
                 "SELECT count(*), count(observed_at_ms),
-                        count(*) FILTER (WHERE thread_id = ?
-                          AND (observed_at_ms < ? OR observed_at_ms >= ?))
+                        count(*) FILTER (WHERE thread_id = ? AND ({predicate}))
                  FROM (SELECT thread_id, observed_at_ms FROM {source} LIMIT {limit})"
             ),
             duckdb::params![thread, range.start_ms(), range.end_ms()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .ok()?;
-    (rows == timed && rows <= REVIEW_PARTITION_SIZE).then_some(excluded)
+    (rows == timed && rows <= REVIEW_PARTITION_SIZE).then_some(count)
 }

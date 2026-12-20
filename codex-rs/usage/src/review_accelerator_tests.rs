@@ -1120,6 +1120,40 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     }
     let live = UsageReader::open_at(&root)?;
     assert_eq!(live.records.len(), 2);
+    // At a clipped start, count the lifecycle row without a measurement.
+    // The seconds-only row precedes the cut and the published ID wins
+    // over a repeated journal entry even though its timestamp differs.
+    let mut lifecycle = crate::UsageRecord::new_millis(
+        "journal-start",
+        /*observed_at_ms*/ 1_119,
+        /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_thread("thread-1")
+    .with_operation("fresh-operation");
+    lifecycle.event = Some("tool_started".into());
+    lifecycle.started_at_ms = Some(1_119);
+    journal.append_record(lifecycle)?;
+    journal.append_record(
+        crate::UsageRecord::new(
+            "journal-seconds",
+            /*observed_at*/ 1,
+            /*input_tokens*/ 1,
+            /*output_tokens*/ 1,
+        )
+        .with_thread("thread-1"),
+    )?;
+    journal.append_record(
+        crate::UsageRecord::new_millis(
+            "append-0",
+            /*observed_at_ms*/ 1_120,
+            /*input_tokens*/ 9,
+            /*output_tokens*/ 1,
+        )
+        .with_thread("thread-1"),
+    )?;
+    let overlay = UsageReader::open_at(&root)?;
+    assert_eq!(overlay.records.len(), 4);
     let template = projection.partitions.remove(0);
     let db =
         crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
@@ -1283,14 +1317,34 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let pruned = selection(&root, &oversized, before, &thread).unwrap();
     assert!(pruned.bounded_contribution_tail().is_none());
     let clipped = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_165)?;
-    for (original, scoped, range, batches) in [
-        (&appended, &extended, TimeRange::all(), 2),
-        (&published, &recent, before, 1),
-        (&live, &recent, before, 1),
-        (&published, &recent, crossing, 1),
-        (&live, &recent, crossing, 1),
-        (&original, &scoped, TimeRange::all(), 1),
-        (&original, &scoped, clipped, 1),
+    let active = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_301)?;
+    let sparse = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_121)?;
+    let before_start = TimeRange::from_millis(/*start_ms*/ 1_111, /*end_ms*/ 1_119)?;
+    let over_limit = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_300)?;
+    // Reject a run whose advertised input alone exceeds the count budget,
+    // even if this particular chat would select only a handful of rows.
+    let mut huge = storage::load(&root).unwrap();
+    for run in &mut huge.contributions {
+        run.rows = u64::MAX;
+    }
+    let huge = huge.select(&root, &scoped, &[], clipped, &thread).unwrap();
+    assert!(!huge.contributions.is_empty());
+    assert!(huge.clipped_contribution_sources(&huge.contributions).is_none());
+    let absent = UsageFilter::default().for_thread("absent");
+    let all = TimeRange::all();
+    for (original, scoped, filter, range, batches, details) in [
+        (&appended, &extended, &thread, all, 2, 4),
+        (&published, &recent, &thread, before, 1, 4),
+        (&live, &recent, &thread, before, 1, 4),
+        (&published, &recent, &thread, crossing, 1, 4),
+        (&live, &recent, &thread, crossing, 1, 4),
+        (&original, &scoped, &thread, clipped, 1, 3),
+        (&original, &scoped, &thread, sparse, 1, 3),
+        (&published, &recent, &absent, active, 1, 0),
+        (&overlay, &recent, &thread, active, 1, 4),
+        (&overlay, &recent, &thread, before_start, 1, 3),
+        (&live, &oversized, &thread, over_limit, 1, 3),
+        (&original, &scoped, &thread, all, 1, 4),
     ] {
         let prepare = |clustered| {
             let connection = crate::duckdb_connection::open_read_in_memory(
@@ -1300,7 +1354,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             crate::report_query::ReportQuery::from_sources(
                 original,
                 range,
-                &thread,
+                filter,
                 connection,
                 crate::report_query::Materialization::Foreground,
                 /*background_cancellation*/ None,
@@ -1310,34 +1364,39 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 },
             )
         };
-        let accelerated = prepare(selection(&root, scoped, range, &thread))?;
+        let accelerated = prepare(selection(&root, scoped, range, filter))?;
         assert_eq!(accelerated.contribution_batch_count, batches);
         // Compare with the same run list using the ordinary SQL counts.
-        let mut ordinary = selection(&root, scoped, range, &thread).unwrap();
+        let mut ordinary = selection(&root, scoped, range, filter).unwrap();
         ordinary.timelines = timeline::Inputs::default();
-        if range == before || range == crossing {
-            ordinary.contribution_tail.as_mut().unwrap().base_in_window = false;
+        if range != all {
+            ordinary.contribution_tail = None;
             assert_eq!(
                 accelerated.selected_record_count,
-                Some(original.totals(range, &thread)?.records),
+                Some(original.totals(range, filter)?.records),
             );
         }
         let canonical = prepare(Some(ordinary))?;
-        let count = accelerated.timeline.as_ref().unwrap().detail_count;
-        assert_eq!(
-            accelerated.timeline.as_ref().unwrap().reused_measurements,
-            usize::from(range != clipped),
-        );
         assert!(canonical.timeline.is_none());
-        assert_eq!(accelerated.chat_facets().is_some(), range != clipped);
-        assert_eq!(count, if range == clipped { 3 } else { 4 });
+        if range == before_start {
+            // A clipped lifecycle overlay still requires the ordinary joins.
+            assert!(accelerated.timeline.is_none());
+        } else {
+            let timeline = accelerated.timeline.as_ref().unwrap();
+            assert_eq!(
+                timeline.reused_measurements,
+                usize::from(range == all || range == before || range == crossing),
+            );
+            assert_eq!(accelerated.chat_facets().is_some(), range != over_limit);
+            assert_eq!(timeline.detail_count, details);
+        }
         assert_eq!(
-            original.review_from_query(range, &thread, &accelerated)?,
-            original.review_from_query(range, &thread, &canonical)?,
+            original.review_from_query(range, filter, &accelerated)?,
+            original.review_from_query(range, filter, &canonical)?,
         );
         assert_eq!(
-            original.summary_from_query(range, &thread, &accelerated)?,
-            original.summary_from_query(range, &thread, &canonical)?,
+            original.summary_from_query(range, filter, &accelerated)?,
+            original.summary_from_query(range, filter, &canonical)?,
         );
         let explicit = std::collections::BTreeSet::from(["operation-5".to_string()]);
         assert_eq!(

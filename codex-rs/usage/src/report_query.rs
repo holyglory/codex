@@ -626,7 +626,7 @@ impl ReportQuery {
                     range,
                     filter,
                     selected,
-                    indexed_preparation.then_some(&connection),
+                    indexed_preparation.then_some((&connection, contribution_files.as_slice())),
                 )
             })?;
             if selected_record_count.is_some()

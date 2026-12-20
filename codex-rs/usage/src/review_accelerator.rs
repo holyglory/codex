@@ -135,6 +135,7 @@ pub(crate) struct Selection {
 struct ContributionTail {
     fragments: Vec<Fragment>,
     base_in_window: bool,
+    clipped_runs: Option<usize>,
     proof: Option<proof::Selected>,
 }
 
@@ -392,6 +393,16 @@ impl Selection {
         tail.base_in_window.then_some(tail.fragments.as_slice())
     }
 
+    /// The pruned immutable prefix and the bounded canonical append. The
+    /// caller takes the query files from this selection before counting.
+    pub(crate) fn clipped_contribution_sources<'a>(
+        &'a self,
+        files: &'a [String],
+    ) -> Option<(&'a [String], &'a [Fragment])> {
+        let tail = self.contribution_tail.as_ref()?;
+        Some((files.get(..tail.clipped_runs?)?, &tail.fragments))
+    }
+
     fn finish(
         mut self,
         root: &Path,
@@ -447,6 +458,24 @@ impl Selection {
                 .map(|p| p.file.clone()),
         );
         index.contributions.retain(|run| run.overlaps(range));
+        // Bound the *whole* projected count before asking DuckDB to bind
+        // any file. A larger historical window goes straight to the normal
+        // scan. Only the time-pruned, pinned runs consume this budget.
+        const MAX_COUNT_ROWS: u64 = 4 << 20;
+        const MAX_COUNT_BYTES: u64 = 128 << 20;
+        let clipped_runs = (!runs_in_window
+            && (1..=MAX_PARQUET_FILES).contains(&index.contributions.len())
+            && index
+                .contributions
+                .iter()
+                .try_fold((MAX_COUNT_ROWS, MAX_COUNT_BYTES), |(rows, bytes), run| {
+                    Some((
+                        rows.checked_sub(run.rows)?,
+                        bytes.checked_sub(run.data_bytes())?,
+                    ))
+                })
+                .is_some())
+        .then_some(index.contributions.len());
         self.measurements =
             measurements::Inputs::new(root, &index.contributions, index.measurements);
         self.contributions = index
@@ -480,6 +509,7 @@ impl Selection {
                 proof: index.proof.and_then(|proof| proof.select(root, &tail)),
                 fragments: tail,
                 base_in_window,
+                clipped_runs,
             });
         }
         Some(self)
