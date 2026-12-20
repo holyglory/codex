@@ -554,13 +554,19 @@ class Owner:
         if "accountRoutingMaxAccounts" in self.plan:
             if not observed or observed["uid"] != self.plan["ownerUid"]:
                 raise RuntimeError("account-routing-config-requires-verified-old-owner")
-            from local_deploy_rpc import configure_account_routing
+            from local_deploy_rpc import configure_account_routing, planned_account_pool
 
             max_accounts = self.plan["accountRoutingMaxAccounts"]
-            configure_account_routing(
-                self.endpoint, self.task_codex_home, observed, max_accounts
-            )
-            self.event("account-routing-configured", maxAccounts=max_accounts)
+            if self.plan.get("preserveAccountRouting"):
+                current = planned_account_pool(self.endpoint, self.task_codex_home, observed)
+                if type(max_accounts) is not int or current != max_accounts:
+                    raise RuntimeError("account-routing-changed-since-preparation")
+                self.event("account-routing-preserved", maxAccounts=current)
+            else:
+                configure_account_routing(
+                    self.endpoint, self.task_codex_home, observed, max_accounts
+                )
+                self.event("account-routing-configured", maxAccounts=max_accounts)
             if peer(self.endpoint) != observed:
                 raise RuntimeError("old-owner-changed-during-routing-config")
         # Select before drain: Desktop can only respawn the reviewed package.

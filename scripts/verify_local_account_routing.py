@@ -59,7 +59,8 @@ def main():
     max_accounts = plan["accountRoutingMaxAccounts"]
     if (
         type(max_accounts) is not int
-        or max_accounts != 5
+        or max_accounts < 1
+        or plan.get("preserveAccountRouting") is not True
         or plan["version"] != proof["version"]
         or plan["packageSha256"] != proof["package_sha256"]
         or plan["executableSha256"] != proof["executable_sha256"]
@@ -70,7 +71,7 @@ def main():
         != proof["source_commit"]
     ):
         raise RuntimeError(
-            "the source and five-account activation plan must match the package"
+            "the source and account routing plan must match the package"
         )
     receipt = wait_for_serving_receipt(
         Path(plan["state"]) / "receipt.json", plan["packageSha256"]
@@ -124,7 +125,7 @@ def main():
                 "id": "local-account-routing",
                 "scope": "product",
                 "state": "real_e2e",
-                "expected_result": "The installed daemon applies the five-account pool. Three concurrent local chats use distinct eligible profiles and retain their assignments across subsequent turns.",
+                "expected_result": f"The installed daemon preserves the {max_accounts}-account pool. Three concurrent local chats use distinct eligible profiles and retain their assignments across subsequent turns.",
                 "evidence_refs": [evidence],
             },
             {

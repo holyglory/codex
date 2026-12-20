@@ -541,6 +541,25 @@ def initialize_routing_rpc(rpc, home, client, version=None):
         raise RuntimeError("account-routing-rpc-identity-mismatch")
 
 
+def planned_account_pool(endpoint, home, expected_peer):
+    """Pin the operator's saved and effective pool size without changing settings."""
+    rpc = Rpc(endpoint, expected_peer=expected_peer)
+    try:
+        initialize_routing_rpc(rpc, home, "local_deploy_owner")
+        response = rpc.call("config/read", {"includeLayers": True})
+        layers = account_pool_layers(response)
+        user = account_pool_user_layer(layers, home / "config.toml")
+        saved = account_pool_size(user["config"]) if user else None
+        effective = account_pool_size(response["config"])
+        if effective is None:
+            effective = effective_account_pool_size(layers)
+        if not integer(saved) or not saved or not integer(effective) or saved != effective:
+            raise RuntimeError("account-routing-config-readback-mismatch")
+        return saved
+    finally:
+        rpc.connection.close()
+
+
 def configure_account_routing(endpoint, home, expected_peer, max_accounts):
     if not integer(max_accounts) or max_accounts == 0:
         raise RuntimeError("account-routing-plan-limit-invalid")

@@ -8,6 +8,7 @@ import re
 import subprocess
 
 from local_deploy_owner import peer
+from local_deploy_rpc import planned_account_pool
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = ROOT / "codex-rs/target/stable177-3-local-gnu"
@@ -57,7 +58,8 @@ plan = {
     "codexHome": "/home/holyglory/.codex",
     "ownerHome": "/home/holyglory",
     "ownerUid": 1000,
-    "accountRoutingMaxAccounts": 5,
+    "accountRoutingMaxAccounts": planned_account_pool(SOCKET, SOCKET.parents[1], old),
+    "preserveAccountRouting": True,
     "verificationCwd": str(ROOT),
     "verification": "rpc-only",
     "requireSparseBindings": False,

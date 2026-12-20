@@ -21,6 +21,7 @@ from local_deploy_rehearsal import PRESERVED_FILES
 from local_deploy_rpc import (
     RpcError,
     configure_account_routing,
+    planned_account_pool,
     read_installed_account_routing,
     verify,
 )
@@ -111,6 +112,15 @@ class Peer:
                     "snapshotRetentionMs": 5000,
                 },
             }
+        if method == "config/read":
+            config = {"account_routing": {"max_accounts": 15}}
+            value = {"config": config}
+            if params["includeLayers"]:
+                value["layers"] = [{
+                    "name": {"type": "user", "file": str(self.home / "config.toml")},
+                    "config": copy.deepcopy(config),
+                }]
+            return value
         if method == "localUsage/repositoryIdentity":
             return {
                 "contractVersion": 1,
@@ -691,6 +701,31 @@ class Peer:
 
 
 class LocalDeployAccountRoutingTests(unittest.TestCase):
+    def test_planning_preserves_the_saved_pool_only_when_it_is_effective(self):
+        for saved, effective in [(15, 15), (7, 7), (15, 5), (False, False), (0, 0)]:
+            with (
+                self.subTest(saved=saved, effective=effective),
+                tempfile.TemporaryDirectory(prefix="ld-rpc-", dir="/tmp") as tmp,
+            ):
+                home = Path(tmp)
+                endpoint = home / "app-server-control/app-server-control.sock"
+
+                def configure(method, value):
+                    if method == "config/read":
+                        value["config"]["account_routing"]["max_accounts"] = effective
+                        layer = value["layers"][0]
+                        layer["config"]["account_routing"]["max_accounts"] = saved
+                    return value
+
+                with Peer(home, mutate=configure) as peer:
+                    if saved and saved == effective:
+                        self.assertEqual(planned_account_pool(endpoint, home, None), saved)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "readback-mismatch"):
+                            planned_account_pool(endpoint, home, None)
+                self.assertEqual(peer.methods, ["initialize", "config/read"])
+
+
     def test_owner_retries_a_version_conflict_and_reads_the_older_daemon_layers(self):
         home = Path("/fixture/codex")
         endpoint = home / "socket"

@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from local_deploy_owner import digest, package_digest, peer
-from local_deploy_rpc import read_installed_account_routing
+from local_deploy_rpc import planned_account_pool, read_installed_account_routing
 from local_native_artifacts import (
     REMINDER_RESTART_TEST,
     file_info,
@@ -35,7 +35,6 @@ TARGET = "x86_64-unknown-linux-musl"
 OWNER_HOME = Path("/home/holyglory")
 STATE_ROOT = Path("/mnt/build-storage/codex/state")
 NOFILE = 524288
-ACCOUNT_POOL_SIZE = 5
 ACCOUNT_USAGE_THRESHOLD_PERCENT = 90
 ACCOUNT_OUTCOME_TEST = (
     "the_next_turn_uses_another_account_after_three_model_capacity_rejections"
@@ -178,7 +177,8 @@ def prepare(args, run_id):
         "codexHome": str(codex_home),
         "ownerHome": str(OWNER_HOME),
         "ownerUid": old["uid"],
-        "accountRoutingMaxAccounts": ACCOUNT_POOL_SIZE,
+        "accountRoutingMaxAccounts": planned_account_pool(endpoint, codex_home, old),
+        "preserveAccountRouting": True,
         "raiseNofileToHardLimit": True,
         "verificationCwd": str(ROOT),
         "verification": "rpc-only",
@@ -208,7 +208,8 @@ def qualify(args, run_id):
     endpoint = codex_home / "app-server-control/app-server-control.sock"
     executable_sha256 = plan["executableSha256"]
     require(
-        owner.get("result") == "passed"
+        plan.get("preserveAccountRouting") is True
+        and owner.get("result") == "passed"
         and owner.get("packageSha256") == plan["packageSha256"]
         and owner.get("servingNofile") == {"soft": NOFILE, "hard": NOFILE}
         and serving["executableSha256"] == executable_sha256
@@ -229,7 +230,7 @@ def qualify(args, run_id):
         codex_home,
         serving,
         source["version"],
-        ACCOUNT_POOL_SIZE,
+        plan["accountRoutingMaxAccounts"],
         usage_threshold_percent=ACCOUNT_USAGE_THRESHOLD_PERCENT,
     )
     list_command = [selected, "account", "list"]
@@ -321,7 +322,7 @@ def qualify(args, run_id):
                     "state": "real_e2e",
                     "expected_result": (
                         "The installed daemon serves the release with 524288 open files "
-                        "and a five-account routing pool with a 90% usage threshold. "
+                        f"and a {count}-account routing pool with a 90% usage threshold. "
                         "The installed CLI displays the plan and turn success rate for every account."
                     ),
                     "evidence_refs": [f"run/{run_id}/{check}"],
