@@ -24,6 +24,12 @@ struct Slot {
 
 const VACANT: Slot = Slot { hash: 0, id: EMPTY };
 
+// Group large cold restores by the destination slot's high bits. A typical
+// region spans 128 KiB. Even a skewed input uses at most 4 MiB of scratch.
+const REGION_SLOTS: usize = 1 << 14;
+const MAX_REGIONS: usize = 64;
+const BUFFER_SLOTS: usize = 8192;
+
 // Bound retained heap per process, independently of the checkpoint file
 // budget. Concurrent readers can always bypass a busy index cache.
 const MAX_INDEX_BYTES: usize = 192 << 20;
@@ -75,16 +81,20 @@ impl Index {
 
     // Adjacent probes touch only compact slots. A fingerprint is never
     // sufficient for identity, even when the bucket and hash both match.
-    fn position(&self, value: &str, hash: u32) -> usize {
+    fn probe(&self, hash: u32, matches: impl Fn(u32) -> bool) -> usize {
         let mask = self.slots.len() - 1;
         let mut position = hash as usize & mask;
         loop {
             let slot = self.slots[position];
-            if slot.id == EMPTY || (slot.hash == hash && self.name(slot.id) == value) {
+            if slot.id == EMPTY || (slot.hash == hash && matches(slot.id)) {
                 return position;
             }
             position = (position + 1) & mask;
         }
+    }
+
+    fn position(&self, value: &str, hash: u32) -> usize {
+        self.probe(hash, |id| self.name(id) == value)
     }
 
     fn get(&self, value: &str) -> Option<u32> {
@@ -125,6 +135,28 @@ impl Index {
         Ok(slot.id)
     }
 
+    fn insert_restored(&mut self, slot: Slot) -> Result<()> {
+        // Only equal fingerprints need to revisit the validated text.
+        // Probe the entire table, including across region boundaries.
+        let position = self.probe(slot.hash, |id| self.name(id) == self.name(slot.id));
+        if self.slots[position].id != EMPTY {
+            return Err(invalid("duplicate chat prefix ID"));
+        }
+        self.slots[position] = slot;
+        Ok(())
+    }
+
+    fn flush(&mut self, pending: &mut Vec<Slot>) -> Result<()> {
+        for batch in pending.chunks(4096) {
+            check()?;
+            for &slot in batch {
+                self.insert_restored(slot)?;
+            }
+        }
+        pending.clear();
+        Ok(())
+    }
+
     fn decode(text: &[u8], ends: &[[u8; 4]]) -> Result<Self> {
         let text = std::str::from_utf8(text).map_err(|_| invalid("invalid chat prefix ID text"))?;
         check()?;
@@ -133,6 +165,18 @@ impl Index {
         let mut ids = Self::with_capacity(ends.len(), text.len());
         ids.text.push_str(text);
         ids.offsets.extend_from_slice(ends);
+        // All sizes are powers of two. Keep small tables on the direct
+        // path and bound both the number and the size of pending buffers.
+        let mask = ids.slots.len() - 1;
+        let width = REGION_SLOTS.max(ids.slots.len() / MAX_REGIONS);
+        let regions = ids.slots.len() / width;
+        let mut pending = if regions >= 4 {
+            (0..regions)
+                .map(|_| Vec::with_capacity(BUFFER_SLOTS))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let mut start = 0;
         for (i, &end) in ends.iter().enumerate() {
             if i.is_multiple_of(4096) {
@@ -142,16 +186,27 @@ impl Index {
             let name = text
                 .get(start..end)
                 .ok_or_else(|| invalid("invalid chat prefix ID offset"))?;
-            let hash = ids.hashes.hash_one(name) as u32;
-            let position = ids.position(name, hash);
-            if ids.slots[position].id != EMPTY {
-                return Err(invalid("duplicate chat prefix ID"));
+            let slot = Slot {
+                hash: ids.hashes.hash_one(name) as u32,
+                id: i as u32,
+            };
+            if pending.is_empty() {
+                ids.insert_restored(slot)?;
+            } else {
+                let home = slot.hash as usize & mask;
+                let buffer = &mut pending[home >> width.trailing_zeros()];
+                buffer.push(slot);
+                if buffer.len() == BUFFER_SLOTS {
+                    ids.flush(buffer)?;
+                }
             }
-            ids.slots[position] = Slot { hash, id: i as u32 };
             start = end;
         }
         if start != text.len() {
             return Err(invalid("incomplete chat prefix ID text"));
+        }
+        for buffer in &mut pending {
+            ids.flush(buffer)?;
         }
         Ok(ids)
     }

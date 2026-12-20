@@ -26,7 +26,10 @@ fn exact_ids_survive_fingerprint_collisions_and_growth() -> Result<()> {
     assert_eq!(resaved, saved);
     // Both restored and appended names keep their original indices when
     // the shared table grows, including empty and multibyte identifiers.
-    for i in 0..4096 {
+    // The restored table spans four regions. With more entries than their
+    // combined buffer capacity, at least one must flush before the end.
+    let appended = 4 * BUFFER_SLOTS as u32;
+    for i in 0..appended {
         assert_eq!(ids.intern(&format!("new-{i}"))?, 513 + i);
         assert_eq!(ids.get(&format!("new-{i}")), Some(513 + i));
     }
@@ -36,8 +39,12 @@ fn exact_ids_survive_fingerprint_collisions_and_growth() -> Result<()> {
     assert_eq!(ids.get("other"), None);
     let mut extended = Vec::new();
     ids.save(&mut extended)?;
-    let mut ids = Ids::restore(&mut extended.as_slice(), names.len() + 4097)?;
-    for i in 0..4096 {
+    let count = names.len() + 1 + appended as usize;
+    let mut ids = Ids::restore(&mut extended.as_slice(), count)?;
+    let mut round_trip = Vec::new();
+    ids.save(&mut round_trip)?;
+    assert_eq!(round_trip, extended);
+    for i in 0..appended {
         assert_eq!(ids.get(&format!("new-{i}")), Some(513 + i));
     }
     assert_eq!(ids.get(""), Some(first));
@@ -48,6 +55,26 @@ fn exact_ids_survive_fingerprint_collisions_and_growth() -> Result<()> {
         assert_eq!(ids.name(id), name);
         assert_eq!(ids.byte_len(id), name.len());
     }
+    // A final empty name duplicates ID zero, even after earlier flushes.
+    let prefix = ids.prefix.as_ref().unwrap();
+    let mut ends = prefix.offsets[1..].to_vec();
+    ends.push((prefix.text.len() as u32).to_le_bytes());
+    assert!(Index::decode(prefix.text.as_bytes(), &ends).is_err());
+
+    // Force a probe across the last slot of a region. Different strings
+    // with an identical fingerprint survive, including across flushes.
+    let hash = (REGION_SLOTS - 1) as u32;
+    let mut collision = Index::with_capacity(count, /*text_bytes*/ 3);
+    collision.text.push_str("aba");
+    collision
+        .offsets
+        .extend([1_u32, 2, 3].map(u32::to_le_bytes));
+    let mut buffer = vec![Slot { hash, id: 0 }, Slot { hash, id: 1 }];
+    collision.flush(&mut buffer)?;
+    assert_eq!(collision.position("b", hash), REGION_SLOTS);
+    buffer.push(Slot { hash, id: 2 });
+    assert!(collision.flush(&mut buffer).is_err());
+
     // A valid section length does not guarantee distinct IDs, valid UTF-8
     // boundaries or full consumption of the text.
     for (text, ends) in [
