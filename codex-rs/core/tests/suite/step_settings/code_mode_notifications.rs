@@ -1,14 +1,33 @@
 //! Delayed notifications retain their producing model's budget in history and rollouts.
 
 use super::*;
+use core_test_support::responses::ev_assistant_message;
 use pretty_assertions::assert_eq;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellOrigin {
+    InContext,
+    Compacted,
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn yielded_notifications_keep_originating_budgets_after_model_switch() -> Result<()> {
+    check_yielded_notifications(CellOrigin::InContext).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn yielded_notification_survives_compaction_and_restart() -> Result<()> {
+    check_yielded_notifications(CellOrigin::Compacted).await
+}
+
+async fn check_yielded_notifications(origin: CellOrigin) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let test = step_settings_test()
-        .with_config(|config| {
+        .with_config(move |config| {
+            if origin == CellOrigin::Compacted {
+                config.model_provider.name = "Local compaction test".to_string();
+            }
             config.features.enable(Feature::CodeMode).unwrap();
             for model in &mut config.model_catalog.as_mut().expect("models").models {
                 model.tool_mode = Some(ToolMode::CodeModeOnly);
@@ -62,6 +81,22 @@ async fn yielded_notifications_keep_originating_budgets_after_model_switch() -> 
         .strip_prefix("Script running with cell ID ")
         .and_then(|rest| rest.lines().next())
         .expect("A's running cell id");
+    if origin == CellOrigin::Compacted {
+        let compact = mount_sse_once(
+            &server,
+            sse(vec![
+                ev_assistant_message("summary", "A is still running."),
+                ev_completed("compact"),
+            ]),
+        )
+        .await;
+        test.codex.submit(Op::Compact).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+        assert!(compact.single_request().body_contains_text("call-a"));
+    }
     let responses = mount_sse_sequence(
         &server,
         vec![
@@ -144,14 +179,56 @@ async fn yielded_notifications_keep_originating_budgets_after_model_switch() -> 
         expected.push(bounded);
         expected_saved.push((raw.clone(), Some(budget)));
     }
-    let live = requests[2]
-        .inputs_of_type("custom_tool_call_output")
-        .into_iter()
-        .filter(is_notification)
-        .collect::<Vec<_>>();
+    let notifications = |request: &ResponsesRequest| {
+        if origin == CellOrigin::Compacted {
+            assert!(
+                !request
+                    .input()
+                    .iter()
+                    .any(|item| item["call_id"] == "call-a")
+            );
+            for role in ["user", "developer"] {
+                assert!(
+                    !request
+                        .message_input_texts(role)
+                        .iter()
+                        .any(|text| text.contains("A_NOTIFICATION"))
+                );
+            }
+        }
+        request
+            .input()
+            .into_iter()
+            .filter(|item| {
+                is_notification(item)
+                    || (item["type"] == "function_call_output" && item["name"] == "exec")
+            })
+            .collect::<Vec<_>>()
+    };
+    let live = notifications(&requests[2]);
+    if origin == CellOrigin::Compacted {
+        let notice = live
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .expect("standalone A");
+        let id = notice["id"].as_str().expect("projected output id");
+        assert!(id.starts_with("fco_"));
+        let a = expected
+            .iter_mut()
+            .find(|item| item["call_id"] == "call-a")
+            .expect("A notification");
+        a.as_object_mut().unwrap().remove("call_id");
+        a["type"] = json!("function_call_output");
+        a["id"] = json!(id);
+        let output = a["output"].as_str().unwrap();
+        a["output"] = json!(format!(
+            "Delayed exec notify() from call \"call-a\"\n{output}"
+        ));
+    }
     assert_eq!(live, expected);
     assert_eq!(
-        live.iter()
+        raw_notifications
+            .iter()
             .map(|item| item["call_id"].as_str().unwrap())
             .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from(["call-a", "call-b"])
@@ -181,6 +258,29 @@ async fn yielded_notifications_keep_originating_budgets_after_model_switch() -> 
         .collect::<Vec<_>>();
     assert_eq!(saved, expected_saved);
 
+    if origin == CellOrigin::Compacted {
+        let resumed = test
+            .thread_manager
+            .resume_legacy_thread_from_rollout(
+                test.config.clone(),
+                rollout_path,
+                codex_core::test_support::auth_manager_from_auth(CodexAuth::from_api_key("dummy")),
+                /*parent_trace*/ None,
+                ClientMcpExtensions::default(),
+            )
+            .await?
+            .thread;
+        let replay = mount_sse_once(&server, sse_completed("resp-replay")).await;
+        resumed
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "review both notifications".to_string(),
+                text_elements: Vec::new(),
+            }]))
+            .await?;
+        wait_for_event(&resumed, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+        assert_eq!(notifications(&replay.single_request()), live);
+        resumed.shutdown_and_wait().await?;
+    }
     Ok(())
 }
 

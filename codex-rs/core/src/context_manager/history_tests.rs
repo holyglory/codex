@@ -3340,6 +3340,66 @@ async fn normalize_preserves_named_function_call_output_without_call_id() {
 }
 
 #[tokio::test]
+async fn normalize_bounds_delayed_exec_notifications_without_rewriting_history() {
+    let mut history = ContextManager::default();
+    let mut notices = ["ctco_first", "ctco_second"].map(|id| ResponseItemEnvelope {
+        item: ResponseItem::CustomToolCallOutput {
+            id: Some(ResponseItemId::from_server(id.to_owned())),
+            call_id: "call\n".repeat(1_000),
+            name: Some("exec".to_owned()),
+            output: FunctionCallOutputPayload::from_text(format!("{id}{}end", "🦀".repeat(2_000))),
+            internal_chat_message_metadata_passthrough: None,
+        },
+        metadata: Some(CodexHarnessMetadata {
+            history_truncation_token_limit: Some(3_000),
+            ..Default::default()
+        }),
+    });
+    history.record_annotated_items(&mut notices, TruncationPolicy::Tokens(100));
+    let prompt = history
+        .clone()
+        .for_prompt(&default_input_modalities(), &InlineAttachmentStore)
+        .await;
+    assert_eq!(history.annotated_items(), notices.as_slice());
+    assert_eq!(prompt.len(), 2);
+    assert_ne!(prompt[0].id(), prompt[1].id());
+    for (item, notice) in prompt.iter().zip(notices) {
+        let ResponseItem::FunctionCallOutput {
+            call_id: None,
+            output,
+            ..
+        } = item
+        else {
+            panic!("expected a standalone tool output");
+        };
+        let text = output.text_content().unwrap();
+        assert!(text.len() <= 960);
+        let (header, body) = text.split_once('\n').unwrap();
+        assert!(header.contains(r"call\n"));
+        assert!(body.starts_with(notice.item.id().unwrap().as_str()));
+        assert!(body.ends_with("end"));
+        assert!(body.contains("… truncated …"));
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "Orphan custom tool call output")
+)]
+fn normalize_rejects_named_exec_output_without_producer_budget() {
+    let mut history = create_history_with_items(vec![ResponseItem::CustomToolCallOutput {
+        id: None,
+        call_id: "missing-call".to_owned(),
+        name: Some("exec".to_owned()),
+        output: FunctionCallOutputPayload::from_text("ordinary output".to_owned()),
+        internal_chat_message_metadata_passthrough: None,
+    }]);
+    history.normalize_history(&default_input_modalities());
+    assert!(history.annotated_items().is_empty());
+}
+
+#[tokio::test]
 async fn for_prompt_assigns_stable_id_to_synthetic_output_without_reordering_history() {
     let items = vec![
         ResponseItem::FunctionCall {

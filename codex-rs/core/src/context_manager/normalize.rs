@@ -10,6 +10,7 @@ use codex_protocol::openai_models::InputModality;
 use std::collections::HashSet;
 use uuid::Uuid;
 
+use crate::context::CodeModeNotification;
 use crate::context::ContextualUserFragment;
 use crate::context::UnsupportedMedia;
 use crate::util::error_or_panic;
@@ -194,6 +195,7 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
     }
 
     let mut orphan_positions = Vec::new();
+    let mut standalone_notifications = Vec::new();
     for (position, envelope) in items.iter().enumerate() {
         match &envelope.item {
             ResponseItem::FunctionCallOutput {
@@ -205,9 +207,42 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
                 ));
                 orphan_positions.push(position);
             }
-            ResponseItem::CustomToolCallOutput { call_id, .. }
-                if !custom_tool_call_ids.contains(call_id.as_str()) =>
-            {
+            ResponseItem::CustomToolCallOutput {
+                id,
+                call_id,
+                name,
+                output,
+                internal_chat_message_metadata_passthrough,
+            } if !custom_tool_call_ids.contains(call_id.as_str()) => {
+                // CoreTurnHost::notify can outlive the window containing its exec call.
+                // Ordinary custom tool results are unnamed. Project only the named text
+                // notice with its saved producer budget, leaving the rollout untouched.
+                if name.as_deref() == Some(codex_code_mode::PUBLIC_TOOL_NAME)
+                    && !call_id.is_empty()
+                    && output.success.is_none()
+                    && let Some(text) = output.text_content()
+                    && envelope
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.history_truncation_token_limit.is_some())
+                {
+                    let notice = CodeModeNotification { call_id, text };
+                    standalone_notifications.push((
+                        position,
+                        ResponseItem::FunctionCallOutput {
+                            id: synthetic_output_id("fco", id.as_deref()),
+                            call_id: None,
+                            name: name.clone(),
+                            namespace: None,
+                            output: FunctionCallOutputPayload::from_text(
+                                notice.render().into_text().unwrap_or_default(),
+                            ),
+                            internal_chat_message_metadata_passthrough:
+                                internal_chat_message_metadata_passthrough.clone(),
+                        },
+                    ));
+                    continue;
+                }
                 error_or_panic(format!(
                     "Orphan custom tool call output for call id: {call_id}"
                 ));
@@ -225,6 +260,9 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
         }
     }
 
+    for (position, notification) in standalone_notifications {
+        items[position].item = notification;
+    }
     if !orphan_positions.is_empty() {
         let mut orphan_positions = orphan_positions.into_iter().peekable();
         let mut position = 0;
