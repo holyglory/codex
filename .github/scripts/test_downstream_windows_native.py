@@ -179,6 +179,61 @@ class WindowsNativeHelperTest(unittest.TestCase):
                     call("v8-bazel-shutdown", "shutdown"),
                 )
 
+    def test_hosted_v8_handoff_verifies_transferred_files_and_merged_checks(self):
+        with (
+            self.source_v8_fixture(legacy=False) as fixture,
+            patch.dict(
+                os.environ,
+                {
+                    "HOSTED_PHASE": "v8",
+                    "GITHUB_SHA": "e" * 40,
+                    "GITHUB_RUN_ID": "42",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                },
+            ),
+        ):
+            producer = fixture.producer
+            producer.handoff = producer.evidence / "windows-handoff"
+            producer.identity = {"source_commit": "b" * 40}
+            MODULE.write_json(producer.handoff / "source.json", producer.identity)
+            fixture.receipt.return_value = {
+                **producer.identity,
+                "archive": {"name": "archive"},
+                "binding": {"name": "binding"},
+                "files": {"binding": "hash"},
+            }
+            producer.source_v8()
+            original = producer.evidence
+            producer.evidence = original.with_name("download")
+            original.rename(producer.evidence)
+            producer.handoff = producer.evidence / "windows-handoff"
+            os.environ["HOSTED_PHASE"] = "seal"
+            producer.verify_hosted()
+            with patch.dict(os.environ, {"GITHUB_RUN_ID": "43"}):
+                with self.assertRaisesRegex(ValueError, "another source or run"):
+                    producer.verify_hosted()
+
+            with patch.object(producer, "finalize") as finalize:
+                for stage in ("acceptance", *MODULE.TARGETS):
+                    job = producer.evidence / "inputs" / f"windows-checked-{stage}"
+                    MODULE.write_json(
+                        job / "windows-handoff/source.json", producer.identity
+                    )
+                    MODULE.write_json(job / "checks" / f"{stage}.json", {"name": stage})
+                producer.seal_hosted()
+                finalize.assert_called_once_with()
+                self.assertEqual(
+                    {p.stem for p in (producer.evidence / "checks").glob("*.json")},
+                    {"acceptance", *MODULE.TARGETS},
+                )
+                MODULE.write_json(job / "windows-handoff/source.json", {})
+                with self.assertRaisesRegex(ValueError, "Conflicting Windows receipts"):
+                    producer.seal_hosted()
+                finalize.assert_called_once_with()
+            (producer.evidence / "llvm/bin/clang-cl.exe").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "compiler files differ"):
+                producer.verify_hosted()
+
     def test_source_v8_rejects_invalid_pinned_compilers_without_host_fallback(
         self,
     ) -> None:
