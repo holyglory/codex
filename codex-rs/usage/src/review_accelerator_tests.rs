@@ -291,6 +291,17 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
             )
             .map_err(crate::review_storage::query_error)?;
         assert_eq!(fresh, "append,tail");
+        let buffered: u64 = query
+            .connection
+            .query_row(
+                "SELECT count(*) FROM duckdb_tables() t JOIN duckdb_databases() d USING(database_oid)
+                 WHERE t.table_name IN ('fresh_measurements','token_links')
+                   AND NOT t.temporary AND d.path IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(crate::review_storage::query_error)?;
+        assert_eq!(buffered, 2);
         // Compare every cost group, including unknown components and card
         // identities, against the independently grouped SQL report.
         let mut costs = crate::report_metrics::Costs::default();

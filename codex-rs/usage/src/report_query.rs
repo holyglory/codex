@@ -287,16 +287,12 @@ impl ReportQuery {
         // synchronous checkpoint per batch. Keep the compressed path for
         // broader, unbounded foreground scopes.
         let direct_metrics = background || (clustered.is_some() && filter.thread_id.is_some());
-        if direct_metrics {
-            if background {
-                execute("CREATE SCHEMA report_slice")?;
-            } else {
-                // In DuckDB a parallel writer that fills less than one row
-                // group copies every row again under a global lock. A chat's
-                // pruned slice often has only a few thousand rows per writer.
-                // Keep those batches directly mergeable in this private DB.
-                execute("ATTACH ':memory:' AS report_slice (ROW_GROUP_SIZE 8192)")?;
-            }
+        if direct_metrics && !background {
+            // In DuckDB a parallel writer that fills less than one row
+            // group copies every row again under a global lock. A chat's
+            // pruned slice often has only a few thousand rows per writer.
+            // Keep those batches directly mergeable in this private DB.
+            execute("ATTACH ':memory:' AS report_slice (ROW_GROUP_SIZE 8192)")?;
         } else if large_selection {
             execute("ATTACH ':memory:' AS report_slice (COMPRESS)")?;
         }
@@ -852,9 +848,21 @@ impl ReportQuery {
                 d.retired_operation_rows == 0 && d.operation_rollup_files.is_empty()
             })
             && links::overlay_in_window(&states, range);
+        let bounded_global = complete_global && batches.len() == 1;
+        if background {
+            // A single lazy measurement batch only writes its fresh rows
+            // and token links. Avoid checkpointing these private tables.
+            // The attachment shares this worker's buffer pool and spill
+            // directory, so unpinned blocks can still be evicted.
+            execute(if bounded_global {
+                "ATTACH ':memory:' AS report_slice"
+            } else {
+                "CREATE SCHEMA report_slice"
+            })?;
+        }
         let measurement_sources = || {
             let build = |(index, files): (usize, &[String])| {
-                if !complete_global || batches.len() != 1 {
+                if !bounded_global {
                     return batch_source(files, index == 0);
                 }
                 // The worker reopens this view for each report facet. Keep
