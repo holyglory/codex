@@ -527,8 +527,10 @@ async fn inline_compaction_failover_preserves_completed_tools_and_rebuilds_tool_
     Ok(())
 }
 
+#[test_case::test_case("a"; "recovered primary is preferred")]
+#[test_case::test_case("b"; "exhausted primary keeps backup")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restarted_chat_retains_the_profile_selected_by_usage_failover() -> Result<()> {
+async fn restarted_chat_verifies_the_profile_selected_by_usage_failover(expected: &str) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
@@ -541,7 +543,7 @@ async fn restarted_chat_retains_the_profile_selected_by_usage_failover() -> Resu
                 responses::ev_completed("initial"),
             ])),
             responses::sse_response(responses::sse(vec![
-                responses::ev_assistant_message("resumed", "Still using the backup account"),
+                responses::ev_assistant_message("resumed", "Continued the same chat"),
                 responses::ev_completed("resumed"),
             ])),
         ],
@@ -556,6 +558,21 @@ async fn restarted_chat_retains_the_profile_selected_by_usage_failover() -> Resu
         error_summaries(&events)
     );
 
+    if expected == "b" {
+        Mock::given(method("GET"))
+            .and(path("/backend-api/wham/usage"))
+            .and(header("chatgpt-account-id", "a-workspace"))
+            .respond_with(ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
+                "plan_type": "pro", "rate_limit": {
+                    "allowed": false, "limit_reached": true,
+                    "primary_window": {"used_percent": 100, "limit_window_seconds": 604800,
+                        "reset_after_seconds": 3600, "reset_at": 2000000000}
+                }
+            })))
+            .with_priority(/*p*/ 1)
+            .mount(&server)
+            .await;
+    }
     let requests_before_restart = server
         .received_requests()
         .await
@@ -593,7 +610,7 @@ async fn restarted_chat_retains_the_profile_selected_by_usage_failover() -> Resu
             .iter()
             .map(|request| request.header("authorization"))
             .collect::<Vec<_>>(),
-        ["a", "b", "b"]
+        ["a", "b", expected]
             .map(|alias| Some(format!("Bearer {alias}-access")))
             .to_vec(),
     );

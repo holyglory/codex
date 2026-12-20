@@ -6,6 +6,7 @@ use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::write_managed_chatgpt_profiles;
+use chrono::Utc;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::DynamicToolFunctionSpec;
 use codex_app_server_protocol::DynamicToolSpec;
@@ -30,16 +31,31 @@ use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Busy,
+    NewWeek,
+    LaterReset,
+}
+
+#[test_case::test_case(Admission::Busy; "busy profile then usage rejection")]
+#[test_case::test_case(Admission::NewWeek; "fresh week beats higher priority")]
+#[test_case::test_case(Admission::LaterReset; "longest reset replaces a busy pool")]
 #[tokio::test]
-async fn busy_assignment_and_usage_rejection_continue_the_same_chat() -> Result<()> {
+async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admission) -> Result<()> {
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
-    write_managed_chatgpt_profiles(home.path(), &[("alpha", 3), ("beta", 2), ("gamma", 1)])?;
+    let (cap, profiles) = match case {
+        Admission::Busy => (2, [("alpha", 3), ("beta", 2), ("gamma", 1)]),
+        Admission::NewWeek => (1, [("alpha", 1000), ("beta", 1), ("gamma", 1000)]),
+        Admission::LaterReset => (1, [("alpha", 1000), ("beta", 1000), ("gamma", 1000)]),
+    };
+    write_managed_chatgpt_profiles(home.path(), &profiles)?;
     MockResponsesConfig::new(&server.uri())
         .with_provider_name("OpenAI")
         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
         .with_root_config(&format!(
-            "cli_auth_credentials_store = \"file\"\naccount_routing.max_accounts = 2\nchatgpt_base_url = \"{}/backend-api\"",
+            "cli_auth_credentials_store = \"file\"\naccount_routing.max_accounts = {cap}\nchatgpt_base_url = \"{}/backend-api\"",
             server.uri()
         ))
         .disable_feature(Feature::UseAgentIdentity)
@@ -47,17 +63,22 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat() -> Result<
         .write(home.path())?;
     Mock::given(method("GET"))
         .and(path("/backend-api/wham/usage"))
-        .respond_with(|request: &wiremock::Request| {
-            let used = if request.headers["authorization"] == "Bearer alpha-access" {
-                95
-            } else {
-                10
+        .respond_with(move |request: &wiremock::Request| {
+            let owner = request.headers["authorization"].to_str().unwrap();
+            let (used, seconds) = match (case, owner) {
+                (Admission::Busy, "Bearer alpha-access") => (95, 3600),
+                (Admission::Busy, _) => (10, 3600),
+                (Admission::NewWeek, "Bearer alpha-access" | "Bearer beta-access") => (0, 604_800),
+                (Admission::NewWeek, _) => (10, 432_000),
+                (Admission::LaterReset, "Bearer alpha-access") => (5, 518_400),
+                (Admission::LaterReset, "Bearer gamma-access") => (10, 432_000),
+                (Admission::LaterReset, _) => (10, 86_400),
             };
             ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
                 "plan_type": "pro",
                 "rate_limit": {"allowed": true, "limit_reached": false,
-                    "primary_window": {"used_percent": used, "limit_window_seconds": 18000,
-                        "reset_after_seconds": 3600, "reset_at": 2000000000}}
+                    "primary_window": {"used_percent": used, "limit_window_seconds": 604800,
+                        "reset_after_seconds": seconds, "reset_at": Utc::now().timestamp() + seconds}}
             }))
         })
         .mount(&server)
@@ -67,19 +88,28 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat() -> Result<
         .and(path("/v1/responses"))
         .respond_with(move |request: &wiremock::Request| {
             let owner = request.headers["authorization"].to_str().unwrap();
-            if owner == "Bearer beta-access" {
+            if case == Admission::Busy && owner == "Bearer beta-access" {
                 return ResponseTemplate::new(/*s*/ 429)
                     .insert_header("x-codex-promo-message", "Add credits to continue")
                     .set_body_json(json!({"error":{"type":"usage_limit_reached"}}));
             }
-            let event = if owner == "Bearer alpha-access"
-                && alpha_requests.fetch_add(1, Ordering::SeqCst) == 1
-            {
+            let hold = owner == "Bearer alpha-access"
+                && alpha_requests.fetch_add(1, Ordering::SeqCst) == 1;
+            let event = if hold {
                 responses::ev_function_call("hold-alpha", "wait_for_client", "{}")
             } else {
                 responses::ev_assistant_message("answer", "Done")
             };
-            responses::sse_response(responses::sse(vec![event, responses::ev_completed("done")]))
+            let response = responses::sse_response(responses::sse(vec![event, responses::ev_completed("done")]));
+            if hold && case != Admission::Busy {
+                // The observed reset changes the next admission while Alpha is still running.
+                response
+                    .insert_header("x-codex-primary-used-percent", "5")
+                    .insert_header("x-codex-primary-window-minutes", "10080")
+                    .insert_header("x-codex-primary-reset-at", (Utc::now().timestamp() + 3600).to_string())
+            } else {
+                response
+            }
         })
         .mount(&server)
         .await;
@@ -202,20 +232,20 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat() -> Result<
         .iter()
         .map(|r| r.headers["authorization"].to_str())
         .collect::<Result<_, _>>()?;
+    let expected = match case {
+        Admission::Busy => {
+            assert_eq!(
+                model[2].body_json::<Value>()?["input"],
+                model[3].body_json::<Value>()?["input"]
+            );
+            vec!["alpha", "alpha", "beta", "gamma", "alpha", "alpha"]
+        }
+        Admission::NewWeek => vec!["alpha", "alpha", "beta", "alpha", "beta"],
+        Admission::LaterReset => vec!["alpha", "alpha", "gamma", "alpha", "gamma"],
+    };
     assert_eq!(
         owners,
-        [
-            "Bearer alpha-access",
-            "Bearer alpha-access",
-            "Bearer beta-access",
-            "Bearer gamma-access",
-            "Bearer alpha-access",
-            "Bearer gamma-access"
-        ]
-    );
-    assert_eq!(
-        model[2].body_json::<Value>()?["input"],
-        model[3].body_json::<Value>()?["input"]
+        expected.into_iter().map(|name| format!("Bearer {name}-access")).collect::<Vec<_>>()
     );
     app.shutdown_gracefully().await?;
     Ok(())
