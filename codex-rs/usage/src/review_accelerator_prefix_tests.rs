@@ -4,6 +4,9 @@ use pretty_assertions::assert_eq;
 
 use super::*;
 use crate::metadata_pages;
+use crate::review_operation_storage::write_operation_rows;
+use crate::review_state::REVIEW_PARTITION_SIZE;
+use crate::review_state::ReviewOperation;
 use crate::review_state::invalid;
 
 /// Only the .chat payloads and their markers live in this temporary store.
@@ -277,5 +280,207 @@ pub(in crate::review_accelerator) fn check_storage(
         },
     );
     writer.publish(&mut original)?;
+    check_late_completion(root, descriptor, pages, writer, original)
+}
+
+/// Extend the eight-partition fixture with a published merge from an
+/// earlier writer. Partition 17 completes after 18 has become active.
+fn check_late_completion(
+    root: &Path,
+    descriptor: &Descriptor,
+    pages: &[String],
+    mut writer: Writer<'_>,
+    mut original: Index,
+) -> Result<()> {
+    let thread = "thread-1";
+    let mut before = descriptor.clone();
+    before.watermark.sequence = 18 * REVIEW_PARTITION_SIZE + 1;
+    let cutoff = original.contributions[0].last + RESPONSE_GAP_MS;
+    let mut rows = Vec::new();
+    for partition in 8..=18 {
+        let start = cutoff + partition as i64;
+        let mut fact = crate::UsageRecord::new_millis(
+            format!("start-{partition}"),
+            start,
+            /*input_tokens*/ 0,
+            /*output_tokens*/ 0,
+        )
+        .with_thread(thread)
+        .with_operation(format!("late-{partition}"));
+        fact.event = Some("model_request_started".into());
+        fact.started_at_ms = Some(start);
+        let row = ReviewOperation::from_fact(partition * REVIEW_PARTITION_SIZE + 1, &fact)?;
+        let mut part = descriptor.partitions[0].clone();
+        part.partition = partition;
+        part.file = format!("late-{partition}.parquet");
+        part.operation_index_file = format!("late-index-{partition}.parquet");
+        part.open_operations = 1;
+        part.bounds.min_started_at_ms = Some(start);
+        part.bounds.max_ended_at_ms = None;
+        part.bounds.unknown_end = true;
+        let single = std::slice::from_ref(&row);
+        write_operation_rows(root, &part.file, single)?;
+        crate::review_storage::write_rows(
+            root,
+            &part.operation_index_file,
+            single,
+            crate::review_storage::OPERATION_INDEX_COLUMNS,
+        )?;
+        before.partitions.push(part);
+        rows.push(row);
+    }
+
+    let mut previous = original.clone();
+    let mut merged = before.partitions[8..18]
+        .iter()
+        .map(|p| p.file.clone())
+        .collect::<Vec<_>>();
+    let run = writer.write_run(
+        storage::Contents::Parquet,
+        &mut merged,
+        /*rows*/ 10,
+        cutoff + 8,
+        i64::MAX,
+        |path| {
+            write_operation_rows(
+                root,
+                path.file_name().unwrap().to_str().unwrap(),
+                &rows[..10],
+            )
+        },
+    )?;
+    let retired = root.join("segments").join(&run.file);
+    previous.operations.push(run);
+    let budget = Duration::from_secs(/*secs*/ 30);
+    assert!(!previous.refresh_timelines(&mut writer, Instant::now(), budget)?);
+    assert!(!previous.refresh_blocks(&mut writer, Instant::now(), budget)?);
+    writer.publish(&mut previous)?;
+    let held = super::super::PinnedIndex::retain(root, previous.clone()).unwrap();
+
+    let mut after = before.clone();
+    after.watermark.sequence += 1;
+    let mut finish = crate::UsageRecord::new_millis(
+        "finish-17",
+        cutoff + 100,
+        /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_thread(thread)
+    .with_operation("late-17");
+    finish.event = Some("model_request_finished".into());
+    finish.ended_at_ms = Some(cutoff + 100);
+    rows[9].merge(after.watermark.sequence, &finish)?;
+    let completed = &mut after.partitions[17];
+    completed.file = "completed-17.parquet".into();
+    completed.open_operations = 0;
+    completed.bounds.unknown_end = false;
+    completed.bounds.max_ended_at_ms = finish.ended_at_ms;
+    write_operation_rows(root, &completed.file, &rows[9..10])?;
+
+    // Both the still-valid old merge and its newly invalidated successor
+    // can reuse only the first timeline and measurement. Scan every row
+    // outside that prefix using the caller's own snapshot.
+    let verify = |index: &Index, snapshot: &Descriptor, eligible: usize| -> Result<()> {
+        let inputs = Inputs::prepare(root, index, snapshot, pages).unwrap();
+        assert_eq!(
+            (inputs.timelines.len(), inputs.measurements.len()),
+            (eligible, 1)
+        );
+        let selected = inputs.selected;
+        let files = &selected.operations;
+        let packed = files.partition_point(|file| storage::valid_name(file));
+        let timelines = selected.timeline_files(&files[..packed]).unwrap();
+        let (covered, metrics, _) = selected
+            .chat_prefix(root, thread, &timelines, &inputs.measurements)
+            .unwrap();
+        assert_eq!((covered, metrics), (1, 1));
+        let mut actual = Vec::new();
+        crate::report_query::timeline_scan::scan(
+            root,
+            &files[covered..],
+            &timelines[covered..],
+            thread,
+            &HashSet::new(),
+            TimeRange::all(),
+            |row| {
+                actual.push((row.operation_id.to_owned(), row.terminal_observed));
+                Ok(())
+            },
+        )?;
+        let expected = snapshot.partitions[8..]
+            .iter()
+            .map(|part| {
+                (
+                    format!("late-{}", part.partition),
+                    part.open_operations == 0,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        Ok(())
+    };
+    verify(&held.index, &before, /*eligible*/ 1)?;
+    verify(&held.index, &after, /*eligible*/ 1)?;
+
+    // A surviving peer of the replaced file still constrains the metric
+    // frontier. A temporary preparation miss must leave the old payload
+    // available for a reader whose own bindings still validate.
+    let mut early = after.clone();
+    early.partitions[8].bounds.min_started_at_ms = Some(cutoff);
+    assert!(Inputs::prepare(root, &held.index, &early, pages).is_none());
+    let store = crate::ManifestStore::new(root.join("manifest.json"));
+    let saved = store.load()?;
+    let mut manifest = saved.clone();
+    manifest.thread_totals.get_mut(thread).unwrap().records = 200_000;
+    previous.refresh_chat_prefixes(
+        &mut writer,
+        &manifest,
+        &early,
+        pages,
+        Instant::now() + budget,
+    )?;
+    assert_eq!(storage::digest(&previous)?, storage::digest(&held.index)?);
+    drop(writer);
+
+    // Publish the replacement with the same operation address. Keep the
+    // previous generation complete until the rebuilt copies are ready.
+    let file = "late-review.json";
+    let mut update = after.clone();
+    update.contribution_fragments = metadata_pages::review_fragments(root, pages)?;
+    std::fs::write(
+        root.join("segments").join(file),
+        metadata_pages::encode_review(root, update)?,
+    )?;
+    manifest.review_projection_file = Some(file.into());
+    manifest.watermark = after.watermark.sequence;
+    store.save(&manifest)?;
+    let expected = storage::digest(&held.index)?;
+    let path = root.to_path_buf();
+    super::super::tests::AFTER_PRIMARY.set(Some(Box::new(move || {
+        assert_eq!(storage::digest(&storage::load(&path).unwrap())?, expected);
+        Ok(())
+    })));
+    assert!(!super::super::maintain(root)?);
+    let repaired = storage::load(root).unwrap();
+    assert_eq!(repaired.operations.len(), 2);
+    let mut stable = after.partitions[8..16]
+        .iter()
+        .map(|p| p.file.clone())
+        .collect::<Vec<_>>();
+    stable.sort_unstable();
+    assert_eq!(repaired.operations[1].sources(root)?, stable);
+    verify(&held.index, &before, /*eligible*/ 1)?;
+    // Both runs can now be checkpointed, while the existing reduction
+    // still covers just one. The second must be scanned exactly once.
+    verify(&repaired, &after, /*eligible*/ 2)?;
+    assert!(retired.exists());
+    drop(held);
+
+    // Restore the original input for the remaining corruption checks.
+    store.save(&saved)?;
+    let mut writer = Writer::acquire(root)?.unwrap();
+    writer.publish(&mut original)?;
+    writer.sweep(&original)?;
+    assert!(!retired.exists());
     Ok(())
 }

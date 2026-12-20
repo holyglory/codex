@@ -161,41 +161,56 @@ impl Inputs {
             TimeRange::all(),
             &UsageFilter::default(),
         )?;
-        // Reconciliation can discard damaged primary runs. Don't mistake
-        // canonical replacements at the end of the list for those runs.
-        let covers = |files: &[String], runs: &[Run]| {
-            files
-                .iter()
-                .take(runs.len())
-                .eq(runs.iter().map(|run| &run.file))
-        };
-        if !covers(&selected.operations, &index.operations)
-            || !covers(&selected.contributions, &index.contributions)
+        if !selected
+            .contributions
+            .iter()
+            .take(index.contributions.len())
+            .eq(index.contributions.iter().map(|run| &run.file))
         {
             return None;
         }
-        // Never skip a small or replaced run in the middle. Leave only
-        // trailing coalescing candidates to the live scan.
+        // Reconciliation drops a whole run on one replacement and puts
+        // current canonical inputs at the end. Stop at the first gap, even
+        // if later runs still match. A previous generation can also have
+        // a still-valid merge covering an operation about to change.
+        let (_, recent) = super::operation_partitions(descriptor);
+        let mut leading = Vec::new();
+        for (run, file) in index.operations.iter().zip(&selected.operations) {
+            if &run.file != file {
+                break;
+            }
+            let sources = run.sources(root).ok()?;
+            if recent
+                .iter()
+                .any(|part| sources.binary_search(&part.file).is_ok())
+            {
+                break;
+            }
+            leading.push(sources);
+        }
+        if leading.is_empty() {
+            return None;
+        }
+        // Leave trailing coalescing candidates to the live scan.
         let stable = |runs: &[Run], family| {
             runs.iter()
                 .rposition(|run| !run.small(family))
                 .map_or(runs.len(), |last| last + 1)
         };
-        let operations = stable(&index.operations, Family::Operations);
+        let operations = stable(&index.operations[..leading.len()], Family::Operations);
         let mut metrics = stable(&index.contributions, Family::Contributions);
-        // A run can have an unknown start even when some of its partitions
-        // have known starts. Include those known endpoints in the buffer.
-        let mut omitted = selected.operations[index.operations.len()..]
-            .iter()
-            .cloned()
+        // Account for every partition outside the exact prefix, including
+        // replacements, unaffected peers of a discarded run, and valid runs
+        // after a gap. Even an unknown group start can have known endpoints.
+        let covered = leading
+            .into_iter()
+            .take(operations)
+            .flatten()
             .collect::<HashSet<_>>();
-        for run in &index.operations[operations..] {
-            omitted.extend(run.sources(root).ok()?);
-        }
         let earliest = descriptor
             .partitions
             .iter()
-            .filter(|partition| omitted.contains(&partition.file))
+            .filter(|partition| !covered.contains(&partition.file))
             .filter_map(|partition| partition.bounds.min_started_at_ms)
             .min();
         if let Some(start) = earliest {
@@ -268,27 +283,41 @@ impl Index {
             .replay
             .as_ref()
             .map_or(input, |replay| replay.source.as_path());
-        if !largest.is_empty()
-            && !writer.full()
-            && let Some(inputs) = Inputs::prepare(input, self, descriptor, pages)
-        {
+        let chats = largest
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse((operations, _, thread))| (key(thread), thread, operations))
+            .collect::<Vec<_>>();
+        let available = !writer.full() && !chats.is_empty();
+        let inputs = if available {
+            Inputs::prepare(input, self, descriptor, pages)
+        } else {
+            None
+        };
+        // A transient preparation miss need not evict prior payloads.
+        // Readers still require the ordered binding and verified blocks
+        // from their own reconciled snapshot before opening a payload.
+        self.chat_prefixes.retain(|id, entry| {
+            available
+                && chats.iter().any(|(hash, thread, _)| {
+                    hash == id
+                        && inputs.as_ref().is_none_or(|inputs| {
+                            entry.matches(
+                                &inputs.selected,
+                                thread,
+                                &inputs.timelines,
+                                &inputs.measurements,
+                            )
+                        })
+                        && entry.run.pin(writer.root).is_some()
+                })
+        });
+        if let Some(inputs) = inputs {
             let Inputs {
                 selected,
                 timelines,
                 measurements,
             } = inputs;
-            let chats = largest
-                .into_sorted_vec()
-                .into_iter()
-                .map(|Reverse((operations, _, thread))| (key(thread), thread, operations))
-                .collect::<Vec<_>>();
-            self.chat_prefixes.retain(|id, entry| {
-                chats.iter().any(|(hash, thread, _)| {
-                    hash == id
-                        && entry.matches(&selected, thread, &timelines, &measurements)
-                        && entry.run.pin(writer.root).is_some()
-                })
-            });
             for (id, thread, expected) in chats {
                 if Instant::now() >= deadline
                     || crate::read_cancel::check().is_err()
@@ -337,8 +366,6 @@ impl Index {
                     },
                 );
             }
-        } else {
-            self.chat_prefixes.clear();
         }
         let changed = storage::digest(&self.chat_prefixes)? != before;
         if changed {

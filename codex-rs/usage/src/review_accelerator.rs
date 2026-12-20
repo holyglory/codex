@@ -18,7 +18,9 @@ use crate::TimeRange;
 use crate::UsageFilter;
 use crate::metadata_pages::review_fragments;
 use crate::review_projection::ReviewContributionFragment as Fragment;
+use crate::review_projection::ReviewPartition;
 use crate::review_projection::ReviewProjectionDescriptor as Descriptor;
+use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_storage::MAX_PARQUET_FILES;
 
 #[path = "review_accelerator_blocks.rs"]
@@ -152,17 +154,29 @@ fn reconcile<'a>(
     remaining
 }
 
+/// Late completions still replace operations in recently sealed partitions.
+/// Keep the active partition and its two predecessors out of merged history.
+/// The descriptor is ordered by partition number, including after retirement.
+fn operation_partitions(descriptor: &Descriptor) -> (&[ReviewPartition], &[ReviewPartition]) {
+    let current = descriptor.watermark.sequence.saturating_sub(1) / REVIEW_PARTITION_SIZE;
+    let first_recent = current.saturating_sub(2);
+    let split = descriptor
+        .partitions
+        .partition_point(|part| part.partition < first_recent);
+    descriptor.partitions.split_at(split)
+}
+
 impl Index {
     fn uncovered_operations<'a>(
         &mut self,
         root: &Path,
-        descriptor: &'a Descriptor,
+        partitions: &'a [ReviewPartition],
         pins: &mut Vec<File>,
     ) -> HashSet<&'a str> {
         reconcile(
             root,
             &mut self.operations,
-            descriptor.partitions.iter().map(|p| p.file.as_str()),
+            partitions.iter().map(|p| p.file.as_str()),
             pins,
         )
     }
@@ -379,7 +393,7 @@ impl Selection {
         {
             return Some(Self::default());
         }
-        let remaining = index.uncovered_operations(root, descriptor, &mut self.pins);
+        let remaining = index.uncovered_operations(root, &descriptor.partitions, &mut self.pins);
         if self.pins.is_empty() {
             return None;
         }

@@ -416,13 +416,22 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     }
     let previous = storage::digest(&index)?;
     let previous_runs = index.operations.len() + index.contributions.len();
+    let previous_operations = index.operations.len();
+    let first_operation = index.operations.first().map(|run| run.file.clone());
     let mut pins = Vec::new();
-    let remaining = index.uncovered_operations(root, &descriptor, &mut pins);
+    // Reconcile old generations against the same eligible set used for
+    // new batches. An older merge may still include a recent partition.
+    let (stable, _) = super::operation_partitions(&descriptor);
+    let remaining = index.uncovered_operations(root, stable, &mut pins);
+    let repairing_suffix = index.operations.len() + 1 == previous_operations
+        && index
+            .operations
+            .first()
+            .is_some_and(|run| Some(&run.file) == first_operation.as_ref());
     let current = descriptor.watermark.sequence.saturating_sub(1) / REVIEW_PARTITION_SIZE;
-    let operations = descriptor
-        .partitions
+    let operations = stable
         .iter()
-        .filter(|p| p.partition != current && remaining.contains(p.file.as_str()))
+        .filter(|p| remaining.contains(p.file.as_str()))
         .map(|p| Input {
             file: p.file.clone(),
             sources: vec![p.file.clone()],
@@ -465,10 +474,12 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     // release all other pins before doing the expensive work.
     pin.release_projection();
     drop(pins);
-    // A rebuild has no matching, complete prefix to serve. Preserve each
-    // independent run if the worker is interrupted rebuilding the rest.
+    // A single replacement behind a valid leading run can still serve
+    // that prefix. Stage its repair with the typed copies, as for an append.
+    // Checkpoint independent runs during larger or unanchored rebuilds.
     let publication = if previous_runs != 0
-        && index.operations.len() + index.contributions.len() == previous_runs
+        && index.operations.len() + index.contributions.len() + usize::from(repairing_suffix)
+            == previous_runs
         && (pages.is_empty() || index.prefix.is_some())
         && tail.len() <= MAX_PARQUET_FILES
     {
