@@ -1000,8 +1000,31 @@ async fn ctrl_slash_cycles_through_docked_agents_and_recovers_from_dot_open_fail
 }
 
 pub(super) async fn start_dot_fixture_server(config: &Config) -> Result<AppServerSession> {
-    // The embedded server refreshes models on startup. Keep that unrelated
-    // request from attempting to refresh the synthetic ChatGPT login.
+    use std::io::Write as _;
+    use tokio::sync::OnceCell;
+    use wiremock::MockServer;
+
+    // The embedded server reloads its workspace endpoint from disk on
+    // connect. Keep discovery separate from the room recorder so only
+    // room actions affect its request counts. The reply echoes each
+    // synthetic account ID and the server retains no request history.
+    static BACKEND: OnceCell<MockServer> = OnceCell::const_new();
+    let backend = BACKEND
+        .get_or_init(|| async {
+            let backend = MockServer::builder()
+                .disable_request_recording()
+                .start()
+                .await;
+            app_test_support::mount_workspace_routing(&backend).await;
+            backend
+        })
+        .await;
+    let url = backend.uri();
+    let mut settings = std::fs::File::create_new(config.codex_home.join("config.toml"))?;
+    writeln!(
+        settings,
+        "chatgpt_base_url = '{url}/backend-api'\nopenai_base_url = '{url}/v1'"
+    )?;
     let mut config = config.clone();
     config.model_catalog = Some(codex_models_manager::bundled_models_response()?);
     crate::start_embedded_app_server_for_picker(&config).await

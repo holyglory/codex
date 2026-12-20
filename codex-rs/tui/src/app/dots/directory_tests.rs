@@ -362,6 +362,15 @@ async fn parked_dot_requires_fresh_access_after_opt_in() -> Result<()> {
     app.app_event_tx = AppEventSender::new(tx);
     let mut server = park_shared_dot(&mut app, &mut tui, &http, &key).await?;
 
+    // Exercise the reopen after startup account discovery has settled.
+    let account = server.read_account().await?;
+    assert_eq!(
+        account
+            .workspace_routing
+            .map(|routing| routing.chatgpt_account_id),
+        Some("account".to_string())
+    );
+
     // Hold the cached open across the settings change and the second Ctrl+/.
     assert!(app.cycle_dot(&mut tui, &mut server).await?);
     let loaded = |e: &Event| matches!(e, Event::Loaded(..));
