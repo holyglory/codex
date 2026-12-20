@@ -70,9 +70,7 @@ def main():
         ).strip()
         != proof["source_commit"]
     ):
-        raise RuntimeError(
-            "the source and account routing plan must match the package"
-        )
+        raise RuntimeError("the source and account routing plan must match the package")
     receipt = wait_for_serving_receipt(
         Path(plan["state"]) / "receipt.json", plan["packageSha256"]
     )

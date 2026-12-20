@@ -558,7 +558,9 @@ class Owner:
 
             max_accounts = self.plan["accountRoutingMaxAccounts"]
             if self.plan.get("preserveAccountRouting"):
-                current = planned_account_pool(self.endpoint, self.task_codex_home, observed)
+                current = planned_account_pool(
+                    self.endpoint, self.task_codex_home, observed
+                )
                 if type(max_accounts) is not int or current != max_accounts:
                     raise RuntimeError("account-routing-changed-since-preparation")
                 self.event("account-routing-preserved", maxAccounts=current)

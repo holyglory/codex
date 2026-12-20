@@ -553,7 +553,12 @@ def planned_account_pool(endpoint, home, expected_peer):
         effective = account_pool_size(response["config"])
         if effective is None:
             effective = effective_account_pool_size(layers)
-        if not integer(saved) or not saved or not integer(effective) or saved != effective:
+        if (
+            not integer(saved)
+            or not saved
+            or not integer(effective)
+            or saved != effective
+        ):
             raise RuntimeError("account-routing-config-readback-mismatch")
         return saved
     finally:

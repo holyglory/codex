@@ -116,10 +116,15 @@ class Peer:
             config = {"account_routing": {"max_accounts": 15}}
             value = {"config": config}
             if params["includeLayers"]:
-                value["layers"] = [{
-                    "name": {"type": "user", "file": str(self.home / "config.toml")},
-                    "config": copy.deepcopy(config),
-                }]
+                value["layers"] = [
+                    {
+                        "name": {
+                            "type": "user",
+                            "file": str(self.home / "config.toml"),
+                        },
+                        "config": copy.deepcopy(config),
+                    }
+                ]
             return value
         if method == "localUsage/repositoryIdentity":
             return {
@@ -719,12 +724,13 @@ class LocalDeployAccountRoutingTests(unittest.TestCase):
 
                 with Peer(home, mutate=configure) as peer:
                     if saved and saved == effective:
-                        self.assertEqual(planned_account_pool(endpoint, home, None), saved)
+                        self.assertEqual(
+                            planned_account_pool(endpoint, home, None), saved
+                        )
                     else:
                         with self.assertRaisesRegex(RuntimeError, "readback-mismatch"):
                             planned_account_pool(endpoint, home, None)
                 self.assertEqual(peer.methods, ["initialize", "config/read"])
-
 
     def test_owner_retries_a_version_conflict_and_reads_the_older_daemon_layers(self):
         home = Path("/fixture/codex")
