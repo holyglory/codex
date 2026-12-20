@@ -333,7 +333,13 @@ fn quit_drains_mouse_reports_when_startup_da1_is_late() -> Result<()> {
     let repo_root = codex_utils_cargo_bin::repo_root()?;
     let codex_home = tempfile::tempdir()?;
     write_test_config(codex_home.path(), &repo_root)?;
-    let mut terminal = PtyCodex::start(&repo_root, codex_home, &[])?;
+    // Send /quit as a command even when the PTY delivers it and Enter
+    // inside the same paste window. This case checks exit probe ownership.
+    let mut terminal = PtyCodex::start(
+        &repo_root,
+        codex_home,
+        &["-c", "tui.disable_paste_burst=true"],
+    )?;
     // Withhold the startup DA1 until the TUI has entered the alternate screen.
     terminal.keyboard_answered = true;
     terminal.wait_for_screen("GPT-5.6-Terra")?;
