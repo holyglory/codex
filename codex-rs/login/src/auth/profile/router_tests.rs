@@ -563,9 +563,13 @@ async fn independent_process_pin_routers_share_the_usage_cap() {
     assert_eq!(b.account_id(), &account.id);
 
     // The provider can report a threshold crossing in the same second as a probe.
-    // The local cache keeps the probe while shared admission honors the new high usage.
+    // Both local selection and cross-process admission must see the higher usage.
     assert_eq!(
         first_router.observe_rate_limits(account.id.clone(), now, vec![limits(90.0)]),
+        Ok(CacheUpdate::Updated),
+    );
+    assert_eq!(
+        first_router.observe_rate_limits(account.id.clone(), now, vec![limits(89.0)]),
         Err(LimitCacheError::ConflictingObservation),
     );
     assert!(matches!(

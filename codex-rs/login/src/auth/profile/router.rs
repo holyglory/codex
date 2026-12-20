@@ -527,8 +527,7 @@ impl SharedProfileAuthRouter {
             &updated,
             Ok(_) | Err(LimitCacheError::ConflictingObservation)
         ) {
-            // A same-second stream observation can raise the admission cap even when
-            // the richer capacity cache retains the earlier probe for this timestamp.
+            // Even an unordered stream conflict can raise the shared usage threshold.
             self.share_turn_usage(&account_id, usage);
         }
         updated

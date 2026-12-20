@@ -48,6 +48,89 @@ fn equal_priority_prefers_even_a_small_reset_advantage() {
 }
 
 #[test]
+fn same_second_stream_replaces_the_probe_reset_before_the_next_chat_turn() {
+    let alpha = account("alpha", /*priority*/ 1_000);
+    let gamma = account("gamma", /*priority*/ 1_000);
+    let mut registry = AccountRegistry::default();
+    registry.auto_selection.enabled = true;
+    registry.accounts = vec![alpha.clone(), gamma.clone()];
+    let authenticated = HashSet::from([alpha.id.clone(), gamma.id.clone()]);
+    let running = HashMap::from([(alpha.id.clone(), 1)]);
+    let choose = |cache: &AccountLimitCache| {
+        select_account_with_constraints(
+            &registry,
+            cache,
+            request(Some(&alpha.id), /*pinned*/ None, &authenticated),
+            SelectionConstraints {
+                assigned_account_id: Some(&alpha.id),
+                running_turns: Some(&running),
+                max_accounts: Some(1),
+                ..SelectionConstraints::default()
+            },
+        )
+        .expect("rank the saved chat")
+        .account_id
+    };
+    let weekly = |seconds| {
+        let mut limits = snapshot("codex", /*used_percent*/ 5.0);
+        let window = limits.primary.as_mut().expect("weekly");
+        window.window_minutes = Some(10_080);
+        window.resets_at = Some(1_000 + seconds);
+        limits
+    };
+    let mut cache = AccountLimitCache::default();
+    let auxiliary = snapshot("spark", /*used_percent*/ 99.0);
+    cache
+        .update(
+            alpha.id.clone(),
+            /*observed_at*/ 1_000,
+            vec![weekly(518_400), auxiliary.clone()],
+        )
+        .expect("probe alpha");
+    cache
+        .update(
+            gamma.id.clone(),
+            /*observed_at*/ 1_000,
+            vec![weekly(432_000)],
+        )
+        .expect("probe gamma");
+    assert_eq!(choose(&cache), alpha.id);
+    let mut stream = weekly(3_600);
+    stream.spend_control_reached = None;
+    assert_eq!(
+        cache.observe(
+            alpha.id.clone(),
+            /*observed_at*/ 999,
+            vec![stream.clone()]
+        ),
+        Err(LimitCacheError::OlderObservation)
+    );
+    assert_eq!(
+        cache.observe(alpha.id.clone(), /*observed_at*/ 1_000, vec![stream]),
+        Ok(CacheUpdate::Updated)
+    );
+    assert_eq!(choose(&cache), gamma.id);
+    assert_eq!(
+        cache.fresh_snapshot(
+            &alpha.id,
+            Some("spark"),
+            /*now*/ 1_100,
+            /*max_age_seconds*/ 300
+        ),
+        Ok(&auxiliary)
+    );
+    assert_eq!(
+        cache.observe(
+            alpha.id.clone(),
+            /*observed_at*/ 1_000,
+            vec![weekly(518_400)]
+        ),
+        Err(LimitCacheError::ConflictingObservation)
+    );
+    assert_eq!(choose(&cache), gamma.id);
+}
+
+#[test]
 fn reset_ranking_uses_the_next_used_main_quota_window() {
     let current = account("current", /*priority*/ 1_000);
     let peer = account("peer", /*priority*/ 1_000);

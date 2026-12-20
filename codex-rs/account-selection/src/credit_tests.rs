@@ -80,6 +80,12 @@ fn automatic_credits_require_permission_freshness_and_service_approval() {
         balance: Some("0".to_string()),
     });
     observations.push((included, AutomaticCapacity::Included));
+    let mut depleted = credit_snapshot(/*used_percent*/ 100.0);
+    depleted.credits.as_mut().expect("credits").has_credits = false;
+    observations.push((
+        depleted,
+        AutomaticCapacity::Reached(ReachedReason::RateLimit),
+    ));
     let mut expired = credit_snapshot(/*used_percent*/ 100.0);
     expired.primary.as_mut().expect("primary").resets_at = Some(1_050);
     observations.push((
@@ -131,6 +137,14 @@ fn automatic_credits_require_permission_freshness_and_service_approval() {
         observations.push((denied, AutomaticCapacity::Reached(reason)));
     }
     for (snapshot, expected) in observations {
+        let mut sparse = credit_snapshot(/*used_percent*/ 5.0);
+        sparse.primary = None;
+        sparse.secondary = Some(RateLimitWindow {
+            used_percent: 5.0,
+            window_minutes: Some(10_080),
+            resets_at: Some(5_000),
+        });
+        sparse.spend_control_reached = None;
         cache
             .update(
                 account.id.clone(),
@@ -138,15 +152,22 @@ fn automatic_credits_require_permission_freshness_and_service_approval() {
                 vec![snapshot],
             )
             .expect("observe isolated capacity");
-        assert_eq!(
+        let capacity = |cache: &AccountLimitCache| {
             cache.automatic_capacity(
                 &account,
                 Some("codex"),
                 /*now*/ 1_100,
-                /*max_age_seconds*/ 300
-            ),
-            expected
+                /*max_age_seconds*/ 300,
+            )
+        };
+        assert_eq!(capacity(&cache), expected);
+        // A sparse response cannot clear an exhausted window, spend limit or service denial,
+        // or authorize spending against a probe that reported depleted credits.
+        assert_eq!(
+            cache.observe(account.id.clone(), /*observed_at*/ 1_000, vec![sparse]),
+            Ok(CacheUpdate::Updated)
         );
+        assert_eq!(capacity(&cache), expected);
         cache.remove(&account.id);
     }
     let mut credits_only = credit_snapshot(/*used_percent*/ 100.0);

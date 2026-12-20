@@ -24,7 +24,21 @@ const MAX_SPEND_VALUE_BYTES: usize = 128;
 struct CachedLimits {
     observed_at: i64,
     snapshots: Vec<RateLimitSnapshot>,
-    observed_at_by_limit_id: HashMap<String, i64>,
+    observations: HashMap<String, BucketObservation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BucketObservation {
+    Probe(i64),
+    Stream(i64),
+}
+
+impl BucketObservation {
+    fn observed_at(self) -> i64 {
+        match self {
+            Self::Probe(at) | Self::Stream(at) => at,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,13 +69,13 @@ impl AccountLimitCache {
             account_id,
             CachedLimits {
                 observed_at,
-                observed_at_by_limit_id: snapshots
+                observations: snapshots
                     .iter()
                     .filter_map(|snapshot| {
                         snapshot
                             .limit_id
                             .clone()
-                            .map(|limit_id| (limit_id, observed_at))
+                            .map(|limit_id| (limit_id, BucketObservation::Probe(observed_at)))
                     })
                     .collect(),
                 snapshots,
@@ -74,14 +88,18 @@ impl AccountLimitCache {
     ///
     /// Streaming transports emit one snapshot per event, while account-limit reads use [`Self::update`]
     /// to replace a complete observation. Each merged bucket retains its own observation timestamp
-    /// so a fresh event for one limit cannot make an older limit appear fresh.
+    /// so a fresh event for one limit cannot make an older limit appear fresh. The first stream
+    /// response can refine its admission probe even when both were observed in the same second.
     pub fn observe(
         &mut self,
         account_id: AccountId,
         observed_at: i64,
         snapshots: Vec<RateLimitSnapshot>,
     ) -> Result<CacheUpdate, LimitCacheError> {
-        let snapshots = normalize_snapshots(snapshots)?;
+        let mut snapshots = normalize_snapshots(snapshots)?;
+        if snapshots.is_empty() {
+            return Ok(CacheUpdate::Unchanged);
+        }
         let existing = self.entries.get(&account_id);
         let existing_ids = existing
             .map(|entry| entry.snapshots.len())
@@ -103,17 +121,15 @@ impl AccountLimitCache {
 
         let mut changed = false;
         if let Some(existing) = existing {
-            for snapshot in &snapshots {
+            for snapshot in &mut snapshots {
                 let Some(limit_id) = snapshot.limit_id.as_deref() else {
                     return Err(LimitCacheError::InvalidLimitId);
                 };
-                let Some(existing_observed_at) =
-                    existing.observed_at_by_limit_id.get(limit_id).copied()
-                else {
+                let Some(previous) = existing.observations.get(limit_id).copied() else {
                     changed = true;
                     continue;
                 };
-                if observed_at < existing_observed_at {
+                if observed_at < previous.observed_at() {
                     return Err(LimitCacheError::OlderObservation);
                 }
                 let existing_snapshot = existing
@@ -121,28 +137,27 @@ impl AccountLimitCache {
                     .iter()
                     .find(|cached| cached.limit_id.as_deref() == Some(limit_id))
                     .ok_or(LimitCacheError::ConflictingObservation)?;
-                if observed_at == existing_observed_at {
-                    if snapshot != existing_snapshot {
+                if observed_at == previous.observed_at() && snapshot != existing_snapshot {
+                    if !matches!(previous, BucketObservation::Probe(_)) {
                         return Err(LimitCacheError::ConflictingObservation);
                     }
-                } else {
-                    changed = true;
+                    refine_probe(existing_snapshot, snapshot, observed_at)?;
                 }
+                changed |= observed_at > previous.observed_at() || snapshot != existing_snapshot;
             }
         } else {
-            changed = !snapshots.is_empty();
-        }
-        if !changed {
-            return Ok(CacheUpdate::Unchanged);
+            changed = true;
         }
 
+        // Even an identical stream response consumes the probe's precedence. A second
+        // stream with the same timestamp has no reliable ordering relative to the first.
         let entry = self
             .entries
             .entry(account_id)
             .or_insert_with(|| CachedLimits {
                 observed_at,
                 snapshots: Vec::new(),
-                observed_at_by_limit_id: HashMap::new(),
+                observations: HashMap::new(),
             });
         entry.observed_at = entry.observed_at.max(observed_at);
         for snapshot in snapshots {
@@ -158,12 +173,18 @@ impl AccountLimitCache {
             } else {
                 entry.snapshots.push(snapshot);
             }
-            entry.observed_at_by_limit_id.insert(limit_id, observed_at);
+            entry
+                .observations
+                .insert(limit_id, BucketObservation::Stream(observed_at));
         }
         entry
             .snapshots
             .sort_by(|left, right| left.limit_id.cmp(&right.limit_id));
-        Ok(CacheUpdate::Updated)
+        Ok(if changed {
+            CacheUpdate::Updated
+        } else {
+            CacheUpdate::Unchanged
+        })
     }
 
     pub fn remove(&mut self, account_id: &AccountId) {
@@ -251,6 +272,67 @@ impl AccountLimitCache {
     }
 }
 
+/// Response headers can omit quota windows and spending controls from the full probe.
+/// Within one second, accept newer window values but never infer a recovery or grant credit.
+fn refine_probe(
+    probe: &RateLimitSnapshot,
+    stream: &mut RateLimitSnapshot,
+    observed_at: i64,
+) -> Result<(), LimitCacheError> {
+    if stream.primary.is_none() && stream.secondary.is_none() {
+        return Err(LimitCacheError::ConflictingObservation);
+    }
+    let mut merged = probe.clone();
+    for (cached, incoming) in [
+        (&mut merged.primary, &stream.primary),
+        (&mut merged.secondary, &stream.secondary),
+    ] {
+        let Some(window) = incoming else { continue };
+        if window.resets_at.is_some_and(|reset| reset <= observed_at)
+            || window.window_minutes.is_some_and(|minutes| minutes <= 0)
+        {
+            return Err(LimitCacheError::ConflictingObservation);
+        }
+        if let Some(previous) = cached {
+            if window.used_percent < previous.used_percent
+                || window
+                    .window_minutes
+                    .zip(previous.window_minutes)
+                    .is_some_and(|(new, old)| new != old)
+            {
+                return Err(LimitCacheError::ConflictingObservation);
+            }
+            previous.used_percent = window.used_percent;
+            previous.window_minutes = window.window_minutes.or(previous.window_minutes);
+            previous.resets_at = window.resets_at.or(previous.resets_at);
+        } else {
+            *cached = Some(window.clone());
+        }
+    }
+    if stream.spend_control_reached == Some(true) {
+        merged.spend_control_reached = Some(true);
+    }
+    merged.rate_limit_reached_type = probe
+        .rate_limit_reached_type
+        .or(stream.rate_limit_reached_type);
+    if let Some(limit) = &stream.individual_limit
+        && probe
+            .individual_limit
+            .as_ref()
+            .is_none_or(|old| limit.remaining_percent <= old.remaining_percent)
+    {
+        merged.individual_limit = Some(limit.clone());
+    }
+    if let Some(credits) = &stream.credits
+        && !credits.has_credits
+        && !credits.unlimited
+    {
+        merged.credits = Some(credits.clone());
+    }
+    *stream = merged;
+    Ok(())
+}
+
 fn normalize_snapshots(
     mut snapshots: Vec<RateLimitSnapshot>,
 ) -> Result<Vec<RateLimitSnapshot>, LimitCacheError> {
@@ -278,7 +360,11 @@ fn normalize_snapshots(
 
 fn snapshot_observed_at(cached: &CachedLimits, relevant_limit_id: Option<&str>) -> Option<i64> {
     let limit_id = relevant_limit_id.unwrap_or(DEFAULT_LIMIT_ID);
-    cached.observed_at_by_limit_id.get(limit_id).copied()
+    cached
+        .observations
+        .get(limit_id)
+        .copied()
+        .map(BucketObservation::observed_at)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
