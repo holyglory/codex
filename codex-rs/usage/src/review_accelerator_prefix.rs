@@ -1,7 +1,6 @@
 //! Optional per-chat reductions of an exact ordered prefix of immutable
 //! timelines and measurements. A miss always leaves the full scan available.
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
 use std::collections::HashSet;
 use std::fs::File;
@@ -83,19 +82,6 @@ fn binding(
     .ok()
 }
 
-fn has_significant_advance(
-    previous_timelines: usize,
-    previous_measurements: usize,
-    timelines: usize,
-    measurements: usize,
-    minimum_advance: usize,
-) -> bool {
-    timelines
-        .saturating_sub(previous_timelines)
-        .saturating_add(measurements.saturating_sub(previous_measurements))
-        >= minimum_advance
-}
-
 fn now_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -105,31 +91,13 @@ fn now_ms() -> Option<u64> {
         .ok()
 }
 
-fn retry_deferred(retry_after: Option<u64>, now: Option<u64>) -> bool {
-    retry_after.zip(now).is_some_and(|(retry_after, now)| {
-        now < retry_after && retry_after <= now.saturating_add(ADVANCE_MAX_BACKOFF_MS)
-    })
-}
-
-fn swap_chat_prefix(
-    prefixes: &mut BTreeMap<String, ChatPrefix>,
-    id: String,
-    candidate: ChatPrefix,
-    minimum_advance: usize,
-) -> bool {
-    if prefixes.get(&id).is_some_and(|entry| {
-        !has_significant_advance(
-            entry.timelines,
-            entry.measurements,
-            candidate.timelines,
-            candidate.measurements,
-            minimum_advance,
-        )
-    }) {
-        return false;
+impl Retry {
+    fn deferred(&self, binding: &str, now: Option<u64>) -> bool {
+        self.binding == binding
+            && now.is_some_and(|now| {
+                now < self.after_ms && self.after_ms <= now.saturating_add(ADVANCE_MAX_BACKOFF_MS)
+            })
     }
-    prefixes.insert(id, candidate);
-    true
 }
 
 impl ChatPrefix {
@@ -395,26 +363,23 @@ impl Index {
                 {
                     break;
                 }
-                if self.chat_prefixes.get(&id).is_some_and(|entry| {
-                    !has_significant_advance(
-                        entry.timelines,
-                        entry.measurements,
-                        timelines.len(),
-                        measurements.len(),
-                        ADVANCE_MIN_FILES,
-                    )
-                }) {
+                let retained = self.chat_prefixes.get(&id);
+                if let Some(entry) = retained
+                    && timelines
+                        .len()
+                        .saturating_sub(entry.timelines)
+                        .saturating_add(measurements.len().saturating_sub(entry.measurements))
+                        < ADVANCE_MIN_FILES
+                {
                     continue;
                 }
                 let Some(binding) = binding(&selected, thread, &timelines, &measurements) else {
                     break;
                 };
-                if self.chat_prefixes.get(&id).is_some_and(|entry| {
-                    entry.retry.as_ref().is_some_and(|retry| {
-                        retry.binding == binding.as_str()
-                            && retry_deferred(Some(retry.after_ms), now_ms())
-                    })
-                }) {
+                if retained
+                    .and_then(|entry| entry.retry.as_ref())
+                    .is_some_and(|retry| retry.deferred(&binding, now_ms()))
+                {
                     continue;
                 }
                 let result = crate::report_query::build_chat_prefix(
@@ -427,59 +392,47 @@ impl Index {
                     expected,
                     deadline,
                 );
-                let outcome = match result {
-                    Ok(Some(bytes)) if Instant::now() < deadline => {
-                        let mut files =
-                            [timelines.as_slice(), measurements.as_slice()].concat();
-                        let checksum = blake3::hash(&bytes).to_hex().to_string();
-                        // The writer charges this candidate alongside every
-                        // retained prefix and enforces both output caps.
-                        writer
-                            .write_chat_prefix(&mut files, &bytes)
-                            .map(|run| run.map(|run| (run, checksum)))
-                            .map_err(|_| ())
-                    }
-                    Ok(Some(_)) | Ok(None) | Err(_) => Ok(None),
-                };
-                let interrupted_attempt = outcome.as_ref().is_err();
-                let (run, checksum) = match outcome {
-                    Ok(Some((run, checksum))) => (run, checksum),
-                    _ => {
-                        if let Some(entry) = self.chat_prefixes.get_mut(&id) {
-                            let backoff = entry.retry.as_ref().map_or(
-                                ADVANCE_RETRY_MS,
-                                |retry| retry.backoff_ms.saturating_mul(2),
-                            ).min(ADVANCE_MAX_BACKOFF_MS);
-                            entry.retry = Some(Retry {
-                                binding: binding.clone(),
-                                after_ms: now_ms().map_or(backoff, |now| {
-                                    now.saturating_add(backoff)
-                                }),
-                                backoff_ms: backoff,
-                            });
+                if let Ok(Some(bytes)) = result
+                    && Instant::now() < deadline
+                {
+                    let mut files = [timelines.as_slice(), measurements.as_slice()].concat();
+                    // Charge the replacement alongside all retained and reader-pinned
+                    // runs. Only replace the binding once the new run is complete.
+                    match writer.write_chat_prefix(&mut files, &bytes) {
+                        Ok(Some(run)) => {
+                            self.chat_prefixes.insert(
+                                id,
+                                ChatPrefix {
+                                    run,
+                                    timelines: timelines.len(),
+                                    measurements: measurements.len(),
+                                    binding,
+                                    checksum: blake3::hash(&bytes).to_hex().to_string(),
+                                    retry: None,
+                                },
+                            );
+                            continue;
                         }
-                        if interrupted_attempt {
-                            interrupted = true;
-                            break;
-                        }
-                        continue;
+                        Ok(None) => {}
+                        Err(_) => interrupted = true,
                     }
-                };
-                let candidate = ChatPrefix {
-                    run,
-                    timelines: timelines.len(),
-                    measurements: measurements.len(),
-                    binding,
-                    checksum,
-                    retry: None,
-                };
-                if !swap_chat_prefix(
-                    &mut self.chat_prefixes,
-                    id,
-                    candidate,
-                    ADVANCE_MIN_FILES,
-                ) {
-                    interrupted = true;
+                }
+                if let Some(entry) = self.chat_prefixes.get_mut(&id)
+                    && let Some(now) = now_ms()
+                {
+                    let backoff_ms = entry
+                        .retry
+                        .as_ref()
+                        .filter(|retry| retry.binding == binding)
+                        .map_or(ADVANCE_RETRY_MS, |retry| retry.backoff_ms.saturating_mul(2))
+                        .clamp(ADVANCE_RETRY_MS, ADVANCE_MAX_BACKOFF_MS);
+                    entry.retry = Some(Retry {
+                        binding,
+                        after_ms: now.saturating_add(backoff_ms),
+                        backoff_ms,
+                    });
+                }
+                if interrupted {
                     break;
                 }
             }

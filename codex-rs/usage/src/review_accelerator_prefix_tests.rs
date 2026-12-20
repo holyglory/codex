@@ -9,26 +9,6 @@ use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::ReviewOperation;
 use crate::review_state::invalid;
 
-#[test]
-fn prefix_advancement_uses_a_fixed_stable_source_interval() {
-    assert!(!has_significant_advance(100, 100, 107, 100, ADVANCE_MIN_FILES));
-    assert!(has_significant_advance(100, 100, 108, 100, ADVANCE_MIN_FILES));
-    // The stable measurement cutoff can advance independently of timelines.
-    assert!(has_significant_advance(10, 82, 11, 94, ADVANCE_MIN_FILES));
-    assert!(!has_significant_advance(10, 82, 11, 88, ADVANCE_MIN_FILES));
-}
-
-#[test]
-fn prefix_retry_backoff_does_not_wait_forever_on_a_clock_jump() {
-    assert!(retry_deferred(Some(1_030), Some(1_000)));
-    assert!(!retry_deferred(Some(1_000), Some(1_001)));
-    assert!(!retry_deferred(
-        Some(1_000 + ADVANCE_MAX_BACKOFF_MS + 1),
-        Some(1_000),
-    ));
-    assert!(!retry_deferred(Some(1_030), None));
-}
-
 /// Only the .chat payloads and their markers live in this temporary store.
 /// The immutable primary runs, typed runs and blocks remain on the live disk.
 #[cfg(target_os = "linux")]
@@ -227,26 +207,6 @@ pub(in crate::review_accelerator) fn check_storage(
     };
     candidate.chat_prefixes.insert(key(thread), entry);
     writer.publish(&mut candidate)?;
-    let previous = candidate.chat_prefixes.get(&key(thread)).unwrap().clone();
-    let mut probe = std::collections::BTreeMap::new();
-    probe.insert(key(thread), previous.clone());
-    let mut advanced = previous.clone();
-    advanced.timelines += 1;
-    assert!(swap_chat_prefix(
-        &mut probe,
-        key(thread),
-        advanced.clone(),
-        /*minimum_advance*/ 1,
-    ));
-    assert_eq!(probe.get(&key(thread)).unwrap().timelines, previous.timelines + 1);
-    assert!(!swap_chat_prefix(
-        &mut probe,
-        key(thread),
-        advanced,
-        /*minimum_advance*/ 1,
-    ));
-    assert_eq!(probe.get(&key(thread)).unwrap().run.file, previous.run.file);
-    assert!(previous.run.pin(root).is_some());
     let mut reopened = select();
     let mut appended = metrics.clone();
     appended.push("new-tail.parquet".into());
@@ -516,11 +476,86 @@ fn check_late_completion(
     // still covers just one. The second must be scanned exactly once.
     verify(&repaired, &after, /*eligible*/ 2)?;
     assert!(retired.exists());
+    // Make the same eight stable partitions individually addressable. This
+    // crosses the refresh threshold without moving the correction frontier.
+    let mut writer = Writer::acquire(root)?.unwrap();
+    writer.sweep(&repaired)?;
+    let mut extended = original.clone();
+    for (part, row) in after.partitions[8..16].iter().zip(&rows) {
+        let run = writer.write_run(
+            storage::Contents::Parquet,
+            &mut [part.file.clone()],
+            /*rows*/ 1,
+            part.bounds.min_started_at_ms.unwrap(),
+            i64::MAX,
+            |path| {
+                write_operation_rows(
+                    root,
+                    path.file_name().unwrap().to_str().unwrap(),
+                    std::slice::from_ref(row),
+                )
+            },
+        )?;
+        extended.operations.push(run);
+    }
+    assert!(!extended.refresh_timelines(&mut writer, Instant::now(), budget)?);
+    assert!(!extended.refresh_blocks(&mut writer, Instant::now(), budget)?);
+    writer.publish(&mut extended)?;
+    let inputs = Inputs::prepare(root, &extended, &after, pages).unwrap();
+    assert_eq!((inputs.timelines.len(), inputs.measurements.len()), (9, 1));
+    let blocks = inputs
+        .selected
+        .blocks
+        .identities(&inputs.timelines)
+        .unwrap();
+    let file = root.join("segments").join(&blocks.last().unwrap().file);
+    let unavailable = file.with_extension("unavailable");
+    drop(inputs);
+    let id = key(thread);
+    let first = &original.chat_prefixes[&id].run.file;
+    let refresh = |index: &mut Index, writer: &mut Writer<'_>| {
+        index.refresh_chat_prefixes(writer, &manifest, &after, pages, Instant::now() + budget)
+    };
+
+    // Failure in a new block must preserve the older working checkpoint.
+    std::fs::rename(&file, &unavailable)?;
+    refresh(&mut extended, &mut writer)?;
+    std::fs::rename(&unavailable, &file)?;
+    let mut recovered = storage::load(root).unwrap();
+    let prior = recovered.chat_prefixes.get_mut(&id).unwrap();
+    assert_eq!(&prior.run.file, first);
+    let retry = prior
+        .retry
+        .as_mut()
+        .expect("persisted retry after a failed expansion");
+    let due = retry.after_ms;
+    assert!(retry.deferred(&retry.binding, Some(due - 1)));
+    assert!(!retry.deferred(&retry.binding, Some(due)));
+    assert!(!retry.deferred(&retry.binding, Some(due - ADVANCE_MAX_BACKOFF_MS - 1)));
+    assert!(!retry.deferred("different input", Some(due - 1)));
+    retry.after_ms = 0;
+    refresh(&mut recovered, &mut writer)?;
+    let mut advanced = storage::load(root).unwrap();
+    let entry = &advanced.chat_prefixes[&id];
+    assert_ne!(&entry.run.file, first);
+    assert!(entry.retry.is_none());
+    let current = Inputs::prepare(root, &advanced, &after, pages).unwrap();
+    let (n, m, _) = current
+        .selected
+        .chat_prefix(root, thread, &current.timelines, &current.measurements)
+        .expect("readable advanced prefix");
+    assert_eq!((n, m), (9, 1));
+    drop(current);
+    let unchanged = storage::digest(&advanced)?;
+    refresh(&mut advanced, &mut writer)?;
+    assert_eq!(storage::digest(&advanced)?, unchanged);
+    // The sweep cannot remove the old checkpoint while this earlier
+    // generation is open, even though its replacement is on disk.
+    verify(&held.index, &before, /*eligible*/ 1)?;
     drop(held);
 
     // Restore the original input for the remaining corruption checks.
     store.save(&saved)?;
-    let mut writer = Writer::acquire(root)?.unwrap();
     writer.publish(&mut original)?;
     writer.sweep(&original)?;
     assert!(!retired.exists());
