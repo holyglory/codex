@@ -9,6 +9,26 @@ use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::ReviewOperation;
 use crate::review_state::invalid;
 
+#[test]
+fn prefix_advancement_uses_a_fixed_stable_source_interval() {
+    assert!(!has_significant_advance(100, 100, 107, 100, ADVANCE_MIN_FILES));
+    assert!(has_significant_advance(100, 100, 108, 100, ADVANCE_MIN_FILES));
+    // The stable measurement cutoff can advance independently of timelines.
+    assert!(has_significant_advance(10, 82, 11, 94, ADVANCE_MIN_FILES));
+    assert!(!has_significant_advance(10, 82, 11, 88, ADVANCE_MIN_FILES));
+}
+
+#[test]
+fn prefix_retry_backoff_does_not_wait_forever_on_a_clock_jump() {
+    assert!(retry_deferred(Some(1_030), Some(1_000)));
+    assert!(!retry_deferred(Some(1_000), Some(1_001)));
+    assert!(!retry_deferred(
+        Some(1_000 + ADVANCE_MAX_BACKOFF_MS + 1),
+        Some(1_000),
+    ));
+    assert!(!retry_deferred(Some(1_030), None));
+}
+
 /// Only the .chat payloads and their markers live in this temporary store.
 /// The immutable primary runs, typed runs and blocks remain on the live disk.
 #[cfg(target_os = "linux")]
@@ -203,9 +223,30 @@ pub(in crate::review_accelerator) fn check_storage(
         measurements: metrics.len(),
         binding: binding(&selected, thread, &timelines, &metrics).unwrap(),
         checksum: blake3::hash(payload).to_hex().to_string(),
+        retry: None,
     };
     candidate.chat_prefixes.insert(key(thread), entry);
     writer.publish(&mut candidate)?;
+    let previous = candidate.chat_prefixes.get(&key(thread)).unwrap().clone();
+    let mut probe = std::collections::BTreeMap::new();
+    probe.insert(key(thread), previous.clone());
+    let mut advanced = previous.clone();
+    advanced.timelines += 1;
+    assert!(swap_chat_prefix(
+        &mut probe,
+        key(thread),
+        advanced.clone(),
+        /*minimum_advance*/ 1,
+    ));
+    assert_eq!(probe.get(&key(thread)).unwrap().timelines, previous.timelines + 1);
+    assert!(!swap_chat_prefix(
+        &mut probe,
+        key(thread),
+        advanced,
+        /*minimum_advance*/ 1,
+    ));
+    assert_eq!(probe.get(&key(thread)).unwrap().run.file, previous.run.file);
+    assert!(previous.run.pin(root).is_some());
     let mut reopened = select();
     let mut appended = metrics.clone();
     appended.push("new-tail.parquet".into());
@@ -277,6 +318,7 @@ pub(in crate::review_accelerator) fn check_storage(
             measurements: metrics.len(),
             binding: binding(&selected, thread, &timelines, &metrics).unwrap(),
             checksum: blake3::hash(&payload).to_hex().to_string(),
+            retry: None,
         },
     );
     writer.publish(&mut original)?;
