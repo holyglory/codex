@@ -1276,28 +1276,55 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     point.started_at_ms = Some(1_119);
     point.ended_at_ms = point.started_at_ms;
     point.duration_ms = Some(0);
+    let mut other = point.clone();
+    other.first_sequence += 1;
+    other.source_sequence = other.first_sequence;
+    other.operation_id = "other-point".into();
+    other.thread_id = Some("thread-0".into());
     let mut inputs = selected.operations.clone();
-    inputs.push("fresh-operation.parquet".into());
-    crate::review_operation_storage::write_operation_rows(
-        &root,
-        "fresh-operation.parquet",
-        &[point],
-    )?;
+    let last = "fresh-operation.parquet";
+    inputs.push(last.into());
+    crate::review_operation_storage::write_operation_rows(&root, last, &[point, other])?;
+    let excluded = HashSet::from([expected[3].first_sequence]);
+    let scan = |files: &[String], timelines: &[String], observed: &mut Vec<String>| {
+        crate::report_query::timeline_scan::scan(
+            &root,
+            files,
+            timelines,
+            "thread-1",
+            &excluded,
+            clipped,
+            |row| {
+                observed.push(row.operation_id.to_owned());
+                Ok(())
+            },
+        )
+    };
     let mut observed = Vec::new();
-    crate::report_query::timeline_scan::scan(
-        &root,
-        &inputs,
-        &timelines,
-        "thread-1",
-        &[expected[3].first_sequence].into_iter().collect(),
-        TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_165)?,
-        |row| {
-            observed.push(row.operation_id.to_owned());
-            Ok(())
-        },
-    )?;
+    scan(&inputs, &timelines, &mut observed)?;
     observed.sort();
     assert_eq!(observed, ["fresh-point", "operation-5", "operation-7"]);
+    // A replacement can uncover the entire run. Nine canonical files span
+    // more than one reader stripe, including groups with no eligible chat.
+    let mut fresh = header
+        .partitions
+        .iter()
+        .map(|p| p.file.clone())
+        .collect::<Vec<_>>();
+    fresh.push(last.into());
+    observed.clear();
+    scan(&fresh, &[], &mut observed)?;
+    assert_eq!(observed, ["operation-5", "operation-7", "fresh-point"]);
+    // A truncated last file must fail at its original place in the stream.
+    let path = root.join("segments").join(last);
+    let length = fs::metadata(&path)?.len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(length - 1)?;
+    observed.clear();
+    assert!(scan(&fresh, &[], &mut observed).is_err());
+    assert_eq!(observed, ["operation-5", "operation-7"]);
     fs::write(root.join("segments").join(&timelines[0]), b"damaged")?;
     let fallback = select(&pages).unwrap();
     assert_eq!(fallback.timeline_files(&fallback.operations), None);

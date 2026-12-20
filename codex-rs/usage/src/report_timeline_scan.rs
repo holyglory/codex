@@ -3,6 +3,8 @@
 //! even when the merged state falls outside this window.
 use std::collections::HashSet;
 use std::fs::File;
+use std::io::Read;
+use std::io::Seek;
 use std::path::Path;
 
 use arrow_array::Array;
@@ -14,10 +16,13 @@ use arrow_array::StringArray;
 use arrow_array::StructArray;
 use arrow_array::UInt64Array;
 use arrow_schema::ArrowError;
+use bytes::Bytes;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ArrowPredicateFn;
+use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_reader::RowFilter;
+use parquet::file::reader::ChunkReader;
 use parquet::file::statistics::Statistics;
 
 use super::selection::OPERATION_FACTS;
@@ -26,11 +31,15 @@ use crate::StorageError;
 use crate::TimeRange;
 use crate::read_cancel::check;
 use crate::review_accelerator::is_clustered_file;
+use crate::review_accelerator::read_ordered;
 use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::invalid;
+use crate::review_storage::MAX_PARQUET_FILES;
 use crate::review_storage::segment_path;
 
 const BATCH_ROWS: usize = 1024;
+const MAX_BUFFERED_BYTES: u64 = 1 << 20;
+const MAX_QUEUED_METADATA: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BorrowedOperation<'a> {
@@ -68,6 +77,17 @@ struct Window<'a> {
     range: TimeRange,
 }
 
+struct Selection {
+    metadata: ArrowReaderMetadata,
+    thread_column: usize,
+    groups: Vec<usize>,
+}
+
+enum Partition {
+    Projected(File),
+    Buffered(Bytes, Selection),
+}
+
 /// The caller retains the selection pins and applies classifications by
 /// operation ID. Each timeline replaces exactly one clustered source.
 pub(crate) fn scan(
@@ -96,9 +116,17 @@ pub(crate) fn scan(
         excluded,
         range,
     };
+    // Limit speculative I/O to the last 128 partitions. A short append needs
+    // no worker threads, and larger files keep their normal projected reads.
+    let ahead = if fresh.len() > 1 {
+        fresh.len().min(MAX_PARQUET_FILES)
+    } else {
+        0
+    };
+    let (older, suffix) = fresh.split_at(fresh.len() - ahead);
     for (source, paths) in [
         (Source::Timeline, timeline_files),
-        (Source::Partition, fresh),
+        (Source::Partition, older),
     ] {
         for file in paths {
             check()?;
@@ -106,7 +134,54 @@ pub(crate) fn scan(
             window.read(File::open(path)?, source, &mut visit)?;
         }
     }
-    check()
+    if suffix.is_empty() {
+        return check();
+    }
+    // Emit once per matching file. Each of eight readers can hold one 1 MiB
+    // input while the caller decodes one more. Keep the exact Arrow predicate,
+    // variable-width batches and cancellation checks on the caller's thread.
+    read_ordered(
+        suffix,
+        |name, emit| {
+            let mut file = File::open(segment_path(root, name)?)?;
+            let before = file.metadata()?;
+            if before.len() > MAX_BUFFERED_BYTES {
+                return emit(Partition::Projected(file));
+            }
+            let buffered = match window.select(&file)? {
+                // Parquet estimates heap use including shared schema data.
+                // Avoid queuing unusually large decoded footers.
+                Some(selection)
+                    if selection.metadata.metadata().memory_size() > MAX_QUEUED_METADATA =>
+                {
+                    drop(selection);
+                    return emit(Partition::Projected(file));
+                }
+                Some(selection) => {
+                    // Footer reads can move the offset on this same handle.
+                    file.rewind()?;
+                    let mut bytes = vec![0; before.len() as usize];
+                    file.read_exact(&mut bytes)?;
+                    Some(Partition::Buffered(Bytes::from(bytes), selection))
+                }
+                None => None,
+            };
+            let after = file.metadata()?;
+            if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+                return Err(invalid("operation partition changed during read"));
+            }
+            if let Some(input) = buffered {
+                emit(input)?;
+            }
+            Ok(())
+        },
+        |input| match input {
+            Partition::Projected(file) => window.read(file, Source::Partition, &mut visit),
+            Partition::Buffered(bytes, selection) => {
+                window.decode(bytes, selection, Source::Partition, &mut visit)
+            }
+        },
+    )
 }
 
 fn columnar(error: impl std::fmt::Display) -> StorageError {
@@ -120,15 +195,22 @@ impl Window<'_> {
         source: Source,
         visit: &mut impl FnMut(BorrowedOperation<'_>) -> Result<()>,
     ) -> Result<()> {
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(columnar)?;
-        let schema = builder.parquet_schema();
+        let Some(selection) = self.select(&file)? else {
+            return Ok(());
+        };
+        self.decode(file, selection, source, visit)
+    }
+
+    fn select(&self, file: &File) -> Result<Option<Selection>> {
+        let metadata = ArrowReaderMetadata::load(file, Default::default()).map_err(columnar)?;
+        let schema = metadata.parquet_schema();
         let thread_column = schema
             .columns()
             .iter()
             .position(|field| field.path().parts() == ["thread_id"])
             .ok_or_else(|| invalid("missing operation thread column"))?;
         let mut groups = Vec::new();
-        for (index, group) in builder.metadata().row_groups().iter().enumerate() {
+        for (index, group) in metadata.metadata().row_groups().iter().enumerate() {
             // Modern UTF-8 bounds use unsigned byte order. A truncated
             // bound is conservative. Old signed or missing stats cannot
             // establish absence, so let the exact predicate decide.
@@ -142,9 +224,27 @@ impl Window<'_> {
             }
             groups.push(index);
         }
-        if groups.is_empty() {
-            return Ok(());
-        }
+        Ok((!groups.is_empty()).then_some(Selection {
+            metadata,
+            thread_column,
+            groups,
+        }))
+    }
+
+    fn decode(
+        &self,
+        input: impl ChunkReader + 'static,
+        selection: Selection,
+        source: Source,
+        visit: &mut impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let Selection {
+            metadata,
+            thread_column,
+            groups,
+        } = selection;
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(input, metadata);
+        let schema = builder.parquet_schema();
         let projected = OPERATION_FACTS
             .split(',')
             .map(str::trim)
