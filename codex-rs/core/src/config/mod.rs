@@ -654,9 +654,11 @@ pub struct GuardianInferenceProvider {
 /// Resolved automatic account-routing settings used at turn boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountRoutingConfig {
-    /// Maximum number of account profiles selected for new chats.
+    /// Number of top-ranked eligible profiles considered for each automatic turn.
+    /// A main reset at least 6d 23h 59m away outranks ordinary priority. At equal priority,
+    /// later resets rank first. Running turns keep their existing accounts.
     pub max_accounts: NonZeroUsize,
-    /// Usage percentage at which a busy account is held to one running turn.
+    /// Usage percentage at which a busy account stops accepting additional turns.
     pub usage_threshold_percent: u8,
 }
 

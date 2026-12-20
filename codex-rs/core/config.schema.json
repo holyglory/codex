@@ -11,13 +11,13 @@
       "description": "Controls how automatic account selection shares new chats across profiles.",
       "properties": {
         "max_accounts": {
-          "description": "Maximum number of account profiles that automatic selection may use.",
+          "description": "Number of top-ranked eligible profiles considered for each automatic turn. A main reset at least 6d 23h 59m away outranks ordinary priority. At equal priority, later resets rank first. Running turns keep their existing accounts.",
           "format": "uint",
           "minimum": 1.0,
           "type": "integer"
         },
         "usage_threshold_percent": {
-          "description": "Usage percentage at which a busy account is held to one running turn.",
+          "description": "Usage percentage at which a busy account stops accepting additional turns.",
           "format": "uint8",
           "maximum": 100.0,
           "minimum": 0.0,

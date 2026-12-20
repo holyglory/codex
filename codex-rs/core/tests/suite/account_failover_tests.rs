@@ -530,7 +530,9 @@ async fn inline_compaction_failover_preserves_completed_tools_and_rebuilds_tool_
 #[test_case::test_case("a"; "recovered primary is preferred")]
 #[test_case::test_case("b"; "exhausted primary keeps backup")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restarted_chat_verifies_the_profile_selected_by_usage_failover(expected: &str) -> Result<()> {
+async fn restarted_chat_verifies_the_profile_selected_by_usage_failover(
+    expected: &str,
+) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;

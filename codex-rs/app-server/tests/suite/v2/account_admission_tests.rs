@@ -100,13 +100,19 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
             } else {
                 responses::ev_assistant_message("answer", "Done")
             };
-            let response = responses::sse_response(responses::sse(vec![event, responses::ev_completed("done")]));
+            let response = responses::sse_response(responses::sse(vec![
+                event,
+                responses::ev_completed("done"),
+            ]));
             if hold && case != Admission::Busy {
                 // The observed reset changes the next admission while Alpha is still running.
                 response
                     .insert_header("x-codex-primary-used-percent", "5")
                     .insert_header("x-codex-primary-window-minutes", "10080")
-                    .insert_header("x-codex-primary-reset-at", (Utc::now().timestamp() + 3600).to_string())
+                    .insert_header(
+                        "x-codex-primary-reset-at",
+                        (Utc::now().timestamp() + 3600).to_string(),
+                    )
             } else {
                 response
             }
@@ -245,7 +251,10 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
     };
     assert_eq!(
         owners,
-        expected.into_iter().map(|name| format!("Bearer {name}-access")).collect::<Vec<_>>()
+        expected
+            .into_iter()
+            .map(|name| format!("Bearer {name}-access"))
+            .collect::<Vec<_>>()
     );
     app.shutdown_gracefully().await?;
     Ok(())

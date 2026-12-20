@@ -176,10 +176,12 @@ pub struct RolloutTraceToml {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AccountRoutingToml {
-    /// Maximum number of account profiles that automatic selection may use.
+    /// Number of top-ranked eligible profiles considered for each automatic turn.
+    /// A main reset at least 6d 23h 59m away outranks ordinary priority. At equal priority,
+    /// later resets rank first. Running turns keep their existing accounts.
     #[schemars(range(min = 1))]
     pub max_accounts: Option<NonZeroUsize>,
-    /// Usage percentage at which a busy account is held to one running turn.
+    /// Usage percentage at which a busy account stops accepting additional turns.
     #[schemars(range(min = 0, max = 100))]
     pub usage_threshold_percent: Option<u8>,
 }

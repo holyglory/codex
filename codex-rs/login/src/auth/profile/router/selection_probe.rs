@@ -5,7 +5,6 @@ use std::sync::Arc;
 use chrono::Utc;
 use codex_account_registry::AccountId;
 use codex_account_registry::AccountRegistry;
-use codex_account_selection::AccountLimitCache;
 use codex_account_selection::AutomaticCapacity;
 use codex_account_selection::CacheUpdate;
 use codex_account_selection::LimitCacheError;
