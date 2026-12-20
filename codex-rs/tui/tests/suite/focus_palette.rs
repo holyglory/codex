@@ -740,6 +740,16 @@ fn contains_bytes(buffer: &[u8], needle: &[u8]) -> bool {
     buffer.windows(needle.len()).any(|window| window == needle)
 }
 
+// The Escape window starts at the initial terminal query. Keep repository
+// discovery in a large checkout out of this keyboard timing measurement.
+async fn prepare_escape_startup(home: &Path) -> Result<std::path::PathBuf> {
+    let workspace = home.join("workspace");
+    std::fs::create_dir(&workspace)?;
+    let cwd = workspace.canonicalize()?;
+    prepare_timed_startup(home, &cwd).await?;
+    Ok(cwd)
+}
+
 // Keep first-run database migrations outside the terminal's response window.
 pub(super) async fn prepare_timed_startup(codex_home: &Path, repo_root: &Path) -> Result<()> {
     write_test_config_with_bundled_models(codex_home, repo_root)?;

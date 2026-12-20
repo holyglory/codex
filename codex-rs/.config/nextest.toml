@@ -222,18 +222,23 @@ filter = 'package(codex-exec) & binary(=all) & test(=suite::daybreak::exec_resum
 threads-required = "num-test-threads"
 
 [[profile.local.overrides]]
-# Keep the PTY startup probes inside their real reply window and prevent
-# competing CLI startup and fork processes from exhausting their deadline.
+# Keep the PTY startup probes inside their real reply window.
 filter = '''
-    (package(codex-tui) & binary(=all) & (
+    package(codex-tui) & binary(=all) & (
         test(=suite::focus_palette::startup_color_replay::startup_color_reply_consumed_inside_paste_does_not_delay_escape) |
         test(=suite::focus_palette::startup_idle_escape::startup_color_reply_idle_escape_preserves_x_typing) |
         test(=suite::focus_palette::startup_idle_escape::startup_color_reply_idle_escape_preserves_open_typing) |
         test(=suite::focus_palette::quit_drains_mouse_reports_when_startup_da1_is_late)
-    )) |
-    (package(codex-cli) & binary(=worktree) & test(worktree_start_and_fork_bind_owner_before_turn))
+    )
 '''
 threads-required = "num-test-threads"
+
+[[profile.local.overrides]]
+# Each backend launches several real CLI sessions, including an intentional
+# 15-second wait. Preserve each session's deadline and allow for their sum.
+filter = 'package(codex-cli) & binary(=worktree) & test(worktree_start_and_fork_bind_owner_before_turn)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.local.overrides]]
 # These fixtures publish independent databases or compare multiple reviews.

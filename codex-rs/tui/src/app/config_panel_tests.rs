@@ -448,9 +448,12 @@ async fn notification_test_delay_rejects_cancelled_and_rescheduled_timers() -> R
         },
     )
     .await;
-    tokio::time::advance(std::time::Duration::from_secs(/*secs*/ 5)).await;
-    tokio::task::yield_now().await;
-    let generation = notification_generation(rx.try_recv().expect("cancelled preview timer"));
+    // Saving can finish before the spawned timer is polled. Wait for its
+    // actual event on the paused clock before testing cancellation.
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 6), rx.recv())
+        .await?
+        .expect("cancelled preview timer");
+    let generation = notification_generation(cancelled);
     app.send_config_notification_test(&mut tui, generation);
     assert!(rx.try_recv().is_err());
     Ok(())
