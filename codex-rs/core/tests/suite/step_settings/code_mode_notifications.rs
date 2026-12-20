@@ -2,6 +2,7 @@
 
 use super::*;
 use core_test_support::responses::ev_assistant_message;
+use core_test_support::responses::strip_metadata_from_json;
 use pretty_assertions::assert_eq;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +180,11 @@ async fn check_yielded_notifications(origin: CellOrigin) -> Result<()> {
         );
         let mut bounded = raw.clone();
         bounded["output"] = json!(truncate_text(text, TruncationPolicy::Tokens(budget)));
+        // The local compaction provider strips private turn metadata on the wire.
+        // Raw events and the saved notification must still match in full.
+        if origin == CellOrigin::Compacted {
+            bounded = strip_metadata_from_json(bounded);
+        }
         expected.push(bounded);
         expected_saved.push((raw.clone(), Some(budget)));
     }
