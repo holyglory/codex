@@ -85,6 +85,13 @@ async fn token_headline_preserves_exact_windows_unknowns_and_skips_rich_files() 
         .write(true)
         .open(root.join(".snapshot.lock"))?;
     publication.lock()?;
+    // Let an in-flight headline finish before comparing two independent
+    // reads of the same publication, including its source snapshot ID.
+    let headline_guard = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".headline.lock"))?;
+    headline_guard.lock()?;
     let manifest = UsageReader::open(home.path())?.manifest().clone();
     let projection: Value = serde_json::from_slice(&std::fs::read(
         root.join("segments").join(

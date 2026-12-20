@@ -242,6 +242,7 @@ threads-required = "num-test-threads"
 # The fixture budget is separate from the per-request deadline.
 filter = '''
     package(codex-usage) & (
+        test(=review_accelerator::tests::append_only_page_proof_rejects_replacements_and_damaged_outputs) |
         test(=review_accelerator::tests::clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse) |
         test(=review_accelerator::tests::clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild) |
         test(=review_accelerator::tests::typed_measurements_match_canonical_rates_context_and_late_deltas) |
@@ -255,6 +256,15 @@ filter = '''
         test(=prepared_window_matches_raw_summary_after_publication) |
         test(=report_preserves_context_cost_provenance_and_union_intervals)
     )'''
+slow-timeout = { period = "1m", terminate-after = 3 }
+
+[[profile.local.overrides]]
+# Each fixture sends many requests across scopes and publication boundaries.
+# Per-report deadlines and individual latency assertions still apply.
+filter = '''
+    (package(codex-app-server) & binary(=all) & test(=suite::v2::local_usage::local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ipc)) |
+    (package(codex-core) & test(=tools::handlers::usage_stats::snapshots::tests::global_review::large_global_and_chat_reviews_page_all_sections_across_new_publication))
+'''
 slow-timeout = { period = "1m", terminate-after = 3 }
 
 [[profile.local.overrides]]
