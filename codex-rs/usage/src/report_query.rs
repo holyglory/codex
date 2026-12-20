@@ -45,6 +45,8 @@ mod links;
 pub(crate) mod packed_metrics;
 #[path = "report_packed_operations.rs"]
 pub(crate) mod packed_operations;
+#[path = "report_record_count.rs"]
+mod record_count;
 #[path = "report_selection.rs"]
 mod selection;
 #[cfg(test)]
@@ -602,9 +604,8 @@ impl ReportQuery {
         };
         let typed_batches =
             clustered.is_some() && (complete_contributions || weighted_contributions);
-        // A complete, immutable selection can reuse the published count
-        // (including lifecycle rows) plus the pinned journal. Only then may
-        // a measurement-only file substitute for a full contribution run.
+        // Measurement-only files omit lifecycle rows. Only substitute them
+        // when the complete, scoped record count is independently known.
         let mut selected_record_count = None;
         let mut compact_columns = contribution_columns.clone();
         let mut cluster_input = if uncorrected {
@@ -618,19 +619,16 @@ impl ReportQuery {
             && complete_contributions
             && reader.can_read_metadata_summary(filter)
             && (background || filter.thread_id.is_some())
-            && selected.full_contribution_window()
         {
-            let all = reader.totals(TimeRange::all(), filter)?.records;
-            // Captures can arrive just after the caller selected an end
-            // time. The pinned journal still participates in ID selection.
-            let excluded = reader
-                .records
-                .iter()
-                .filter(|row| {
-                    filter.matches(row) && !range.contains_millis(row.effective_observed_at_ms())
-                })
-                .count() as u64;
-            selected_record_count = all.checked_sub(excluded);
+            selected_record_count = profile.stage("scoped_record_count", || {
+                record_count::in_window(
+                    reader,
+                    range,
+                    filter,
+                    selected,
+                    indexed_preparation.then_some(&connection),
+                )
+            })?;
             if selected_record_count.is_some()
                 && let Some(files) = profile.stage("measurement_pins", || {
                     Ok(selected.measurement_files(&contribution_files))

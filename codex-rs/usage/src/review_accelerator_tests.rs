@@ -1075,6 +1075,44 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     })?;
     let appended = UsageReader::open_at(&root)?;
     assert_eq!(appended.records.len(), 1);
+    // The next publication crosses the requested end. The last token is
+    // followed by a lifecycle-only row and an unrelated chat at the cutoff.
+    let mut start = crate::UsageRecord::new_millis(
+        "late-start",
+        /*observed_at_ms*/ 1_301,
+        /*input_tokens*/ 0,
+        /*output_tokens*/ 0,
+    )
+    .with_thread("thread-1")
+    .with_operation("late-operation");
+    start.event = Some("tool_started".into());
+    start.started_at_ms = Some(1_301);
+    journal.append_record(start)?;
+    journal.append_record(
+        crate::UsageRecord::new_millis(
+            "other-chat",
+            /*observed_at_ms*/ 1_301,
+            /*input_tokens*/ 9,
+            /*output_tokens*/ 1,
+        )
+        .with_thread("thread-0"),
+    )?;
+    publisher.publish_batch(crate::reader::REPORT_TAIL_LIMITS)?;
+    let published = UsageReader::open_at(&root)?;
+    assert!(published.records.is_empty());
+    let latest = load_review_projection(&root, published.manifest())?.unwrap();
+    for (id, at) in [("journal-before", 1_299), ("journal-at", 1_301)] {
+        let mut row = crate::UsageRecord::new_millis(
+            id, at, /*input_tokens*/ 2, /*output_tokens*/ 3,
+        )
+        .with_thread("thread-1")
+        .with_operation("operation-5");
+        row.event = Some("token_observation".into());
+        row.provider_total_tokens = Some(5);
+        journal.append_record(row)?;
+    }
+    let live = UsageReader::open_at(&root)?;
+    assert_eq!(live.records.len(), 2);
     let template = projection.partitions.remove(0);
     let db =
         crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
@@ -1221,9 +1259,29 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             max_observed_at_ms: contribution.observed_at_ms,
         });
     }
+    // Use the real publication fragments. The new operation starts at
+    // the exclusive end, outside both of these operation windows.
+    let mut recent = scoped.clone();
+    recent.watermark = latest.watermark;
+    recent.contribution_fragments = latest.contribution_fragments;
+    let before = TimeRange::from_millis(/*start_ms*/ 1, /*end_ms*/ 1_300)?;
+    let crossing = TimeRange::from_millis(/*start_ms*/ 1, /*end_ms*/ 1_301)?;
+    // Even when every append is pruned, the count must not try to open
+    // the full batch plus the next publication in a single scan.
+    let mut oversized = extended.clone();
+    oversized.watermark = recent.watermark;
+    oversized
+        .contribution_fragments
+        .push(recent.contribution_fragments.last().unwrap().clone());
+    let pruned = selection(&root, &oversized, before, &thread).unwrap();
+    assert!(pruned.bounded_contribution_tail().is_none());
     let clipped = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_165)?;
     for (original, scoped, range, batches) in [
         (&appended, &extended, TimeRange::all(), 2),
+        (&published, &recent, before, 1),
+        (&live, &recent, before, 1),
+        (&published, &recent, crossing, 1),
+        (&live, &recent, crossing, 1),
         (&original, &scoped, TimeRange::all(), 1),
         (&original, &scoped, clipped, 1),
     ] {
@@ -1247,21 +1305,25 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         };
         let accelerated = prepare(selection(&root, scoped, range, &thread))?;
         assert_eq!(accelerated.contribution_batch_count, batches);
-        // Compare with exactly the same run list, only disabling timelines.
+        // Compare with the same run list using the ordinary SQL counts.
         let mut ordinary = selection(&root, scoped, range, &thread).unwrap();
         ordinary.timelines = timeline::Inputs::default();
+        if range == before || range == crossing {
+            ordinary.contribution_tail.as_mut().unwrap().base_in_window = false;
+            assert_eq!(
+                accelerated.selected_record_count,
+                Some(original.totals(range, &thread)?.records),
+            );
+        }
         let canonical = prepare(Some(ordinary))?;
         let count = accelerated.timeline.as_ref().unwrap().detail_count;
         assert_eq!(
             accelerated.timeline.as_ref().unwrap().reused_measurements,
-            usize::from(range == TimeRange::all()),
+            usize::from(range != clipped),
         );
         assert!(canonical.timeline.is_none());
-        assert_eq!(
-            accelerated.chat_facets().is_some(),
-            range == TimeRange::all()
-        );
-        assert_eq!(count, if range == TimeRange::all() { 4 } else { 3 });
+        assert_eq!(accelerated.chat_facets().is_some(), range != clipped);
+        assert_eq!(count, if range == clipped { 3 } else { 4 });
         assert_eq!(
             original.review_from_query(range, &thread, &accelerated)?,
             original.review_from_query(range, &thread, &canonical)?,
