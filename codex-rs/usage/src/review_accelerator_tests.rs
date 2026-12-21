@@ -636,15 +636,15 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         assert_eq!(&view.performance_review()?, review);
     }
 
-    // Two lifecycle records at the same instant must both count, even
-    // though neither belongs to the measurements used for token totals.
-    for id in ["start-a", "start-b"] {
+    // Both lifecycle records count at the same instant. Thread and turn
+    // starts preserve the 15 published operations replayed by the worker.
+    for (id, event) in [("start-a", "thread_started"), ("start-b", "turn_started")] {
         let mut row = crate::UsageRecord::new_millis(
             id, /*observed_at_ms*/ 1_180, /*input_tokens*/ 0, /*output_tokens*/ 0,
         )
         .with_thread("thread-1")
         .with_operation(id);
-        row.event = Some("tool_started".into());
+        row.event = Some(event.into());
         row.started_at_ms = Some(1_180);
         journal.append_record(row)?;
     }
