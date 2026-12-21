@@ -348,7 +348,13 @@ pub(crate) fn for_reader(
     let selected = index
         .clone()
         .select(root, descriptor, pages, range, filter)?;
-    if (selected.full_contribution_window() || selected.bounded_contribution_tail().is_some())
+    // Keep the matching generation for every bounded record count, even
+    // when the first window cuts through a run. Re-prune it on each read.
+    if (selected.full_contribution_window()
+        || selected.bounded_contribution_tail().is_some()
+        || selected
+            .clipped_contribution_sources(&selected.contributions)
+            .is_some())
         && let Some(pinned) = PinnedIndex::retain(root, index)
     {
         // A racing first request can win. Never hold a lock across I/O
