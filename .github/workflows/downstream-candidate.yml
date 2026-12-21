@@ -8,7 +8,7 @@ on:
         type: choice
         required: true
         default: local-npm
-        options: [local-npm, verify-native, macos-build, hosted-build]
+        options: [local-npm, verify-native, macos-build, hosted-build, github-windows]
       local_npm_descriptor:
         description: Uploaded local npm bundle descriptor JSON
         type: string
@@ -71,6 +71,34 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
+  windows-v8:
+    if: inputs.pipeline_mode == 'github-windows'
+    uses: ./.github/workflows/trusted-windows-native.yml
+    with:
+      source_sha: ${{ inputs.native_source_commit }}
+      packaging_sha: ${{ github.sha }}
+      hosted_phase: v8
+
+  windows-checks:
+    needs: windows-v8
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [acceptance, x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    uses: ./.github/workflows/trusted-windows-native.yml
+    with:
+      source_sha: ${{ inputs.native_source_commit }}
+      packaging_sha: ${{ github.sha }}
+      hosted_phase: ${{ matrix.phase }}
+
+  windows-handoff:
+    needs: windows-checks
+    uses: ./.github/workflows/trusted-windows-native.yml
+    with:
+      source_sha: ${{ inputs.native_source_commit }}
+      packaging_sha: ${{ github.sha }}
+      hosted_phase: seal
+
   prebuilt-native:
     name: Verify locally compiled native target
     if: inputs.pipeline_mode == 'verify-native'
