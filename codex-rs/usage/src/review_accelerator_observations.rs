@@ -91,8 +91,8 @@ impl Index {
 
 fn pack(path: &Path, source: &Run, sink: &mut ThreadWriter, deadline: Instant) -> Result<()> {
     let bad_input = || invalid("invalid clustered observation columns");
-    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)
-        .map_err(|_| bad_input())?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(File::open(path)?).map_err(|_| bad_input())?;
     if builder.metadata().file_metadata().num_rows() != source.rows as i64 {
         return Err(bad_input());
     }
@@ -214,20 +214,22 @@ impl Selection {
         }
         let blocks = Blocks::open(root, thread, runs, &self.observation_times)?;
         let mut total = 0;
-        blocks.visit(|block| {
-            let (times, remainder) = block.as_chunks::<8>();
-            if !remainder.is_empty() {
-                return Err(invalid("invalid observation block"));
-            }
-            for batch in times.chunks(BATCH_ROWS) {
-                check()?;
-                total += batch
-                    .iter()
-                    .filter(|time| range.contains_millis(i64::from_le_bytes(**time)))
-                    .count() as u64;
-            }
-            Ok(())
-        }).ok()?;
+        blocks
+            .visit(|block| {
+                let (times, remainder) = block.as_chunks::<8>();
+                if !remainder.is_empty() {
+                    return Err(invalid("invalid observation block"));
+                }
+                for batch in times.chunks(BATCH_ROWS) {
+                    check()?;
+                    total += batch
+                        .iter()
+                        .filter(|time| range.contains_millis(i64::from_le_bytes(**time)))
+                        .count() as u64;
+                }
+                Ok(())
+            })
+            .ok()?;
         #[cfg(test)]
         super::tests::INDEXED_OBSERVATIONS.set(Some(total));
         Some(total)

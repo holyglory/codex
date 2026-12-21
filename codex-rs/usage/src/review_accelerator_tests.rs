@@ -781,8 +781,15 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     };
     check_crossing(Some(8))?;
     let mut malformed = storage::load(&root).unwrap();
-    malformed.observation_times.values_mut().next().unwrap().rows += 1;
-    let invalid = malformed.select(&root, &current, &[], crossing, &thread).unwrap();
+    malformed
+        .observation_times
+        .values_mut()
+        .next()
+        .unwrap()
+        .rows += 1;
+    let invalid = malformed
+        .select(&root, &current, &[], crossing, &thread)
+        .unwrap();
     assert!(invalid.observation_times.is_empty());
     drop(invalid);
     // Damage the second file after the first has contributed rows. Keep
