@@ -267,5 +267,25 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     drop(pin);
     builder.writer.sweep(&published)?;
     assert!(!old_path.exists());
+    // The highest observation times are at the beginning of this index.
+    // A second pass must reuse its bounded set without rewriting any files.
+    let mut recent = published;
+    recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
+    let slots = super::super::observations::MAX_RUNS;
+    let covered = recent
+        .observation_times
+        .values()
+        .map(|run| run.last)
+        .collect::<HashSet<_>>();
+    let newest = recent.contributions[..slots]
+        .iter()
+        .map(|run| run.last)
+        .collect::<HashSet<_>>();
+    assert_eq!(covered, newest);
+    builder.writer.publish(&mut recent)?;
+    builder.writer.sweep(&recent)?;
+    let saved = storage::digest(&recent)?;
+    recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
+    assert_eq!(storage::digest(&recent)?, saved);
     Ok(())
 }

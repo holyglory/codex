@@ -1,6 +1,6 @@
-//! Optional thread-local blocks for a single immutable timeline or
-//! measurement run. A reader must pin the original selection, its typed
-//! supplement and this whole block file. Never mix two generations.
+//! Optional thread-local blocks for a single immutable run. A reader must
+//! pin the original selection, any typed supplement and the whole block
+//! file. Never mix two generations.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
@@ -43,14 +43,24 @@ pub(crate) struct ThreadWriter {
     file: BufWriter<File>,
     directory: Vec<[u8; RECORD]>,
     length: u64,
+    limit: u64,
 }
 
 impl ThreadWriter {
     pub(super) fn write(path: &Path, pack: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        Self::write_bounded(path, storage::MAX_OUTPUT, pack)
+    }
+
+    pub(super) fn write_bounded(
+        path: &Path,
+        limit: u64,
+        pack: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         let mut sink = Self {
             file: BufWriter::new(crate::storage_file::create_new(path)?),
             directory: Vec::new(),
             length: 0,
+            limit: limit.min(storage::MAX_OUTPUT),
         };
         pack(&mut sink)?;
         sink.finish()
@@ -65,7 +75,7 @@ impl ThreadWriter {
             || payload.is_empty()
             || payload.len() > MAX_BLOCK_BYTES
             || directory > MAX_DIRECTORY
-            || next.saturating_add(directory as u64 + TRAILER) > storage::MAX_OUTPUT
+            || next.saturating_add(directory as u64 + TRAILER) > self.limit
         {
             return Err(invalid("thread block exceeds storage budget"));
         }
@@ -444,11 +454,21 @@ impl Selection {
         thread: &'a str,
         files: &[String],
     ) -> Option<Blocks<'a>> {
+        Blocks::open(root, thread, files, &self.blocks.0)
+    }
+}
+
+impl<'a> Blocks<'a> {
+    pub(super) fn open(
+        root: &'a Path,
+        thread: &'a str,
+        files: &[String],
+        available: &'a BTreeMap<String, Run>,
+    ) -> Option<Self> {
         if files.is_empty() {
             return None;
         }
         let mut pinned = Vec::with_capacity(files.len());
-        let available = &self.blocks.0;
         read_markers(
             files,
             |file| {

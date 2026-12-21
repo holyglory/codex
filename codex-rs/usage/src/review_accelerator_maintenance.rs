@@ -118,7 +118,7 @@ impl Family {
     // Wide contribution sorts can exhaust the 3 GiB pool well before the
     // compressed file limit. Four full 65,536-row compactions fit in a run
     // when bytes allow. An indivisible larger file is read alone.
-    fn max_rows(self) -> u64 {
+    pub(super) fn max_rows(self) -> u64 {
         match self {
             Self::Operations => 1 << 20,
             Self::Contributions => 1 << 18,
@@ -401,6 +401,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             || !index.measurements.is_empty()
             || !index.timelines.is_empty()
             || !index.blocks.is_empty()
+            || !index.observation_times.is_empty()
             || !index.chat_prefixes.is_empty()
         {
             writer.publish(&mut Index::default())?;
@@ -580,13 +581,23 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             tail,
         });
     }
+    // Index recent observations only in spare time. A partial set or a
+    // failed copy must neither defer publication nor request another pass.
+    let mut observation_error = false;
+    if matches!(pending_supplements, Ok(false)) && started.elapsed() < PASS {
+        let deadline = (started + PASS).min(Instant::now() + Duration::from_secs(/*secs*/ 4));
+        observation_error = builder
+            .index
+            .refresh_observation_times(&mut builder.writer, deadline)
+            .is_err();
+    }
     let changed = storage::digest(&builder.index)? != previous;
     if changed {
         builder.writer.publish(&mut builder.index)?;
     }
     // A failed optional copy must never prevent publication or leave its
     // partial output charged outside the shared budget.
-    if changed || pending_supplements.is_err() {
+    if changed || pending_supplements.is_err() || observation_error {
         builder.writer.sweep(&builder.index)?;
     }
     let more = [Family::Operations, Family::Contributions]

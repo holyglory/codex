@@ -1,6 +1,6 @@
 //! Recover the count of all records, including non-measurement events.
-//! Use lifetime totals when possible, or project just the chat and time
-//! columns of a bounded set of immutable runs for a clipped window.
+//! Use lifetime totals when possible. For a clipped window count a chat's
+//! indexed timestamps or project those two columns from the immutable runs.
 use duckdb::Connection;
 
 use crate::Result;
@@ -48,7 +48,7 @@ pub(super) fn in_window(
             if crate::report_facets::hourly(range, /*complete_from_sequence*/ 1) {
                 return Ok(None);
             }
-            let included = projected_count(db, reader, range, thread, runs, tail);
+            let included = projected_count(db, reader, range, thread, selected, runs, tail);
             check()?;
             return Ok(included.and_then(|n| n.checked_add(journal(WindowPart::Inside))));
         }
@@ -77,10 +77,15 @@ fn projected_count(
     reader: &UsageReader,
     range: TimeRange,
     thread: &str,
+    selected: &Selection,
     runs: &[String],
     tail: &[ReviewContributionFragment],
 ) -> Option<u64> {
     let fresh = append_count(db, reader, range, thread, tail, WindowPart::Inside)?;
+    if let Some(rows) = selected.count_observations(&reader.root, range, thread, runs) {
+        return rows.checked_add(fresh);
+    }
+    check().ok()?;
     // The pinned runs share one validated schema. Push both predicates
     // through the projection so Parquet can skip unrelated row groups.
     let source = crate::reader_query::parquet_source(

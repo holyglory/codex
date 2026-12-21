@@ -32,6 +32,8 @@ pub(crate) use blocks::read_ordered;
 mod maintenance;
 #[path = "review_accelerator_measurements.rs"]
 mod measurements;
+#[path = "review_accelerator_observations.rs"]
+mod observations;
 #[path = "review_accelerator_operations.rs"]
 mod operations;
 #[path = "review_accelerator_prefix.rs"]
@@ -72,6 +74,8 @@ struct Index {
     timelines: BTreeMap<String, Run>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     blocks: BTreeMap<String, Run>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    observation_times: BTreeMap<String, Run>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     chat_prefixes: BTreeMap<String, prefix::ChatPrefix>,
     #[cfg(all(test, target_os = "linux"))]
@@ -123,6 +127,7 @@ pub(crate) struct Selection {
     measurements: measurements::Inputs,
     timelines: timeline::Inputs,
     blocks: blocks::Inputs,
+    observation_times: BTreeMap<String, Run>,
     chat_prefixes: BTreeMap<String, prefix::ChatPrefix>,
     #[cfg(all(test, target_os = "linux"))]
     replay: Option<std::sync::Arc<prefix::tests::Replay>>,
@@ -482,6 +487,10 @@ impl Selection {
                 })
                 .is_some())
         .then_some(index.contributions.len());
+        if clipped_runs.is_some() && filter.thread_id.is_some() {
+            self.observation_times =
+                observations::select(&index.contributions, index.observation_times);
+        }
         self.measurements =
             measurements::Inputs::new(root, &index.contributions, index.measurements);
         self.contributions = index

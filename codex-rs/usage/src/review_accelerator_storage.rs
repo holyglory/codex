@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::Index;
+use super::observations;
 use super::prefix;
 use crate::Result;
 use crate::TimeRange;
@@ -253,7 +254,16 @@ pub(super) fn load(root: &Path) -> Option<Index> {
     if index.chat_prefixes.len() > prefix::MAX_CHATS || chat_bytes > prefix::BUDGET {
         index.chat_prefixes.clear();
     }
+    if index.observation_times.len() > observations::MAX_RUNS {
+        index.observation_times.clear();
+    }
+    index.observation_times.retain(|_, run| {
+        run.source_count == 1
+            && run.data_bytes() <= observations::MAX_BYTES
+            && valid(Contents::Blocks, run)
+    });
     if used > DISK_BUDGET {
+        index.observation_times.clear();
         index.chat_prefixes.clear();
         index.blocks.clear();
         index.timelines.clear();
@@ -322,6 +332,9 @@ impl<'a> Writer<'a> {
     pub(super) fn sweep(&mut self, index: &Index) -> Result<()> {
         let live = index
             .runs()
+            // Optional time blocks are pinned only during a clipped count.
+            // A lease can still fall back to its pinned primary files.
+            .chain(index.observation_times.values())
             .map(|run| run.file.as_str())
             .collect::<HashSet<_>>();
         let mut used = 0u64;
@@ -456,6 +469,10 @@ impl<'a> Writer<'a> {
 
     pub(super) fn publish(&self, index: &mut Index) -> Result<()> {
         let mut bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        if bytes.len() as u64 > MAX_METADATA && !index.observation_times.is_empty() {
+            index.observation_times.clear();
+            bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        }
         if bytes.len() as u64 > MAX_METADATA && !index.chat_prefixes.is_empty() {
             index.chat_prefixes.clear();
             bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;

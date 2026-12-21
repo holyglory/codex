@@ -16,6 +16,9 @@ thread_local! {
     pub(super) static AFTER_PRIMARY: std::cell::Cell<Option<Observer>> = const {
         std::cell::Cell::new(None)
     };
+    pub(super) static INDEXED_OBSERVATIONS: std::cell::Cell<Option<u64>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 #[test]
@@ -569,7 +572,9 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     // The first request cuts through the run. No lifetime read can pin
     // the index for this lease before the append and rebuild below.
     let leased = UsageReader::open_for_review(directory.path())?;
+    INDEXED_OBSERVATIONS.set(None);
     assert_eq!(leased.performance_review(window, &thread)?, before);
+    assert_eq!(INDEXED_OBSERVATIONS.take(), Some(3));
     assert!(leased.review_index.as_ref().unwrap().get().is_some());
     // Independent leases of the same store must not retain four copies
     // of every marker. Each still selects its own time and thread scope.
@@ -631,6 +636,18 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         assert_eq!(&view.performance_review()?, review);
     }
 
+    // Two lifecycle records at the same instant must both count, even
+    // though neither belongs to the measurements used for token totals.
+    for id in ["start-a", "start-b"] {
+        let mut row = crate::UsageRecord::new_millis(
+            id, /*observed_at_ms*/ 1_180, /*input_tokens*/ 0, /*output_tokens*/ 0,
+        )
+        .with_thread("thread-1")
+        .with_operation(id);
+        row.event = Some("tool_started".into());
+        row.started_at_ms = Some(1_180);
+        journal.append_record(row)?;
+    }
     // One publication with enough distinct chats to put the beginning of
     // the second measurement directory outside the initial tail read.
     journal.append_batch(
@@ -657,6 +674,15 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let reader = UsageReader::open_at(&root)?;
     let mut current = load_review_projection(&root, reader.manifest())?.unwrap();
     let expected = reader.performance_review(all, &thread)?;
+    let crossing = TimeRange::from_millis(/*start_ms*/ 1_115, /*end_ms*/ 1_250)?;
+    INDEXED_OBSERVATIONS.set(None);
+    let mixed = reader.prepare_window(crossing, &thread)?;
+    let crossing_summary = mixed.summary()?;
+    let crossing_report = mixed.performance_review()?;
+    assert_eq!(crossing_summary["records"], 8);
+    // Only three of the eight rows come from the original clustered run.
+    assert_eq!(INDEXED_OBSERVATIONS.take(), Some(3));
+    drop(mixed);
     let appended = selection(&root, &current, all, &thread).unwrap();
     assert_eq!(appended.contributions.len(), 9);
     // The first read ends exactly where the append starts. Retain the
@@ -742,6 +768,40 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let both = selection(&root, &current, all, &thread).unwrap();
     assert_eq!(both.contributions.len(), 2);
     assert_eq!(both.contributions[0], first.contributions[0]);
+    // On restart the same count is served entirely by the two immutable
+    // runs. No index file may produce a partial answer.
+    let check_crossing = |indexed| -> Result<()> {
+        INDEXED_OBSERVATIONS.set(None);
+        let reopened = UsageReader::open_for_review(directory.path())?;
+        let view = reopened.prepare_window(crossing, &thread)?;
+        assert_eq!(view.summary()?, crossing_summary);
+        assert_eq!(view.performance_review()?, crossing_report);
+        assert_eq!(INDEXED_OBSERVATIONS.take(), indexed);
+        Ok(())
+    };
+    check_crossing(Some(8))?;
+    let mut malformed = storage::load(&root).unwrap();
+    malformed.observation_times.values_mut().next().unwrap().rows += 1;
+    let invalid = malformed.select(&root, &current, &[], crossing, &thread).unwrap();
+    assert!(invalid.observation_times.is_empty());
+    drop(invalid);
+    // Damage the second file after the first has contributed rows. Keep
+    // the stamp unchanged so only the payload checksum catches the edit.
+    let clipped = selection(&root, &current, crossing, &thread).unwrap();
+    let block = &clipped.observation_times[&both.contributions[1]];
+    let path = root.join("segments").join(&block.file);
+    let times = fs::FileTimes::new().set_modified(path.metadata()?.modified()?);
+    let mut bytes = fs::read(&path)?;
+    let id = b"thread-1";
+    let offset = bytes.windows(id.len()).position(|v| v == id).unwrap() + id.len();
+    bytes[offset] ^= 1;
+    fs::write(&path, bytes)?;
+    File::options().write(true).open(&path)?.set_times(times)?;
+    assert!(block.pin(&root).is_some());
+    check_crossing(None)?;
+    fs::remove_file(&path)?;
+    check_crossing(None)?;
+    drop(clipped);
     let supplements = both.measurement_files(&both.contributions).unwrap();
     // Cross a full rotation of eight marker groups and end on a partial
     // group. A three-file pattern makes out-of-order groups observable.
@@ -1384,7 +1444,18 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 },
             )
         };
+        INDEXED_OBSERVATIONS.set(None);
         let accelerated = prepare(selection(&root, scoped, range, filter))?;
+        if range == clipped {
+            assert_eq!(INDEXED_OBSERVATIONS.take(), Some(2));
+        } else if range == sparse || filter == &absent {
+            assert_eq!(INDEXED_OBSERVATIONS.take(), Some(0));
+        } else if range == active {
+            // The canonical append and reconciled journal remain separate.
+            assert_eq!(INDEXED_OBSERVATIONS.take(), Some(3));
+        } else if range == all || range == over_limit {
+            assert_eq!(INDEXED_OBSERVATIONS.take(), None);
+        }
         assert_eq!(accelerated.contribution_batch_count, batches);
         // Compare with the same run list using the ordinary SQL counts.
         let mut ordinary = selection(&root, scoped, range, filter).unwrap();
