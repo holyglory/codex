@@ -128,6 +128,7 @@ pub(crate) struct Selection {
     timelines: timeline::Inputs,
     blocks: blocks::Inputs,
     observation_times: BTreeMap<String, Run>,
+    pub(crate) can_project_count: bool,
     chat_prefixes: BTreeMap<String, prefix::ChatPrefix>,
     #[cfg(all(test, target_os = "linux"))]
     replay: Option<std::sync::Arc<prefix::tests::Replay>>,
@@ -469,13 +470,17 @@ impl Selection {
                 .map(|p| p.file.clone()),
         );
         index.contributions.retain(|run| run.overlaps(range));
-        // Bound the *whole* projected count before asking DuckDB to bind
-        // any file. A larger historical window goes straight to the normal
-        // scan. Only the time-pruned, pinned runs consume this budget.
+        // Timestamp blocks have their own file and byte bounds. The row
+        // and byte budget below applies only to binding primary Parquet.
         const MAX_COUNT_ROWS: u64 = 4 << 20;
         const MAX_COUNT_BYTES: u64 = 128 << 20;
-        let clipped_runs = (!runs_in_window
-            && (1..=MAX_PARQUET_FILES).contains(&index.contributions.len())
+        let clipped = !runs_in_window
+            && (1..=MAX_PARQUET_FILES).contains(&index.contributions.len());
+        if clipped && filter.thread_id.is_some() {
+            self.observation_times =
+                observations::select(&index.contributions, index.observation_times);
+        }
+        self.can_project_count = clipped
             && index
                 .contributions
                 .iter()
@@ -485,12 +490,9 @@ impl Selection {
                         bytes.checked_sub(run.data_bytes())?,
                     ))
                 })
-                .is_some())
-        .then_some(index.contributions.len());
-        if clipped_runs.is_some() && filter.thread_id.is_some() {
-            self.observation_times =
-                observations::select(&index.contributions, index.observation_times);
-        }
+                .is_some();
+        let clipped_runs = (self.can_project_count || !self.observation_times.is_empty())
+            .then_some(index.contributions.len());
         self.measurements =
             measurements::Inputs::new(root, &index.contributions, index.measurements);
         self.contributions = index

@@ -47,6 +47,8 @@ pub(crate) mod packed_metrics;
 pub(crate) mod packed_operations;
 #[path = "report_record_count.rs"]
 mod record_count;
+#[cfg(test)]
+pub(crate) use record_count::in_window as count_window_records;
 #[path = "report_selection.rs"]
 mod selection;
 #[cfg(test)]

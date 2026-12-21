@@ -17,7 +17,7 @@ use crate::review_storage::segment_path;
 
 /// The caller has already checked complete contribution coverage, exact
 /// identities, absence of corrections and a metadata-only single scope.
-pub(super) fn in_window(
+pub(crate) fn in_window(
     reader: &UsageReader,
     range: TimeRange,
     filter: &UsageFilter,
@@ -84,6 +84,9 @@ fn projected_count(
     let fresh = append_count(db, reader, range, thread, tail, WindowPart::Inside)?;
     if let Some(rows) = selected.count_observations(&reader.root, range, thread, runs) {
         return rows.checked_add(fresh);
+    }
+    if !selected.can_project_count {
+        return None;
     }
     check().ok()?;
     // The pinned runs share one validated schema. Push both predicates

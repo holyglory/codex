@@ -144,6 +144,11 @@ fn small_operation_proofs_preserve_readers_and_reject_cross_group_collisions() -
 fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut publisher = UsagePublisher::open_at(root)?;
+    publish(&journal, &mut publisher, /*index*/ 0)?;
+    let reader = crate::UsageReader::open_at(root)?;
+    let descriptor = load_review_projection(root, reader.manifest())?.unwrap();
     let mut writer = Writer::acquire(root)?.unwrap();
     let family = Family::Contributions;
     let quarter = family.max_rows() / MEDIUM_FAN_IN as u64;
@@ -161,8 +166,12 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
         crate::duckdb_connection::open_read_in_memory(ReadBudget::Report).map_err(query_error)?;
     // Exactly four maximum-share appends between larger history and the
     // pending small suffix. Keep the fixture narrow and highly compressible.
+    let recent_runs = 26;
+    let recent_rows = 3 * quarter;
     for i in 0..MEDIUM_THRESHOLD {
-        let count = if i < first {
+        let count = if i < recent_runs {
+            recent_rows
+        } else if i < first {
             quarter + 1
         } else if i < suffix {
             quarter
@@ -287,5 +296,35 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     let saved = storage::digest(&recent)?;
     recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
     assert_eq!(storage::digest(&recent)?, saved);
+
+    // The clipped prefix exceeds the 4M-row Parquet count budget, but
+    // all 26 runs have a verified timestamp block for this chat.
+    let pages = recent.prefix.as_ref().unwrap().pages.clone();
+    let filter = crate::UsageFilter::default().for_thread("thread");
+    let range = crate::TimeRange::from_millis(
+        (MEDIUM_THRESHOLD - recent_runs + 1) as i64,
+        (MEDIUM_THRESHOLD + 1) as i64,
+    )?;
+    let selected = recent
+        .select(root, &descriptor, &pages, range, &filter)
+        .unwrap();
+    assert_eq!(selected.contributions.len(), recent_runs);
+    assert!(!selected.can_project_count);
+    let db =
+        crate::duckdb_connection::open_read_in_memory(ReadBudget::Report).map_err(query_error)?;
+    let count = || {
+        crate::report_query::count_window_records(
+            &reader,
+            range,
+            &filter,
+            &selected,
+            Some((&db, &selected.contributions)),
+        )
+    };
+    assert_eq!(count()?, Some(recent_runs as u64 * recent_rows));
+    // Losing a block must not authorize a scan of the oversized prefix.
+    let block = &selected.observation_times[selected.contributions.last().unwrap()];
+    std::fs::write(segment_path(root, &block.file)?, b"damaged")?;
+    assert_eq!(count()?, None);
     Ok(())
 }
