@@ -474,8 +474,8 @@ impl Selection {
         // and byte budget below applies only to binding primary Parquet.
         const MAX_COUNT_ROWS: u64 = 4 << 20;
         const MAX_COUNT_BYTES: u64 = 128 << 20;
-        let clipped = !runs_in_window
-            && (1..=MAX_PARQUET_FILES).contains(&index.contributions.len());
+        let clipped =
+            !runs_in_window && (1..=MAX_PARQUET_FILES).contains(&index.contributions.len());
         if clipped && filter.thread_id.is_some() {
             self.observation_times =
                 observations::select(&index.contributions, index.observation_times);
