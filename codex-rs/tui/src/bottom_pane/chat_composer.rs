@@ -6907,8 +6907,8 @@ mod tests {
 
     /// Behavior: while a paste-like burst is being captured, `?` must not toggle the shortcut
     /// overlay; it should be treated as part of the pasted content.
-    #[test]
-    fn question_mark_does_not_toggle_during_paste_burst() {
+    #[tokio::test(start_paused = true)]
+    async fn question_mark_does_not_toggle_during_paste_burst() {
         use crossterm::event::KeyCode;
         use crossterm::event::KeyEvent;
         use crossterm::event::KeyModifiers;
@@ -6927,7 +6927,7 @@ mod tests {
         composer
             .draft
             .paste_burst
-            .begin_with_retro_grabbed(String::new(), Instant::now());
+            .begin_with_retro_grabbed(String::new(), tokio::time::Instant::now().into_std());
 
         for ch in ['h', 'i', '?', 't', 'h', 'e', 'r', 'e'] {
             let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -6935,7 +6935,8 @@ mod tests {
         assert!(composer.is_in_paste_burst());
         assert_eq!(composer.draft.textarea.text(), "");
 
-        let _ = flush_after_paste_burst(&mut composer);
+        tokio::time::advance(PasteBurst::recommended_active_flush_delay()).await;
+        assert!(composer.flush_paste_burst_if_due());
 
         assert_eq!(composer.draft.textarea.text(), "hi?there");
         assert!(!composer.shortcut_overlay_visible());
@@ -8862,8 +8863,8 @@ mod tests {
 
     /// Behavior: while we're capturing a paste-like burst, Enter should be treated as a newline
     /// within the burst (not as "submit"), and the whole payload should flush as one paste.
-    #[test]
-    fn non_ascii_burst_buffers_enter_and_flushes_multiline() {
+    #[tokio::test(start_paused = true)]
+    async fn non_ascii_burst_buffers_enter_and_flushes_multiline() {
         use crossterm::event::KeyCode;
         use crossterm::event::KeyEvent;
         use crossterm::event::KeyModifiers;
@@ -8881,7 +8882,7 @@ mod tests {
         composer
             .draft
             .paste_burst
-            .begin_with_retro_grabbed(String::new(), Instant::now());
+            .begin_with_retro_grabbed(String::new(), tokio::time::Instant::now().into_std());
 
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char('你'), KeyModifiers::NONE));
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char('好'), KeyModifiers::NONE));
@@ -8890,14 +8891,15 @@ mod tests {
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
 
         assert!(composer.draft.textarea.text().is_empty());
-        let _ = flush_after_paste_burst(&mut composer);
+        tokio::time::advance(PasteBurst::recommended_active_flush_delay()).await;
+        assert!(composer.flush_paste_burst_if_due());
         assert_eq!(composer.draft.textarea.text(), "你好\nhi");
     }
 
     /// Behavior: a paste-like burst may include a full-width/ideographic space (U+3000). It should
     /// still be captured as a single paste payload and preserve the exact Unicode content.
-    #[test]
-    fn non_ascii_burst_preserves_ideographic_space_and_ascii() {
+    #[tokio::test(start_paused = true)]
+    async fn non_ascii_burst_preserves_ideographic_space_and_ascii() {
         use crossterm::event::KeyCode;
         use crossterm::event::KeyEvent;
         use crossterm::event::KeyModifiers;
@@ -8915,7 +8917,7 @@ mod tests {
         composer
             .draft
             .paste_burst
-            .begin_with_retro_grabbed(String::new(), Instant::now());
+            .begin_with_retro_grabbed(String::new(), tokio::time::Instant::now().into_std());
 
         for ch in ['你', '　', '好'] {
             let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -8926,15 +8928,16 @@ mod tests {
         }
 
         assert!(composer.draft.textarea.text().is_empty());
-        let _ = flush_after_paste_burst(&mut composer);
+        tokio::time::advance(PasteBurst::recommended_active_flush_delay()).await;
+        assert!(composer.flush_paste_burst_if_due());
         assert_eq!(composer.draft.textarea.text(), "你　好\nhi");
     }
 
     /// Behavior: a large multi-line payload containing both non-ASCII and ASCII (e.g. "UTF-8",
     /// "Unicode") should be captured as a single paste-like burst, and Enter key events should
     /// become `\n` within the buffered content.
-    #[test]
-    fn non_ascii_burst_buffers_large_multiline_mixed_ascii_and_unicode() {
+    #[tokio::test(start_paused = true)]
+    async fn non_ascii_burst_buffers_large_multiline_mixed_ascii_and_unicode() {
         use crossterm::event::KeyCode;
         use crossterm::event::KeyEvent;
         use crossterm::event::KeyModifiers;
@@ -8961,11 +8964,11 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
 
-        // Force an active burst so the test doesn't depend on timing heuristics.
+        // Drive key spacing on the same clock as the idle check, even on a busy host.
         composer
             .draft
             .paste_burst
-            .begin_with_retro_grabbed(String::new(), Instant::now());
+            .begin_with_retro_grabbed(String::new(), tokio::time::Instant::now().into_std());
 
         for ch in LARGE_MIXED_PAYLOAD.chars() {
             let code = if ch == '\n' {
@@ -8974,10 +8977,12 @@ mod tests {
                 KeyCode::Char(ch)
             };
             let _ = composer.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
+            tokio::time::advance(Duration::from_millis(1)).await;
         }
 
         assert!(composer.draft.textarea.text().is_empty());
-        let _ = flush_after_paste_burst(&mut composer);
+        tokio::time::advance(PasteBurst::recommended_active_flush_delay()).await;
+        assert!(composer.flush_paste_burst_if_due());
         assert_eq!(composer.draft.textarea.text(), LARGE_MIXED_PAYLOAD);
     }
 
@@ -9077,8 +9082,8 @@ mod tests {
 
     /// Behavior: even if Enter suppression would normally be active for a burst, Enter should
     /// still dispatch a built-in slash command when the first line begins with `/`.
-    #[test]
-    fn slash_context_enter_ignores_paste_burst_enter_suppression() {
+    #[tokio::test(start_paused = true)]
+    async fn slash_context_enter_ignores_paste_burst_enter_suppression() {
         use crate::slash_command::SlashCommand;
         use crossterm::event::KeyCode;
         use crossterm::event::KeyEvent;
@@ -9099,7 +9104,7 @@ mod tests {
         composer
             .draft
             .paste_burst
-            .begin_with_retro_grabbed(String::new(), Instant::now());
+            .begin_with_retro_grabbed(String::new(), tokio::time::Instant::now().into_std());
 
         let (result, _) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -9108,8 +9113,8 @@ mod tests {
 
     /// Behavior: if a burst is buffering text and the user presses a non-char key, flush the
     /// buffered burst *before* applying that key so the buffer cannot get stuck.
-    #[test]
-    fn non_char_key_flushes_active_burst_before_input() {
+    #[tokio::test(start_paused = true)]
+    async fn non_char_key_flushes_active_burst_before_input() {
         use crossterm::event::KeyCode;
         use crossterm::event::KeyEvent;
         use crossterm::event::KeyModifiers;
@@ -9129,7 +9134,7 @@ mod tests {
         composer
             .draft
             .paste_burst
-            .begin_with_retro_grabbed(String::new(), Instant::now());
+            .begin_with_retro_grabbed(String::new(), tokio::time::Instant::now().into_std());
 
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
