@@ -224,6 +224,27 @@ fn invalid_value_must_identify_the_injected_audio_on_this_request() {
     }
 
     // A delta can contain only the probe even when the previous input includes a recording.
+    let unsupported = "Audio input is not supported by this model.";
+    for param in [json!("input"), json!("response.input"), json!(["input"])] {
+        for (history, reason, expected) in [
+            (&input[..0], unsupported, true),
+            (&input[..1], unsupported, false),
+            (
+                &input[..0],
+                "Audio output is not supported by this model.",
+                false,
+            ),
+            (
+                &input[..0],
+                "Invalid value: 'input_image'. Supported values: 'input_audio'.",
+                false,
+            ),
+        ] {
+            let error = json!({"code":"invalid_value","param":param,"message":reason});
+            let probe = crate::AudioProbe::from_input(&input[1..], history);
+            assert_eq!(probe.rejection(&error).is_some(), expected, "{error}");
+        }
+    }
     for (history, error, expected) in [
         (
             &input[..1],

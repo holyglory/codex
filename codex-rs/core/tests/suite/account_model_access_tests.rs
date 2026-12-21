@@ -277,23 +277,41 @@ enum RejectedAudio {
     WebSocket,
 }
 
-#[test_case::test_case(RejectedAudio::Http; "http")]
-#[test_case::test_case(RejectedAudio::FailedResponse; "response_failed")]
-#[test_case::test_case(RejectedAudio::WebSocket; "websocket")]
+#[derive(Clone, Copy)]
+enum RejectionLocation {
+    Unspecified,
+    Input,
+}
+
+#[test_case::test_case(RejectedAudio::Http, RejectionLocation::Unspecified; "http")]
+#[test_case::test_case(RejectedAudio::FailedResponse, RejectionLocation::Unspecified; "response_failed")]
+#[test_case::test_case(RejectedAudio::WebSocket, RejectionLocation::Unspecified; "websocket")]
+#[test_case::test_case(RejectedAudio::Http, RejectionLocation::Input; "http_input")]
+#[test_case::test_case(RejectedAudio::FailedResponse, RejectionLocation::Input; "response_failed_input")]
+#[test_case::test_case(RejectedAudio::WebSocket, RejectionLocation::Input; "websocket_input_before_created")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
     transport: RejectedAudio,
+    location: RejectionLocation,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
     let store = RegistryStore::new(home.path());
+    let (param, message) = match location {
+        RejectionLocation::Unspecified => (
+            None,
+            "Invalid value: 'input_audio'. Supported values are: 'input_text' and 'input_image'.",
+        ),
+        RejectionLocation::Input => (Some("input"), "Audio input is not supported by this model."),
+    };
     let error = json!({
         "code": "invalid_value",
         "type": "invalid_request_error",
-        "message": "Invalid value: 'input_audio'. Supported values are: 'input_text' and 'input_image'.",
-        "param": null,
+        "message": message,
+        "param": param,
     });
+    let envelope = json!({"type":"error","status":400,"error":error});
     let accepted = vec![
         responses::ev_response_created("backup"),
         responses::ev_assistant_message("backup-message", "continued"),
@@ -310,10 +328,10 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
                         responses::ev_response_created("prewarm"),
                         responses::ev_completed("prewarm"),
                     ],
-                    vec![
-                        created.clone(),
-                        json!({"type":"error","status":400,"error":error}),
-                    ],
+                    match location {
+                        RejectionLocation::Unspecified => vec![created.clone(), envelope.clone()],
+                        RejectionLocation::Input => vec![envelope.clone()],
+                    },
                 ],
                 vec![accepted.clone()],
             ])
@@ -324,7 +342,10 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
     };
     let mut script = match transport {
         RejectedAudio::Http => vec![
-            ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error":error})),
+            ResponseTemplate::new(/*s*/ 400).set_body_json(match location {
+                RejectionLocation::Unspecified => json!({"error":error}),
+                RejectionLocation::Input => envelope,
+            }),
             responses::sse_response(responses::sse(accepted)),
         ],
         RejectedAudio::FailedResponse => vec![
@@ -505,10 +526,7 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
             "Invalid value for reasoning.effort",
         )
     } else {
-        (
-            None,
-            "Invalid value: 'input_audio'. Only 'input_text' is supported.",
-        )
+        (Some("input"), "Audio input is not supported by this model.")
     };
     let error = json!({
         "type":"invalid_request_error","code":"invalid_value","param":param,"message":message

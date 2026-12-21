@@ -65,7 +65,16 @@ impl AudioProbe {
         if error.get("code")?.as_str()? != "invalid_value" {
             return None;
         }
-        let matches = match error.get("param") {
+        // A provider can name the entire input instead of the rejected part. In
+        // that case require the same unambiguous audio error as an omitted path.
+        let param = match error.get("param") {
+            Some(Value::String(path)) if matches!(path.as_str(), "input" | "response.input") => {
+                None
+            }
+            Some(Value::Array(path)) if matches!(path.as_slice(), [key] if key == "input") => None,
+            param => param,
+        };
+        let matches = match param {
             Some(Value::String(path)) => {
                 let path = path.strip_prefix("response.").unwrap_or(path);
                 path.strip_prefix(&format!("input[{index}].content[0]"))
