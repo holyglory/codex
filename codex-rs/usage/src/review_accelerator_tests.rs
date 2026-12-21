@@ -539,11 +539,13 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         ..Default::default()
     };
     let window = TimeRange::from_millis(/*start_ms*/ 1_110, /*end_ms*/ 1_160)?;
+    let shifted = TimeRange::from_millis(/*start_ms*/ 1_115, /*end_ms*/ 1_165)?;
     let all = TimeRange::all();
     let pinned = UsageReader::open_at(&root)?;
     let descriptor = load_review_projection(&root, pinned.manifest())?.unwrap();
     let canonical = fs::read(root.join("manifest.json"))?;
     let before = pinned.performance_review(window, &thread)?;
+    let shifted_before = pinned.performance_review(shifted, &thread)?;
     let window_counts = pinned.prepare_window(window, &thread)?.summary()?;
     let lifetime_before = pinned.performance_review(all, &thread)?;
     let lifetime_counts = pinned.prepare_window(all, &thread)?.summary()?;
@@ -564,10 +566,11 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert_ne!(projected, first.contributions);
     let old_measurements = root.join("segments").join(&projected[0]);
     let old = root.join("segments").join(&first.contributions[0]);
-    // Keep a public review lease across the append and rebuild below.
-    // Its query object and lazy block readers are gone before maintenance.
+    // The first request cuts through the run. No lifetime read can pin
+    // the index for this lease before the append and rebuild below.
     let leased = UsageReader::open_for_review(directory.path())?;
-    assert_eq!(leased.performance_review(all, &thread)?, lifetime_before);
+    assert_eq!(leased.performance_review(window, &thread)?, before);
+    assert!(leased.review_index.as_ref().unwrap().get().is_some());
     // Independent leases of the same store must not retain four copies
     // of every marker. Each still selects its own time and thread scope.
     #[cfg(unix)]
@@ -875,6 +878,22 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert!(!root.join(".clustered-review.tmp").exists());
     drop(first);
     assert!(!maintain(&root)?);
+    // Moving the window by five milliseconds drops the first matching
+    // record. The original run must still be usable with the new bounds.
+    {
+        let sources = crate::report_sources::Sources::for_window(&leased, shifted, &thread)?;
+        let selected = sources.clustered.unwrap();
+        let (runs, tail) = selected
+            .clipped_contribution_sources(&selected.contributions)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(root.join("segments").join(&runs[0]), old);
+        assert!(tail.is_empty());
+        let view = leased.prepare_window(shifted, &thread)?;
+        assert_eq!(view.summary()?["records"], 2);
+        assert_eq!(view.performance_review()?, shifted_before);
+    }
+    assert_eq!(leased.performance_review(all, &thread)?, lifetime_before);
     // A different chat and fresh end time reuse the old generation but
     // still apply their own predicates. Its supplementary files stay live.
     {
