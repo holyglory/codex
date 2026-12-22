@@ -11,6 +11,7 @@ use super::Pin;
 use super::Selection;
 use super::blocks::read_markers;
 use super::proof::KeyRows;
+use super::proof::PART_ROWS;
 use super::proof::Proof;
 use super::proof::SCAN_BUDGET;
 use super::proof::read_tail;
@@ -34,7 +35,7 @@ const MAX_TAIL_KEYS: usize = 4 * REVIEW_PARTITION_SIZE as usize;
 
 impl Proof {
     fn addresses(&self, root: &Path) -> Option<(Pin, Vec<String>)> {
-        if !self.covers(i64::MAX) {
+        if !self.valid() {
             return None;
         }
         self.filter.pin_sources(root)
@@ -68,7 +69,20 @@ impl Proof {
                 u64::from(p.operation_count),
             )
         });
-        Self::build_keys(writer, keys, "operation_id", i64::MIN, i64::MAX, deadline)
+        // An address group always fits one file. It has a single marker
+        // against which we reconcile replacement partitions.
+        let [proof]: [Self; 1] = Self::build_keys(
+            writer,
+            keys,
+            "operation_id",
+            i64::MIN,
+            i64::MAX,
+            deadline,
+            PART_ROWS,
+        )?
+        .try_into()
+        .ok()?;
+        Some(proof)
     }
 }
 

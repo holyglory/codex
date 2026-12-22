@@ -76,11 +76,11 @@ struct Plan<'a> {
 // Each candidate can require one page plus at most one coalesced gap
 // to its predecessor. Let sparse probes fetch only their actual ranges.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-fn may_span_filter(pages: &[Page], candidates: u64) -> bool {
+fn may_span_filter(pages: usize, candidates: u64) -> bool {
     let gaps = candidates
         .saturating_sub(1)
         .saturating_mul(MAX_GAP_PAGES as u64);
-    !pages.is_empty() && candidates.saturating_add(gaps) >= pages.len() as u64
+    pages != 0 && candidates.saturating_add(gaps) >= pages as u64
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
@@ -114,19 +114,26 @@ impl super::Selection {
             let mut candidates = reader.records.len() as u64;
             if !tail.fragments.is_empty() {
                 let published = reader.manifest.snapshot_totals.records;
-                candidates = candidates.saturating_add(published.saturating_sub(proof.filter.rows));
+                candidates = candidates.saturating_add(published.saturating_sub(proof.rows));
             }
             (reader.manifest.retired_observations != 0
                 && range.start_ms() < cutoff
-                && may_span_filter(&proof.pages, candidates)
+                && may_span_filter(
+                    proof.parts.iter().map(|part| part.pages.len()).sum(),
+                    candidates,
+                )
                 && proof.covers(cutoff))
-            .then_some(&proof.filter)
+            .then_some(proof.parts.as_slice())
         });
         if record.is_none() && self.operation_proofs.is_empty() {
             return Ok(());
         }
         profile.stage("chat_proof_hints", || {
-            super::super::warm::hint_chat_proofs(&reader.root, record, &self.operation_proofs);
+            super::super::warm::hint_chat_proofs(
+                &reader.root,
+                record.unwrap_or_default(),
+                &self.operation_proofs,
+            );
             Ok(())
         })
     }
@@ -144,11 +151,14 @@ impl Proof {
             ranges: Vec::new(),
         };
         for proof in proofs {
+            // A record proof's parts are disjoint full-hash ranges. The
+            // final page bounds the upper end, even on a short last file.
+            let start = hashes.partition_point(|hash| *hash < proof.first_hash);
             plan.add(
                 &proof.filter.file,
                 &proof.pages,
                 proof.filter.data_bytes(),
-                hashes,
+                &hashes[start..],
                 || proof.filter.pin(root).map(drop),
                 &mut candidate,
             )?;

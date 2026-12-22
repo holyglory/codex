@@ -505,21 +505,59 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     };
     let both = UsageFilter::default().for_repository("repo-a");
     assert!(compare(&both)?);
+    // Exercise the same physical split as a volume rebuild, with a
+    // smaller part size so that every test run covers the report path.
+    let mut index = storage::load(root).unwrap();
+    let mut writer = storage::Writer::acquire(root)?.unwrap();
+    writer.sweep(&index)?;
+    index.proof = proof::RecordProof::build(
+        &mut writer,
+        &index.contributions,
+        std::time::Instant::now(),
+        /*part_rows*/ 8_192,
+    );
+    writer.publish(&mut index)?;
+    writer.sweep(&index)?;
+    drop(writer);
+    assert!(compare(&both)?);
     // A fully checked history remains unique when the admission floor
     // advances. A damaged filter disables the shortcut, and reclamation
     // must keep its file until the last pin is released.
     let proof = storage::load(root).unwrap().proof.unwrap();
     assert!(proof.covers(11 * DAY));
-    let file = root.join("segments").join(&proof.filter.file);
+    assert_eq!(proof.parts.len(), 3);
+    let mut missing = proof.clone();
+    missing.parts.pop();
+    assert!(!missing.covers(11 * DAY));
+    let mut reordered = proof.clone();
+    reordered.parts.reverse();
+    assert!(!reordered.covers(11 * DAY));
+    let mut queries = (0..HISTORY)
+        .map(|n| crate::id_hash(&format!("history-{n}")))
+        .collect::<Vec<_>>();
+    queries.sort_unstable();
+    let mut hits = Vec::new();
+    proof::Proof::probe(root, &proof.parts, &queries, |hash| {
+        hits.push(hash);
+        Some(())
+    })
+    .unwrap();
+    hits.sort_unstable();
+    assert_eq!(hits, queries);
+    let paths = proof
+        .parts
+        .iter()
+        .map(|part| root.join("segments").join(&part.filter.file))
+        .collect::<Vec<_>>();
     let selected = proof.select(root, &[]).unwrap();
-    fs::write(&file, b"incomplete")?;
+    fs::write(&paths[1], b"incomplete")?;
     assert!(!compare(&both)?);
     assert!(!maintain(root)?);
-    assert!(file.is_file());
+    assert!(paths.iter().all(|path| path.is_file()));
     assert!(compare(&both)?);
     drop(selected);
     assert!(!maintain(root)?);
-    assert!(!file.exists());
+    assert!(paths.iter().all(|path| !path.exists()));
     // A replay of an admitted ID is already reconciled by the journal.
     journal.append_record(token("current-1", 8 * DAY, "second"))?;
     journal.append_record(token("late", 4 * DAY, "second"))?;
@@ -966,6 +1004,7 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     // Interrupt output while its marker is durable, before publication.
     let mut abandoned = None;
     let mut writer = storage::Writer::acquire(&root)?.unwrap();
+    let slots = (1..=64).rev().find(|&n| writer.can_stage(n)).unwrap();
     let result = writer.write_run(
         storage::Contents::Parquet,
         &mut [descriptor.contribution_fragments[0].file.clone()],
@@ -979,6 +1018,8 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         },
     );
     assert!(result.is_err());
+    assert!(!writer.can_stage(slots));
+    assert!(writer.can_stage(slots - 1));
     drop(writer);
 
     // Interrupted metadata publication cannot authorize any substitution.

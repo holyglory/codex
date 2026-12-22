@@ -232,6 +232,7 @@ pub(super) fn load(root: &Path) -> Option<Index> {
                 index
                     .proof
                     .iter()
+                    .flat_map(|proof| &proof.parts)
                     .chain(&index.operation_proofs)
                     .map(|proof| (Contents::IdFilter, &proof.filter)),
             )
@@ -290,6 +291,7 @@ impl Index {
             .chain(
                 self.proof
                     .iter()
+                    .flat_map(|proof| &proof.parts)
                     .chain(&self.operation_proofs)
                     .map(|proof| &proof.filter),
             )
@@ -391,7 +393,13 @@ impl<'a> Writer<'a> {
     }
 
     pub(super) fn full(&self) -> bool {
-        self.used > DISK_BUDGET - MAX_OUTPUT - MAX_METADATA
+        !self.can_stage(/*files*/ 1)
+    }
+
+    // Reserve all parts before a large ID scan. The shared budget includes
+    // the still published generation and obsolete outputs held by readers.
+    pub(super) fn can_stage(&self, files: u64) -> bool {
+        files <= DISK_BUDGET.saturating_sub(self.used) / (MAX_OUTPUT + MAX_METADATA)
     }
 
     /// Reserve room for the next primary output. Include source markers
@@ -448,6 +456,9 @@ impl<'a> Writer<'a> {
             return Err(invalid("clustered review output already exists"));
         }
         let mut output = storage_file::create_new(&marker)?;
+        // An optional build can fail and leave a partial output. Keep its
+        // entire reservation charged until the next authoritative sweep.
+        self.used += MAX_OUTPUT + MAX_METADATA;
         output.write_all(&bytes)?;
         output.sync_all()?;
         drop(output);
@@ -460,6 +471,7 @@ impl<'a> Writer<'a> {
             return Err(invalid("invalid clustered review output size"));
         }
         let proof = Stamp::read(&marker)?;
+        self.used -= MAX_OUTPUT + MAX_METADATA;
         self.used += data.bytes + proof.bytes;
         Ok(Run {
             file,

@@ -62,7 +62,7 @@ struct Index {
     contributions: Vec<Run>,
     prefix: Option<Prefix>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    proof: Option<proof::Proof>,
+    proof: Option<proof::RecordProof>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     operation_proofs: Vec<proof::Proof>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

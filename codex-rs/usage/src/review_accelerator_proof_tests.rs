@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use pretty_assertions::assert_eq;
 
@@ -7,12 +8,18 @@ use super::super::KeyRows;
 use super::super::MAX_APPEND_ROWS;
 use super::super::MAX_ID_BYTES;
 use super::super::PAGE_ROWS;
+use super::super::PART_ROWS;
+use super::super::RecordProof;
 use super::super::SMALL_FILE_BYTES;
 use super::super::read_tail;
 use super::*;
 use crate::id_hash;
+use crate::review_accelerator::Index;
+use crate::review_accelerator::storage;
 use crate::review_storage::CONTRIBUTION_COLUMNS;
 use crate::review_storage::OPERATION_INDEX_COLUMNS;
+use crate::review_storage::query_error;
+use crate::review_storage::quoted;
 use crate::review_storage::write_rows;
 
 // Adjacent pages alternate even and odd low keys. A search across page
@@ -85,7 +92,7 @@ fn dense_probes_share_bounded_reads_and_keep_page_boundaries() {
     }
     queries.push(u64::MAX);
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-    assert!(may_span_filter(&pages, queries.len() as u64));
+    assert!(may_span_filter(pages.len(), queries.len() as u64));
     let mut reads = Vec::new();
     let limit = MAX_READ_PAGES * PAGE_BYTES;
     let size = bytes.len() as u64;
@@ -110,7 +117,7 @@ fn sparse_probes_skip_distant_pages_and_reject_late_damage() {
     let size = bytes.len() as u64;
     let queries = [pages[0].last, pages[last].last];
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-    assert!(!may_span_filter(&pages, queries.len() as u64));
+    assert!(!may_span_filter(pages.len(), queries.len() as u64));
     let mut reads = Vec::new();
     assert_eq!(
         collect(&pages, size, &bytes, &queries, &mut reads),
@@ -218,6 +225,7 @@ fn append_keys_preserve_reuse_and_discard_partial_reads() -> crate::Result<()> {
     for (name, id) in [
         ("a.parquet", Some("reused")),
         ("b.parquet", Some("fresh")),
+        ("duplicate.parquet", Some("reused")),
         ("missing.parquet", None),
         ("long.parquet", Some(long.as_str())),
     ] {
@@ -245,6 +253,23 @@ fn append_keys_preserve_reuse_and_discard_partial_reads() -> crate::Result<()> {
     let limit = keys.len() + 1;
     assert!(read_tail(root, &sources, "record_id", limit, &mut keys).is_err());
     assert_eq!(keys, expected);
+
+    // At one row per part, the same ID in two inputs would straddle
+    // the output boundary. Reject it before creating either output.
+    let mut writer = storage::Writer::acquire(root)?.unwrap();
+    let split = |writer: &mut storage::Writer<'_>, second| {
+        Proof::build_keys(
+            writer,
+            [("a.parquet", 1), (second, 1)].into_iter(),
+            "record_id",
+            i64::MIN,
+            i64::MAX,
+            Instant::now() + super::super::SCAN_BUDGET,
+            /*part_rows*/ 1,
+        )
+    };
+    assert!(split(&mut writer, "duplicate.parquet").is_none());
+    assert_eq!(split(&mut writer, "b.parquet").unwrap().len(), 2);
     Ok(())
 }
 
@@ -281,6 +306,79 @@ fn large_operation_tail_requires_the_exact_pinned_count() -> crate::Result<()> {
         .map(|row| id_hash(row["operation_id"].as_str().unwrap()))
         .collect::<Vec<_>>();
     assert_eq!(keys, expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "release-volume proof over 33,554,433 distinct Parquet record IDs"]
+fn record_proof_crosses_single_file_limit() -> crate::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut index = Index::default();
+    let mut writer = storage::Writer::acquire(root)?.unwrap();
+    let db =
+        crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
+            .map_err(query_error)?;
+    let total = 33_554_433u64;
+    for start in (0..total).step_by(/*step*/ 262_144) {
+        let end = (start + 262_144).min(total);
+        index.contributions.push(writer.write_run(
+            storage::Contents::Parquet,
+            &mut [format!("source-{start}.parquet")],
+            end - start,
+            start as i64,
+            end as i64,
+            |path| {
+                let path = quoted(&path.to_string_lossy());
+                db.execute_batch(&format!(
+                    "COPY (SELECT id::VARCHAR AS record_id FROM range({start}, {end}) t(id))
+                     TO {path} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)"
+                ))
+                .map_err(query_error)?;
+                Ok(())
+            },
+        )?);
+    }
+    drop(db);
+    let started = Instant::now();
+    index.proof = RecordProof::build(&mut writer, &index.contributions, started, PART_ROWS);
+    writer.publish(&mut index)?;
+    writer.sweep(&index)?;
+    let elapsed = started.elapsed();
+    let proof = storage::load(root).unwrap().proof.unwrap();
+    assert!(proof.covers(i64::MAX));
+    assert_eq!(proof.rows, total);
+    let sizes = proof
+        .parts
+        .iter()
+        .map(|part| part.filter.data_bytes())
+        .collect::<Vec<_>>();
+    assert_eq!(sizes, [storage::MAX_OUTPUT, KEY_BYTES as u64]);
+    eprintln!(
+        "Verified {} record IDs in {elapsed:?}, filter bytes {sizes:?}",
+        proof.rows
+    );
+    assert!(elapsed < crate::review_worker::TIME_LIMIT);
+
+    // Include both sides of the physical split and both ends of the
+    // original inputs. The final file holds just the largest full hash.
+    let mut queries = vec![
+        id_hash("0"),
+        proof.parts[0].pages.last().unwrap().last,
+        proof.parts[1].first_hash,
+        id_hash("33554432"),
+    ];
+    queries.sort_unstable();
+    queries.dedup();
+    let selected = proof.select(root, &[]).unwrap();
+    let mut hits = Vec::new();
+    Proof::probe(root, &selected.proof.parts, &queries, |hash| {
+        hits.push(hash);
+        Some(())
+    })
+    .unwrap();
+    hits.sort_unstable();
+    assert_eq!(hits, queries);
     Ok(())
 }
 

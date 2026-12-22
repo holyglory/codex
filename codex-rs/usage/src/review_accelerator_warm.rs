@@ -59,13 +59,17 @@ pub(crate) fn prefetch_existing(root: &Path, totals: &BTreeMap<String, UsageTota
 
 /// Queue reads in the kernel only. A foreground request cannot spend the
 /// maintenance time budget, wait for a worker or depend on hint success.
-pub(super) fn hint_chat_proofs(root: &Path, record: Option<&Run>, operations: &[Proof]) {
+pub(super) fn hint_chat_proofs(root: &Path, records: &[Proof], operations: &[Proof]) {
     let mut hints = Hints {
         deadline: Instant::now() + CHAT_HINT_TIME,
         remaining: FILTER_BUDGET,
         request: |file: &File, offset, len| fadvise(file, offset, Some(len), Advice::WillNeed),
     };
-    hints.chat_filters(root, record, operations.iter().map(|proof| &proof.filter));
+    hints.chat_filters(
+        root,
+        records.iter().map(|proof| &proof.filter),
+        operations.iter().map(|proof| &proof.filter),
+    );
 }
 
 pub(super) fn prefetch(
@@ -85,6 +89,7 @@ pub(super) fn prefetch(
     let filters = index
         .proof
         .iter()
+        .flat_map(|proof| &proof.parts)
         .chain(&index.operation_proofs)
         .map(|proof| {
             let run = &proof.filter;
@@ -145,7 +150,7 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
     fn chat_filters<'a>(
         &mut self,
         root: &Path,
-        record: Option<&Run>,
+        records: impl IntoIterator<Item = &'a Run>,
         operations: impl Iterator<Item = &'a Run>,
     ) {
         // The record probe will start its own reads next. Give the smaller
@@ -154,13 +159,8 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
             .take(MAX_CHAT_OPERATION_FILES)
             .map(|run| (run, 0..run.data_bytes()));
         self.advise(root, operations, CHAT_OPERATION_BUDGET);
-        if let Some(run) = record {
-            self.advise(
-                root,
-                std::iter::once((run, 0..run.data_bytes())),
-                self.remaining,
-            );
-        }
+        let records = records.into_iter().map(|run| (run, 0..run.data_bytes()));
+        self.advise(root, records, self.remaining);
     }
 
     fn issue(&mut self, file: &File, range: Range<u64>) -> u64 {

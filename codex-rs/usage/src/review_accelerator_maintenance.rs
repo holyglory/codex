@@ -11,7 +11,8 @@ use super::Fragment;
 use super::Index;
 use super::Prefix;
 use super::Run;
-use super::proof::Proof;
+use super::proof::PART_ROWS;
+use super::proof::RecordProof;
 use super::storage;
 use super::storage::Writer;
 use crate::Result;
@@ -510,11 +511,13 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
         && manifest.value.retired_observations != 0
         && manifest.value.retired_review_contributions == 0
         && !builder.index.contributions.is_empty()
-        && builder
-            .index
-            .proof
-            .as_ref()
-            .is_none_or(|proof| !proof.covers(cutoff) || proof.filter.pin(root).is_none())
+        && builder.index.proof.as_ref().is_none_or(|proof| {
+            !proof.covers(cutoff)
+                || proof
+                    .parts
+                    .iter()
+                    .any(|part| part.filter.pin(root).is_none())
+        })
     {
         // Start a fresh bounded pass if the last sort used our scan budget.
         // The worker never needs both DuckDB sort buffers and all ID hashes.
@@ -523,8 +526,12 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             return Ok(true);
         }
         drop(builder.connection.take());
-        builder.index.proof =
-            Proof::build(&mut builder.writer, &builder.index.contributions, started);
+        builder.index.proof = RecordProof::build(
+            &mut builder.writer,
+            &builder.index.contributions,
+            started,
+            PART_ROWS,
+        );
     }
     drop(builder.connection.take());
     let filters = builder.index.refresh_operation_proofs(

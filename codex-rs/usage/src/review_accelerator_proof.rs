@@ -44,6 +44,10 @@ const MAX_KEY_GROUP_BYTES: i64 = 32 << 20;
 const PAGE_ROWS: usize = 8_192;
 const KEY_BYTES: usize = size_of::<u32>();
 const PAGE_BYTES: usize = PAGE_ROWS * KEY_BYTES;
+// Global uniqueness is checked before splitting the sorted keys. Bound
+// the sort independently of the size of one immutable output file.
+const MAX_SORT_ROWS: u64 = (512 << 20) / size_of::<u64>() as u64;
+pub(super) const PART_ROWS: usize = storage::MAX_OUTPUT as usize / KEY_BYTES;
 // Reserve time for the bounded in-memory sort, write and atomic publish.
 pub(super) const SCAN_BUDGET: Duration = Duration::from_secs(45);
 
@@ -55,15 +59,22 @@ struct Page {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Proof {
-    pub(super) through: i64,
     hash_version: u32,
+    first_hash: u64,
     pub(super) filter: Run,
     pages: Vec<Page>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct RecordProof {
+    pub(super) through: i64,
+    rows: u64,
+    pub(super) parts: Vec<Proof>,
+}
+
 pub(super) struct Selected {
-    proof: Proof,
-    _pin: Pin,
+    proof: RecordProof,
+    _pins: Vec<Pin>,
 }
 
 #[derive(Clone, Copy)]
@@ -194,9 +205,12 @@ pub(super) fn read_tail(
 }
 
 impl Proof {
-    pub(super) fn covers(&self, cutoff: i64) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.hash_version == ID_HASH_VERSION
-            && self.through >= cutoff
+            && self
+                .pages
+                .first()
+                .is_some_and(|page| self.first_hash <= page.last)
             && self.filter.rows.checked_mul(KEY_BYTES as u64) == Some(self.filter.data_bytes())
             && self.pages.len() as u64 == self.filter.rows.div_ceil(PAGE_ROWS as u64)
             && self
@@ -206,23 +220,7 @@ impl Proof {
     }
 
     /// Check all immutable IDs together, including those still in the raw
-    /// index. No cutoff or exact-index lookup is needed to prove that these
-    /// rows are distinct. A 64-bit collision rejects the proof outright.
-    pub(super) fn build(
-        writer: &mut storage::Writer<'_>,
-        runs: &[Run],
-        started: Instant,
-    ) -> Option<Self> {
-        Self::build_keys(
-            writer,
-            runs.iter().map(|run| (run.file.as_str(), run.rows)),
-            "record_id",
-            runs.iter().map(|run| run.first).min()?,
-            runs.iter().map(|run| run.last).max()?,
-            started + SCAN_BUDGET,
-        )
-    }
-
+    /// index. A 64-bit collision anywhere rejects the entire proof.
     pub(super) fn build_keys<'a>(
         writer: &mut storage::Writer<'_>,
         files: impl Iterator<Item = (&'a str, u64)> + Clone,
@@ -230,12 +228,15 @@ impl Proof {
         first: i64,
         last: i64,
         deadline: Instant,
-    ) -> Option<Self> {
+        part_rows: usize,
+    ) -> Option<Vec<Self>> {
         let count = files
             .clone()
             .try_fold(0u64, |sum, (_, rows)| sum.checked_add(rows))?;
-        // At most twice one output file (256 MiB) for the in-place sort.
-        if count == 0 || count > storage::MAX_OUTPUT / KEY_BYTES as u64 || writer.full() {
+        if !(1..=MAX_SORT_ROWS).contains(&count)
+            || !(1..=PART_ROWS).contains(&part_rows)
+            || !writer.can_stage(count.div_ceil(part_rows as u64))
+        {
             return None;
         }
         let mut hashes = Vec::new();
@@ -258,6 +259,21 @@ impl Proof {
             return None;
         }
 
+        let mut parts = Vec::new();
+        for part in hashes.chunks(part_rows) {
+            check().ok()?;
+            parts.push(Self::write_part(writer, &mut sources, part, first, last)?);
+        }
+        Some(parts)
+    }
+
+    fn write_part(
+        writer: &mut storage::Writer<'_>,
+        sources: &mut [String],
+        hashes: &[u64],
+        first: i64,
+        last: i64,
+    ) -> Option<Self> {
         // Route by the full hash. Within each page, retain only the low
         // four bytes. False positives merely require normal winner selection.
         // Each page has an independent digest in the authenticated index so
@@ -266,14 +282,15 @@ impl Proof {
         let filter = writer
             .write_run(
                 storage::Contents::IdFilter,
-                &mut sources,
-                count,
+                sources,
+                hashes.len() as u64,
                 first,
                 last,
                 |path| {
                     let mut output = storage_file::create_new(path)?;
                     let mut keys = Vec::with_capacity(PAGE_ROWS);
                     for page in hashes.chunks(PAGE_ROWS) {
+                        check()?;
                         keys.clear();
                         keys.extend(page.iter().map(|hash| (*hash as u32).to_be_bytes()));
                         keys.sort_unstable();
@@ -289,24 +306,68 @@ impl Proof {
             )
             .ok()?;
         Some(Self {
-            // Complete coverage survives admission advances. Appends not
-            // stored in this filter narrow that horizon to their earliest
-            // timestamp, when they could first leave the exact raw index.
-            through: i64::MAX,
             hash_version: ID_HASH_VERSION,
+            first_hash: *hashes.first()?,
             filter,
             pages,
         })
+    }
+}
+
+impl RecordProof {
+    pub(super) fn build(
+        writer: &mut storage::Writer<'_>,
+        runs: &[Run],
+        started: Instant,
+        part_rows: usize,
+    ) -> Option<Self> {
+        let parts = Proof::build_keys(
+            writer,
+            runs.iter().map(|run| (run.file.as_str(), run.rows)),
+            "record_id",
+            runs.iter().map(|run| run.first).min()?,
+            runs.iter().map(|run| run.last).max()?,
+            started + SCAN_BUDGET,
+            part_rows,
+        )?;
+        Some(Self {
+            // Appends outside the filter narrow the horizon to the earliest
+            // timestamp at which they could leave the exact raw index.
+            through: i64::MAX,
+            rows: runs.iter().map(|run| run.rows).sum(),
+            parts,
+        })
+    }
+
+    pub(super) fn covers(&self, cutoff: i64) -> bool {
+        self.through >= cutoff
+            && (1..=MAX_SORT_ROWS).contains(&self.rows)
+            && self.parts.iter().all(Proof::valid)
+            && self
+                .parts
+                .iter()
+                .try_fold(self.rows, |left, part| left.checked_sub(part.filter.rows))
+                == Some(0)
+            && self.parts.windows(2).all(|pair| {
+                pair[0]
+                    .pages
+                    .last()
+                    .is_some_and(|page| page.last < pair[1].first_hash)
+            })
     }
 
     pub(super) fn select(mut self, root: &Path, tail: &[Fragment]) -> Option<Selected> {
         for fragment in tail {
             self.through = self.through.min(fragment.min_observed_at_ms);
         }
-        let pin = pins::share(self.filter.pin(root)?)?;
+        let pins = self
+            .parts
+            .iter()
+            .map(|part| pins::share(part.filter.pin(root)?))
+            .collect::<Option<_>>()?;
         Some(Selected {
             proof: self,
-            _pin: pin,
+            _pins: pins,
         })
     }
 
@@ -344,7 +405,7 @@ impl Proof {
         }
         profile
             .stage("record_id_proof", || {
-                Ok(Self::probe(root, [self], &hashes, |_| None))
+                Ok(Proof::probe(root, &self.parts, &hashes, |_| None))
             })
             .ok()?
     }
