@@ -701,6 +701,25 @@ tier = "release"
 timeout_seconds = 9400
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--retries", "0", "--test-threads", "4"]
 
+[test.review-record-capacity]
+timeout_seconds = 3600
+[test.review-record-capacity.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-scan-safety-1779"
+CARGO_PROFILE_RELEASE_LTO = "false"
+INSTA_UPDATE = "no"
+[[test.review-record-capacity.check]]
+name = "retained-record-proof-at-33554433-ids"
+tier = "release"
+timeout_seconds = 3500
+command = [
+    "bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp",
+    "just", "test", "--locked", "--release", "--lib", "-p", "codex-usage",
+    "--run-ignored", "ignored-only", "--no-tests=fail", "--retries", "0", "--no-capture",
+    "-E", "test(=review_accelerator::proof::probe_io::tests::record_proof_crosses_single_file_limit)",
+]
+
 [test.large-chat-candidate]
 timeout_seconds = 1800
 [test.large-chat-candidate.env]
