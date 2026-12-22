@@ -824,7 +824,8 @@ fn global_analytics_json_limits_are_enforced_without_touching_completed_publicat
 }
 
 #[test]
-fn global_analytics_preparation_defers_large_footer_plans_without_starting_report_engine() {
+fn global_analytics_preparation_defers_large_footer_plans_without_starting_report_engine()
+-> Result<()> {
     let home = tempdir().expect("home");
     let root = home.path().join(crate::USAGE_DIRECTORY_NAME);
     capture(&root, "first", /*at*/ 1_000, /*total*/ 57);
@@ -898,6 +899,64 @@ fn global_analytics_preparation_defers_large_footer_plans_without_starting_repor
             .included_journal_watermark,
         2
     );
+
+    // The global query may select narrow measurements instead of full
+    // contributions. Damage each trailer independently, retaining the stamp
+    // checked by the pin so the admission guard itself has to catch it.
+    for index in 2..8 {
+        capture(
+            &root,
+            &format!("extra-{index}"),
+            2_000 + index,
+            /*total*/ 13,
+        );
+        canonical(&root);
+    }
+    let range = TimeRange::all();
+    let filter = UsageFilter::default();
+    let reader = UsageReader::open_at(&root)?;
+    let expected = reader.performance_review(range, &filter)?;
+    drop(reader);
+    assert!(!crate::review_accelerator::maintain(&root)?);
+    let (full, narrow) = {
+        let reader = UsageReader::open_at(&root)?;
+        let sources = crate::report_sources::Sources::for_window(&reader, range, &filter)?;
+        let selected = sources.clustered.unwrap();
+        let projected = selected.measurement_files(&selected.contributions).unwrap();
+        assert_ne!(projected, selected.contributions);
+        (
+            segment_path(&root, &selected.contributions[0])?,
+            segment_path(&root, &projected[0])?,
+        )
+    };
+    let change_footer = |path: &Path, magic: &[u8]| -> Result<()> {
+        let times = std::fs::FileTimes::new().set_modified(path.metadata()?.modified()?);
+        let mut file = File::options().write(true).open(path)?;
+        file.seek(SeekFrom::End(-4))?;
+        file.write_all(magic)?;
+        drop(file);
+        File::options().write(true).open(path)?.set_times(times)?;
+        Ok(())
+    };
+    let before = std::fs::read(root.join(PUBLICATION))?;
+    change_footer(&narrow, b"bad!")?;
+    {
+        let mut builder = GlobalReviewPublisher::open_at(&root)?.unwrap();
+        assert!(matches!(
+            builder.publish(),
+            Err(StorageError::InvalidData(_))
+        ));
+        assert!(!builder.work.0.join("report.duckdb").exists());
+        assert_eq!(std::fs::read(root.join(PUBLICATION))?, before);
+    }
+    change_footer(&narrow, b"PAR1")?;
+    change_footer(&full, b"bad!")?;
+    publish(&root);
+    assert_eq!(
+        GlobalReviewReader::open_at(&root)?.unwrap().report(),
+        &expected
+    );
+    Ok(())
 }
 
 #[test]

@@ -24,6 +24,113 @@ thread_local! {
 }
 
 #[test]
+fn global_analytics_only_reopens_a_replaced_partition_for_an_exact_journal_hit() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let journal = UsageJournal::new(root.join("events.jsonl"));
+    let mut start = crate::UsageRecord::new_millis(
+        "start", /*observed_at_ms*/ 1_000, /*input_tokens*/ 0, /*output_tokens*/ 0,
+    )
+    .with_operation("ongoing")
+    .with_thread("thread");
+    start.event = Some("model_request_started".into());
+    start.started_at_ms = Some(1_000);
+    journal.append_record(start.clone())?;
+    let manifest =
+        UsagePublisher::open_at(root)?.publish_batch(crate::reader::REPORT_TAIL_LIMITS)?;
+    let descriptor = load_review_projection(root, &manifest)?.unwrap();
+    assert!(descriptor.operation_id_index_file.is_some());
+    let file = &descriptor.partitions[0].file;
+    let original = root.join("segments").join(file);
+    let saved = fs::read(&original)?;
+    let range = TimeRange::all();
+    let filter = UsageFilter::default();
+    let expected = UsageReader::open_at(root)?.performance_review(range, &filter)?;
+
+    // Use the real marker, checksum and pin path for a one-row run without
+    // manufacturing hundreds of thousands of records to trigger maintenance.
+    let mut index = Index::default();
+    {
+        let mut writer = storage::Writer::acquire(root)?.unwrap();
+        index.operations.push(writer.write_run(
+            storage::Contents::Parquet,
+            &mut [file.clone()],
+            /*rows*/ 1,
+            i64::MIN,
+            i64::MAX,
+            |path| fs::write(path, &saved).map_err(Into::into),
+        )?);
+        writer.publish(&mut index)?;
+    }
+    let publish_report = || {
+        crate::GlobalReviewPublisher::open_at(root)?
+            .unwrap()
+            .publish()
+    };
+    let report = || crate::GlobalReviewReader::open_at(root).map(Option::unwrap);
+    fs::write(&original, b"invalid unused footer")?;
+    assert_eq!(publish_report()?, crate::GlobalReviewPublication::Published);
+    assert_eq!(report()?.report(), &expected);
+
+    // A new lifecycle ID misses the exact index. The old file is still
+    // unnecessary. If the run loses its proof the original is required.
+    start.id = "new-start".into();
+    journal.append_record(start.with_operation("new"))?;
+    let marker = root
+        .join("clustered-review")
+        .join(&index.operations[0].file);
+    let held = root.join("held-marker");
+    fs::rename(&marker, &held)?;
+    assert!(matches!(
+        publish_report(),
+        Err(crate::StorageError::InvalidData(_))
+    ));
+    assert_eq!(report()?.report(), &expected);
+    fs::rename(&held, &marker)?;
+    assert_eq!(publish_report()?, crate::GlobalReviewPublication::Published);
+    let previous = fs::read(root.join(crate::global_review::PUBLICATION))?;
+
+    // A late completion of the original operation must use its exact
+    // canonical state. Fail before opening DuckDB and retain the prior result.
+    let mut finish = crate::UsageRecord::new_millis(
+        "finish", /*observed_at_ms*/ 2_000, /*input_tokens*/ 7, /*output_tokens*/ 2,
+    )
+    .with_operation("ongoing");
+    finish.event = Some("model_request_finished".into());
+    finish.ended_at_ms = Some(2_000);
+    journal.append_record(finish)?;
+    {
+        let mut publisher = crate::GlobalReviewPublisher::open_at(root)?.unwrap();
+        assert!(matches!(
+            publisher.publish(),
+            Err(crate::StorageError::InvalidData(_))
+        ));
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("global-review-work-")
+            {
+                assert!(!entry.path().join("report.duckdb").exists());
+            }
+        }
+    }
+    assert_eq!(
+        fs::read(root.join(crate::global_review::PUBLICATION))?,
+        previous
+    );
+    fs::write(&original, saved)?;
+    fs::rename(&marker, &held)?;
+    let expected = UsageReader::open_at(root)?.performance_review(range, &filter)?;
+    fs::rename(&held, &marker)?;
+    assert_eq!(publish_report()?, crate::GlobalReviewPublication::Published);
+    assert_eq!(report()?.report(), &expected);
+    assert_eq!(report()?.snapshot().included_journal_watermark, 3);
+    Ok(())
+}
+
+#[test]
 fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
