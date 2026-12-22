@@ -175,7 +175,7 @@ fn private_replay_large_chat_reviews() -> Result<()> {
             .as_object()
             .map_or(0, serde_json::Map::len),
         runs["blocks"].as_object().map_or(0, serde_json::Map::len),
-        runs["proof"]["filter"]["rows"].as_u64().unwrap_or_default(),
+        runs["proof"]["rows"].as_u64().unwrap_or_default(),
         entries(&runs["prefix"]["tail"])
     );
     let source = UsageReader::open_review_at(root.clone())?;
