@@ -2710,6 +2710,16 @@ class LocalUsageRepositoryIdentityResponse(BaseModel):
     format_version: Annotated[int, Field(alias="formatVersion", ge=0)]
     repository_id: Annotated[str | None, Field(alias="repositoryId")] = None
     source: str
+    worktree_attribution_version: Annotated[
+        int | None, Field(alias="worktreeAttributionVersion", ge=0)
+    ] = 0
+    worktree_key: Annotated[
+        str | None,
+        Field(
+            alias="worktreeKey",
+            description="Identifies a verified local checkout independently of branch or HEAD.",
+        ),
+    ] = None
 
 
 class LocalUsageSnapshot(BaseModel):
@@ -10108,9 +10118,9 @@ class LocalUsageSummaryParams(BaseModel):
         bool | None,
         Field(
             alias="includeUnassigned",
-            description="Compatibility flag, meaningful only alongside a worktree selector.",
+            description="Include observations with no recorded checkout. Defaults to true when worktreeKeys is omitted and false when a set is supplied.",
         ),
-    ] = False
+    ] = None
     operation_limit: Annotated[int | None, Field(alias="operationLimit", ge=0)] = 0
     operations_after: Annotated[LocalUsageCursor | None, Field(alias="operationsAfter")] = None
     record_limit: Annotated[
@@ -10143,7 +10153,7 @@ class LocalUsageSummaryParams(BaseModel):
         list[str] | None,
         Field(
             alias="worktreeKeys",
-            description="Reserved compatibility selector; non-null is rejected until captured.",
+            description="A set of opaque keys from repositoryIdentity. An empty set selects no checkouts.",
         ),
     ] = None
 

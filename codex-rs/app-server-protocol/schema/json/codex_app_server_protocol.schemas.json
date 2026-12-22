@@ -3976,6 +3976,13 @@
           "format": "uint32",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "worktreeAttributionVersion": {
+          "default": 0,
+          "description": "Version 1 accepts opaque checkout keys and explicit unassigned history.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
         }
       },
       "required": [
@@ -16433,6 +16440,19 @@
           },
           "source": {
             "type": "string"
+          },
+          "worktreeAttributionVersion": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "worktreeKey": {
+            "description": "Identifies a verified local checkout independently of branch or HEAD.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -16553,9 +16573,11 @@
             "type": "boolean"
           },
           "includeUnassigned": {
-            "default": false,
-            "description": "Compatibility flag, meaningful only alongside a worktree selector.",
-            "type": "boolean"
+            "description": "Include observations with no recorded checkout. Defaults to true when worktreeKeys is omitted and false when a set is supplied.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "operationLimit": {
             "default": 0,
@@ -16633,7 +16655,7 @@
             ]
           },
           "worktreeKeys": {
-            "description": "Reserved compatibility selector; non-null is rejected until captured.",
+            "description": "A set of opaque keys from repositoryIdentity. An empty set selects no checkouts.",
             "items": {
               "type": "string"
             },

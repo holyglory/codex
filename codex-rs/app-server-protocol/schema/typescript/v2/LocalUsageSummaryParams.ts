@@ -21,13 +21,14 @@ workstreamId?: string | null,
  */
 workContextBindings?: Array<LocalUsageWorkContextBinding> | null,
 /**
- * Reserved compatibility selector; non-null is rejected until captured.
+ * A set of opaque keys from repositoryIdentity. An empty set selects no checkouts.
  */
 worktreeKeys?: Array<string> | null,
 /**
- * Compatibility flag, meaningful only alongside a worktree selector.
+ * Include observations with no recorded checkout. Defaults to true when
+ * worktreeKeys is omitted and false when a set is supplied.
  */
-includeUnassigned: boolean,
+includeUnassigned?: boolean | null,
 /**
  * False with no detail pages selects exact published token headlines;
  * counts, costs, timing, lifecycle, context, and work attribution are deferred.

@@ -10,4 +10,8 @@ supportsWorkContextBindings: boolean, supportsWorkstreamOutcomes: boolean,
 /**
  * Omitting review and detail pages reads only the published token projection.
  */
-supportsTokenHeadlines: boolean, snapshotRetentionMs: number, };
+supportsTokenHeadlines: boolean,
+/**
+ * Version 1 accepts opaque checkout keys and explicit unassigned history.
+ */
+worktreeAttributionVersion: number, snapshotRetentionMs: number, };

@@ -36,6 +36,26 @@ pub use worker::dispatch_usage_worker;
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+pub(super) fn usage_filter(params: &LocalUsageSummaryParams) -> UsageFilter {
+    UsageFilter {
+        account_id: params.account_id.clone(),
+        repository_id: params.repository_id.clone(),
+        thread_id: params.thread_id.clone(),
+        worktree_keys: params
+            .worktree_keys
+            .as_ref()
+            .map(|keys| keys.iter().cloned().collect()),
+        include_unassigned: params.include_unassigned,
+        ..Default::default()
+    }
+}
+
+pub(super) fn record_worktree_filters(report: &mut Value, filter: &UsageFilter) {
+    report["worktreeAttributionVersion"] = json!(codex_usage::WORKTREE_ATTRIBUTION_VERSION);
+    report["filters"]["worktreeKeys"] = json!(filter.worktree_keys);
+    report["filters"]["includeUnassigned"] = json!(filter.includes_unassigned());
+}
+
 pub(crate) async fn summary(
     codex_home: PathBuf,
     params: LocalUsageSummaryParams,
@@ -58,11 +78,16 @@ pub(crate) async fn repository_identity(
             "repository identity requires an absolute local path",
         ));
     }
-    tokio::task::spawn_blocking(move || LocalUsageRepositoryIdentityResponse {
-        contract_version: 1,
-        source: "usage-v2".into(),
-        repository_id: codex_core::usage_repository_id(&path),
-        format_version: codex_core::USAGE_REPOSITORY_ID_FORMAT_VERSION,
+    tokio::task::spawn_blocking(move || {
+        let (repository_id, worktree_key) = codex_core::usage_checkout_identity(&path);
+        LocalUsageRepositoryIdentityResponse {
+            contract_version: 1,
+            source: "usage-v2".into(),
+            repository_id,
+            format_version: codex_core::USAGE_REPOSITORY_ID_FORMAT_VERSION,
+            worktree_key,
+            worktree_attribution_version: codex_usage::WORKTREE_ATTRIBUTION_VERSION,
+        }
     })
     .await
     .map_err(|_| internal_error("local repository identity unavailable"))
@@ -72,10 +97,10 @@ fn validate(params: &LocalUsageSummaryParams) -> Result<(), JSONRPCErrorError> {
     if params.contract_version.unwrap_or(1) != 1 {
         return Err(invalid_params("unsupported local usage contract version"));
     }
-    if params.worktree_keys.is_some() {
-        return Err(invalid_params(
-            "worktree selection is not captured by usage-v2",
-        ));
+    if let Some(keys) = &params.worktree_keys
+        && (keys.len() > 1024 || keys.iter().any(|key| !codex_usage::valid_worktree_key(key)))
+    {
+        return Err(invalid_params("invalid checkout selection"));
     }
     if params
         .workstream_id
@@ -203,12 +228,7 @@ pub(super) fn read(
         )
         .map_err(|_| invalid_params("invalid local usage time range"))?
     };
-    let filter = UsageFilter {
-        account_id: params.account_id.clone(),
-        repository_id: params.repository_id.clone(),
-        thread_id: params.thread_id.clone(),
-        ..Default::default()
-    };
+    let filter = usage_filter(&params);
     if range == TimeRange::all() && !reader.can_read_metadata_summary(&filter) {
         let mut error =
             internal_error("unbounded usage metadata is awaiting correction publication");
@@ -257,6 +277,12 @@ pub(super) fn read(
         || metadata_report(&params, &native_summary),
         |facts| report(&params, facts, &native_summary, &snapshot),
     );
+    record_worktree_filters(&mut report, &filter);
+    if let Some(window) = &window {
+        window
+            .add_worktree_summary(&mut report)
+            .map_err(unavailable)?;
+    }
     let mut review = if params.include_review {
         facts
             .as_ref()

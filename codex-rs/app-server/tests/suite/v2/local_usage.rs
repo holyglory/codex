@@ -40,6 +40,8 @@ mod headline;
 #[cfg(target_os = "linux")]
 #[path = "local_usage_worker.rs"]
 mod worker;
+#[path = "local_usage_worktrees.rs"]
+mod worktrees;
 
 fn fixture_repository() -> Result<TempDir> {
     let directory = TempDir::new()?;
@@ -910,6 +912,8 @@ async fn local_usage_repository_identity_is_read_only_and_never_echoes_paths() -
             codex_core::usage_repository_id(path)
         );
         assert_eq!(response.format_version, 3);
+        assert_eq!(response.worktree_attribution_version, 1);
+        assert_eq!(response.worktree_key.is_some(), path == repository.path());
         assert!(!serde_json::to_string(&response)?.contains(path.to_str().unwrap()));
     }
     let id = server
@@ -1256,7 +1260,7 @@ async fn local_usage_summary_rejects_unsupported_versions_and_unstable_paginatio
     for params in [
         json!({"contractVersion":99}),
         json!({"recordLimit":51}),
-        json!({"worktreeKeys":[]}),
+        json!({"worktreeKeys":["/private/raw-checkout"],"repositoryKey":"repo","fromAt":1,"toAt":2}),
         json!({"includeReview":true}),
         json!({"repositoryId":"repo-a","threadId":"thread-a"}),
         json!({"fromAt":2,"toAt":1}),
@@ -1275,6 +1279,7 @@ async fn local_usage_summary_rejects_unsupported_versions_and_unstable_paginatio
         assert_eq!(error.error.code, INVALID_PARAMS_ERROR_CODE);
         assert!(!serde_json::to_string(&error)?.contains(home.path().to_str().unwrap()));
         assert!(!serde_json::to_string(&error)?.contains("must-not-escape"));
+        assert!(!serde_json::to_string(&error)?.contains("private/raw-checkout"));
     }
     let id = server
         .send_request(

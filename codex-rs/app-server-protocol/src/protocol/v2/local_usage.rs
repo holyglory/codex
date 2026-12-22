@@ -23,6 +23,9 @@ pub struct LocalUsageAccountingCapability {
     /// Omitting review and detail pages reads only the published token projection.
     #[serde(default)]
     pub supports_token_headlines: bool,
+    /// Version 1 accepts opaque checkout keys and explicit unassigned history.
+    #[serde(default)]
+    pub worktree_attribution_version: u32,
     #[serde(default)]
     pub snapshot_retention_ms: u32,
 }
@@ -58,12 +61,13 @@ pub struct LocalUsageSummaryParams {
     /// Explicit authority declarations; at most 256, never persisted by this RPC.
     #[ts(optional = nullable)]
     pub work_context_bindings: Option<Vec<LocalUsageWorkContextBinding>>,
-    /// Reserved compatibility selector; non-null is rejected until captured.
+    /// A set of opaque keys from repositoryIdentity. An empty set selects no checkouts.
     #[ts(optional = nullable)]
     pub worktree_keys: Option<Vec<String>>,
-    /// Compatibility flag, meaningful only alongside a worktree selector.
-    #[serde(default)]
-    pub include_unassigned: bool,
+    /// Include observations with no recorded checkout. Defaults to true when
+    /// worktreeKeys is omitted and false when a set is supplied.
+    #[ts(optional = nullable)]
+    pub include_unassigned: Option<bool>,
     #[serde(default)]
     /// False with no detail pages selects exact published token headlines;
     /// counts, costs, timing, lifecycle, context, and work attribution are deferred.
@@ -168,6 +172,10 @@ pub struct LocalUsageRepositoryIdentityResponse {
     pub source: String,
     pub repository_id: Option<String>,
     pub format_version: u32,
+    /// Identifies a verified local checkout independently of branch or HEAD.
+    pub worktree_key: Option<String>,
+    #[serde(default)]
+    pub worktree_attribution_version: u32,
 }
 
 /// Out-of-band assignment control. Send only on an explicit job switch.

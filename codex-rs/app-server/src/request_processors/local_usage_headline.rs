@@ -13,7 +13,6 @@ use codex_app_server_protocol::LocalUsageSummaryParams;
 use codex_app_server_protocol::LocalUsageSummaryResponse;
 use codex_usage::Freshness;
 use codex_usage::TimeRange;
-use codex_usage::UsageFilter;
 use codex_usage::UsageHeadlineReader;
 use codex_usage::UsageHeadlineSnapshot;
 use codex_usage::UsageHeadlineTotals;
@@ -47,12 +46,7 @@ pub(super) fn read(
             .map_err(|_| invalid_params("invalid local usage time range"))?,
         None => TimeRange::all(),
     };
-    let filter = UsageFilter {
-        account_id: params.account_id.clone(),
-        repository_id: params.repository_id.clone(),
-        thread_id: params.thread_id.clone(),
-        ..Default::default()
-    };
+    let filter = super::local_usage_processor::usage_filter(&params);
     let headline = view
         .reader
         .report(range, &filter)
@@ -86,6 +80,8 @@ pub(super) fn read(
     };
     let totals = headline.totals;
     let mut report = report(&params, &totals, source);
+    super::local_usage_processor::record_worktree_filters(&mut report, &filter);
+    report["coverage"]["worktrees"] = json!("deferred");
     if let Some(hours) = headline.provider_token_hours {
         report["providerTokenHours"] = json!(hours);
     }

@@ -19,6 +19,19 @@
     },
     "source": {
       "type": "string"
+    },
+    "worktreeAttributionVersion": {
+      "default": 0,
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "worktreeKey": {
+      "description": "Identifies a verified local checkout independently of branch or HEAD.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [

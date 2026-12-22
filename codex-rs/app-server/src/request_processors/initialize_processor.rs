@@ -240,6 +240,7 @@ impl InitializeRequestProcessor {
                     supports_work_context_bindings: true,
                     supports_workstream_outcomes: true,
                     supports_token_headlines: true,
+                    worktree_attribution_version: codex_usage::WORKTREE_ATTRIBUTION_VERSION,
                     snapshot_retention_ms: 5_000,
                 },
             ),

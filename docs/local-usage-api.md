@@ -17,6 +17,7 @@ or requests an account credential.
   "supportsWorkContextBindings": true,
   "supportsWorkstreamOutcomes": true,
   "supportsTokenHeadlines": true,
+  "worktreeAttributionVersion": 1,
   "snapshotRetentionMs": 5000
 }
 ```
@@ -58,11 +59,9 @@ backlog appears in snapshot freshness and pending entries; it does not make
 measurements at the published prefix inexact. A boundary bisecting a retired
 aggregate returns unavailable rather than an invented exact total.
 Reviews and detail pages require finite `fromAtMs` and `toAtMs` bounds.
-Combined identity filters also require a finite range.
+Combining account, repository and thread filters also requires a finite range.
 `schemaVersion`, `repositoryKey`, `fromAt`, and `toAt` are accepted aliases for
-`contractVersion`, `repositoryId`, `fromAtMs`, and `toAtMs` respectively. Non-null
-`worktreeKeys` is rejected because this producer has no worktree-selection
-source. The legacy `includeUnassigned` flag has no effect without that selector.
+`contractVersion`, `repositoryId`, `fromAtMs`, and `toAtMs` respectively.
 `workstreamId` selects only `review.outcomes`: totals and rows include that
 stream plus explicitly unattributed unknown-stream work. Known other streams
 are excluded. Repository `report`, native `summary`, and top-level review totals
@@ -224,11 +223,46 @@ identity conflicts, journal late facts, cache expiry, and isolated IPC latency.
 actual app-server RPC response from isolated synthetic test data. Its capture
 and revision timestamps are test-run metadata, not production usage evidence.
 
+## Checkout selection
+
 `localUsage/repositoryIdentity` accepts `{contractVersion: 1, path: <local absolute
-path>}` and uses the same read-only native identity helper as capture. It returns
-`{contractVersion: 1, source: "usage-v2", repositoryId: <opaque ID or null>,
-formatVersion: 3}`. The path is private input and never appears in response or
-error. Linked worktrees share the validated Git common-directory identity.
+path>}` and uses the same read-only lookup as operation capture. It returns
+`contractVersion: 1`, `source: "usage-v2"`, `formatVersion: 3`,
+`worktreeAttributionVersion: 1` and two nullable opaque fields. Linked worktrees
+share a `repositoryId` and each checkout has its own `worktreeKey`. Separate
+clones have distinct repository IDs. Changing branch or HEAD preserves the
+checkout key. Recreating the Git administration directory changes it.
+Paths stay private. A missing or unverifiable checkout identity, including an
+unavailable directory birth time, leaves the checkout unassigned. Historical
+observations without a key stay unassigned.
+
+`localUsage/summary` intersects checkout selection with the other filters.
+Pass up to 1,024 keys from the same producer. Duplicate keys count once.
+
+| `worktreeKeys` | `includeUnassigned` | Included usage |
+|---|---|---|
+| omitted or null | omitted, null or true | All usage in scope |
+| omitted or null | false | Every recorded checkout |
+| one or more keys | omitted, null or false | The specified checkouts |
+| one or more keys | true | The specified checkouts and unassigned usage |
+| `[]` | true | Unassigned usage only |
+| `[]` | omitted, null or false | Empty selection |
+
+Verify `report.worktreeAttributionVersion: 1` and the effective
+`report.filters.worktreeKeys` (sorted and deduplicated, or null) and
+`report.filters.includeUnassigned` on both projections. Token headlines
+apply the selection to published measurements and defer operation counts
+and checkout breakdowns with `report.coverage.worktrees: "deferred"`.
+
+Rich finite repository and checkout reports include `report.worktrees` with
+`worktreeKey`, `repositoryKey`, a path-free `label`, `operationCount`,
+`modelRequestCount`, `toolCount`, nullable `totalTokens` and
+`unknownTokenObservations` per observed checkout. Missing or incomplete
+provider totals stay null. `report.worktreeCoverage` counts the selected
+facts in `assignedOperationCount`, `unassignedOperationCount`,
+`assignedTokenObservationCount` and `unassignedTokenObservationCount`.
+Detail records carry `worktree_key` where captured. Continue pagination
+with the same selection and `expectedSnapshot`.
 
 For real cross-component acceptance, `CODEX_USAGE_API_FIXTURE_DIR` exports an
 isolated synthetic store without a sidecar, plus private `fixture-info.json`,
