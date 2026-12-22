@@ -94,16 +94,22 @@ impl LivePrefixes {
     /// Include fresh index I/O and every marker pin in the timed open.
     /// A concurrent append can still extend or invalidate this prefix.
     pub(crate) fn install(&self, reader: &crate::UsageReader) -> Result<()> {
+        use super::super::pins;
+
         if reader.root != self.replay.source {
             return Err(invalid("candidate reader does not match the live source"));
         }
         let mut live = Self::pin_live(&reader.root)?;
+        let budget = pins::inherited_limit()
+            .map(pins::lease_budget)
+            .ok_or_else(|| invalid("missing candidate descriptor limit"))?;
         for entry in self.prefixes.values() {
             let pin = entry
                 .run
                 .pin(self.replay.directory.path())
+                .and_then(|pin| pins::admit(pin, budget))
                 .ok_or_else(|| invalid("candidate prefix changed during pin"))?;
-            live.pins.push(std::sync::Arc::new(pin));
+            live.pins.push(pin);
         }
         live.index.chat_prefixes.clone_from(&self.prefixes);
         live.index.replay = Some(std::sync::Arc::clone(&self.replay));

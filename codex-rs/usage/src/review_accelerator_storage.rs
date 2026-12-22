@@ -15,7 +15,9 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::Index;
+use super::Pin;
 use super::observations;
+use super::pins;
 use super::prefix;
 use crate::Result;
 use crate::TimeRange;
@@ -94,12 +96,12 @@ impl Run {
         (Stamp::read(&root.join("segments").join(&self.file)).ok()? == self.data).then_some(pin)
     }
 
-    /// Read through this request's fresh marker handle while it is locked.
-    /// A retained reader pin can share a file offset with another request.
-    pub(super) fn pin_sources(&self, root: &Path) -> Option<(File, Vec<String>)> {
+    /// Validate through this request's fresh, locked handle. Share the
+    /// lock only after reading so concurrent requests never share offsets.
+    pub(super) fn pin_sources(&self, root: &Path) -> Option<(Pin, Vec<String>)> {
         let pin = self.pin(root)?;
         let sources = self.read_sources(&pin).ok()?;
-        Some((pin, sources))
+        Some((pins::share(pin)?, sources))
     }
 
     pub(super) fn sources(&self, root: &Path) -> Result<Vec<String>> {

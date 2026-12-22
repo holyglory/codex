@@ -1,13 +1,13 @@
 //! Exclude token aliases only when they cannot name a live operation in
 //! any partition of the pinned descriptor. The journal is joined separately.
 use std::collections::HashSet;
-use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
 use super::Descriptor;
 use super::Index;
+use super::Pin;
 use super::Selection;
 use super::blocks::read_markers;
 use super::proof::KeyRows;
@@ -33,7 +33,7 @@ const MAX_TAIL_FILES: usize = 16;
 const MAX_TAIL_KEYS: usize = 4 * REVIEW_PARTITION_SIZE as usize;
 
 impl Proof {
-    fn addresses(&self, root: &Path) -> Option<(File, Vec<String>)> {
+    fn addresses(&self, root: &Path) -> Option<(Pin, Vec<String>)> {
         if !self.covers(i64::MAX) {
             return None;
         }
@@ -173,7 +173,7 @@ impl Index {
 
 pub(crate) struct OperationFilter<'a> {
     root: &'a Path,
-    groups: Vec<(&'a Proof, File)>,
+    groups: Vec<(&'a Proof, Pin)>,
     tail: HashSet<u64>,
 }
 

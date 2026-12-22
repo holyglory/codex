@@ -3,7 +3,6 @@
 //! list that timing-only scans can skip. Journal and classification overlays
 //! are always applied at read time.
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -11,6 +10,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::Index;
+use super::Pin;
 use super::Run;
 use super::Selection;
 use super::storage;
@@ -60,7 +60,7 @@ fn matches(source: &Run, run: &Run) -> bool {
     source.rows == run.rows && source.first == run.first && source.last == run.last
 }
 
-fn pin(root: &Path, source: &str, run: &Run) -> Option<File> {
+fn pin(root: &Path, source: &str, run: &Run) -> Option<Pin> {
     let (pin, sources) = run.pin_sources(root)?;
     (sources == [source]).then_some(pin)
 }
@@ -69,7 +69,7 @@ fn pin(root: &Path, source: &str, run: &Run) -> Option<File> {
 pub(super) struct Inputs {
     root: PathBuf,
     runs: BTreeMap<String, Run>,
-    pins: OnceLock<Option<Vec<File>>>,
+    pins: OnceLock<Option<Vec<Pin>>>,
 }
 
 impl Inputs {

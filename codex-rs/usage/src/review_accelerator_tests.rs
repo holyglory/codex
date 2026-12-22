@@ -1,4 +1,6 @@
 use std::fs;
+use std::fs::File;
+use std::sync::Arc;
 
 use pretty_assertions::assert_eq;
 
@@ -613,6 +615,17 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     #[cfg(unix)]
     let mut peers = {
         let held = leased.review_index.as_ref().unwrap().get().unwrap();
+        // The selection predates the lease. Its primary and its lazy
+        // supplement must already be using the same two locked markers.
+        for file in [&first.contributions[0], &projected[0]] {
+            let (_, lock) = held
+                .index
+                .runs()
+                .zip(&held.pins)
+                .find(|(run, _)| &run.file == file)
+                .unwrap();
+            assert!(Arc::strong_count(lock) > 1);
+        }
         // Watch the directories and their entries for chmod, including
         // mode-preserving writes that a permission check cannot distinguish.
         #[cfg(target_os = "linux")]
@@ -631,7 +644,14 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         for _ in 0..3 {
             let peer = UsageReader::open_for_review(directory.path())?;
             let sources = crate::report_sources::Sources::for_window(&peer, later, &another)?;
-            assert!(sources.clustered.is_some());
+            let selected = sources.clustered.as_ref().unwrap();
+            assert!(!selected.pins.is_empty());
+            assert!(
+                selected
+                    .pins
+                    .iter()
+                    .all(|pin| held.pins.iter().any(|other| Arc::ptr_eq(pin, other)))
+            );
             let shared = peer.review_index.as_ref().unwrap().get().unwrap();
             assert_eq!(held.pins.len(), shared.pins.len());
             assert!(

@@ -16,9 +16,11 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::Fragment;
+use super::Pin;
 use super::Run;
 use super::Selection;
 use super::blocks::read_ordered;
+use super::pins;
 use super::storage;
 use crate::Result;
 use crate::UsageReader;
@@ -61,7 +63,7 @@ pub(super) struct Proof {
 
 pub(super) struct Selected {
     proof: Proof,
-    _pin: File,
+    _pin: Pin,
 }
 
 #[derive(Clone, Copy)]
@@ -301,7 +303,7 @@ impl Proof {
         for fragment in tail {
             self.through = self.through.min(fragment.min_observed_at_ms);
         }
-        let pin = self.filter.pin(root)?;
+        let pin = pins::share(self.filter.pin(root)?)?;
         Some(Selected {
             proof: self,
             _pin: pin,

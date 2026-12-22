@@ -15,6 +15,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::Index;
+use super::Pin;
 use super::Run;
 use super::Selection;
 use super::storage;
@@ -218,7 +219,7 @@ pub(super) fn read_markers<'a, T: Sync, U: Send>(
 pub(crate) struct Blocks<'a> {
     root: &'a Path,
     thread: &'a str,
-    files: Vec<(&'a Run, File)>,
+    files: Vec<(&'a Run, Pin)>,
 }
 
 impl Blocks<'_> {

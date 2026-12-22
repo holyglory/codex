@@ -3,13 +3,7 @@
 //! of its original inputs or none, even across a concurrent compaction.
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::Mutex;
-#[cfg(unix)]
-use std::sync::Weak;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -36,6 +30,8 @@ mod measurements;
 mod observations;
 #[path = "review_accelerator_operations.rs"]
 mod operations;
+#[path = "review_accelerator_pins.rs"]
+mod pins;
 #[path = "review_accelerator_prefix.rs"]
 mod prefix;
 #[path = "review_accelerator_proof.rs"]
@@ -49,6 +45,7 @@ mod timeline;
 mod warm;
 
 pub(crate) use maintenance::maintain;
+use pins::Pin;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use prefix::tests::LivePrefixes;
 #[cfg(test)]
@@ -121,7 +118,7 @@ impl Prefix {
 pub(crate) struct Selection {
     pub(crate) operations: Vec<String>,
     pub(crate) contributions: Vec<String>,
-    pins: Vec<File>,
+    pins: Vec<Pin>,
     contribution_tail: Option<ContributionTail>,
     operation_proofs: Vec<proof::Proof>,
     measurements: measurements::Inputs,
@@ -151,7 +148,7 @@ fn reconcile<'a>(
     root: &Path,
     runs: &mut Vec<Run>,
     available: impl Iterator<Item = &'a str>,
-    pins: &mut Vec<File>,
+    pins: &mut Vec<Pin>,
 ) -> HashSet<&'a str> {
     let mut remaining = available.collect::<HashSet<_>>();
     runs.retain(|run| {
@@ -187,7 +184,7 @@ impl Index {
         &mut self,
         root: &Path,
         partitions: &'a [ReviewPartition],
-        pins: &mut Vec<File>,
+        pins: &mut Vec<Pin>,
     ) -> HashSet<&'a str> {
         reconcile(
             root,
@@ -201,7 +198,7 @@ impl Index {
         &mut self,
         root: &Path,
         fragments: &[Fragment],
-        pins: &mut Vec<File>,
+        pins: &mut Vec<Pin>,
     ) -> Vec<Fragment> {
         let remaining = reconcile(
             root,
@@ -220,11 +217,11 @@ impl Index {
         &self,
         root: &Path,
         pages: &[String],
-        pins: &mut Vec<File>,
+        pins: &mut Vec<Pin>,
     ) -> Option<Vec<Fragment>> {
         let tail = self.prefix.as_ref()?.remaining(root, pages)?;
         for run in &self.contributions {
-            pins.push(run.pin(root)?);
+            pins.push(pins::share(run.pin(root)?)?);
         }
         Some(tail)
     }
@@ -256,70 +253,12 @@ impl Index {
 /// lazy supplements and ID filters, until the reader releases its snapshot.
 pub(crate) struct PinnedIndex {
     index: Index,
-    pins: Vec<Arc<File>>,
+    pins: Vec<Pin>,
 }
 
 // Each fully indexed input needs a primary, a supplement and a block
 // marker. Leave room for proofs and chat prefixes as history grows.
 const MAX_PINS: usize = 768;
-#[cfg(unix)]
-const MAX_SHARED_PINS: usize = 2_048;
-
-impl PinnedIndex {
-    fn retain(root: &Path, index: Index) -> Option<Self> {
-        let count = index.runs().count();
-        if count > MAX_PINS {
-            return None;
-        }
-        // Only live readers own locks. Leave at least half the inherited
-        // descriptors for active queries, their independent pins and IPC.
-        #[cfg(unix)]
-        static LIVE: Mutex<BTreeMap<(u64, u64), Weak<File>>> = Mutex::new(BTreeMap::new());
-        #[cfg(unix)]
-        let budget = {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: getrlimit writes the current limits into our stack value.
-            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == -1 {
-                return None;
-            }
-            let budget = usize::try_from(limit.rlim_cur / 2)
-                .unwrap_or(usize::MAX)
-                .min(MAX_SHARED_PINS);
-            if count > budget {
-                return None;
-            }
-            LIVE.lock().ok()?.retain(|_, pin| pin.strong_count() != 0);
-            budget
-        };
-        let mut pins = Vec::with_capacity(count);
-        for run in index.runs() {
-            crate::read_cancel::check().ok()?;
-            // Revalidate both stamps and acquire the shared lock first.
-            // Coalesce only identical open markers, never a reused path.
-            let pin = Arc::new(run.pin(root)?);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let marker = pin.metadata().ok()?;
-                let key = (marker.dev(), marker.ino());
-                let mut live = LIVE.lock().ok()?;
-                if let Some(existing) = live.get(&key).and_then(Weak::upgrade) {
-                    pins.push(existing);
-                    continue;
-                }
-                if live.len() >= budget {
-                    return None;
-                }
-                live.insert(key, Arc::downgrade(&pin));
-            }
-            pins.push(pin);
-        }
-        Some(Self { index, pins })
-    }
-}
 
 impl std::fmt::Debug for PinnedIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
