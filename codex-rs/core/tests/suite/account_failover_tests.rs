@@ -1068,8 +1068,13 @@ async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
             // Only the rejected profile may be rechecked. Its ordinary
             // admission probe initially permits this turn.
             let calls = AtomicUsize::new(0);
-            let confirm = drift && !matches!(case,
-                "premium-drift-created" | "premium-drift-no-window" | "premium-drift-two-seconds");
+            let confirm = drift
+                && !matches!(
+                    case,
+                    "premium-drift-created"
+                        | "premium-drift-no-window"
+                        | "premium-drift-two-seconds"
+                );
             Mock::given(method("GET"))
                 .and(path("/backend-api/wham/usage"))
                 .and(header("chatgpt-account-id", "a-workspace"))
@@ -1134,7 +1139,9 @@ async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
                 "premium-reset-conflict" => error["resets_at"] = json!(2000000001),
                 "premium-drift-two-seconds" => error["resets_at"] = json!(1999999998),
                 "premium-drift-no-window" => error["limit_window_minutes"] = Value::Null,
-                "premium-drift-created" => rejection.push(responses::ev_response_created("started")),
+                "premium-drift-created" => {
+                    rejection.push(responses::ev_response_created("started"))
+                }
                 "premium-workspace-limit" => {
                     headers["x-codex-rate-limit-reached-type"] =
                         json!("workspace_member_usage_limit_reached");

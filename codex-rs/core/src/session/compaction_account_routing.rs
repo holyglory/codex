@@ -44,7 +44,10 @@ impl Session {
         let rejected = match error.details() {
             CodexErrorDetails::UsageLimitReached(limit) => {
                 streak.reset();
-                self.record_usage_limit_rejection(turn, limit).await
+                self.record_usage_limit_rejection(
+                    turn, limit, /*unaccepted_sampling_account*/ None,
+                )
+                .await
             }
             CodexErrorDetails::ServerOverloaded => streak.reached_threshold(),
             _ => {

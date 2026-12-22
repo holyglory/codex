@@ -751,9 +751,15 @@ pub(crate) async fn run_turn(
                     .await
                     && !response_progress.output_started()
             } else if let CodexErrorDetails::UsageLimitReached(limit) = error.details() {
-                sess.record_usage_limit_rejection(&turn_context, limit)
-                    .await
-                    && !response_progress.blocks_account_switch(error)
+                let can_switch = !response_progress.blocks_account_switch(error);
+                Box::pin(sess.record_usage_limit_rejection(
+                    &turn_context,
+                    limit,
+                    client_session.local_profile_id().filter(|_| can_switch),
+                ))
+                .or_cancel(&cancellation_token)
+                .await?
+                    && can_switch
             } else {
                 !response_progress.blocks_account_switch(error)
                     && sess.record_model_access_rejection(
