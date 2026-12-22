@@ -91,10 +91,12 @@ fn job_totals_survive_hourly_lifetime_restart_and_resumed_work() {
     bind(home.path(), "a", /*sequence*/ 1);
     let mut a = started("a", DAY, "active").with_account("account-a");
     a.response_id = Some("response-a".into());
+    a.worktree_key = Some("checkout-a".into());
     let mut a_token = token("a-token", DAY + 500, "active", /*input*/ 10)
         .with_operation("provider-a")
         .with_account("account-a");
     a_token.response_id = a.response_id.clone();
+    a_token.worktree_key.clone_from(&a.worktree_key);
     capture(&root, vec![a.clone(), finished(&a), a_token]);
     bind(home.path(), "b", /*sequence*/ 2);
     let b = started("b", 2 * DAY, "active").with_account("account-a");
@@ -190,6 +192,38 @@ fn job_totals_survive_hourly_lifetime_restart_and_resumed_work() {
         )
         .expect("lifetime buckets");
     assert_eq!(lifetime_rows, 2);
+    for (keys, include_unassigned, input, provider) in [
+        (None, false, -4, 11),
+        (Some(Default::default()), true, 20, 21),
+    ] {
+        let selection = UsageFilter {
+            worktree_keys: keys,
+            include_unassigned: Some(include_unassigned),
+            ..filter.clone()
+        };
+        let reader = UsageReader::open_at(&root).expect("checkout restart");
+        let window = reader
+            .prepare_window(TimeRange::all(), &selection)
+            .expect("retained checkout");
+        let mut report = window.performance_review().expect("retained facts");
+        window
+            .add_worktree_summary(&mut report)
+            .expect("retained breakdown");
+        assert_eq!(
+            window.summary().expect("signed totals")["inputTokens"],
+            input
+        );
+        assert_eq!(report["tokens"][0]["exactTokens"], provider);
+        assert_eq!(
+            report["worktreeCoverage"],
+            json!({
+                "assignedOperationCount":u64::from(!include_unassigned),
+                "assignedTokenObservationCount":u64::from(!include_unassigned),
+                "unassignedOperationCount":u64::from(include_unassigned),
+                "unassignedTokenObservationCount":u64::from(include_unassigned),
+            })
+        );
+    }
     assert_eq!(
         totals(
             &UsageReader::open_at(&root).expect("lifetime restart"),
@@ -422,7 +456,7 @@ fn old_v3_missing_columns_and_terminal_first_late_starts_remain_unattributed() {
     );
     let old_file = "old-v3-operations.parquet";
     write_query(&connection, &root, old_file, &format!(
-        "SELECT * EXCLUDE(work_native_project_id,workstream_id,work_outcome_id,work_binding_start_sequence) FROM {source}"))
+        "SELECT * EXCLUDE(work_native_project_id,workstream_id,work_outcome_id,work_binding_start_sequence,worktree_key) FROM {source}"))
         .expect("legacy operation schema");
     projection.partitions[0].file = old_file.into();
     let files = projection
@@ -437,7 +471,7 @@ fn old_v3_missing_columns_and_terminal_first_late_starts_remain_unattributed() {
         &root,
         old_file,
         &format!(
-            "SELECT * EXCLUDE(work_native_project_id,workstream_id,work_outcome_id) FROM {source}"
+            "SELECT * EXCLUDE(work_native_project_id,workstream_id,work_outcome_id,worktree_key) FROM {source}"
         ),
     )
     .expect("legacy contribution schema");
@@ -450,6 +484,19 @@ fn old_v3_missing_columns_and_terminal_first_late_starts_remain_unattributed() {
     manifest.review_projection_file = Some("old-v3-projection.json".into());
     store.save(&manifest).expect("publish legacy fixture");
     let reader = UsageReader::open_at(&root).expect("legacy restart");
+    let unassigned = UsageFilter {
+        worktree_keys: Some(Default::default()),
+        include_unassigned: Some(true),
+        ..Default::default()
+    };
+    let mut report = json!({});
+    reader
+        .prepare_window(TimeRange::all(), &unassigned)
+        .expect("old checkout columns")
+        .add_worktree_summary(&mut report)
+        .expect("legacy coverage");
+    assert_eq!(report["worktrees"], json!([]));
+    assert_eq!(report["worktreeCoverage"]["unassignedOperationCount"], 2);
     assert_eq!(
         totals(&reader, &UsageFilter::default()),
         vec![json!({"project":null,

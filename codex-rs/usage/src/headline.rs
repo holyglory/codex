@@ -208,36 +208,15 @@ impl UsageHeadlineReader {
         .map_err(query_error)?;
         let _registration = crate::read_cancel::register(&connection)?;
         let path = data_path(&self.root, &self.descriptor.data_file)?;
-        let mut predicates = Vec::new();
-        for (column, value) in [
-            ("account_id", &filter.account_id),
-            ("thread_id", &filter.thread_id),
-            ("repository_id", &filter.repository_id),
-            ("model", &filter.model),
-        ] {
-            if let Some(value) = value {
-                predicates.push(format!("{column} = {}", quoted(value)));
-            }
-        }
-        if let Some(threads) = &filter.thread_ids {
-            predicates.push(if threads.is_empty() {
-                "false".into()
-            } else {
-                format!(
-                    "thread_id IN ({})",
-                    threads
-                        .iter()
-                        .map(|id| quoted(id))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            });
-        }
-        predicates.push(format!("last_at_ms >= {start} AND first_at_ms < {end}"));
+        let source = format!("read_parquet({})", quoted(&path.to_string_lossy()));
+        let source = if filter.filters_worktrees() {
+            crate::review_storage::with_worktree_column(&source)
+        } else {
+            source
+        };
         let source = format!(
-            "read_parquet({}) WHERE {}",
-            quoted(&path.to_string_lossy()),
-            predicates.join(" AND ")
+            "{source} r WHERE last_at_ms >= {start} AND first_at_ms < {end} AND {}",
+            crate::report_query::dimension_predicate(filter)
         );
         // Keep sums wide until the final conversion. Signed corrections in
         // different hours can offset one another in the exact period total.

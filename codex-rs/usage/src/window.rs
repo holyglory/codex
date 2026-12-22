@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::BoundOperationEffort;
 use crate::BoundWorkEffort;
@@ -24,7 +27,28 @@ pub struct UsageWindow<'a> {
     query: ReportQuery,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
+struct WorktreeRow {
+    worktree_key: Option<String>,
+    repository_key: Option<String>,
+    label: Option<String>,
+    operation_count: u64,
+    model_request_count: u64,
+    tool_count: u64,
+    total_tokens: Option<u64>,
+    unknown_token_observations: u64,
+    #[serde(skip_serializing)]
+    observations: u64,
+}
+
 impl UsageReader {
+    pub(crate) fn exact_token_window(&self, range: TimeRange) -> bool {
+        self.manifest.unapplied_retention_corrections == 0
+            && self.manifest.unapplied_retention_records == 0
+            && (range == TimeRange::all() || self.manifest.retired_review_contributions == 0)
+    }
+
     /// Prepare one immutable report view for related finite-window reads.
     pub fn prepare_window<'a>(
         &'a self,
@@ -60,6 +84,64 @@ impl UsageWindow<'_> {
     pub fn performance_review(&self) -> Result<Value> {
         self.reader
             .review_from_query(self.range, self.filter, &self.query)
+    }
+
+    /// Attach checkout counts to finite repository and checkout reports.
+    /// Use the same selected operations and corrected measurements as the
+    /// report, including the weights of retained aggregates.
+    pub fn add_worktree_summary(&self, report: &mut Value) -> Result<()> {
+        if self.filter.repository_id.is_none() && !self.filter.filters_worktrees() {
+            return Ok(());
+        }
+        let operations = &self.query.operation_statistics;
+        let contributions = &self.query.contributions;
+        let token = crate::review_aggregate::TOKEN_PREDICATE;
+        let exact = self.reader.exact_token_window(self.range);
+        let sql = format!(
+            "WITH facts AS (
+                SELECT repository_id,worktree_key,kind,operation_count,
+                       0::UBIGINT observations,NULL::UBIGINT tokens,0::UBIGINT unknowns
+                FROM ({operations}) WHERE kind <> 'wait'
+                UNION ALL
+                SELECT repository_id,worktree_key,NULL,0,COALESCE(observation_count,1),
+                       provider_total_tokens,COALESCE(provider_total_unknowns,
+                           IF(provider_total_tokens IS NULL,COALESCE(observation_count,1),0))
+                FROM ({contributions}) WHERE {token}
+            )
+            SELECT worktree_key,
+                   IF(worktree_key IS NULL, NULL, repository_id) AS repository_key,
+                   'Checkout ' || right(worktree_key, 8) AS label,
+                   sum(operation_count)::UBIGINT AS operation_count,
+                   sum(IF(kind='model_request',operation_count,0))::UBIGINT AS model_request_count,
+                   sum(IF(kind='tool',operation_count,0))::UBIGINT AS tool_count,
+                   IF({exact} AND sum(unknowns)=0, sum(tokens)::UBIGINT, NULL) AS total_tokens,
+                   sum(unknowns)::UBIGINT AS unknown_token_observations,
+                   sum(observations)::UBIGINT AS observations
+            FROM facts GROUP BY ALL ORDER BY worktree_key"
+        );
+        let rows = crate::review_storage::query_rows::<WorktreeRow>(
+            &self.query.connection,
+            &sql,
+            /*max_rows*/ 4096,
+        )?;
+        let mut assigned = Vec::new();
+        let mut operations = [0_u64; 2];
+        let mut observations = [0_u64; 2];
+        for row in rows {
+            let has_key = row.worktree_key.is_some();
+            let index = usize::from(has_key);
+            operations[index] += row.operation_count;
+            observations[index] += row.observations;
+            if has_key {
+                assigned.push(row);
+            }
+        }
+        report["worktrees"] = serde_json::to_value(assigned)?;
+        report["worktreeCoverage"] = json!({
+            "assignedOperationCount":operations[1],"unassignedOperationCount":operations[0],
+            "assignedTokenObservationCount":observations[1],"unassignedTokenObservationCount":observations[0]
+        });
+        Ok(())
     }
 
     /// Read sparse work assignments, preserving exceptional declarations.

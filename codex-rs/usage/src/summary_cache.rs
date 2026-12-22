@@ -4,7 +4,6 @@
 //! journal frontier. A publisher advance therefore creates a new key without
 //! needing to synchronously walk or invalidate older entries; the bounded LRU
 //! keeps week-long Codex processes from accumulating unbounded report data.
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -27,11 +26,7 @@ struct Key {
     pending_corrections: usize,
     start_ms: i64,
     end_ms: i64,
-    account_id: Option<String>,
-    thread_id: Option<String>,
-    thread_ids: Option<BTreeSet<String>>,
-    repository_id: Option<String>,
-    model: Option<String>,
+    filter: UsageFilter,
 }
 
 #[derive(Default)]
@@ -140,11 +135,7 @@ impl Key {
             pending_corrections,
             start_ms: range.start_ms(),
             end_ms: range.end_ms(),
-            account_id: filter.account_id.clone(),
-            thread_id: filter.thread_id.clone(),
-            thread_ids: filter.thread_ids.clone(),
-            repository_id: filter.repository_id.clone(),
-            model: filter.model.clone(),
+            filter: filter.clone(),
         }
     }
 }

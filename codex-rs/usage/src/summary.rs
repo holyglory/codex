@@ -297,7 +297,7 @@ impl UsageReader {
 }
 
 fn count_scope(filter: &UsageFilter) -> Option<ReviewCountScope> {
-    if filter.model.is_some() || filter.thread_ids.is_some() {
+    if filter.model.is_some() || filter.thread_ids.is_some() || filter.filters_worktrees() {
         return None;
     }
     match (&filter.account_id, &filter.repository_id, &filter.thread_id) {
@@ -357,12 +357,13 @@ fn matches_filter(state: &ReviewOperation, filter: &UsageFilter) -> bool {
         wanted
             .as_ref()
             .is_none_or(|wanted| actual.as_ref() == Some(wanted))
-    }) && filter.thread_ids.as_ref().is_none_or(|threads| {
-        state
-            .thread_id
-            .as_ref()
-            .is_some_and(|id| threads.contains(id))
-    })
+    }) && filter.matches_worktree(state.worktree_key.as_deref())
+        && filter.thread_ids.as_ref().is_none_or(|threads| {
+            state
+                .thread_id
+                .as_ref()
+                .is_some_and(|id| threads.contains(id))
+        })
 }
 
 fn counts_from_query(query: &ReportQuery) -> Result<ReviewCounts> {

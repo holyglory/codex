@@ -164,6 +164,7 @@ impl UsageStore {
             && self.memory.tail().is_empty()
             && self.memory.pending_corrections().is_empty()
             && filter.model.is_none()
+            && !filter.filters_worktrees()
             && filter.thread_ids.is_none()
         {
             if let Some(account) = filter.account_id.as_deref()
@@ -378,6 +379,7 @@ impl UsageStore {
 
 fn needs_duckdb_query(range: TimeRange, filter: &UsageFilter) -> bool {
     range != TimeRange::all()
+        || filter.filters_worktrees()
         || filter.thread_ids.is_some()
         || filter.model.is_some()
         || (filter.account_id.is_some() && filter.thread_id.is_some())

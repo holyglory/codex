@@ -72,6 +72,7 @@ fn published_tokens_preserve_provider_unknowns_signed_corrections_and_exact_mill
     let journal = UsageJournal::new(root.join("events.jsonl"));
     let mut first = observation("first", /*at_ms*/ 1_000, Some(9_007_199_254_740_993));
     first.cache_write_input_tokens = Some(9_007_199_254_740_995);
+    first.worktree_key = Some("checkout-a".into());
     journal.append_record(first.clone()).expect("capture");
     let mut child = observation("child", /*at_ms*/ 1_001, None);
     child.thread_id = Some("child".into());
@@ -110,6 +111,21 @@ fn published_tokens_preserve_provider_unknowns_signed_corrections_and_exact_mill
         .expect("headline")
         .expect("exact window");
     assert_eq!(partial.totals.input_tokens, -2);
+    for (keys, tokens, unknowns) in [(None, -9, 0), (Some(Default::default()), 7, 1)] {
+        let selection = UsageFilter {
+            include_unassigned: Some(keys.is_some()),
+            worktree_keys: keys,
+            ..filter.clone()
+        };
+        let totals = reader
+            .totals(TimeRange::from_millis(0, 1_002).expect("range"), &selection)
+            .expect("checkout totals")
+            .expect("exact window");
+        assert_eq!(
+            (totals.input_tokens, totals.provider_total_unknowns),
+            (tokens, unknowns)
+        );
+    }
     assert_eq!(
         partial.provider_token_hours,
         Some(vec![UsageHeadlineHour {
@@ -238,9 +254,17 @@ fn incremental_reconciliation_survives_interruption_and_preserves_pinned_publica
         .expect("reader")
         .expect("old publication");
     let old_id = old.snapshot().snapshot_id.clone();
-    journal
-        .append_record(observation("two", /*at_ms*/ 1_001, Some(101)))
-        .expect("capture");
+    // Reopen a writer from before checkout capture. Its indexed rows have
+    // no checkout evidence and need no raw-file reload.
+    inventory_connection(&root)
+        .execute_batch(
+            "ALTER TABLE observations DROP COLUMN worktree_key;
+         ALTER TABLE rollups DROP COLUMN worktree_key;",
+        )
+        .expect("historical writer schema");
+    let mut second = observation("two", /*at_ms*/ 1_001, Some(101));
+    second.worktree_key = Some("checkout-b".into());
+    journal.append_record(second).expect("capture");
     let updated = publish(&root);
     let store = crate::ManifestStore::new(root.join("manifest.json"));
     // Validate even previously indexed names before retiring any files.
@@ -308,6 +332,21 @@ fn incremental_reconciliation_survives_interruption_and_preserves_pinned_publica
         assert!(parts[2].parse::<u128>().is_ok());
     }
     let filter = UsageFilter::default().for_thread("parent");
+    for (include_unassigned, expected) in [(false, 101), (true, 97)] {
+        let selection = UsageFilter {
+            worktree_keys: include_unassigned.then(Default::default),
+            include_unassigned: Some(include_unassigned),
+            ..filter.clone()
+        };
+        assert_eq!(
+            current
+                .totals(TimeRange::all(), &selection)
+                .expect("checkout totals")
+                .expect("exact")
+                .provider_total_tokens,
+            Some(expected)
+        );
+    }
     assert_eq!(
         old.totals(TimeRange::all(), &filter)
             .expect("old exact tokens")

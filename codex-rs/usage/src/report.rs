@@ -79,9 +79,7 @@ impl UsageReader {
             .total_cost()
             .cloned()
             .unwrap_or_else(crate::report_metrics::empty_cost);
-        let exact_token_window = self.manifest.unapplied_retention_corrections == 0
-            && self.manifest.unapplied_retention_records == 0
-            && (range == TimeRange::all() || self.manifest.retired_review_contributions == 0);
+        let exact_token_window = self.exact_token_window(range);
         let OperationFacets {
             operation_counts,
             operations,

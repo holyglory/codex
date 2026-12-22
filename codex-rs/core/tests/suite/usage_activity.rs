@@ -453,12 +453,14 @@ async fn deferred_declarations_do_not_stop_inference_and_replay_after_recovery()
         (
             &stopped.account_id,
             &stopped.repository_id,
+            &stopped.worktree_key,
             &stopped.turn_id,
             &stopped.agent_id
         ),
         (
             &started.account_id,
             &started.repository_id,
+            &started.worktree_key,
             &started.turn_id,
             &started.agent_id
         )
@@ -466,12 +468,15 @@ async fn deferred_declarations_do_not_stop_inference_and_replay_after_recovery()
     let mut filter = codex_usage::UsageFilter::default().for_account(account.id.to_string());
     if is_remote_test_environment() {
         assert_eq!(started.repository_id, None);
+        assert_eq!(started.worktree_key, None);
     } else {
         let repository = started
             .repository_id
             .clone()
             .context("span repository identity")?;
         filter = filter.for_repository(repository);
+        filter.worktree_keys =
+            Some([started.worktree_key.clone().context("local checkout")?].into());
     }
     let spans = codex_usage::UsageReader::open(home.path())?.page(
         codex_usage::TimeRange::all(),

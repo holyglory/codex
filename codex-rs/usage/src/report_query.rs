@@ -413,6 +413,7 @@ impl ReportQuery {
                     .repository_id
                     .as_ref()
                     .is_none_or(|id| state.repository_id.as_ref() == Some(id))
+                && filter.matches_worktree(state.worktree_key.as_deref())
                 && filter
                     .thread_id
                     .as_ref()
@@ -1409,6 +1410,21 @@ pub(crate) fn dimension_predicate(filter: &UsageFilter) -> String {
                     .join(", ")
             )
         });
+    }
+    if let Some(keys) = &filter.worktree_keys {
+        let keys = keys
+            .iter()
+            .map(|key| quoted(key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        predicates.push(match (keys.is_empty(), filter.includes_unassigned()) {
+            (true, true) => "r.worktree_key IS NULL".into(),
+            (true, false) => "false".into(),
+            (false, true) => format!("(r.worktree_key IN ({keys}) OR r.worktree_key IS NULL)"),
+            (false, false) => format!("r.worktree_key IN ({keys})"),
+        });
+    } else if !filter.includes_unassigned() {
+        predicates.push("r.worktree_key IS NOT NULL".into());
     }
     if predicates.is_empty() {
         "true".into()

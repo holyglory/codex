@@ -96,6 +96,8 @@ impl<'a> Timeline<'a> {
             model: None,
             repository_id: None,
             thread_ids: None,
+            worktree_keys: None,
+            include_unassigned: None | Some(true),
         } = filter
         else {
             return None;

@@ -483,11 +483,36 @@ pub struct UsageFilter {
     pub thread_ids: Option<BTreeSet<String>>,
     /// Restrict results to one repository identity.
     pub repository_id: Option<String>,
+    /// Exact checkout keys. None accepts all recorded keys, an empty set none.
+    pub worktree_keys: Option<BTreeSet<String>>,
+    /// Whether observations with no recorded checkout match this selection.
+    /// Defaults to true for an omitted set, false for an explicit set.
+    pub include_unassigned: Option<bool>,
     /// Restrict results to one model/provider label.
     pub model: Option<String>,
 }
 
 impl UsageFilter {
+    /// Resolve the omitted include-unassigned flag for this selection.
+    pub fn includes_unassigned(&self) -> bool {
+        self.include_unassigned
+            .unwrap_or(self.worktree_keys.is_none())
+    }
+
+    pub(crate) fn filters_worktrees(&self) -> bool {
+        self.worktree_keys.is_some() || !self.includes_unassigned()
+    }
+
+    pub(crate) fn matches_worktree(&self, key: Option<&str>) -> bool {
+        match key {
+            Some(key) => self
+                .worktree_keys
+                .as_ref()
+                .is_none_or(|keys| keys.contains(key)),
+            None => self.includes_unassigned(),
+        }
+    }
+
     /// Return whether an observation satisfies this filter.
     pub fn matches(&self, record: &UsageRecord) -> bool {
         self.account_id
@@ -507,6 +532,7 @@ impl UsageFilter {
                 .repository_id
                 .as_ref()
                 .is_none_or(|repository| record.repository_id.as_ref() == Some(repository))
+            && self.matches_worktree(record.worktree_key.as_deref())
             && self
                 .model
                 .as_ref()

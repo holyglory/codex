@@ -358,6 +358,7 @@ impl UsageReader {
             && (self.manifest.correction_files.is_empty()
                 || self.manifest.summaries_include_corrections)
             && filter.model.is_none()
+            && !filter.filters_worktrees()
             && filter.thread_ids.is_none()
             && [&filter.account_id, &filter.repository_id, &filter.thread_id]
                 .into_iter()
@@ -377,6 +378,7 @@ impl UsageReader {
             && (self.manifest.correction_files.is_empty()
                 || self.manifest.summaries_include_corrections)
             && filter.model.is_none()
+            && !filter.filters_worktrees()
         {
             let totals = if let Some(threads) = &filter.thread_ids {
                 if filter.account_id.is_none()
