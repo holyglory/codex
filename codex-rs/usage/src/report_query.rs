@@ -303,7 +303,9 @@ impl ReportQuery {
             // Keep space for Arrow, the overlay and native allocations outside
             // the database buffer pool inside the process-wide ceiling.
             execute("SET memory_limit='2560MiB'")?;
-            if filter.thread_id.is_none() || background {
+            if background {
+                execute("SET threads=8")?;
+            } else if filter.thread_id.is_none() {
                 execute("SET threads=4")?;
             }
         }

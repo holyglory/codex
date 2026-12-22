@@ -1597,15 +1597,25 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                         clustered: many.clone().select(&root, scoped, &[], range, &global),
                     },
                 )?;
-                let staged: String = query.connection.query_row(
-                    "SELECT string_agg(record_id, ',' ORDER BY record_id) FROM report_slice.fresh_measurements",
-                    [], |row| row.get(0),
-                ).map_err(crate::review_storage::query_error)?;
+                let staged: (String, u64, String) = query
+                    .connection
+                    .query_row(
+                        "SELECT string_agg(record_id, ',' ORDER BY record_id),
+                                current_setting('threads')::UBIGINT, current_setting('memory_limit')
+                         FROM report_slice.fresh_measurements",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(crate::review_storage::query_error)?;
                 assert_eq!(
                     staged,
-                    format!(
-                        "append-{},append-{MAX_PARQUET_FILES}",
-                        MAX_PARQUET_FILES - 1
+                    (
+                        format!(
+                            "append-{},append-{MAX_PARQUET_FILES}",
+                            MAX_PARQUET_FILES - 1
+                        ),
+                        8,
+                        "2.5 GiB".into(),
                     ),
                 );
                 assert_eq!(
