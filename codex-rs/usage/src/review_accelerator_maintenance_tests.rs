@@ -278,6 +278,36 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     // A second pass must reuse its bounded set without rewriting any files.
     let mut recent = published;
     recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
+    // Repeated timestamps should fit easily, including a full merged run.
+    // Keep the 35 queried files intact. Charge the older, unused files at
+    // their 4 MiB limit to exercise pressure even with compressible data.
+    assert_eq!(recent.observation_times.len(), recent.contributions.len());
+    assert!(
+        recent
+            .observation_times
+            .values()
+            .map(Run::data_bytes)
+            .sum::<u64>()
+            < 1 << 20
+    );
+    for run in recent
+        .observation_times
+        .values_mut()
+        .filter(|run| run.last <= (MEDIUM_THRESHOLD - recent_runs) as i64)
+    {
+        *run = builder.writer.write_run(
+            storage::Contents::Blocks,
+            &mut run.sources(root)?,
+            run.rows,
+            run.first,
+            run.last,
+            |path| {
+                crate::storage_file::create_new(path)?.set_len(4 << 20)?;
+                Ok(())
+            },
+        )?;
+    }
+    recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
     let slots = recent.observation_times.len();
     assert!((recent_runs..first).contains(&slots));
     let bytes = recent

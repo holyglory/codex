@@ -183,7 +183,7 @@ pub(super) fn digest(value: &impl Serialize) -> Result<String> {
 /// back to canonical sources until rebuilt. Page commitments are unchanged.
 fn index_digest(index: &Index) -> Result<String> {
     digest(&(
-        "prepriced-measurements-v3",
+        "prepriced-measurements-v4",
         crate::report_query::sql_columns(crate::review_storage::OPERATION_COLUMNS),
         crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS),
         crate::report_metrics::clustered_measurements("SELECT * FROM captured"),

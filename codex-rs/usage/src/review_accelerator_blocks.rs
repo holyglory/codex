@@ -27,6 +27,9 @@ use crate::report_query::packed_metrics;
 use crate::report_query::packed_operations;
 use crate::review_state::invalid;
 
+#[path = "review_accelerator_block_codec.rs"]
+mod codec;
+
 pub(crate) const MAX_BLOCK_BYTES: usize = 4 << 20;
 const MAX_DIRECTORY: usize = 4 << 20;
 const MAX_THREAD: usize = 4096;
@@ -42,6 +45,7 @@ pub(super) fn thread_key(thread: &str) -> [u8; KEY_BYTES] {
 
 pub(crate) struct ThreadWriter {
     file: BufWriter<File>,
+    compressor: zstd::bulk::Compressor<'static>,
     directory: Vec<[u8; RECORD]>,
     length: u64,
     limit: u64,
@@ -59,6 +63,7 @@ impl ThreadWriter {
     ) -> Result<()> {
         let mut sink = Self {
             file: BufWriter::new(crate::storage_file::create_new(path)?),
+            compressor: zstd::bulk::Compressor::new(/*level*/ 1)?,
             directory: Vec::new(),
             length: 0,
             limit: limit.min(storage::MAX_OUTPUT),
@@ -69,14 +74,11 @@ impl ThreadWriter {
 
     pub(crate) fn append(&mut self, thread: &str, payload: &[u8]) -> Result<()> {
         check()?;
-        let size = thread.len().saturating_add(4).saturating_add(payload.len());
+        let (header, payload) = codec::encode(&mut self.compressor, thread, payload)?;
+        let size = thread.len() + header.len() + payload.len();
         let next = self.length.saturating_add(size as u64);
         let directory = (self.directory.len() + 1) * RECORD;
-        if thread.len() > MAX_THREAD
-            || payload.is_empty()
-            || payload.len() > MAX_BLOCK_BYTES
-            || directory > MAX_DIRECTORY
-            || next.saturating_add(directory as u64 + TRAILER) > self.limit
+        if directory > MAX_DIRECTORY || next.saturating_add(directory as u64 + TRAILER) > self.limit
         {
             return Err(invalid("thread block exceeds storage budget"));
         }
@@ -84,9 +86,8 @@ impl ThreadWriter {
         record[..KEY_BYTES].copy_from_slice(&thread_key(thread));
         record[16..20].copy_from_slice(&(self.length as u32).to_le_bytes());
         record[20..24].copy_from_slice(&(size as u32).to_le_bytes());
-        let header = (thread.len() as u32).to_le_bytes();
         let mut digest = blake3::Hasher::new();
-        for part in [&header[..], thread.as_bytes(), payload] {
+        for part in [&header[..], thread.as_bytes(), payload.as_ref()] {
             digest.update(part);
             self.file.write_all(part)?;
         }
@@ -227,18 +228,8 @@ impl Blocks<'_> {
         let key = thread_key(self.thread);
         read_ordered(
             &self.files,
-            |(run, _pin), emit| read_blocks(self.root, run, &key, emit),
-            |block| {
-                let length = read_size(&block[..4]);
-                if length > MAX_THREAD || length + 4 >= block.len() {
-                    return Err(invalid("invalid review thread identity"));
-                }
-                // A hash collision is a candidate only, never a match.
-                if &block[4..4 + length] == self.thread.as_bytes() {
-                    visit(&block[4 + length..])?;
-                }
-                Ok(())
-            },
+            |(run, _pin), emit| read_blocks(self.root, run, &key, self.thread, emit),
+            |block| visit(&block),
         )
     }
 }
@@ -247,7 +238,8 @@ fn read_blocks(
     root: &Path,
     run: &Run,
     key: &[u8],
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    thread: &str,
+    emit: &mut dyn FnMut(bytes::Bytes) -> Result<()>,
 ) -> Result<()> {
     let mut file = File::open(root.join("segments").join(&run.file))?;
     let bytes = run.data_bytes();
@@ -259,7 +251,12 @@ fn read_blocks(
         if blake3::hash(&block).as_bytes() != checksum {
             return Err(invalid("damaged review thread block"));
         }
-        emit(block)
+        // Verify the exact on-disk bytes before parsing the frame. Decode
+        // independently on the same bounded readers as the file lookups.
+        if let Some(payload) = codec::decode(block, thread)? {
+            emit(payload)?;
+        }
+        Ok(())
     })
 }
 
