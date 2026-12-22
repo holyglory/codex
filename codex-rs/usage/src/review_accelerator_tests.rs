@@ -1433,7 +1433,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         (&live, &oversized, &thread, over_limit, 1, 3),
         (&original, &scoped, &thread, all, 1, 4),
     ] {
-        let prepare = |clustered| {
+        let prepare_for = |filter: &UsageFilter, clustered| {
             let connection = crate::duckdb_connection::open_read_in_memory(
                 crate::duckdb_connection::ReadBudget::Report,
             )
@@ -1451,6 +1451,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 },
             )
         };
+        let prepare = |clustered| prepare_for(filter, clustered);
         INDEXED_OBSERVATIONS.set(None);
         let accelerated = prepare(selection(&root, scoped, range, filter))?;
         if range == clipped {
@@ -1551,7 +1552,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             assert!(!many.refresh_measurements(&mut writer, started, budget)?);
             assert!(!many.refresh_blocks(&mut writer, started, budget)?);
             drop(writer);
-            let packed = many.select(&root, scoped, &[], range, filter).unwrap();
+            let packed = many
+                .clone()
+                .select(&root, scoped, &[], range, filter)
+                .unwrap();
             assert_eq!(packed.contributions.len(), MAX_PARQUET_FILES + 1);
             let history = prepare(Some(packed))?;
             assert!(history.chat_facets().is_some());
@@ -1562,6 +1566,54 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 original.review_from_query(range, filter, &canonical)?,
             );
             assert_eq!(work(&history)?, work(&canonical)?);
+            drop(history);
+            // Compare global reports with the same canonical partitions.
+            // The last published row is either a packed overflow or a
+            // fresh file, plus one distinct journal row. Only those two
+            // records should need staging in either case.
+            let global = UsageFilter::default();
+            let spill = root.join("wide-spill");
+            fs::create_dir(&spill)?;
+            let baseline = original.review_from_query(
+                range,
+                &global,
+                &prepare_for(&global, /*clustered*/ None)?,
+            )?;
+            for name in ["overflow", "append"] {
+                let connection = crate::duckdb_connection::open_background_report(
+                    &root.join(format!("{name}.duckdb")),
+                    &spill,
+                )
+                .map_err(crate::review_storage::query_error)?;
+                let query = crate::report_query::ReportQuery::from_sources(
+                    original,
+                    range,
+                    &global,
+                    connection,
+                    crate::report_query::Materialization::Background,
+                    Some(crate::global_review_cancel::GlobalReviewCancellation::for_store(&root)),
+                    crate::report_sources::Sources {
+                        descriptor: Some(Arc::new(scoped.clone())),
+                        clustered: many.clone().select(&root, scoped, &[], range, &global),
+                    },
+                )?;
+                let staged: String = query.connection.query_row(
+                    "SELECT string_agg(record_id, ',' ORDER BY record_id) FROM report_slice.fresh_measurements",
+                    [], |row| row.get(0),
+                ).map_err(crate::review_storage::query_error)?;
+                assert_eq!(
+                    staged,
+                    format!(
+                        "append-{},append-{MAX_PARQUET_FILES}",
+                        MAX_PARQUET_FILES - 1
+                    ),
+                );
+                assert_eq!(
+                    original.review_from_query(range, &global, &query)?,
+                    baseline
+                );
+                many.contributions.pop();
+            }
         }
         if range == TimeRange::all() && batches == 1 {
             // Damage a directory after its reader acquired the original stamp.

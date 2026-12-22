@@ -867,42 +867,72 @@ impl ReportQuery {
                 d.retired_operation_rows == 0 && d.operation_rollup_files.is_empty()
             })
             && links::overlay_in_window(&states, range);
-        let bounded_global = complete_global && batches.len() == 1;
+        // Keep one bounded Parquet scan lazy. A growing immutable prefix
+        // need only buffer the excess runs, not rewrite the entire history
+        // and switch every operation batch to disk. Oversized raw appends
+        // still use the ordinary materialization path.
+        let global_measurements = if complete_global {
+            let packed = contribution_files
+                .partition_point(|file| crate::review_accelerator::is_clustered_file(file));
+            let (runs, fresh) = contribution_files.split_at(packed);
+            (fresh.len() <= MAX_PARQUET_FILES).then(|| {
+                let (published, extra) = runs.split_at(runs.len().min(MAX_PARQUET_FILES));
+                (published, extra, fresh)
+            })
+        } else {
+            None
+        };
+        let bounded_global = global_measurements.is_some();
         if background {
-            // A single lazy measurement batch only writes its fresh rows
-            // and token links. Avoid checkpointing these private tables.
-            // The attachment shares this worker's buffer pool and spill
-            // directory, so unpinned blocks can still be evicted.
+            // Avoid checkpointing the private tables. The attachment shares
+            // this worker's buffer pool and spill directory.
             execute(if bounded_global {
                 "ATTACH ':memory:' AS report_slice"
             } else {
                 "CREATE SCHEMA report_slice"
             })?;
         }
+        let measurement_batches = match &global_measurements {
+            Some((published, _, _)) => std::slice::from_ref(published),
+            None => batches.as_slice(),
+        };
         let measurement_sources = || {
             let build = |(index, files): (usize, &[String])| {
-                if !bounded_global {
+                let Some((_, extra, fresh)) = global_measurements else {
                     return batch_source(files, index == 0);
+                };
+                if files.is_empty() {
+                    return batch_source(fresh, /*first_batch*/ true);
                 }
-                // The worker reopens this view for each report facet. Keep
-                // the immutable runs lazy, but decode and price the bounded
-                // append just once. The journal belongs only to that append.
-                let prefix = files
-                    .partition_point(|file| crate::review_accelerator::is_clustered_file(file));
-                let (runs, fresh) = files.split_at(prefix);
-                if runs.is_empty() || (fresh.is_empty() && contributions.is_empty()) {
+                if extra.is_empty() && fresh.is_empty() && contributions.is_empty() {
                     return batch_source(files, /*first_batch*/ true);
                 }
-                let append = batch_source(fresh, /*first_batch*/ true)?;
-                execute(&format!(
-                    "CREATE TABLE report_slice.fresh_measurements AS {append}"
-                ))?;
-                let published = batch_source(runs, /*first_batch*/ false)?;
+                // Price the append and journal once. Copy additional
+                // prepriced runs in ordinary bounded global scans, never
+                // as multiple Parquet branches of the same lazy view.
+                let mut buffered = Vec::new();
+                if !fresh.is_empty() || !contributions.is_empty() {
+                    buffered.push(fresh);
+                }
+                if !extra.is_empty() {
+                    buffered.extend(crate::report_sources::cluster_batches(extra, filter));
+                }
+                for (i, group) in buffered.into_iter().enumerate() {
+                    let write = if i == 0 {
+                        "CREATE TABLE report_slice.fresh_measurements AS"
+                    } else {
+                        crate::duckdb_connection::reset_external_file_cache(&connection)?;
+                        "INSERT INTO report_slice.fresh_measurements BY NAME"
+                    };
+                    let rows = batch_source(group, i == 0)?;
+                    execute(&format!("{write} {rows}"))?;
+                }
+                let published = batch_source(files, /*first_batch*/ false)?;
                 Ok(format!(
                     "{published} UNION ALL BY NAME SELECT * FROM report_slice.fresh_measurements"
                 ))
             };
-            batches.iter().copied().enumerate().map(build)
+            measurement_batches.iter().copied().enumerate().map(build)
         };
         let prepare_contributions = || {
             profile.stage("selected_contributions", || {
