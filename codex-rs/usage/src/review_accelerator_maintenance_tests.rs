@@ -289,17 +289,18 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
         recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
         assert_eq!(recent.observation_times.len(), recent.contributions.len());
     }
-    // Repeated timestamps should fit easily, including a full merged run.
+    // Every nontrivial run, including the full merge, must save space
+    // even after directory and checksum overhead. The two one-row runs
+    // are intentionally too small to compress.
+    for block in recent.observation_times.values() {
+        assert!(block.data_bytes() <= 4 << 20);
+        if block.rows > 1 {
+            let raw = block.rows * size_of::<i64>() as u64;
+            assert!(block.data_bytes() < raw);
+        }
+    }
     // Keep the 35 queried files intact. Charge the older, unused files at
     // their 4 MiB limit to exercise pressure even with compressible data.
-    assert!(
-        recent
-            .observation_times
-            .values()
-            .map(Run::data_bytes)
-            .sum::<u64>()
-            < 1 << 20
-    );
     for run in recent
         .observation_times
         .values_mut()
