@@ -1515,6 +1515,54 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             )?)
         };
         assert_eq!(work(&accelerated)?, work(&canonical)?);
+        if range == all && batches == 2 {
+            // Simulate maintenance packing the fresh batch one run at a time.
+            // Crossing the SQL scan limit must not discard the chat prefix.
+            let mut many = storage::load(&root).unwrap();
+            let mut writer = storage::Writer::acquire(&root)?.unwrap();
+            let columns =
+                crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS);
+            let start = scoped.contribution_fragments.len() - MAX_PARQUET_FILES;
+            for fragment in &scoped.contribution_fragments[start..] {
+                let source = crate::reader_query::parquet_source(
+                    &root.join("segments"),
+                    std::slice::from_ref(&fragment.file),
+                    &columns,
+                )?;
+                let sql = crate::report_metrics::clustered_measurements(&source);
+                many.contributions.push(writer.write_run(
+                    storage::Contents::Parquet,
+                    &mut [fragment.file.clone()],
+                    /*rows*/ 1,
+                    fragment.min_observed_at_ms,
+                    fragment.max_observed_at_ms,
+                    |path| {
+                        crate::review_storage::write_query(
+                            &db,
+                            &root,
+                            path.file_name().unwrap().to_str().unwrap(),
+                            &sql,
+                        )
+                    },
+                )?);
+            }
+            let started = std::time::Instant::now();
+            let budget = std::time::Duration::MAX;
+            assert!(!many.refresh_measurements(&mut writer, started, budget)?);
+            assert!(!many.refresh_blocks(&mut writer, started, budget)?);
+            drop(writer);
+            let packed = many.select(&root, scoped, &[], range, filter).unwrap();
+            assert_eq!(packed.contributions.len(), MAX_PARQUET_FILES + 1);
+            let history = prepare(Some(packed))?;
+            assert!(history.chat_facets().is_some());
+            assert_eq!(history.timeline.as_ref().unwrap().reused_measurements, 1);
+            assert_eq!(history.contribution_batch_count, batches);
+            assert_eq!(
+                original.review_from_query(range, filter, &history)?,
+                original.review_from_query(range, filter, &canonical)?,
+            );
+            assert_eq!(work(&history)?, work(&canonical)?);
+        }
         if range == TimeRange::all() && batches == 1 {
             // Damage a directory after its reader acquired the original stamp.
             // That reader must detect it, and the next report must use the
