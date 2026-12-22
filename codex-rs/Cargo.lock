@@ -5955,6 +5955,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "windows-sys 0.61.2",
+ "zstd 0.13.3",
 ]
 
 [[package]]
