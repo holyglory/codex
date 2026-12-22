@@ -13,6 +13,8 @@ use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use tempfile::TempDir;
 use wiremock::MockServer;
 
@@ -1041,6 +1043,16 @@ async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
         ("premium-partial", false),
         ("premium-window", false),
         ("premium-reset-conflict", false),
+        ("premium-drift", true),
+        ("premium-drift-available", false),
+        ("premium-drift-failed", false),
+        ("premium-drift-wrong-reset", false),
+        ("premium-drift-no-reason", false),
+        ("premium-drift-spend", false),
+        ("premium-drift-other-bucket", false),
+        ("premium-drift-created", false),
+        ("premium-drift-no-window", false),
+        ("premium-drift-two-seconds", false),
         ("premium-workspace-limit", false),
         ("premium-superseded-main", false),
     ] {
@@ -1051,6 +1063,48 @@ async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
         } else {
             failover_home(&probes).await?
         };
+        let drift = case.starts_with("premium-drift");
+        if drift || case == "premium-reset-conflict" {
+            // Only the rejected profile may be rechecked. Its ordinary
+            // admission probe initially permits this turn.
+            let calls = AtomicUsize::new(0);
+            let confirm = drift && !matches!(case,
+                "premium-drift-created" | "premium-drift-no-window" | "premium-drift-two-seconds");
+            Mock::given(method("GET"))
+                .and(path("/backend-api/wham/usage"))
+                .and(header("chatgpt-account-id", "a-workspace"))
+                .and(header("authorization", "Bearer a-access"))
+                .respond_with(move |_: &wiremock::Request| {
+                    let fresh = calls.fetch_add(1, Ordering::SeqCst) != 0;
+                    if fresh && case == "premium-drift-failed" {
+                        return ResponseTemplate::new(/*s*/ 503);
+                    }
+                    let exhausted = fresh && case != "premium-drift-available";
+                    let mut status = json!({
+                        "plan_type": "pro", "rate_limit": {
+                            "allowed": !exhausted, "limit_reached": exhausted,
+                            "primary_window": {"used_percent": if exhausted { 100 } else { 10 },
+                                "limit_window_seconds": 604800, "reset_after_seconds": 3600,
+                                "reset_at": if fresh && case == "premium-drift-wrong-reset" { 1999999999 } else { 2000000000 }}
+                        },
+                        "spend_control": {"reached": fresh && case == "premium-drift-spend"}
+                    });
+                    if exhausted && case != "premium-drift-no-reason" {
+                        status["rate_limit_reached_type"] = json!({"type": "rate_limit_reached"});
+                    }
+                    if fresh && case == "premium-drift-other-bucket" {
+                        status["additional_rate_limits"] = json!([{
+                            "limit_name": "premium", "metered_feature": "premium",
+                            "rate_limit": status["rate_limit"]
+                        }]);
+                    }
+                    ResponseTemplate::new(/*s*/ 200).set_body_json(status)
+                })
+                .with_priority(/*p*/ 1)
+                .expect(/*r*/ if confirm { 2 } else { 1 })
+                .mount(&probes)
+                .await;
+        }
         let mut rejection = Vec::new();
         let mut error = usage_error();
         let mut headers = json!({
@@ -1068,6 +1122,9 @@ async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
             });
             rejection.push(main.clone());
             headers = json!({"x-codex-active-limit": "premium"});
+            if drift {
+                error["resets_at"] = json!(1999999999);
+            }
             match case {
                 "premium" => rejection.push(json!({
                     "type": "codex.rate_limits",
@@ -1075,6 +1132,9 @@ async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
                 })),
                 "premium-window" => headers["x-premium-primary-used-percent"] = json!("100"),
                 "premium-reset-conflict" => error["resets_at"] = json!(2000000001),
+                "premium-drift-two-seconds" => error["resets_at"] = json!(1999999998),
+                "premium-drift-no-window" => error["limit_window_minutes"] = Value::Null,
+                "premium-drift-created" => rejection.push(responses::ev_response_created("started")),
                 "premium-workspace-limit" => {
                     headers["x-codex-rate-limit-reached-type"] =
                         json!("workspace_member_usage_limit_reached");
@@ -1152,6 +1212,7 @@ async fn websocket_account_failover_requires_no_response_items() -> Result<()> {
             );
         }
         test.codex.shutdown_and_wait().await?;
+        probes.verify().await;
         server.shutdown().await;
     }
     Ok(())

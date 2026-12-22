@@ -53,6 +53,7 @@ enum AddCreditsLimit {
     ReserveFallback,
     PremiumWithExhaustedWeeklyQuota,
     PremiumWithAvailableWeeklyQuota,
+    PremiumWithConfirmedWeeklyDrift,
 }
 
 #[test_case::test_case(LimitPhase::Sampling; "sampling")]
@@ -87,6 +88,7 @@ async fn add_credits_limit_resumes_pending_turn_after_tool_call(
 
 #[test_case::test_case(AddCreditsLimit::PremiumWithExhaustedWeeklyQuota; "main quota exhausted")]
 #[test_case::test_case(AddCreditsLimit::PremiumWithAvailableWeeklyQuota; "main quota available")]
+#[test_case::test_case(AddCreditsLimit::PremiumWithConfirmedWeeklyDrift; "weekly reset confirmed after a completed tool")]
 #[tokio::test]
 async fn premium_metadata_rejection_uses_the_accounts_observed_main_quota(
     limit: AddCreditsLimit,
@@ -425,6 +427,10 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
         add_credits_limit,
         Some(AddCreditsLimit::PremiumWithAvailableWeeklyQuota)
     );
+    let confirm_weekly = matches!(
+        add_credits_limit,
+        Some(AddCreditsLimit::PremiumWithConfirmedWeeklyDrift)
+    );
     let seed_prior_turn = pre_turn || stream_after_prior_turn;
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
@@ -454,6 +460,29 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
         .write(home.path())?;
 
     // Capacity can change after the pre-turn probe, while a chat is still running.
+    if confirm_weekly {
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/backend-api/wham/usage"))
+            .and(header("authorization", "Bearer alpha-access"))
+            .and(header("chatgpt-account-id", "alpha-workspace"))
+            .respond_with(move |_: &wiremock::Request| {
+                let exhausted = calls.fetch_add(1, Ordering::SeqCst) != 0;
+                ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
+                    "plan_type": "pro", "rate_limit": {
+                        "allowed": !exhausted, "limit_reached": exhausted,
+                        "primary_window": {"used_percent": if exhausted { 100 } else { 10 },
+                            "limit_window_seconds": 604800, "reset_after_seconds": 3600, "reset_at": 2000000000}
+                    },
+                    "rate_limit_reached_type": exhausted.then(|| json!({"type": "rate_limit_reached"})),
+                    "spend_control": {"reached": false}
+                }))
+            })
+            .with_priority(/*p*/ 1)
+            .expect(/*r*/ 2)
+            .mount(&server)
+            .await;
+    }
     Mock::given(method("GET"))
         .and(path("/backend-api/wham/usage"))
         .respond_with(ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
@@ -510,7 +539,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                             responses::ev_completed("plan-response"),
                         ]));
                         return match limit {
-                            AddCreditsLimit::PremiumWithExhaustedWeeklyQuota | AddCreditsLimit::PremiumWithAvailableWeeklyQuota => response
+                            AddCreditsLimit::PremiumWithExhaustedWeeklyQuota | AddCreditsLimit::PremiumWithAvailableWeeklyQuota | AddCreditsLimit::PremiumWithConfirmedWeeklyDrift => response
                                 .insert_header("x-codex-primary-used-percent", if premium_only { "10" } else { "100" })
                                 .insert_header("x-codex-primary-window-minutes", "10080")
                                 .insert_header("x-codex-primary-reset-at", "2000000000"),
@@ -518,6 +547,13 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                         };
                     }
                     return match limit {
+                        AddCreditsLimit::PremiumWithConfirmedWeeklyDrift =>
+                            ResponseTemplate::new(/*s*/ 429)
+                                .insert_header("x-codex-active-limit", "premium")
+                                .set_body_json(json!({
+                                    "error": {"type": "usage_limit_reached", "plan_type": "pro",
+                                        "limit_window_minutes": 10080, "resets_at": 1999999999}
+                                })),
                         AddCreditsLimit::PremiumWithExhaustedWeeklyQuota | AddCreditsLimit::PremiumWithAvailableWeeklyQuota =>
                             ResponseTemplate::new(/*s*/ 429)
                                 .insert_header("x-codex-active-limit", "premium")
