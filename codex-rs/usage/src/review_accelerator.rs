@@ -259,7 +259,11 @@ pub(crate) struct PinnedIndex {
     pins: Vec<Arc<File>>,
 }
 
-const MAX_PINS: usize = 512;
+// Each fully indexed input needs a primary, a supplement and a block
+// marker. Leave room for proofs and chat prefixes as history grows.
+const MAX_PINS: usize = 768;
+#[cfg(unix)]
+const MAX_SHARED_PINS: usize = 2_048;
 
 impl PinnedIndex {
     fn retain(root: &Path, index: Index) -> Option<Self> {
@@ -283,7 +287,7 @@ impl PinnedIndex {
             }
             let budget = usize::try_from(limit.rlim_cur / 2)
                 .unwrap_or(usize::MAX)
-                .min(4 * MAX_PINS);
+                .min(MAX_SHARED_PINS);
             if count > budget {
                 return None;
             }

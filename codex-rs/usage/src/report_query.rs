@@ -430,9 +430,9 @@ impl ReportQuery {
         let batched_operations = (large_selection || background) && canonical_operations;
         let fold_statistics =
             clustered.is_some() && filter.thread_id.is_some() && batched_operations;
-        // The packed reader opens clustered measurements separately from
-        // the fresh Parquet scan. Bound each group independently. The SQL
-        // fallback and deferred details still batch the complete selection.
+        // Packed measurements stream through bounded block readers. Only
+        // the fresh suffix needs one Parquet scan here. Both SQL fallback
+        // and deferred details batch the complete selection below.
         let indexed_preparation = fold_statistics
             && !background
             && matches!(materialization, Materialization::Foreground)
@@ -443,8 +443,7 @@ impl ReportQuery {
             && {
                 let packed = contribution_files
                     .partition_point(|file| crate::review_accelerator::is_clustered_file(file));
-                packed <= MAX_PARQUET_FILES
-                    && contribution_files.len() - packed <= MAX_PARQUET_FILES
+                contribution_files.len() - packed <= MAX_PARQUET_FILES
             };
         // Avoid spawning a parallel SQL pool only to tear it down immediately
         // for the indexed path. Its bulk reads are outside the SQL engine.
