@@ -236,6 +236,12 @@ Paths stay private. A missing or unverifiable checkout identity, including an
 unavailable directory birth time, leaves the checkout unassigned. Historical
 observations without a key stay unassigned.
 
+Tool usage follows the executor selected at dispatch. For a local
+`exec_command`, the typed `workdir` determines the checkout. Hooks may edit
+the command text without changing that directory. `write_stdin` keeps the
+terminal's launch identity across turns. Missing terminals, remote executors
+and ambiguous targets remain unassigned.
+
 `localUsage/summary` intersects checkout selection with the other filters.
 Pass up to 1,024 keys from the same producer. Duplicate keys count once.
 

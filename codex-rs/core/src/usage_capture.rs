@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::context::UsageWorkBoundaryPrompt;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use codex_event_subscriptions::AlarmWorkEvent;
 use codex_event_subscriptions::OperationOutcome;
@@ -111,6 +112,9 @@ pub(crate) async fn missing_work_boundary_prompt(
     Some(UsageWorkBoundaryPrompt::new(request.boundary_id))
 }
 
+/// The opaque repository ID and checkout key captured together at dispatch.
+pub(crate) type UsageCheckout = (Option<String>, Option<String>);
+
 struct CaptureContext {
     sink: Arc<CaptureSink>,
     thread_id: String,
@@ -118,7 +122,7 @@ struct CaptureContext {
     turn_id: Option<String>,
     account_id: Option<String>,
     cwd: Option<AbsolutePathBuf>,
-    turn_checkout: (Option<String>, Option<String>),
+    turn_checkout: UsageCheckout,
     activity: Arc<activity::ActivityState>,
     tool_operations: Arc<Mutex<HashMap<String, ToolOperation>>>,
     alarms: Option<Arc<alarms::AlarmObservations>>,
@@ -132,6 +136,14 @@ struct ToolOperation {
 }
 
 impl CaptureContext {
+    fn tool_operation(&self, call_id: &str) -> Option<ToolOperation> {
+        self.tool_operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(call_id)
+            .cloned()
+    }
+
     fn fact(&self, id: String, event: &str) -> UsageRecord {
         let mut record = UsageRecord::new_millis(
             id,
@@ -202,6 +214,15 @@ pub(crate) fn seed_thread(
 }
 
 impl TurnContext {
+    /// Keep a terminal's launch identity across turns and checkout replacement.
+    pub(crate) fn usage_tool_checkout(&self, call_id: &str) -> UsageCheckout {
+        self.extension_data
+            .get::<TurnCapture>()
+            .and_then(|capture| capture.context.tool_operation(call_id))
+            .map(|operation| (operation.repository_id, operation.worktree_key))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn install_usage_capture(&self, session: &Session) {
         let Some(thread) = session
             .services
@@ -305,6 +326,7 @@ pub(crate) struct Operation {
     finished: AtomicBool,
     drop_outcome: UsageOutcome,
     call_id: Option<String>,
+    awaiting_tool_target: bool,
     counts_as_alarm_work: bool,
 }
 
@@ -345,6 +367,7 @@ impl Operation {
             finished: AtomicBool::new(false),
             drop_outcome: UsageOutcome::Cancelled,
             call_id: None,
+            awaiting_tool_target: false,
             counts_as_alarm_work: started_event == "model_request_started",
         }
     }
@@ -373,18 +396,11 @@ impl Operation {
 
     pub(crate) fn tool(invocation: &ToolInvocation) -> Option<Self> {
         let turn = invocation.turn.extension_data.get::<TurnCapture>()?;
-        let cwd = if invocation.tool_name.is_default_namespace()
-            && invocation.tool_name.name == "exec_command"
-        {
-            crate::tools::handlers::unified_exec::local_command_cwd(invocation)
-        } else {
-            invocation.step_context.environments.local_environment_cwd()
-        };
         let mut operation = Self::start_at(
             Arc::clone(&turn.context),
             "tool_started",
             "tool_finished",
-            cwd,
+            /*cwd*/ None,
         );
         operation.record.model = Some(bounded_label(
             &invocation.step_context.settings.model_info.slug,
@@ -414,30 +430,40 @@ impl Operation {
                 | "send_message_to_user_async"
                 | "execute"
         );
+        operation.awaiting_tool_target = true;
         if invocation.call_id.len() <= 160 {
-            let mut operations = turn
+            operation.call_id = Some(invocation.call_id.to_string());
+        }
+        turn.context.activity.annotate(&mut operation.record);
+        Some(operation)
+    }
+
+    pub(crate) fn bind_tool_target(&mut self, invocation: &ToolInvocation) {
+        (self.record.repository_id, self.record.worktree_key) =
+            tool_checkout(invocation).unwrap_or_default();
+        if let Some(call_id) = &self.call_id {
+            let mut operations = self
                 .context
                 .tool_operations
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if operations.len() < 256
-                && let Some(id) = operation.record.operation_id.as_ref()
+                && let Some(id) = self.record.operation_id.as_ref()
             {
-                let call_id = invocation.call_id.to_string();
                 operations.insert(
                     call_id.clone(),
                     ToolOperation {
                         id: id.clone(),
-                        repository_id: operation.record.repository_id.clone(),
-                        worktree_key: operation.record.worktree_key.clone(),
+                        repository_id: self.record.repository_id.clone(),
+                        worktree_key: self.record.worktree_key.clone(),
                     },
                 );
-                operation.call_id = Some(call_id);
+            } else {
+                self.call_id = None;
             }
         }
-        turn.context.activity.annotate(&mut operation.record);
-        operation.publish_started();
-        Some(operation)
+        self.awaiting_tool_target = false;
+        self.publish_started();
     }
 
     pub(crate) fn finish(&self, outcome: UsageOutcome) {
@@ -463,7 +489,11 @@ impl Operation {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(call_id) = &self.call_id {
+        if self.awaiting_tool_target {
+            // Failed or cancelled before selecting a target. Preserve the dispatch
+            // timestamps and both events without borrowing the turn's checkout.
+            self.publish_started();
+        } else if let Some(call_id) = &self.call_id {
             self.context
                 .tool_operations
                 .lock()
@@ -519,6 +549,34 @@ impl Drop for Operation {
     fn drop(&mut self) {
         self.finish(self.drop_outcome);
     }
+}
+
+fn tool_checkout(invocation: &ToolInvocation) -> Option<UsageCheckout> {
+    let cwd = if invocation.tool_name.is_default_namespace()
+        && invocation.tool_name.name == "exec_command"
+    {
+        crate::tools::handlers::unified_exec::local_command_cwd(invocation).ok()??
+    } else {
+        let target = match &invocation.environments {
+            ToolEnvironments::Terminal(terminal) => return Some(terminal.usage_checkout.clone()),
+            ToolEnvironments::All => None,
+            ToolEnvironments::Arguments(_) | ToolEnvironments::Mcp { .. } => {
+                Some(invocation.environments.single_id()?)
+            }
+        };
+        let environment = invocation
+            .step_context
+            .environments
+            .resolve_env(target)
+            .ok()?;
+        if environment.environment().is_remote() {
+            return None;
+        }
+        environment.cwd().clone()
+    };
+    Some(crate::usage_identity::checkout_identity(
+        cwd.to_abs_path().ok()?.as_path(),
+    ))
 }
 
 fn now_ms() -> i64 {

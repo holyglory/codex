@@ -1396,6 +1396,7 @@ impl UnifiedExecProcessManager {
             initial_exec_command_active,
             hook_command,
             tty,
+            usage_checkout: context.usage_checkout.clone(),
             environment_id,
             permissions,
             network_approval,
@@ -1965,6 +1966,7 @@ impl UnifiedExecProcessManager {
             process: Arc::clone(&entry.process),
             call_id: entry.call_id.clone(),
             environment_id: entry.environment_id.clone(),
+            usage_checkout: entry.usage_checkout.clone(),
         })
     }
 

@@ -927,6 +927,7 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
                 hook_command: format!("command-{process_id}"),
                 tty: false,
                 environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
+                usage_checkout: Default::default(),
                 permissions: super::super::TerminalPermissions::for_launch(
                     turn.initial_environments
                         .resolve_env(/*target*/ None)

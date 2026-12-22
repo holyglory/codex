@@ -46,7 +46,6 @@ use serde_json::Value;
 
 use super::super::shell_spec::create_exec_command_tool;
 use super::ExecCommandArgs;
-use super::ExecCommandWorkdirArgs;
 use super::post_unified_exec_tool_use_payload;
 use super::preparation::ExecCommandLifetime;
 use super::preparation::ParsedExecCommand;
@@ -420,18 +419,7 @@ impl CoreToolRuntime for ExecCommandHandler {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<Option<PathUri>, FunctionCallError> {
-        let ToolPayload::Function { arguments } = &invocation.payload else {
-            return Ok(None);
-        };
-        let args: ExecCommandWorkdirArgs = parse_arguments(arguments)?;
-        let environment = selected_executor(
-            &invocation.environments,
-            &invocation.step_context.environments,
-        )?;
-        let cwd = args.resolve_cwd(environment)?;
-        // Hook scripts execute on the host. Remote command paths cannot replace
-        // the host cwd in hook input, even when both machines use the same OS.
-        Ok((!environment.environment().is_remote()).then_some(cwd))
+        super::local_command_cwd(invocation)
     }
 
     fn with_updated_hook_input(

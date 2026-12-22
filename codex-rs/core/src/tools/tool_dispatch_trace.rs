@@ -37,6 +37,12 @@ impl ToolDispatchTrace {
         }
     }
 
+    pub(crate) fn bind_usage_target(&mut self, invocation: &ToolInvocation) {
+        if let Some(usage) = &mut self.usage {
+            usage.bind_tool_target(invocation);
+        }
+    }
+
     pub(crate) fn record_result(
         self,
         invocation: &ToolInvocation,

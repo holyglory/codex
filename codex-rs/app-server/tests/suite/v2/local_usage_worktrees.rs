@@ -1,13 +1,15 @@
 //! Public checkout identity and reporting over a private app-server home.
 use super::*;
 use app_test_support::MockResponsesConfig;
-use app_test_support::create_mock_responses_server_sequence;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::UserInput;
+use codex_features::Feature;
 use core_test_support::responses;
 use std::process::Command;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 async fn identity(
     server: &mut TestAppServer,
@@ -73,25 +75,68 @@ async fn local_usage_tracks_each_turn_in_real_linked_checkouts_after_restart() -
     );
     let nested = linked.join("private-folder");
     std::fs::create_dir(&nested)?;
-    let command = json!({"cmd":"echo checkout","workdir":nested});
-    let mut replies = vec![responses::sse(vec![
-        responses::ev_response_created("command"),
-        responses::ev_function_call("local-command", "exec_command", &command.to_string()),
-        responses::ev_completed_with_tokens("command", 5),
-    ])];
-    replies.extend(
-        [("first", 11), ("second", 17)]
-            .into_iter()
-            .map(|(id, tokens)| {
-                responses::sse(vec![
-                    responses::ev_response_created(id),
-                    responses::ev_assistant_message(&format!("msg-{id}"), "done"),
-                    responses::ev_completed_with_tokens(id, tokens),
-                ])
-            }),
-    );
-    let responses = create_mock_responses_server_sequence(replies).await;
-    MockResponsesConfig::new(&responses.uri()).write(home.path())?;
+    let cmd = if cfg!(windows) {
+        "$line = Read-Host; Write-Output \"received-$line\""
+    } else {
+        "read -r line; printf 'received-%s\\n' \"$line\""
+    };
+    let command = json!({"cmd":cmd,"workdir":nested,"tty":true,"yield_time_ms":100});
+    let responses = responses::start_mock_server().await;
+    let index = AtomicUsize::new(0);
+    let requests = responses::mount_response_handler(&responses, move |request| {
+        let (id, event, tokens) = match index.fetch_add(1, Ordering::Relaxed) {
+            0 => (
+                "command",
+                responses::ev_function_call("local-command", "exec_command", &command.to_string()),
+                5,
+            ),
+            1 => {
+                let session_id = request
+                    .function_call_output_text("local-command")
+                    .expect("terminal output")
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Process running with session ID "))
+                    .expect("live terminal")
+                    .parse::<i32>()
+                    .unwrap();
+                let input =
+                    json!({"session_id":session_id,"chars":"checkout\n","yield_time_ms":5000});
+                (
+                    "input",
+                    responses::ev_function_call("input", "write_stdin", &input.to_string()),
+                    7,
+                )
+            }
+            2 => {
+                let missing = json!({"session_id":-1,"chars":""});
+                (
+                    "missing",
+                    responses::ev_function_call("missing", "write_stdin", &missing.to_string()),
+                    3,
+                )
+            }
+            3 => (
+                "first",
+                responses::ev_assistant_message("msg-first", "done"),
+                11,
+            ),
+            4 => (
+                "second",
+                responses::ev_assistant_message("msg-second", "done"),
+                17,
+            ),
+            _ => panic!("unexpected model request"),
+        };
+        responses::sse_response(responses::sse(vec![
+            responses::ev_response_created(id),
+            event,
+            responses::ev_completed_with_tokens(id, tokens),
+        ]))
+    })
+    .await;
+    MockResponsesConfig::new(&responses.uri())
+        .enable_feature(Feature::UnifiedExec)
+        .write(home.path())?;
     // Both checkouts are local to the app host, even under a remote executor test run.
     let start = || {
         TestAppServer::builder()
@@ -129,6 +174,12 @@ async fn local_usage_tracks_each_turn_in_real_linked_checkouts_after_restart() -
             .await?;
     }
     let to = chrono::Utc::now().timestamp_millis() + 1;
+    let requests = requests.requests();
+    assert_eq!(requests.len(), 5);
+    let input = requests[2]
+        .function_call_output_text("input")
+        .context("terminal response")?;
+    assert!(input.contains("received-checkout"), "{input}");
     assert!(server.shutdown_gracefully().await?.success());
     assert!(
         git(&linked)
@@ -179,8 +230,8 @@ async fn local_usage_tracks_each_turn_in_real_linked_checkouts_after_restart() -
         ..Default::default()
     };
     for (key, total, observations, tools) in [
-        (a.worktree_key.unwrap(), 16, 2, 0),
-        (b.worktree_key.unwrap(), 17, 1, 1),
+        (a.worktree_key.unwrap(), 26, 4, 0),
+        (b.worktree_key.unwrap(), 17, 1, 2),
     ] {
         params.worktree_keys = Some(vec![key.clone()]);
         let result = summary(&mut server, params.clone()).await?;
@@ -209,6 +260,20 @@ async fn local_usage_tracks_each_turn_in_real_linked_checkouts_after_restart() -
             assert!(!json.contains(private));
         }
     }
+    // Unknown terminal IDs have no checkout, even when the turn is in a repository.
+    params.repository_id = None;
+    params.worktree_keys = Some(Vec::new());
+    params.include_unassigned = Some(true);
+    let missing = summary(&mut server, params).await?;
+    let unassigned = missing.operations.unwrap();
+    assert_eq!(
+        unassigned
+            .iter()
+            .filter_map(|row| row["tool"].as_str())
+            .collect::<Vec<_>>(),
+        ["write_stdin"]
+    );
+    assert!(unassigned.iter().all(|row| row["worktree_key"].is_null()));
     Ok(())
 }
 

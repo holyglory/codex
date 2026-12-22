@@ -34,13 +34,7 @@ impl ApprovalObservation {
         let context = Arc::clone(&capture.context);
         let id = uuid::Uuid::new_v4();
         let mut record = context.fact(format!("{id}:requested"), "tool_approval_requested");
-        if let Some(operation) = context
-            .tool_operations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(call_id)
-            .cloned()
-        {
+        if let Some(operation) = context.tool_operation(call_id) {
             record.operation_id = Some(operation.id);
             record.repository_id = operation.repository_id;
             record.worktree_key = operation.worktree_key;
