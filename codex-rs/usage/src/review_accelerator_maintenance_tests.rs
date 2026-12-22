@@ -169,8 +169,11 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     let recent_runs = 35;
     let recent_rows = 3 * quarter;
     for i in 0..MEDIUM_THRESHOLD {
-        let count = if i < first {
+        let count = if i < recent_runs {
             recent_rows
+        } else if i < first {
+            // Stay just beyond the medium merge limit for unqueried history.
+            quarter + 1
         } else if i < suffix {
             quarter
         } else {
@@ -274,14 +277,21 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     drop(pin);
     builder.writer.sweep(&published)?;
     assert!(!old_path.exists());
-    // The highest observation times are at the beginning of this index.
-    // A second pass must reuse its bounded set without rewriting any files.
+    // Build the optional blocks across passes, as a growing index would.
+    // A pass with no spare time must retain previously completed blocks.
     let mut recent = published;
-    recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
+    let history = std::mem::take(&mut recent.contributions);
+    for append in history.chunks(FAN_IN) {
+        recent.contributions.extend_from_slice(append);
+        let before = storage::digest(&recent)?;
+        recent.refresh_observation_times(&mut builder.writer, Instant::now())?;
+        assert_eq!(storage::digest(&recent)?, before);
+        recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
+        assert_eq!(recent.observation_times.len(), recent.contributions.len());
+    }
     // Repeated timestamps should fit easily, including a full merged run.
     // Keep the 35 queried files intact. Charge the older, unused files at
     // their 4 MiB limit to exercise pressure even with compressible data.
-    assert_eq!(recent.observation_times.len(), recent.contributions.len());
     assert!(
         recent
             .observation_times
