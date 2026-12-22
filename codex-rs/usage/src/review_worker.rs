@@ -355,6 +355,14 @@ impl Worker {
         let executable = std::env::current_exe()?;
         let mut command = Command::new(executable);
         command.env_clear();
+        // Ctrl-Z stops the TUI's entire foreground process group. Keep this
+        // pipe-only worker and its deadline running so it can release store
+        // locks even while the parent is suspended.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(/*pgroup*/ 0);
+        }
         #[cfg(windows)]
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", system_root);
