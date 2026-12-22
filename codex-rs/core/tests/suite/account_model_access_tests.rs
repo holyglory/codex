@@ -499,6 +499,7 @@ enum InvalidInput {
     OtherModel,
     Pinned,
     BothAccounts,
+    BackupOverloaded,
     PartialOutput,
 }
 
@@ -507,6 +508,7 @@ enum InvalidInput {
 #[test_case::test_case(InvalidInput::Pinned; "pinned_account")]
 #[test_case::test_case(InvalidInput::PartialOutput; "never_replay_started_output")]
 #[test_case::test_case(InvalidInput::BothAccounts; "all_accounts_reject")]
+#[test_case::test_case(InvalidInput::BackupOverloaded; "audio_rejection_then_terminal_overload")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
     case: InvalidInput,
@@ -534,6 +536,11 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
     let reject = ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error":error}));
     let script = match case {
         InvalidInput::BothAccounts => vec![reject.clone(), reject],
+        InvalidInput::BackupOverloaded => vec![
+            reject,
+            ResponseTemplate::new(/*s*/ 503)
+                .set_body_json(json!({"error":{"code":"server_is_overloaded"}})),
+        ],
         InvalidInput::PartialOutput => vec![responses::sse_response(responses::sse(vec![
             responses::ev_response_created("started"),
             responses::ev_assistant_message("partial", "Already generated output"),
@@ -555,10 +562,17 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
         .await?;
     let events = turn_events(&test, "Don't retry invalid settings").await?;
     assert_eq!(error_summaries(&events).len(), 1);
+    if matches!(case, InvalidInput::BackupOverloaded) {
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventMsg::TurnComplete(done) if done.error.as_ref().is_some_and(|error|
+                error.codex_error_info == Some(CodexErrorInfo::ServerOverloaded))
+        )));
+    }
     test.codex.shutdown_and_wait().await?;
     let failed: usize = match case {
         InvalidInput::Pinned | InvalidInput::PartialOutput => 1,
-        InvalidInput::BothAccounts => 2,
+        InvalidInput::BothAccounts | InvalidInput::BackupOverloaded => 2,
         InvalidInput::OtherModel | InvalidInput::UnrelatedField => 0,
     };
     let requests = mock.requests();

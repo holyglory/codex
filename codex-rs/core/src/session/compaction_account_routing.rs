@@ -7,6 +7,7 @@ use crate::client::LongCapacityRejections;
 use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::responses_metadata::CompactionTurnMetadata;
 use codex_account_registry::AccountId;
+use codex_account_registry::AccountTurnOutcome;
 use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionTrigger;
@@ -97,9 +98,10 @@ impl Session {
             )
         {
             let lease = turn.extension_data.get::<AuthManagerLease>();
-            self.record_failed_account_turn(
+            self.record_account_turn_outcome(
                 turn,
                 lease.as_deref().and_then(AuthManagerLease::account_id),
+                AccountTurnOutcome::ServerOverloaded,
             )
             .await;
         }

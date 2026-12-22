@@ -88,27 +88,13 @@ impl Session {
             penalty_applied = observation.is_some_and(|value| value.penalty_applied),
             "The provider rejected the Astra audio check"
         );
-        self.record_failed_account_turn(turn, sending_account).await;
+        self.record_account_turn_outcome(
+            turn,
+            Some(account_id),
+            AccountTurnOutcome::AudioProbeRejected,
+        )
+        .await;
         lease.automatically_selected()
-    }
-
-    pub(super) async fn record_failed_account_turn(
-        &self,
-        turn: &TurnContext,
-        account_id: Option<&AccountId>,
-    ) {
-        if let Some(account_id) = account_id
-            && turn.extension_data.get::<AccountTurnSampling>().is_some()
-        {
-            // This compatibility bucket stores a failed account turn as success=0.
-            // Keep the provider's actual cause in the separate routing diagnostics.
-            self.record_account_turn_outcome(
-                turn,
-                account_id,
-                AccountTurnOutcome::ServerOverloaded,
-            )
-            .await;
-        }
     }
 
     pub(crate) async fn record_completed_account_turn(
@@ -131,17 +117,23 @@ impl Session {
                         error.codex_error_info == Some(CodexErrorInfo::ServerOverloaded)
                     })))
         {
-            self.record_account_turn_outcome(turn, &account_id, outcome)
+            self.record_account_turn_outcome(turn, Some(&account_id), outcome)
                 .await;
         }
     }
 
-    async fn record_account_turn_outcome(
+    pub(super) async fn record_account_turn_outcome(
         &self,
         turn: &TurnContext,
-        account_id: &AccountId,
+        account_id: Option<&AccountId>,
         outcome: AccountTurnOutcome,
     ) {
+        let Some(account_id) = account_id else {
+            return;
+        };
+        if turn.extension_data.get::<AccountTurnSampling>().is_none() {
+            return;
+        }
         let store = RegistryStore::new(&turn.config.codex_home);
         let thread_id = self.thread_id.to_string();
         if Box::pin(store.record_turn_outcome(

@@ -2552,8 +2552,12 @@ async fn run_sampling_request(
             sess.publish_failover_turn_auth(&turn_context, &Arc::new(next_turn))
                 .or_cancel(&cancellation_token)
                 .await??;
-            sess.record_failed_account_turn(&turn_context, client_session.local_profile_id())
-                .await;
+            sess.record_account_turn_outcome(
+                &turn_context,
+                client_session.local_profile_id(),
+                AccountTurnOutcome::ServerOverloaded,
+            )
+            .await;
             tracing::info!(turn_id = %turn_context.sub_id,
                 "Switching accounts after two consecutive long model-capacity rejections");
             return Err(err);

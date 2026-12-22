@@ -15,17 +15,20 @@ const OUTCOMES_DB: &str = "turn-outcomes.sqlite";
 pub enum AccountTurnOutcome {
     Success,
     ServerOverloaded,
+    AudioProbeRejected,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AccountTurnCounts {
     pub success: u64,
+    /// Historical failure bucket, including rejected audio checks.
     pub server_overloaded: u64,
 }
 
 impl RegistryStore {
     /// Record one outcome per local profile and logical turn. A later successful
-    /// completion takes precedence over overload reports for the same turn.
+    /// completion takes precedence in the totals. Each observed failure reason
+    /// retains its first timestamp independently of the final result.
     pub async fn record_turn_outcome(
         &self,
         sqlite: &SqliteConfig,
@@ -34,6 +37,12 @@ impl RegistryStore {
         turn_id: &str,
         outcome: AccountTurnOutcome,
     ) -> Result<(), RegistryStoreError> {
+        let failure = match outcome {
+            AccountTurnOutcome::Success => None,
+            AccountTurnOutcome::ServerOverloaded => Some("server_overloaded"),
+            AccountTurnOutcome::AudioProbeRejected => Some("audio_probe_rejected"),
+        }
+        .map(|reason| (reason, chrono::Utc::now().timestamp_millis()));
         let path = self.accounts_dir.join(OUTCOMES_DB);
         open_private_read_write(&path).map_err(private_storage_error)?;
         let pool = sqlite
@@ -63,10 +72,45 @@ impl RegistryStore {
         .bind(account_id.as_str())
         .bind(thread_id)
         .bind(turn_id)
-        .bind(outcome == AccountTurnOutcome::Success)
+        .bind(failure.is_none())
         .execute(&mut *transaction)
         .await
         .map_err(outcome_storage_error)?;
+        if let Some((reason, observed_at_ms)) = failure {
+            // Older success=0 rows do not identify a cause. Only explicit observations
+            // may populate this table, in the same transaction as the outcome.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS turn_failure_reasons (
+                    account_id TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+                    reason TEXT NOT NULL CHECK (reason IN ('server_overloaded', 'audio_probe_rejected')),
+                    observed_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(account_id, thread_id, turn_id, reason)
+                ) WITHOUT ROWID",
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(outcome_storage_error)?;
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS turn_failure_reasons_by_time
+                 ON turn_failure_reasons(observed_at_ms)",
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(outcome_storage_error)?;
+            sqlx::query(
+                "INSERT INTO turn_failure_reasons(account_id, thread_id, turn_id, reason, observed_at_ms)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(account_id, thread_id, turn_id, reason) DO NOTHING",
+            )
+            .bind(account_id.as_str())
+            .bind(thread_id)
+            .bind(turn_id)
+            .bind(reason)
+            .bind(observed_at_ms)
+            .execute(&mut *transaction)
+            .await
+            .map_err(outcome_storage_error)?;
+        }
         transaction.commit().await.map_err(outcome_storage_error)
     }
 
