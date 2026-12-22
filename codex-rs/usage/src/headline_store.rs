@@ -355,6 +355,8 @@ impl UsageHeadlinePublisher {
                 input_tokens HUGEINT, cached_input_tokens HUGEINT, output_tokens HUGEINT, reasoning_output_tokens HUGEINT, \
                 token_observations UBIGINT, known_provider_total_tokens HUGEINT, provider_total_unknowns UBIGINT, \
                 known_cache_write_input_tokens HUGEINT, cache_write_unknowns UBIGINT, missing_observations UBIGINT); \
+             ALTER TABLE observations ADD COLUMN IF NOT EXISTS worktree_key VARCHAR; \
+             ALTER TABLE rollups ADD COLUMN IF NOT EXISTS worktree_key VARCHAR; \
              CREATE TEMP TABLE applied(id VARCHAR NOT NULL);"
         ).map_err(query_error("initialize"))?;
         let pending = reconcile_files(&mut connection, &root, &manifest)?;
@@ -406,7 +408,7 @@ impl UsageHeadlinePublisher {
             (
                 "observations",
                 format!(
-                    "w.file,id,{} AS at_ms,{DIMENSIONS},event,{},provider_total_tokens,cache_write_input_tokens,missing_observations",
+                    "w.file,id,{} AS at_ms,{DIMENSIONS},event,{},provider_total_tokens,cache_write_input_tokens,missing_observations,worktree_key",
                     milliseconds_expression("observed_at"),
                     COMPONENTS.join(",")
                 ),
@@ -425,7 +427,7 @@ impl UsageHeadlinePublisher {
             (
                 "rollups",
                 format!(
-                    "w.file,first_at_ms,last_at_ms,{DIMENSIONS},{},token_observations,COALESCE(provider_total_tokens,0),provider_total_unknowns,COALESCE(cache_write_input_tokens,0),cache_write_unknowns,COALESCE(missing_observations,0)",
+                    "w.file,first_at_ms,last_at_ms,{DIMENSIONS},{},token_observations,COALESCE(provider_total_tokens,0),provider_total_unknowns,COALESCE(cache_write_input_tokens,0),cache_write_unknowns,COALESCE(missing_observations,0),worktree_key",
                     COMPONENTS.join(",")
                 ),
             ),
@@ -448,6 +450,7 @@ impl UsageHeadlinePublisher {
                 "read_parquet([{}], filename=true, union_by_name=true)",
                 paths.join(",")
             );
+            let source = crate::review_storage::with_worktree_column(&source);
             let routes = routing.join(",");
             tx.execute_batch(&format!(
                 "INSERT INTO {kind} SELECT {columns} FROM {source} p \
@@ -526,9 +529,9 @@ impl UsageHeadlinePublisher {
                 (is_token IS TRUE AND provider_total_tokens IS NULL)::UBIGINT provider_total_unknowns, \
                 COALESCE(cache_write_input_tokens,0) known_cache_write_input_tokens, \
                 (is_token IS TRUE AND cache_write_input_tokens IS NULL)::UBIGINT cache_write_unknowns, \
-                COALESCE(missing_observations,0) missing_observations \
+                COALESCE(missing_observations,0) missing_observations,worktree_key \
                 FROM tokens WHERE is_token OR cache_write_input_tokens IS NOT NULL OR missing_observations>0) \
-             SELECT first_at_ms,last_at_ms,{DIMENSIONS},{metrics} FROM \
+             SELECT first_at_ms,last_at_ms,{DIMENSIONS},{metrics},worktree_key FROM \
                 (SELECT * FROM exact UNION ALL SELECT * EXCLUDE(source_file) FROM rollups WHERE {meaningful}) \
              ORDER BY repository_id,first_at_ms"
         );

@@ -26,7 +26,7 @@ const COLUMNS: &str = "record_id, observed_at_ms, operation_id, response_id, thr
     reasoning_output_tokens, provider_total_tokens, cache_write_input_tokens, missing_observations,
     observation_count, provider_total_unknowns, cache_write_unknowns, missing_observations_sum,
     work_native_project_id, workstream_id, work_outcome_id, metric_context, metric_price,
-    actual_billing_micros, account_id, repository_id, model, has_measurement";
+    actual_billing_micros, account_id, repository_id, worktree_key, model, has_measurement";
 
 // Commit to the full input identity (including both stamps and its source
 // digest) and the projection. A schema change can reuse the original runs.

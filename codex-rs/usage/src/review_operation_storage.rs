@@ -69,6 +69,7 @@ pub(crate) fn write_operation_rows(
         column!(StringArray, |row| row.account_id.as_deref()),
         column!(StringArray, |row| row.thread_id.as_deref()),
         column!(StringArray, |row| row.repository_id.as_deref()),
+        column!(StringArray, |row| row.worktree_key.as_deref()),
         column!(StringArray, |row| row.turn_id.as_deref()),
         column!(StringArray, |row| row.model.as_deref()),
         column!(StringArray, |row| row.tool.as_deref()),

@@ -68,7 +68,7 @@ pub(super) enum MetricStorage {
 const PARTITION_ROWS: usize = REVIEW_PARTITION_SIZE as usize;
 pub(super) const MAX_OPERATION_FILES: usize = 8;
 const MAX_OPERATION_ROWS: usize = MAX_OPERATION_FILES * PARTITION_ROWS;
-pub(super) const OPERATION_FACTS: &str = "kind,thread_id,repository_id,tool,phase,activity,classification,outcome,agent_id, \
+pub(super) const OPERATION_FACTS: &str = "kind,thread_id,repository_id,worktree_key,tool,phase,activity,classification,outcome,agent_id, \
      work_native_project_id,workstream_id,work_outcome_id,operation_id,response_id, \
      started_at_ms,ended_at_ms,terminal_observed,attempt_number,retry_of_operation_id, \
      rework_of_operation_id";
@@ -536,7 +536,7 @@ pub(super) fn measurement_columns(has_response: bool) -> String {
         "NULL::VARCHAR AS response_id"
     };
     format!(
-        "record_id,observed_at_ms,operation_id,{response},thread_id,event,coverage,phase,activity,classification, \
+        "record_id,observed_at_ms,operation_id,{response},thread_id,repository_id,worktree_key,event,coverage,phase,activity,classification, \
          input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,provider_total_tokens, \
          cache_write_input_tokens,missing_observations,observation_count,provider_total_unknowns, \
          cache_write_unknowns,missing_observations_sum,work_native_project_id,workstream_id, \
@@ -781,6 +781,7 @@ pub(super) fn covers_rollups(
     )? {
         crate::duckdb_connection::reset_external_file_cache(connection)?;
         let rollups = crate::review_storage::parquet_source(&reader.root, batch)?;
+        let rollups = crate::review_storage::with_worktree_column(&rollups);
         let query = format!(
             "SELECT min(first_at_ms), max(last_at_ms), \
              bool_or(first_at_ms < {end} AND last_at_ms >= {start} \

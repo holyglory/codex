@@ -14,7 +14,8 @@ fn context(home: &std::path::Path) -> Arc<CaptureContext> {
         parent_thread_id: None,
         turn_id: Some("turn".into()),
         account_id: None,
-        repository_id: None,
+        cwd: None,
+        turn_checkout: Default::default(),
         activity: Arc::default(),
         tool_operations: Arc::default(),
         alarms: None,
@@ -140,6 +141,20 @@ async fn response_links_preserve_origin_and_leave_conflicts_and_overflow_unknown
         .with_account("current-account")
     };
     let mut first = context(home.path());
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(home.path())
+            .status()
+            .expect("Git fixture")
+            .success()
+    );
+    let identity = crate::usage_identity::checkout_identity(home.path());
+    assert!(identity.0.is_some() && identity.1.is_some());
+    Arc::get_mut(&mut first).expect("unique context").cwd = Some(
+        codex_utils_absolute_path::AbsolutePathBuf::try_from(home.path().to_path_buf())
+            .expect("fixture path"),
+    );
     Arc::get_mut(&mut first).expect("unique context").account_id = Some("origin-account".into());
     let mut retargeted = context(home.path());
     Arc::get_mut(&mut retargeted)
@@ -203,6 +218,7 @@ async fn response_links_preserve_origin_and_leave_conflicts_and_overflow_unknown
     let mut expected = original_token.clone();
     expected.operation_id = original.operation_id.clone();
     expected.account_id = original.account_id.clone();
+    (expected.repository_id, expected.worktree_key) = identity;
     responses.annotate_token_record(&mut original_token);
     assert_eq!(original_token, expected);
     let next = facts

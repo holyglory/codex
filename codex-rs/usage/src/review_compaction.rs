@@ -520,7 +520,15 @@ pub fn compact_one(root: &Path) -> Result<bool> {
                     .collect(),
             ),
         ] {
-            let source = parquet_source(root, &files)?;
+            let source = if table == "compaction_rows" {
+                let columns =
+                    crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS);
+                let rows =
+                    crate::reader_query::parquet_source(&root.join("segments"), &files, &columns)?;
+                format!("({rows})")
+            } else {
+                parquet_source(root, &files)?
+            };
             let query = if batch == 0 {
                 format!("CREATE TEMP TABLE {table} AS SELECT * FROM {source}")
             } else {

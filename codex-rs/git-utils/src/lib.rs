@@ -63,4 +63,5 @@ pub use trust::resolve_root_git_project_for_trust;
 pub use trust::resolve_root_git_project_uri_for_trust;
 pub use worktree::RepositoryIdentity;
 pub use worktree::linked_worktree_cwds;
+pub use worktree::repository_and_checkout;
 pub use worktree::repository_identity;

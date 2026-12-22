@@ -23,7 +23,8 @@ use crate::review_storage::parquet_source;
 use crate::review_storage::query_error;
 use crate::review_storage::quoted;
 
-const DIMENSIONS: &str = "thread_id, agent_id, kind, repository_id, account_id, model,
+const DIMENSIONS: &str =
+    "thread_id, agent_id, kind, repository_id, worktree_key, account_id, model,
     phase, activity, classification, tool, outcome, work_native_project_id, workstream_id,
     work_outcome_id";
 const GROUPABLE: &str = "response_id IS NULL AND kind IS DISTINCT FROM 'model_request'

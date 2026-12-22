@@ -35,7 +35,7 @@ pub(crate) const OPERATION_COLUMNS: &[(&str, DataType)] = columns![
     operation_id:Utf8, kind:Utf8, first_sequence:UInt64, source_sequence:UInt64,
     observed_at_ms:Int64, start_observed:Boolean, terminal_observed:Boolean,
     started_at_ms:Int64, ended_at_ms:Int64, duration_ms:UInt64, outcome:Utf8,
-    account_id:Utf8, thread_id:Utf8, repository_id:Utf8, turn_id:Utf8,
+    account_id:Utf8, thread_id:Utf8, repository_id:Utf8, worktree_key:Utf8, turn_id:Utf8,
     model:Utf8, tool:Utf8, response_id:Utf8, phase:Utf8, activity:Utf8,
     classification:Utf8, coverage:Utf8, attempt_number:UInt64, rework_of_operation_id:Utf8,
     process_id:Utf8, agent_id:Utf8, retry_of_operation_id:Utf8,
@@ -49,7 +49,7 @@ pub(crate) const OPERATION_INDEX_COLUMNS: &[(&str, DataType)] = columns![
 pub(crate) const CONTRIBUTION_COLUMNS: &[(&str, DataType)] = columns![
     record_id:Utf8, source_sequence:UInt64, observed_at_ms:Int64,
     operation_id:Utf8, response_id:Utf8, account_id:Utf8, thread_id:Utf8,
-    repository_id:Utf8, model:Utf8, tool:Utf8, event:Utf8, coverage:Utf8,
+    repository_id:Utf8, worktree_key:Utf8, model:Utf8, tool:Utf8, event:Utf8, coverage:Utf8,
     phase:Utf8, activity:Utf8, classification:Utf8, input_tokens:UInt64,
     cached_input_tokens:UInt64, output_tokens:UInt64, reasoning_output_tokens:UInt64,
     provider_total_tokens:UInt64, cache_write_input_tokens:UInt64,
@@ -246,6 +246,14 @@ pub(crate) fn parquet_source(root: &Path, files: &[String]) -> Result<String> {
         .collect::<Result<Vec<_>>>()?
         .join(", ");
     Ok(format!("read_parquet([{paths}], union_by_name=true)"))
+}
+
+/// An entire pinned generation can predate checkout capture. A typed empty
+/// relation supplies a nullable column without attributing any historical row.
+pub(crate) fn with_worktree_column(source: &str) -> String {
+    format!(
+        "(SELECT * FROM {source} UNION ALL BY NAME SELECT NULL::VARCHAR AS worktree_key WHERE FALSE)"
+    )
 }
 
 pub(crate) fn segment_path(root: &Path, file: &str) -> Result<PathBuf> {

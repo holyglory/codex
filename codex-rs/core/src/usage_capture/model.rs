@@ -21,6 +21,8 @@ const MAX_RESPONSE_OPERATIONS: usize = 256;
 struct ResponseOperation {
     operation_id: String,
     account_id: Option<String>,
+    repository_id: Option<String>,
+    worktree_key: Option<String>,
 }
 
 /// Turn-local observed links, shared across account retargets. Conflicts remain
@@ -43,6 +45,8 @@ impl ResponseOperations {
         let observed = Some(ResponseOperation {
             operation_id: operation_id.clone(),
             account_id: operation.context.account_id.clone(),
+            repository_id: operation.record.repository_id.clone(),
+            worktree_key: operation.record.worktree_key.clone(),
         });
         let mut links = self
             .0
@@ -79,6 +83,8 @@ impl ResponseOperations {
         // Resolve only a unique observed request; never retain a guessed operation/account.
         let response_id = record.operation_id.take();
         record.account_id = None;
+        record.repository_id = None;
+        record.worktree_key = None;
         let mut links = self
             .0
             .lock()
@@ -89,6 +95,8 @@ impl ResponseOperations {
         {
             record.operation_id = Some(link.operation_id);
             record.account_id = link.account_id;
+            record.repository_id = link.repository_id;
+            record.worktree_key = link.worktree_key;
         }
     }
 }

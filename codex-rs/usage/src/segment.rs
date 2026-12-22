@@ -479,6 +479,12 @@ impl SegmentCodec for ParquetSegmentCodec {
                         .map(|record| record.actual_billing_micros)
                         .collect::<Vec<_>>(),
                 )),
+                Arc::new(StringArray::from_iter(
+                    segment
+                        .records()
+                        .iter()
+                        .map(|record| record.worktree_key.as_deref()),
+                )),
             ],
         )
         .map_err(columnar_error)?;
@@ -490,6 +496,7 @@ impl SegmentCodec for ParquetSegmentCodec {
             .set_column_dictionary_enabled(ColumnPath::from("operation_id"), true)
             .set_column_dictionary_enabled(ColumnPath::from("thread_id"), true)
             .set_column_dictionary_enabled(ColumnPath::from("repository_id"), true)
+            .set_column_dictionary_enabled(ColumnPath::from("worktree_key"), true)
             .set_column_dictionary_enabled(ColumnPath::from("account_id"), true)
             .set_column_dictionary_enabled(ColumnPath::from("model"), true)
             .set_column_dictionary_enabled(ColumnPath::from("tool"), true)
@@ -571,6 +578,7 @@ impl SegmentCodec for ParquetSegmentCodec {
             let cost_provenance = optional_column::<StringArray>(&batch, "cost_provenance")?;
             let actual_billing_micros =
                 optional_column::<UInt64Array>(&batch, "actual_billing_micros")?;
+            let worktree_key = optional_column::<StringArray>(&batch, "worktree_key")?;
             for index in 0..batch.num_rows() {
                 let current_hour = hours.value(index);
                 if hour_start
@@ -667,6 +675,9 @@ impl SegmentCodec for ParquetSegmentCodec {
                         .transpose()?,
                     actual_billing_micros: actual_billing_micros
                         .and_then(|column| (!column.is_null(index)).then(|| column.value(index))),
+                    worktree_key: worktree_key.and_then(|column| {
+                        (!column.is_null(index)).then(|| column.value(index).to_string())
+                    }),
                 });
             }
         }
@@ -934,6 +945,7 @@ fn parquet_schema() -> Arc<Schema> {
             DataType::UInt64,
             /*nullable*/ true,
         ),
+        Field::new("worktree_key", DataType::Utf8, /*nullable*/ true),
     ]))
 }
 

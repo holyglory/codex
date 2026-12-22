@@ -462,6 +462,7 @@ fn spanning_operations_tokens_and_late_classification_survive_publication_and_re
     let mut stale = UsagePublisher::open_at(root).expect("independent publisher");
     let mut start = started("model-op", "model_request", /*at_ms*/ 100);
     start.turn_id = Some("turn-a".into());
+    start.worktree_key = Some("checkout-a".into());
     start.model = Some("model-a".into());
     start.attempt_number = Some(2);
     start.rework_of_operation_id = Some("previous-operation".into());
@@ -578,6 +579,7 @@ fn spanning_operations_tokens_and_late_classification_survive_publication_and_re
             account_id: Some("account-a".into()),
             thread_id: Some("thread-a".into()),
             repository_id: Some("repository-a".into()),
+            worktree_key: Some("checkout-a".into()),
             turn_id: Some("turn-a".into()),
             model: Some("model-a".into()),
             tool: None,

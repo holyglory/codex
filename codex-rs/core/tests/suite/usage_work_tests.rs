@@ -12,6 +12,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::user_input::UserInput;
 use codex_usage::UsageJournal;
 use codex_usage::read_work_binding_transitions;
+use core_test_support::is_remote_test_environment;
 use core_test_support::responses;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::test_codex::test_codex;
@@ -394,7 +395,21 @@ async fn inherited_and_resumed_bindings_skip_boundary_prompt() -> Result<()> {
         ],
     )
     .await;
-    let test = test_codex().build_with_auto_env(&server).await?;
+    let test = test_codex()
+        .with_config(|config| {
+            if !is_remote_test_environment() {
+                assert!(
+                    std::process::Command::new("git")
+                        .args(["init", "--quiet"])
+                        .current_dir(config.cwd.as_path())
+                        .status()
+                        .expect("local checkout")
+                        .success()
+                );
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
     let parent_id = test.session_configured.thread_id;
     test.thread_manager
         .usage_work(
@@ -435,11 +450,43 @@ async fn inherited_and_resumed_bindings_skip_boundary_prompt() -> Result<()> {
     assert_eq!(boundary_prompt_count(&first.requests()[1]), 0);
     child.thread.shutdown_and_wait().await?;
 
-    let resumed = test_codex().restart(&server, &test).await?;
+    // The restart uses a fresh workspace. Work remains bound across the
+    // boundary, while checkout capture follows the new operation directory.
+    let resumed = test_codex().restart_with_auto_env(&server, &test).await?;
     resumed
         .submit_turn("continue the resumed parent job")
         .await?;
     assert_eq!(boundary_prompt_count(&first.requests()[2]), 0);
     resumed.codex.shutdown_and_wait().await?;
+    let facts = UsageJournal::new(
+        test.home
+            .path()
+            .join(codex_usage::USAGE_DIRECTORY_NAME)
+            .join("events.jsonl"),
+    )
+    .records()?;
+    let expected = if is_remote_test_environment() {
+        None
+    } else {
+        Some(
+            codex_core::usage_checkout_identity(test.config.cwd.as_path())
+                .1
+                .context("local checkout key")?,
+        )
+    };
+    for (id, checkout) in [
+        ("parent-response", expected.as_ref()),
+        ("child-response", expected.as_ref()),
+        ("resumed-response", None),
+    ] {
+        let finished = facts
+            .iter()
+            .find(|fact| {
+                fact.event.as_deref() == Some("model_request_finished")
+                    && fact.response_id.as_deref() == Some(id)
+            })
+            .context("completed request")?;
+        assert_eq!(finished.worktree_key.as_ref(), checkout);
+    }
     Ok(())
 }

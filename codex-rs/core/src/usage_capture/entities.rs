@@ -91,11 +91,11 @@ pub(super) fn agent(operation: &Operation, transition: AgentLifecycle) {
 }
 
 pub(super) fn repository_seen(context: &CaptureContext) {
-    if context.repository_id.is_none() {
-        return;
-    }
     for event in ["repository_identity_observed", "repository_seen"] {
         let record = context.fact(uuid::Uuid::new_v4().to_string(), event);
+        if record.repository_id.is_none() {
+            return;
+        }
         context.sink.submit(record);
     }
 }
@@ -112,6 +112,8 @@ pub(super) fn repository_attribution(context: &CaptureContext, operation: &Usage
     };
     let mut record = context.fact(format!("{id}:repository"), "repository_attributed");
     record.operation_id = Some(id.to_string());
+    record.repository_id.clone_from(&operation.repository_id);
+    record.worktree_key.clone_from(&operation.worktree_key);
     if record.repository_id.is_none() {
         record.coverage = Some("repository_unavailable".to_string());
     }

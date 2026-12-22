@@ -74,6 +74,7 @@ impl RollupCompactionJob {
         };
         let connection = crate::duckdb_connection::open_in_memory().map_err(query_error)?;
         let source = parquet_source(root, &inputs)?;
+        let source = crate::review_storage::with_worktree_column(&source);
         if inputs.len() == 1 {
             let needs_conversion: bool = connection
                 .query_row(

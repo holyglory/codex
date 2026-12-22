@@ -115,43 +115,11 @@ impl DuckDbSnapshot {
     ) -> Result<String> {
         let source = parquet_source(segments_directory, segment_files, RECORD_COLUMNS)?;
         let observed_at_ms = milliseconds_expression("observed_at");
-        let mut predicates = vec![format!(
-            "{observed_at_ms} >= {} AND {observed_at_ms} < {}",
+        let predicate = crate::report_query::dimension_predicate(filter);
+        Ok(format!(
+            "SELECT * FROM ({source}) r WHERE {predicate} AND {observed_at_ms} >= {} AND {observed_at_ms} < {}",
             range.start_ms(),
             range.end_ms()
-        )];
-        if let Some(account) = filter.account_id.as_deref() {
-            predicates.push(format!("account_id = {}", sql_string_literal(account)));
-        }
-        if let Some(thread) = filter.thread_id.as_deref() {
-            predicates.push(format!("thread_id = {}", sql_string_literal(thread)));
-        }
-        if let Some(threads) = &filter.thread_ids {
-            predicates.push(if threads.is_empty() {
-                "false".to_string()
-            } else {
-                format!(
-                    "thread_id IN ({})",
-                    threads
-                        .iter()
-                        .map(|id| sql_string_literal(id))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            });
-        }
-        if let Some(repository) = filter.repository_id.as_deref() {
-            predicates.push(format!(
-                "repository_id = {}",
-                sql_string_literal(repository)
-            ));
-        }
-        if let Some(model) = filter.model.as_deref() {
-            predicates.push(format!("model = {}", sql_string_literal(model)));
-        }
-        Ok(format!(
-            "SELECT * FROM ({source}) WHERE {}",
-            predicates.join(" AND ")
         ))
     }
 }
@@ -219,11 +187,8 @@ pub(crate) fn read_record(row: &duckdb::Row<'_>) -> Result<UsageRecord> {
             .transpose()
             .map_err(|_| StorageError::InvalidData("invalid cost provenance JSON".into()))?,
         actual_billing_micros: row.get(41).map_err(duckdb_error)?,
+        worktree_key: row.get(42).map_err(duckdb_error)?,
     })
-}
-
-fn sql_string_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn duckdb_error(error: duckdb::Error) -> StorageError {

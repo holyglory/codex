@@ -95,6 +95,28 @@ struct ExecCommandWorkdirArgs {
     // resolved against the selected environment cwd, not the process cwd.
     #[serde(default)]
     workdir: Option<String>,
+    #[serde(default)]
+    environment_id: Option<String>,
+}
+
+/// Dispatch starts before hook resolution. Use the same typed workdir and
+/// executor selection as execution, without interpreting shell text.
+pub(crate) fn local_command_cwd(
+    invocation: &ToolInvocation,
+) -> Option<codex_utils_absolute_path::AbsolutePathBuf> {
+    let ToolPayload::Function { arguments } = &invocation.payload else {
+        return None;
+    };
+    let args: ExecCommandWorkdirArgs = parse_arguments(arguments).ok()?;
+    let environment = invocation
+        .step_context
+        .environments
+        .resolve_env(args.environment_id.as_deref())
+        .ok()?;
+    if environment.environment().is_remote() {
+        return None;
+    }
+    args.resolve_cwd(environment).ok()?.to_abs_path().ok()
 }
 
 impl ExecCommandWorkdirArgs {

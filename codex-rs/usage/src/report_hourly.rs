@@ -69,6 +69,7 @@ pub(super) fn contribution_source(
         "account_id".into(),
         "thread_id".into(),
         "repository_id".into(),
+        "worktree_key".into(),
         "model".into(),
         "tool".into(),
         "event".into(),

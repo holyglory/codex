@@ -606,6 +606,7 @@ fn contribution_rollup_query(source: &str, stamp: &str, suffix: &str, bucket: &s
         "account_id",
         "thread_id",
         "repository_id",
+        "worktree_key",
         "model",
         "tool",
         "event",
@@ -644,7 +645,7 @@ fn contribution_rollup_query(source: &str, stamp: &str, suffix: &str, bucket: &s
         "SELECT concat(CASE WHEN bucket_at_ms IS NULL THEN 'review-lifetime:' ELSE 'review-rollup:' END, \
          '{stamp}:{suffix}:', row_number() OVER ()) AS record_id, source_sequence, \
          observed_at_ms, NULL::VARCHAR AS operation_id, NULL::VARCHAR AS response_id, \
-         account_id, thread_id, repository_id, model, tool, event, coverage, phase, activity, \
+         account_id, thread_id, repository_id, worktree_key, model, tool, event, coverage, phase, activity, \
          classification, input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, \
          provider_total_tokens, cache_write_input_tokens, NULL::UBIGINT AS missing_observations, \
          observation_count, provider_total_unknowns, cache_write_unknowns, missing_observations_sum, \

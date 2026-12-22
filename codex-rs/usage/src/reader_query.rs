@@ -58,6 +58,7 @@ pub(crate) const RECORD_COLUMNS: &[(&str, &str)] = &[
     ("context_size", "VARCHAR"),
     ("cost_provenance", "VARCHAR"),
     ("actual_billing_micros", "UBIGINT"),
+    ("worktree_key", "VARCHAR"),
 ];
 pub(crate) const CORRECTION_COLUMNS: &[(&str, &str)] = &[
     ("id", "VARCHAR"),
@@ -388,6 +389,7 @@ pub(crate) fn parquet_source(
                     | "context_size"
                     | "cost_provenance"
                     | "actual_billing_micros"
+                    | "worktree_key"
                     | "retry_operations"
                     | "observed_attempts"
                     | "linked_operations"

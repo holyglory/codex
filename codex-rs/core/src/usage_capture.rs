@@ -25,6 +25,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use codex_usage::UsageOutcome;
 use codex_usage::UsageRecord;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use sink::CaptureSink;
 use std::collections::HashMap;
 use std::path::Path;
@@ -116,10 +117,18 @@ struct CaptureContext {
     parent_thread_id: Option<String>,
     turn_id: Option<String>,
     account_id: Option<String>,
-    repository_id: Option<String>,
+    cwd: Option<AbsolutePathBuf>,
+    turn_checkout: (Option<String>, Option<String>),
     activity: Arc<activity::ActivityState>,
-    tool_operations: Arc<Mutex<HashMap<String, String>>>,
+    tool_operations: Arc<Mutex<HashMap<String, ToolOperation>>>,
     alarms: Option<Arc<alarms::AlarmObservations>>,
+}
+
+#[derive(Clone)]
+struct ToolOperation {
+    id: String,
+    repository_id: Option<String>,
+    worktree_key: Option<String>,
 }
 
 impl CaptureContext {
@@ -137,7 +146,7 @@ impl CaptureContext {
         record.parent_thread_id = self.parent_thread_id.clone();
         record.turn_id = self.turn_id.clone();
         record.account_id = self.account_id.clone();
-        record.repository_id = self.repository_id.clone();
+        (record.repository_id, record.worktree_key) = self.turn_checkout.clone();
         record.event = Some(event.to_string());
         record.classification = Some("runtime_observed".to_string());
         record.coverage = Some("recorded".to_string());
@@ -201,13 +210,18 @@ impl TurnContext {
         else {
             return;
         };
+        let cwd = self.initial_environments.local_environment_cwd();
         let context = Arc::new(CaptureContext {
             sink: Arc::clone(&thread.context.sink),
             thread_id: thread.context.thread_id.clone(),
             parent_thread_id: thread.context.parent_thread_id.clone(),
             turn_id: Some(bounded_label(&self.sub_id)),
             account_id: self.local_profile_id(),
-            repository_id: crate::usage_identity::repository_id(self.config.cwd.as_path()),
+            turn_checkout: cwd
+                .as_ref()
+                .map(|cwd| crate::usage_identity::checkout_identity(cwd.as_path()))
+                .unwrap_or_default(),
+            cwd,
             activity: Arc::clone(&thread.context.activity),
             tool_operations: Arc::default(),
             alarms: session
@@ -258,7 +272,8 @@ impl TurnContext {
             parent_thread_id: previous.context.parent_thread_id.clone(),
             turn_id: previous.context.turn_id.clone(),
             account_id: self.local_profile_id(),
-            repository_id: previous.context.repository_id.clone(),
+            cwd: previous.context.cwd.clone(),
+            turn_checkout: previous.context.turn_checkout.clone(),
             activity: Arc::clone(&previous.context.activity),
             tool_operations: Arc::clone(&previous.context.tool_operations),
             alarms: previous.context.alarms.clone(),
@@ -299,10 +314,25 @@ impl Operation {
         started_event: &'static str,
         terminal_event: &'static str,
     ) -> Self {
+        let cwd = context.cwd.clone();
+        Self::start_at(context, started_event, terminal_event, cwd)
+    }
+
+    fn start_at(
+        context: Arc<CaptureContext>,
+        started_event: &'static str,
+        terminal_event: &'static str,
+        cwd: Option<AbsolutePathBuf>,
+    ) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         let mut record = context
             .fact(format!("{id}:started"), started_event)
             .with_operation(id);
+        // Take one identity at dispatch. Completion, approvals and provider
+        // observations keep it even if the checkout is replaced mid-request.
+        (record.repository_id, record.worktree_key) = cwd
+            .map(|cwd| crate::usage_identity::checkout_identity(cwd.as_path()))
+            .unwrap_or_default();
         record.coverage = Some("capture_started".to_string());
         record.started_at = Some(record.observed_at);
         record.started_at_ms = record.observed_at_ms;
@@ -343,7 +373,19 @@ impl Operation {
 
     pub(crate) fn tool(invocation: &ToolInvocation) -> Option<Self> {
         let turn = invocation.turn.extension_data.get::<TurnCapture>()?;
-        let mut operation = Self::start(Arc::clone(&turn.context), "tool_started", "tool_finished");
+        let cwd = if invocation.tool_name.is_default_namespace()
+            && invocation.tool_name.name == "exec_command"
+        {
+            crate::tools::handlers::unified_exec::local_command_cwd(invocation)
+        } else {
+            invocation.step_context.environments.local_environment_cwd()
+        };
+        let mut operation = Self::start_at(
+            Arc::clone(&turn.context),
+            "tool_started",
+            "tool_finished",
+            cwd,
+        );
         operation.record.model = Some(bounded_label(
             &invocation.step_context.settings.model_info.slug,
         ));
@@ -382,7 +424,14 @@ impl Operation {
                 && let Some(id) = operation.record.operation_id.as_ref()
             {
                 let call_id = invocation.call_id.to_string();
-                operations.insert(call_id.clone(), id.clone());
+                operations.insert(
+                    call_id.clone(),
+                    ToolOperation {
+                        id: id.clone(),
+                        repository_id: operation.record.repository_id.clone(),
+                        worktree_key: operation.record.worktree_key.clone(),
+                    },
+                );
                 operation.call_id = Some(call_id);
             }
         }

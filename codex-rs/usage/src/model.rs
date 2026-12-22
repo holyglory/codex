@@ -153,6 +153,9 @@ pub struct UsageRecord {
     /// Optional repository identity used by repository-scoped queries.
     #[serde(default)]
     pub repository_id: Option<String>,
+    /// Validated checkout at capture time. Absence never acquires an identity later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_key: Option<String>,
     /// Optional model/provider label supplied by the producer.
     #[serde(default)]
     pub model: Option<String>,
@@ -273,6 +276,7 @@ impl UsageRecord {
             operation_id: None,
             thread_id: None,
             repository_id: None,
+            worktree_key: None,
             model: None,
             tool: None,
             activity: None,

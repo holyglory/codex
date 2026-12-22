@@ -6355,10 +6355,14 @@ impl Session {
             })
             .with_cost_provenance(cost_provenance);
         usage_record.actual_billing_micros = usage_metadata.and_then(Self::actual_billing_micros);
-        let usage_cwd = turn_context.config.cwd.clone();
+        let usage_cwd = turn_context.initial_environments.local_environment_cwd();
         if !matches!(
             tokio::task::spawn_blocking(move || {
-                if let Some(repository) = crate::usage_identity::repository_id(usage_cwd.as_path())
+                // Only a captured request establishes the checkout. Preserve the
+                // repository scope of an unlinked provider observation separately.
+                if usage_record.operation_id.is_none()
+                    && let Some(cwd) = usage_cwd
+                    && let Some(repository) = crate::usage_identity::repository_id(cwd.as_path())
                 {
                     usage_record = usage_record.with_repository(repository);
                 }

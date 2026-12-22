@@ -26,6 +26,7 @@ pub(crate) const DIMENSIONS: &[&str] = &[
     "account_id",
     "thread_id",
     "repository_id",
+    "worktree_key",
     "model",
     "tool",
     "phase",
@@ -326,38 +327,12 @@ pub(crate) fn source(
         ]));
     }
     let source = crate::review_storage::parquet_source(&reader.root, files)?;
-    let mut predicates = vec![format!(
-        "first_at_ms >= {} AND last_at_ms < {}",
-        range.start_ms(),
-        range.end_ms()
-    )];
-    for (column, value) in [
-        ("account_id", &filter.account_id),
-        ("thread_id", &filter.thread_id),
-        ("repository_id", &filter.repository_id),
-        ("model", &filter.model),
-    ] {
-        if let Some(value) = value {
-            predicates.push(format!("{column} = {}", quoted(value)));
-        }
-    }
-    if let Some(threads) = &filter.thread_ids {
-        predicates.push(if threads.is_empty() {
-            "false".into()
-        } else {
-            format!(
-                "thread_id IN ({})",
-                threads
-                    .iter()
-                    .map(|id| quoted(id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
-    }
+    let source = crate::review_storage::with_worktree_column(&source);
     Ok(format!(
-        "SELECT * FROM {source} WHERE {}",
-        predicates.join(" AND ")
+        "SELECT * FROM {source} r WHERE first_at_ms >= {} AND last_at_ms < {} AND {}",
+        range.start_ms(),
+        range.end_ms(),
+        crate::report_query::dimension_predicate(filter)
     ))
 }
 

@@ -25,7 +25,7 @@ use crate::review_storage::parquet_source;
 use crate::review_storage::query_error;
 use crate::review_storage::write_query;
 
-const DIMENSIONS: &str = "account_id, thread_id, repository_id, model, tool, kind, outcome, phase, activity, classification, coverage, work_native_project_id, workstream_id, work_outcome_id";
+const DIMENSIONS: &str = "account_id, thread_id, repository_id, worktree_key, model, tool, kind, outcome, phase, activity, classification, coverage, work_native_project_id, workstream_id, work_outcome_id";
 const METRICS: &[&str] = &[
     "operation_count",
     "interval_sum_ms",
@@ -41,6 +41,7 @@ pub(crate) const COLUMNS: &[(&str, &str)] = &[
     ("account_id", "VARCHAR"),
     ("thread_id", "VARCHAR"),
     ("repository_id", "VARCHAR"),
+    ("worktree_key", "VARCHAR"),
     ("model", "VARCHAR"),
     ("tool", "VARCHAR"),
     ("kind", "VARCHAR"),
@@ -346,7 +347,7 @@ pub(crate) fn statistics_source(
     }
     // Both sides have already applied the exact scope. Keep only the
     // dimensions used by report counts, facets and work attribution.
-    let dimensions = "thread_id,repository_id,tool,kind,outcome,phase,activity,classification, \
+    let dimensions = "thread_id,repository_id,worktree_key,tool,kind,outcome,phase,activity,classification, \
          work_native_project_id,workstream_id,work_outcome_id";
     let columns = format!("{dimensions},{metrics}");
     let rows =

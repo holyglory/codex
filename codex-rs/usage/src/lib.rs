@@ -78,6 +78,7 @@ mod work_binding_index;
 mod work_binding_report;
 mod work_binding_snapshot;
 mod work_binding_store;
+mod worktree;
 
 pub use bound_evidence::BoundOperationEffort;
 pub use bound_evidence::OperationBindingMetadata;
@@ -186,6 +187,9 @@ pub(crate) use work_binding_assignment::assign_work_dimensions;
 pub use work_binding_report::BoundWorkContext;
 pub use work_binding_report::BoundWorkEffort;
 pub use work_binding_report::WorkEffort;
+pub use worktree::WORKTREE_ATTRIBUTION_VERSION;
+pub use worktree::valid_worktree_key;
+pub use worktree::worktree_key;
 
 #[cfg(test)]
 #[path = "tests.rs"]

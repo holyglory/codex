@@ -34,16 +34,22 @@ impl ApprovalObservation {
         let context = Arc::clone(&capture.context);
         let id = uuid::Uuid::new_v4();
         let mut record = context.fact(format!("{id}:requested"), "tool_approval_requested");
-        record.operation_id = context
+        if let Some(operation) = context
             .tool_operations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(call_id)
-            .cloned();
+            .cloned()
+        {
+            record.operation_id = Some(operation.id);
+            record.repository_id = operation.repository_id;
+            record.worktree_key = operation.worktree_key;
+        }
         record.tool = Some(bounded_label(tool));
         record.started_at = Some(record.observed_at);
         record.started_at_ms = record.observed_at_ms;
         if record.operation_id.is_none() {
+            record.worktree_key = None;
             record.coverage = Some("unlinked_operation".to_string());
         }
         if let Some(sink) = &context.alarms
