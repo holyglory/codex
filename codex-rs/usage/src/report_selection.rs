@@ -117,7 +117,18 @@ pub(super) fn materialize_clustered_operations(
             } else {
                 format!("INSERT INTO {target} BY NAME")
             };
-            execute(&format!("{write} SELECT {OPERATION_FACTS} FROM ({rows})"))?;
+            let projection = if matches!(writes, OperationWrites::CompressedMemory) {
+                // Random operation UUIDs compress poorly as text. Retain the
+                // original spelling unless the native value round-trips exactly.
+                format!(
+                    "SELECT * REPLACE (NULLIF(operation_id,operation_uuid::VARCHAR) AS operation_id)
+                     FROM (SELECT {OPERATION_FACTS},TRY_CAST(operation_id AS UUID) AS operation_uuid
+                           FROM ({rows}))"
+                )
+            } else {
+                format!("SELECT {OPERATION_FACTS} FROM ({rows})")
+            };
+            execute(&format!("{write} {projection}"))?;
             details.push(rows);
         }
         // Any statement failure abandons the private connection and rolls
@@ -128,7 +139,10 @@ pub(super) fn materialize_clustered_operations(
     }
     if matches!(writes, OperationWrites::CompressedMemory) {
         execute(
-            "CREATE TEMP VIEW selected_operations AS SELECT * FROM operation_batches.operation_facts",
+            "CREATE TEMP VIEW selected_operations AS
+             SELECT * EXCLUDE (operation_uuid)
+                 REPLACE (COALESCE(operation_id,operation_uuid::VARCHAR) AS operation_id)
+             FROM operation_batches.operation_facts",
         )?;
     }
     Ok(details)

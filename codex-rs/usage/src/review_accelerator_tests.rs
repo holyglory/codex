@@ -247,6 +247,29 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
     // Resolve the same mixed immutable, appended and journal evidence in
     // the background, where repeated scans cannot rely on Parquet row order.
     {
+        // These are distinct operation identities even where a UUID parser
+        // accepts two spellings for the same value. Retry links expose them.
+        let identities = [
+            "f1000000-1212-4000-8023-0000000000ab",
+            "F1000000-1212-4000-8023-0000000000aB",
+            "f1000000-1212-4000-8023-0000000000zz",
+            "opaque/π",
+        ];
+        for (index, id) in identities.iter().enumerate() {
+            let started = at + index as i64;
+            let mut row = crate::UsageRecord::new_millis(
+                format!("retry-{index}"),
+                started,
+                /*input_tokens*/ 0,
+                /*output_tokens*/ 0,
+            )
+            .with_thread("retry-links")
+            .with_operation(*id);
+            row.event = Some("model_request_started".into());
+            row.started_at_ms = Some(started);
+            row.retry_of_operation_id = Some("live-request".into());
+            journal.append_record(row)?;
+        }
         let reader = UsageReader::open_at(root)?;
         let filter = UsageFilter::default();
         let range = TimeRange::all();
@@ -263,6 +286,15 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
             reader.journal_watermark()
         );
         assert_eq!(current.report(), &expected);
+        assert_eq!(
+            current.report()["links"]["sample"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|link| link["operationId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            identities
+        );
         let spill = root.join("spill");
         fs::create_dir(&spill)?;
         let db =
