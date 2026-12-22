@@ -739,34 +739,43 @@ pub(crate) fn load_review_operations(
     ids: &BTreeSet<String>,
     connection: &Connection,
 ) -> Result<Vec<ReviewOperation>> {
-    load_review_operations_checked(root, descriptor, ids, connection, || Ok(()))
+    let lookup = resolve_operations(root, descriptor, ids, Some(connection), || Ok(()))?;
+    load_review_operations_checked(root, lookup, connection, || Ok(()))
 }
 
-pub(crate) fn load_review_operations_checked(
+/// The exact addresses and canonical files of a single pinned lookup.
+/// A global publisher can admit those files before opening the SQL engine.
+pub(crate) struct OperationLookup {
+    addresses: BTreeMap<String, u64>,
+    pub(crate) files: Vec<String>,
+}
+
+pub(crate) fn resolve_operations(
     root: &Path,
     descriptor: &ReviewProjectionDescriptor,
     ids: &BTreeSet<String>,
-    connection: &Connection,
+    parquet_fallback: Option<&Connection>,
     check: impl Fn() -> Result<()>,
-) -> Result<Vec<ReviewOperation>> {
+) -> Result<OperationLookup> {
+    check()?;
     let partitions = descriptor
         .partitions
         .iter()
         .cloned()
         .map(|partition| (partition.partition, partition))
         .collect::<BTreeMap<_, _>>();
-    let index = operation_id_index::load(root, descriptor)?;
-    let addresses = find_addresses(
-        root,
-        &partitions,
-        ids.iter().cloned().collect(),
-        index.as_ref(),
-        connection,
-        &check,
-    )?;
-    if addresses.is_empty() {
-        return Ok(Vec::new());
-    }
+    let addresses = if let Some(index) = operation_id_index::load(root, descriptor)? {
+        operation_id_index::find_addresses(root, &index, &partitions, ids)?
+    } else {
+        find_addresses(
+            root,
+            &partitions,
+            ids.iter().cloned().collect(),
+            /*operation_index*/ None,
+            parquet_fallback.ok_or_else(|| invalid("missing exact operation-id index"))?,
+            check,
+        )?
+    };
     let files = addresses
         .values()
         .map(|first| {
@@ -777,6 +786,19 @@ pub(crate) fn load_review_operations_checked(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
+    Ok(OperationLookup { addresses, files })
+}
+
+pub(crate) fn load_review_operations_checked(
+    root: &Path,
+    lookup: OperationLookup,
+    connection: &Connection,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<ReviewOperation>> {
+    let OperationLookup { addresses, files } = lookup;
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
     let candidates = addresses
         .keys()
         .map(|id| quoted(id))
@@ -790,7 +812,7 @@ pub(crate) fn load_review_operations_checked(
         rows.extend(query_rows_with_provenance::<ReviewOperation>(
             connection,
             &format!("SELECT * FROM {source} WHERE operation_id IN ({candidates})"),
-            ids.len() - rows.len(),
+            addresses.len() - rows.len(),
         )?);
     }
     let mut found = BTreeSet::new();

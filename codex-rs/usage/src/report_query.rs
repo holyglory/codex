@@ -1,6 +1,5 @@
 //! Bounded-tail review queries over a pinned operation projection.
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use arrow_schema::DataType;
@@ -47,7 +46,6 @@ pub(crate) mod packed_metrics;
 pub(crate) mod packed_operations;
 #[path = "report_record_count.rs"]
 mod record_count;
-#[cfg(test)]
 pub(crate) use record_count::in_window as count_window_records;
 #[path = "report_selection.rs"]
 mod selection;
@@ -217,10 +215,6 @@ impl ReportQuery {
         let finite_report =
             range != TimeRange::all() && matches!(materialization, Materialization::Foreground);
         let profile = crate::report::ReportProfile::preparation();
-        let crate::report_sources::Sources {
-            descriptor,
-            mut clustered,
-        } = sources;
         let directory = reader.root.join("segments");
         let operation_columns = sql_columns(OPERATION_COLUMNS);
         let contribution_columns = sql_columns(CONTRIBUTION_COLUMNS);
@@ -230,7 +224,7 @@ impl ReportQuery {
         let mut classification_files = Vec::new();
         let uncorrected =
             reader.manifest.correction_files.is_empty() && reader.corrections.is_empty();
-        let hourly_contribution_source = if clustered.is_none()
+        let hourly_contribution_source = if sources.clustered.is_none()
             && uncorrected
             && reader.manifest.review_retention_cutoff_at_ms.is_none()
             && !crate::review_compaction::has_index(&reader.root)
@@ -240,18 +234,13 @@ impl ReportQuery {
         } else {
             None
         };
-        let complete_contributions = reader.manifest.retired_review_contributions == 0
-            && descriptor.as_ref().is_some_and(|value| {
-                value.complete_from_sequence == 1
-                    && value.retired_contribution_rows == 0
-                    && value.contribution_rollup_files.is_empty()
-            });
+        let complete_contributions = sources.complete_contributions(reader);
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         if !background
             && matches!(materialization, Materialization::Foreground)
             && uncorrected
             && complete_contributions
-            && let Some(selected) = &clustered
+            && let Some(selected) = &sources.clustered
             && selected.operations.len() <= MAX_PARQUET_FILES
             && let Some(thread) = filter.thread_id.as_deref()
             && reader.can_read_metadata_summary(filter)
@@ -259,15 +248,16 @@ impl ReportQuery {
             selected.hint_cold_chat_proofs(reader, thread, range, &profile)?;
         }
         let exact_record_ids = profile.stage("record_id_coverage", || {
-            Ok(reader.manifest.retired_observations == 0
-                || reader
-                    .manifest
-                    .raw_admission_cutoff_at_ms
-                    .is_some_and(|cutoff| range.start_ms() >= cutoff)
-                || clustered.as_ref().is_some_and(|selected| {
-                    crate::review_accelerator::exact_record_ids(reader, selected)
-                }))
+            Ok(sources.planned.as_ref().map_or_else(
+                || sources.exact_record_ids(reader, range),
+                |plan| plan.exact_record_ids,
+            ))
         })?;
+        let crate::report_sources::Sources {
+            descriptor,
+            mut clustered,
+            mut planned,
+        } = sources;
         let mut complete_from_sequence = reader.manifest.watermark.saturating_add(1);
         if let Some(descriptor) = &descriptor {
             complete_from_sequence = descriptor.complete_from_sequence;
@@ -282,7 +272,19 @@ impl ReportQuery {
                 if hourly_contribution_source.is_none() {
                     check()?;
                     contribution_files = profile.stage("review_contribution_selection", || {
-                        select_review_contribution_files(&reader.root, descriptor, range, filter)
+                        if let Some(files) = planned
+                            .as_mut()
+                            .and_then(|plan| plan.fallback_contributions.take())
+                        {
+                            Ok(files)
+                        } else {
+                            select_review_contribution_files(
+                                &reader.root,
+                                descriptor,
+                                range,
+                                filter,
+                            )
+                        }
                     })?;
                 }
             }
@@ -349,24 +351,30 @@ impl ReportQuery {
         });
         check()?;
         let tail = canonical_tail(reader, &connection)?;
-        let operation_ids = tail
-            .iter()
-            .filter(|row| lifecycle(row).is_some())
-            .filter_map(|row| row.operation_id.clone())
-            .collect::<BTreeSet<_>>();
-        let mut states = if !operation_ids.is_empty()
+        let mut states = if !tail.is_empty()
             && let Some(descriptor) = &descriptor
         {
             check()?;
             profile
                 .stage("journal_operations", || {
-                    load_review_operations_checked(
-                        &reader.root,
-                        descriptor,
-                        &operation_ids,
-                        &connection,
-                        check,
-                    )
+                    let lookup = if let Some(lookup) =
+                        planned.as_mut().and_then(|plan| plan.journal.take())
+                    {
+                        lookup
+                    } else {
+                        let ids = crate::report_sources::journal_operation_ids(reader);
+                        if ids.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        crate::review_projection::resolve_operations(
+                            &reader.root,
+                            descriptor,
+                            &ids,
+                            Some(&connection),
+                            check,
+                        )?
+                    };
+                    load_review_operations_checked(&reader.root, lookup, &connection, check)
                 })?
                 .into_iter()
                 .map(|row| (row.operation_id.clone(), row))
@@ -637,7 +645,10 @@ impl ReportQuery {
         } else {
             selection::ClusterInput::Captured
         };
-        if let Some(selected) = &clustered
+        let measurement_files = if let Some(plan) = planned {
+            selected_record_count = plan.record_count;
+            plan.measurement_files
+        } else if let Some(selected) = &clustered
             && uncorrected
             && exact_record_ids
             && complete_contributions
@@ -653,20 +664,25 @@ impl ReportQuery {
                     indexed_preparation.then_some((&connection, contribution_files.as_slice())),
                 )
             })?;
-            if selected_record_count.is_some()
-                && let Some(files) = profile.stage("measurement_pins", || {
+            if selected_record_count.is_some() {
+                profile.stage("measurement_pins", || {
                     Ok(selected.measurement_files(&contribution_files))
                 })?
-            {
-                contribution_files = files;
-                cluster_input = selection::ClusterInput::Measurements;
-                compact_columns.retain(|(field, _)| {
-                    !matches!(
-                        *field,
-                        "source_sequence" | "tool" | "attempt_number" | "rework_of_operation_id"
-                    )
-                });
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(files) = measurement_files {
+            contribution_files = files;
+            cluster_input = selection::ClusterInput::Measurements;
+            compact_columns.retain(|(field, _)| {
+                !matches!(
+                    *field,
+                    "source_sequence" | "tool" | "attempt_number" | "rework_of_operation_id"
+                )
+            });
         }
         let batch_source = |files: &[String], first_batch: bool| -> Result<String> {
             if let Some(cancellation) = inputs.cancellation {

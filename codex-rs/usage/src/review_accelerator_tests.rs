@@ -239,6 +239,7 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
                     reader.manifest(),
                 )?,
                 clustered: None,
+                ..Default::default()
             },
         )?;
         assert_eq!(
@@ -498,6 +499,7 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
                     reader.manifest(),
                 )?,
                 clustered: None,
+                ..Default::default()
             },
         )?;
         assert_eq!(actual, reader.review_from_query(range, filter, &canonical)?);
@@ -1541,6 +1543,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 crate::report_sources::Sources {
                     descriptor: Some(std::sync::Arc::new(scoped.clone())),
                     clustered,
+                    ..Default::default()
                 },
             )
         };
@@ -1688,6 +1691,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                     crate::report_sources::Sources {
                         descriptor: Some(Arc::new(scoped.clone())),
                         clustered: many.clone().select(&root, scoped, &[], range, &global),
+                        ..Default::default()
                     },
                 )?;
                 let staged: (String, u64, String) = query

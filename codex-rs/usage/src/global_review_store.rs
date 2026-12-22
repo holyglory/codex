@@ -154,7 +154,9 @@ impl GlobalReviewPublisher {
             sources = all_sources(&self.reader)?;
         }
         // Use the very same pinned files for footer admission and execution.
-        if !planning_ready(&self.reader, &sources, &self.cancellation)? {
+        if !crate::report::ReportProfile::preparation().stage("global_input_admission", || {
+            planning_ready(&self.reader, &mut sources, &self.cancellation)
+        })? {
             return Ok(GlobalReviewPublication::AwaitingCompaction);
         }
         check_reserve(&self.root, /*bytes*/ 0)?;
@@ -296,77 +298,150 @@ impl Write for LimitedWriter<'_> {
     }
 }
 
-/// Check each file independently. Each scan opens at most one large file
-/// or a bounded group of smaller files (see review_storage::parquet_batches).
+/// Resolve the exact inputs of this pinned all-history query before starting
+/// DuckDB. Runs can replace a partition for the scan but not for a journal
+/// update to one of its operations.
 fn planning_ready(
     reader: &UsageReader,
-    sources: &crate::report_sources::Sources,
+    sources: &mut crate::report_sources::Sources,
     cancellation: &GlobalReviewCancellation,
 ) -> Result<bool> {
     cancellation.check()?;
-    let mut files = BTreeSet::new();
+    let range = TimeRange::all();
+    let filter = crate::UsageFilter::default();
+    let mut planned = crate::report_sources::GlobalInputs {
+        exact_record_ids: sources.exact_record_ids(reader, range),
+        ..Default::default()
+    };
+    let mut files = BTreeSet::<&str>::new();
     if let Some(descriptor) = &sources.descriptor {
-        // Exact lookups for the journal can still open original partitions.
-        files.extend(
-            descriptor
-                .partitions
-                .iter()
-                .map(|partition| partition.file.clone()),
-        );
+        // Legacy lookups discover addresses by querying Parquet. Keep
+        // the conservative guard for both index and state files there.
+        if sources.clustered.is_none() || descriptor.operation_id_index_file.is_none() {
+            files.extend(descriptor.partitions.iter().map(|p| p.file.as_str()));
+        }
         if descriptor.operation_id_index_file.is_none() {
             files.extend(
                 descriptor
                     .partitions
                     .iter()
-                    .map(|partition| partition.operation_index_file.clone()),
+                    .map(|p| p.operation_index_file.as_str()),
             );
+        } else if sources.clustered.is_some() {
+            let ids = crate::report_sources::journal_operation_ids(reader);
+            if !ids.is_empty() {
+                let lookup = planned
+                    .journal
+                    .insert(crate::review_projection::resolve_operations(
+                        &reader.root,
+                        descriptor,
+                        &ids,
+                        /*parquet_fallback*/ None,
+                        || cancellation.check(),
+                    )?);
+                files.extend(lookup.files.iter().map(String::as_str));
+            }
         }
         if let Some(clustered) = &sources.clustered {
-            files.extend(clustered.operations.iter().cloned());
-            files.extend(clustered.contributions.iter().cloned());
+            files.extend(clustered.operations.iter().map(String::as_str));
+            if planned.exact_record_ids
+                && sources.complete_contributions(reader)
+                && reader.manifest.correction_files.is_empty()
+                && reader.corrections.is_empty()
+                && reader.can_read_metadata_summary(&filter)
+            {
+                cancellation.check()?;
+                planned.record_count = crate::report_query::count_window_records(
+                    reader, range, &filter, clustered, /*indexed_chat*/ None,
+                )?;
+                if planned.record_count.is_some() {
+                    planned.measurement_files =
+                        clustered.measurement_files(&clustered.contributions);
+                }
+            }
+            files.extend(
+                planned
+                    .measurement_files
+                    .as_ref()
+                    .unwrap_or(&clustered.contributions)
+                    .iter()
+                    .map(String::as_str),
+            );
         } else {
-            let selected =
-                crate::review_compaction::selection(&reader.root, descriptor, TimeRange::all());
-            files.extend(selected.map_or_else(
-                || {
-                    descriptor
-                        .contribution_fragments
-                        .iter()
-                        .map(|f| f.file.clone())
-                        .collect()
-                },
-                |rows| rows.into_iter().map(|(file, _)| file).collect::<Vec<_>>(),
-            ));
+            let selected = planned.fallback_contributions.insert(
+                crate::review_index::select_review_contribution_files(
+                    &reader.root,
+                    descriptor,
+                    range,
+                    &filter,
+                )?,
+            );
+            files.extend(selected.iter().map(String::as_str));
         }
-        files.extend(descriptor.classification_files.iter().cloned());
-        files.extend(descriptor.operation_rollup_files.iter().cloned());
-        files.extend(descriptor.contribution_rollup_files.iter().cloned());
+        files.extend(descriptor.classification_files.iter().map(String::as_str));
+        files.extend(descriptor.operation_rollup_files.iter().map(String::as_str));
+        files.extend(
+            descriptor
+                .contribution_rollup_files
+                .iter()
+                .map(String::as_str),
+        );
     }
-    files.extend(reader.manifest.correction_files.iter().cloned());
-    for file in files {
-        cancellation.check()?;
-        let mut input = File::open(segment_path(&reader.root, &file)?)?;
-        let length = input.metadata()?.len();
-        if length < 12 {
-            return Err(StorageError::InvalidData(
-                "invalid analytics Parquet footer".into(),
-            ));
-        }
-        input.seek(SeekFrom::End(-8))?;
-        let mut footer = [0; 8];
-        input.read_exact(&mut footer)?;
-        let size = u64::from(u32::from_le_bytes([
-            footer[0], footer[1], footer[2], footer[3],
-        ]));
-        if &footer[4..] != b"PAR1" || size == 0 || size > length - 12 {
-            return Err(StorageError::InvalidData(
-                "invalid analytics Parquet footer".into(),
-            ));
-        }
-        if size > FOOTER_BUDGET {
+    files.extend(reader.manifest.correction_files.iter().map(String::as_str));
+    if !footers_ready(
+        &reader.root,
+        &files.into_iter().collect::<Vec<_>>(),
+        cancellation,
+    )? {
+        return Ok(false);
+    }
+    sources.planned = Some(planned);
+    Ok(true)
+}
+
+/// Read only the fixed-size trailer. Bound cold I/O to the same eight readers
+/// as the other pinned inputs and check cancellation before every file.
+pub(crate) fn footers_ready(
+    root: &Path,
+    files: &[impl AsRef<str> + Sync],
+    cancellation: &GlobalReviewCancellation,
+) -> Result<bool> {
+    let mut ready = true;
+    for batch in files.chunks(crate::review_storage::MAX_PARQUET_FILES) {
+        crate::review_accelerator::read_ordered(
+            batch,
+            |file, emit| {
+                cancellation.check()?;
+                let mut input = File::open(segment_path(root, file.as_ref())?)?;
+                let length = input.metadata()?.len();
+                if length < 12 {
+                    return Err(StorageError::InvalidData(
+                        "invalid analytics Parquet footer".into(),
+                    ));
+                }
+                input.seek(SeekFrom::End(-8))?;
+                let mut footer = [0; 8];
+                input.read_exact(&mut footer)?;
+                let size = u64::from(u32::from_le_bytes([
+                    footer[0], footer[1], footer[2], footer[3],
+                ]));
+                if &footer[4..] != b"PAR1" || size == 0 || size > length - 12 {
+                    return Err(StorageError::InvalidData(
+                        "invalid analytics Parquet footer".into(),
+                    ));
+                }
+                emit(size <= FOOTER_BUDGET)
+            },
+            |admitted| {
+                ready &= admitted;
+                cancellation.check()
+            },
+        )?;
+        if !ready {
             return Ok(false);
         }
     }
+    cancellation.check()?;
     Ok(true)
 }
 

@@ -185,6 +185,13 @@ pub(super) fn populate(
         return Ok(false);
     }
     let files = files.into_iter().collect::<Vec<_>>();
+    // Late token links are only known after the SQL anti-join. Even when
+    // clustered runs covered the scan, these lookups read canonical states.
+    if let Some(cancellation) = cancellation
+        && !crate::global_review_store::footers_ready(root, &files, cancellation)?
+    {
+        return Err(invalid("operation lookup exceeds analytics footer budget"));
+    }
     for batch in parquet_batches(root, &files, check)? {
         crate::duckdb_connection::reset_external_file_cache(connection)?;
         check_stage()?;
