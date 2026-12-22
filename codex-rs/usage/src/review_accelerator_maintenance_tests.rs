@@ -166,13 +166,11 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
         crate::duckdb_connection::open_read_in_memory(ReadBudget::Report).map_err(query_error)?;
     // Exactly four maximum-share appends between larger history and the
     // pending small suffix. Keep the fixture narrow and highly compressible.
-    let recent_runs = 26;
+    let recent_runs = 35;
     let recent_rows = 3 * quarter;
     for i in 0..MEDIUM_THRESHOLD {
-        let count = if i < recent_runs {
+        let count = if i < first {
             recent_rows
-        } else if i < first {
-            quarter + 1
         } else if i < suffix {
             quarter
         } else {
@@ -280,7 +278,10 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     // A second pass must reuse its bounded set without rewriting any files.
     let mut recent = published;
     recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
-    let slots = super::super::observations::MAX_RUNS;
+    let slots = recent.observation_times.len();
+    assert!((recent_runs..first).contains(&slots));
+    let bytes = recent.observation_times.values().map(Run::data_bytes).sum::<u64>();
+    assert!(bytes <= 128 << 20);
     let covered = recent
         .observation_times
         .values()
@@ -294,11 +295,13 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     builder.writer.publish(&mut recent)?;
     builder.writer.sweep(&recent)?;
     let saved = storage::digest(&recent)?;
+    let mut recent = storage::load(root).unwrap();
+    assert_eq!(storage::digest(&recent)?, saved);
     recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
     assert_eq!(storage::digest(&recent)?, saved);
 
     // The clipped prefix exceeds the 4M-row Parquet count budget, but
-    // all 26 runs have a verified timestamp block for this chat.
+    // all 35 runs have a verified timestamp block for this chat.
     let pages = recent.prefix.as_ref().unwrap().pages.clone();
     let filter = crate::UsageFilter::default().for_thread("thread");
     let range = crate::TimeRange::from_millis(
