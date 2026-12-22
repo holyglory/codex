@@ -280,7 +280,11 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
     let slots = recent.observation_times.len();
     assert!((recent_runs..first).contains(&slots));
-    let bytes = recent.observation_times.values().map(Run::data_bytes).sum::<u64>();
+    let bytes = recent
+        .observation_times
+        .values()
+        .map(Run::data_bytes)
+        .sum::<u64>();
     assert!(bytes <= 128 << 20);
     let covered = recent
         .observation_times
@@ -297,8 +301,39 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     let saved = storage::digest(&recent)?;
     let mut recent = storage::load(root).unwrap();
     assert_eq!(storage::digest(&recent)?, saved);
+    let outputs = || std::fs::read_dir(root.join("clustered-review")).map(Iterator::count);
+    let before = outputs()?;
     recent.refresh_observation_times(&mut builder.writer, Instant::now() + PASS)?;
     assert_eq!(storage::digest(&recent)?, saved);
+    assert_eq!(outputs()?, before);
+
+    // At exactly 128 MiB of data, the source markers put the index over
+    // budget. Reject just that optional set on reopen, keeping every source.
+    let mut excessive = recent.clone();
+    let extra = &recent.contributions[slots];
+    let padding = (128 << 20) - bytes;
+    assert!((1..=4 << 20).contains(&padding));
+    let block = builder.writer.write_run(
+        storage::Contents::Blocks,
+        &mut [extra.file.clone()],
+        extra.rows,
+        extra.first,
+        extra.last,
+        |path| {
+            crate::storage_file::create_new(path)?.set_len(padding)?;
+            Ok(())
+        },
+    )?;
+    excessive.observation_times.insert("extra".into(), block);
+    builder.writer.publish(&mut excessive)?;
+    let reopened = storage::load(root).unwrap();
+    assert!(reopened.observation_times.is_empty());
+    assert_eq!(
+        storage::digest(&reopened.contributions)?,
+        storage::digest(&recent.contributions)?
+    );
+    builder.writer.publish(&mut recent)?;
+    builder.writer.sweep(&recent)?;
 
     // The clipped prefix exceeds the 4M-row Parquet count budget, but
     // all 35 runs have a verified timestamp block for this chat.

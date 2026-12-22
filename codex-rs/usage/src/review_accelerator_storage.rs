@@ -74,6 +74,12 @@ impl Run {
         self.data.bytes
     }
 
+    pub(super) fn charge(&self, remaining: u64) -> Option<u64> {
+        remaining
+            .checked_sub(self.data.bytes)?
+            .checked_sub(self.proof.bytes)
+    }
+
     pub(super) fn overlaps(&self, range: TimeRange) -> bool {
         self.first < range.end_ms() && self.last >= range.start_ms()
     }
@@ -254,14 +260,12 @@ pub(super) fn load(root: &Path) -> Option<Index> {
     if index.chat_prefixes.len() > prefix::MAX_CHATS || chat_bytes > prefix::BUDGET {
         index.chat_prefixes.clear();
     }
-    if index.observation_times.len() > observations::MAX_RUNS {
+    if !observations::fits_budget(&index.observation_times) {
         index.observation_times.clear();
     }
-    index.observation_times.retain(|_, run| {
-        run.source_count == 1
-            && run.data_bytes() <= observations::MAX_BYTES
-            && valid(Contents::Blocks, run)
-    });
+    index
+        .observation_times
+        .retain(|_, run| run.source_count == 1 && valid(Contents::Blocks, run));
     if used > DISK_BUDGET {
         index.observation_times.clear();
         index.chat_prefixes.clear();

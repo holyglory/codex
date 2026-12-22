@@ -25,13 +25,25 @@ use crate::Result;
 use crate::TimeRange;
 use crate::read_cancel::check;
 use crate::review_state::invalid;
+use crate::review_storage::MAX_PARQUET_FILES;
 
-// At most 128 MiB of optional blocks within the existing shared disk budget.
-// An ordinary full run needs 2 MiB for timestamps plus its thread directory.
-pub(super) const MAX_RUNS: usize = 32;
-pub(super) const MAX_BYTES: u64 = 4 << 20;
+// A clipped query can use at most one bounded set of primary runs. Charge
+// actual timestamp blocks and their markers, including previously built runs.
+const BUDGET: u64 = 128 << 20;
+const MAX_BYTES: u64 = 4 << 20;
 const BATCH_ROWS: usize = 8192;
 const MAX_COLUMN_BYTES: i64 = 32 << 20;
+
+pub(super) fn fits_budget(blocks: &BTreeMap<String, Run>) -> bool {
+    blocks.len() <= MAX_PARQUET_FILES
+        && blocks
+            .values()
+            .try_fold(BUDGET, |remaining, run| {
+                (run.data_bytes() <= MAX_BYTES).then_some(())?;
+                run.charge(remaining)
+            })
+            .is_some()
+}
 
 fn key(source: &Run) -> Result<String> {
     storage::digest(&("thread-observations-v1", source))
@@ -50,42 +62,60 @@ impl Index {
         // Merges, delayed publication and retention can reorder the runs.
         let mut recent = self.contributions.iter().collect::<Vec<_>>();
         recent.sort_unstable_by_key(|&run| Reverse((run.last, run.first, &run.file)));
-        let mut pending = Vec::new();
+        let mut remaining = BUDGET;
+        let mut failure = None;
         let mut previous = std::mem::take(&mut self.observation_times);
-        for source in recent.into_iter().take(MAX_RUNS) {
+        for source in recent.into_iter().take(MAX_PARQUET_FILES) {
             let id = key(source)?;
-            if let Some(run) = previous.remove(&id)
+            let run = if let Some(run) = previous.remove(&id)
+                && run.data_bytes() <= MAX_BYTES
                 && matches_source(&run, source)
                 && run
                     .pin_sources(writer.root)
                     .is_some_and(|(_pin, sources)| sources == [source.file.as_str()])
             {
-                self.observation_times.insert(id, run);
-            } else if source.rows <= Family::Contributions.max_rows() {
-                pending.push((id, source));
-            }
-        }
-        for (id, source) in pending {
-            check()?;
-            if writer.full() || Instant::now() >= deadline {
+                run
+            } else {
+                // Reserve one worst-case output before starting a new file.
+                // Do not repeatedly build and discard the first over-budget run.
+                if failure.is_some()
+                    || writer.full()
+                    || Instant::now() >= deadline
+                    || source.rows > Family::Contributions.max_rows()
+                    || remaining.saturating_sub(MAX_BYTES)
+                        < serde_json::to_vec(&[&source.file])?.len() as u64
+                {
+                    continue;
+                }
+                check()?;
+                let input = writer.root.join("segments").join(&source.file);
+                match writer.write_run(
+                    Contents::Blocks,
+                    &mut [source.file.clone()],
+                    source.rows,
+                    source.first,
+                    source.last,
+                    |path| {
+                        ThreadWriter::write_bounded(path, MAX_BYTES, |sink| {
+                            pack(&input, source, sink, deadline)
+                        })
+                    },
+                ) {
+                    Ok(run) => run,
+                    Err(error) => {
+                        // Keep valid older blocks if a new copy was interrupted.
+                        failure = Some(error);
+                        continue;
+                    }
+                }
+            };
+            let Some(left) = run.charge(remaining) else {
                 break;
-            }
-            let input = writer.root.join("segments").join(&source.file);
-            let run = writer.write_run(
-                Contents::Blocks,
-                &mut [source.file.clone()],
-                source.rows,
-                source.first,
-                source.last,
-                |path| {
-                    ThreadWriter::write_bounded(path, MAX_BYTES, |sink| {
-                        pack(&input, source, sink, deadline)
-                    })
-                },
-            )?;
+            };
+            remaining = left;
             self.observation_times.insert(id, run);
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -185,7 +215,7 @@ pub(super) fn select(
     mut available: BTreeMap<String, Run>,
 ) -> BTreeMap<String, Run> {
     let mut selected = BTreeMap::new();
-    if sources.len() > available.len() {
+    if sources.len() > available.len() || !fits_budget(&available) {
         return selected;
     }
     for source in sources {
