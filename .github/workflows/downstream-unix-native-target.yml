@@ -215,7 +215,13 @@ jobs:
             fi
           fi
       - name: Verify the V8 handoff, run native regressions, and assemble packages
-        run: bash .github/scripts/downstream-unix-native.sh package
+        run: |
+          set -euo pipefail
+          # Intel storage fixtures compete for CPU and I/O. Keep all test deadlines.
+          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
+            export NEXTEST_TEST_THREADS=1
+          fi
+          bash .github/scripts/downstream-unix-native.sh package
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         if: always()
         with:

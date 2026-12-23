@@ -1509,6 +1509,8 @@ python3() {
         product_source = "c" * 40
         packaging = "b" * 40
         for mode, run_id, native_id, reject, accepted in (
+            ("macos-build", "123", "", "", True),
+            ("different-product", "123", "", "", False),
             ("true", "123", "", "", True),
             ("false", "123", "", "", True),
             ("true", "invalid", "", "", False),
@@ -1523,13 +1525,17 @@ python3() {
                     root = Path(directory)
                     checks = root / "checks"
                     output = root / "output"
+                    mac = mode in ("macos-build", "different-product")
+                    selected = producer if mode == "macos-build" else product_source
+                    option = "--macos-intel-retry" if mac else "--hosted-v8"
                     result = subprocess.run(
                         ["bash", "-c", harness + command],
                         capture_output=True,
                         text=True,
                         env={
                             **os.environ,
-                            "NATIVE_ONLY": mode,
+                            "PIPELINE_MODE": "macos-build" if mac else "hosted-build",
+                            "NATIVE_ONLY": "true" if mac else mode,
                             "HOSTED_RUN_ID": run_id,
                             "HOSTED_NATIVE_RUN_ID": native_id,
                             "GITHUB_REPOSITORY": "holyglory/codex",
@@ -1537,7 +1543,7 @@ python3() {
                             "RUNNER_TEMP": directory,
                             "GITHUB_OUTPUT": str(output),
                             "FIXTURE_PRODUCER": producer,
-                            "NATIVE_SOURCE_COMMIT": product_source,
+                            "NATIVE_SOURCE_COMMIT": selected,
                             "FIXTURE_CHECKS": str(checks),
                             "FIXTURE_REJECT": reject,
                         },
@@ -1551,10 +1557,45 @@ python3() {
                         self.assertEqual(
                             checks.read_text().splitlines(),
                             [
-                                f"scripts/release_identity.py --producer {producer} --product-source {product_source} --packaging {packaging} --hosted-v8",
-                                f"codex-cli/scripts/verify_candidate_run.py --repository holyglory/codex --commit {producer} --jobs-file {root / 'hosted-v8-jobs.json'} --hosted-v8",
+                                f"scripts/release_identity.py --producer {producer} --product-source {selected} --packaging {packaging} --hosted-v8",
+                                f"codex-cli/scripts/verify_candidate_run.py --repository holyglory/codex --commit {producer} --jobs-file {root / 'hosted-v8-jobs.json'} {option}",
                             ],
                         )
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_intel_package_runs_with_one_test_process(self):
+        workflow = (
+            Path(__file__).resolve().parents[1]
+            / ".github/workflows/downstream-unix-native-target.yml"
+        ).read_text()
+        step = workflow.split(
+            "      - name: Verify the V8 handoff, run native regressions, and assemble packages\n",
+            1,
+        )[1].split("      - uses:", 1)[0]
+        command = "\n".join(
+            line[10:] for line in step.split("        run: |\n", 1)[1].splitlines()
+        )
+        for target, threads in (
+            ("x86_64-apple-darwin", "1"),
+            ("aarch64-apple-darwin", "4"),
+            ("x86_64-unknown-linux-musl", "4"),
+        ):
+            with self.subTest(target=target):
+                result = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        'bash() { echo "$* $NEXTEST_TEST_THREADS"; }\n' + command,
+                    ],
+                    capture_output=True,
+                    check=True,
+                    text=True,
+                    env={**os.environ, "TARGET": target, "NEXTEST_TEST_THREADS": "4"},
+                )
+                self.assertEqual(
+                    result.stdout,
+                    f".github/scripts/downstream-unix-native.sh package {threads}\n",
+                )
 
     def test_native_only_success_cannot_qualify_npm_publication(self) -> None:
         commit = "a" * 40

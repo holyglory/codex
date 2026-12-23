@@ -83,6 +83,17 @@ def _verify_job_steps(job: dict, required: tuple[str, ...]) -> None:
             raise ValueError(f"Required hosted target step did not pass: {name}")
 
 
+def _verify_v8_job(job: dict) -> None:
+    _verify_job_steps(
+        job,
+        (
+            "Build and seal the matching V8 pair",
+            "Require a complete V8 handoff before upload",
+            UPLOAD_STEP,
+        ),
+    )
+
+
 def verify_hosted_target_run(
     run: dict, repository: str, commit: str, jobs: list[dict], target: str
 ) -> dict:
@@ -130,16 +141,27 @@ def verify_hosted_target_run(
             selected["package"], ("Download V8 handoff from the producer run",)
         )
     else:
-        _verify_job_steps(
-            v8,
-            (
-                "Build and seal the matching V8 pair",
-                "Require a complete V8 handoff before upload",
-                UPLOAD_STEP,
-            ),
-        )
+        _verify_v8_job(v8)
         _verify_job_steps(selected["package"], ("Download V8 handoff from this run",))
     return selected
+
+
+def verify_macos_intel_retry(
+    run: dict, repository: str, commit: str, jobs: list[dict]
+) -> None:
+    """Reuse an original Mac pair only alongside a completed Apple Silicon package."""
+    selected = verify_hosted_target_run(
+        run, repository, commit, jobs, "aarch64-apple-darwin"
+    )
+    intel = [
+        job
+        for job in jobs
+        if job.get("name") == "Build and test x86_64-apple-darwin / V8 source pair"
+    ]
+    if len(intel) != 1:
+        raise ValueError("Missing or duplicate Intel V8 producer")
+    for producer in (selected["v8"], intel[0]):
+        _verify_v8_job(producer)
 
 
 def verify_candidate_run(
@@ -228,8 +250,10 @@ def main() -> None:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--jobs-file", type=Path, required=True)
-    parser.add_argument("--hosted-native", action="store_true")
-    parser.add_argument("--hosted-v8", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hosted-native", action="store_true")
+    mode.add_argument("--hosted-v8", action="store_true")
+    mode.add_argument("--macos-intel-retry", action="store_true")
     args = parser.parse_args()
     pages = json.loads(args.jobs_file.read_text())
     if not isinstance(pages, list) or len(pages) > 5:
@@ -239,8 +263,12 @@ def main() -> None:
         if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
             parser.error("jobs file contains an invalid API response")
         jobs.extend(page["jobs"])
+    run = json.load(sys.stdin)
+    if args.macos_intel_retry:
+        verify_macos_intel_retry(run, args.repository, args.commit, jobs)
+        return
     verify_candidate_run(
-        json.load(sys.stdin),
+        run,
         args.repository,
         args.commit,
         jobs,

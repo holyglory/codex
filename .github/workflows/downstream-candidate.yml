@@ -189,6 +189,7 @@ jobs:
         id: hosted_v8
         if: inputs.hosted_v8_run_id != ''
         env:
+          PIPELINE_MODE: ${{ inputs.pipeline_mode }}
           GH_TOKEN: ${{ github.token }}
           NATIVE_SOURCE_COMMIT: ${{ inputs.native_source_commit }}
           HOSTED_RUN_ID: ${{ inputs.hosted_v8_run_id }}
@@ -201,7 +202,12 @@ jobs:
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$HOSTED_RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/hosted-v8-jobs.json"
           hosted_commit="$(jq -r '.head_sha' "$RUNNER_TEMP/hosted-v8-run.json")"
           python3 scripts/release_identity.py --producer "$hosted_commit" --product-source "$NATIVE_SOURCE_COMMIT" --packaging "$GITHUB_SHA" --hosted-v8
-          python3 codex-cli/scripts/verify_candidate_run.py --repository "$GITHUB_REPOSITORY" --commit "$hosted_commit" --jobs-file "$RUNNER_TEMP/hosted-v8-jobs.json" --hosted-v8 < "$RUNNER_TEMP/hosted-v8-run.json"
+          mode=--hosted-v8
+          if [[ "${PIPELINE_MODE:-}" == macos-build ]]; then
+            [[ "$hosted_commit" == "$NATIVE_SOURCE_COMMIT" ]]
+            mode=--macos-intel-retry
+          fi
+          python3 codex-cli/scripts/verify_candidate_run.py --repository "$GITHUB_REPOSITORY" --commit "$hosted_commit" --jobs-file "$RUNNER_TEMP/hosted-v8-jobs.json" "$mode" < "$RUNNER_TEMP/hosted-v8-run.json"
           echo "source_commit=$hosted_commit" >> "$GITHUB_OUTPUT"
 
   handoff:
@@ -240,7 +246,7 @@ jobs:
 
   macos-local-pipeline:
     name: Build and test ${{ matrix.target }}
-    if: inputs.pipeline_mode == 'macos-build'
+    if: inputs.pipeline_mode == 'macos-build' && inputs.hosted_v8_run_id == ''
     needs: identity
     permissions:
       contents: read
@@ -267,6 +273,24 @@ jobs:
       source_version: ${{ needs.identity.outputs.source_version }}
     secrets:
       BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+
+  macos-intel-retry:
+    name: Build and test x86_64-apple-darwin
+    if: inputs.pipeline_mode == 'macos-build' && inputs.hosted_v8_run_id != ''
+    needs: identity
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/downstream-unix-native-target.yml
+    with:
+      source_sha: ${{ inputs.native_source_commit }}
+      runner: macos-15-intel
+      target: x86_64-apple-darwin
+      platform: macos_amd64
+      bazel_config: ci-macos
+      source_version: ${{ needs.identity.outputs.source_version }}
+      v8_run_id: ${{ inputs.hosted_v8_run_id }}
+      v8_source_commit: ${{ needs.identity.outputs.hosted_v8_source_commit }}
 
   native:
     name: Build and test ${{ matrix.target }}
