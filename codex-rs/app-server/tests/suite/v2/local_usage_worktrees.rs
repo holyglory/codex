@@ -25,7 +25,7 @@ async fn identity(
             },
         })
         .await?;
-    assert!(!serde_json::to_string(&response)?.contains(path.to_str().unwrap()));
+    assert!(!serde_json::to_string(&response)?.contains(path.to_string_lossy().as_ref()));
     Ok(response)
 }
 
