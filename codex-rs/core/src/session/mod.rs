@@ -256,6 +256,7 @@ use codex_protocol::exec_output::StreamOutput;
 
 pub(crate) mod account_routing;
 pub(crate) mod account_turn_outcomes;
+pub(crate) mod astra_buffering;
 pub(crate) mod async_compaction;
 mod audio_transcript_capture;
 pub(crate) mod file_audio;

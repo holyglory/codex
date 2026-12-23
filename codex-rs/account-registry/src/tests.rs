@@ -297,6 +297,7 @@ async fn turn_outcomes_survive_reopen_and_concurrent_reports_without_double_coun
     store.create(&registry)?;
     assert_eq!(store.turn_outcome_counts(&sqlite).await?, HashMap::new());
 
+    use AccountTurnOutcome::AstraBufferingMarkerMissing;
     use AccountTurnOutcome::AudioProbeRejected;
     use AccountTurnOutcome::ReasoningEffortDisabledRejected;
     use AccountTurnOutcome::ServerOverloaded;
@@ -309,6 +310,7 @@ async fn turn_outcomes_survive_reopen_and_concurrent_reports_without_double_coun
         other.record_turn_outcome(&sqlite, &b, "chat", "1", AudioProbeRejected),
         store.record_turn_outcome(&sqlite, &b, "chat", "1", ReasoningEffortDisabledRejected),
         other.record_turn_outcome(&sqlite, &b, "chat", "1", ReasoningEffortDisabledRejected),
+        other.record_turn_outcome(&sqlite, &b, "chat", "1", AstraBufferingMarkerMissing),
         other.record_turn_outcome(&sqlite, &a, "another-chat", "1", ServerOverloaded),
     )?;
     store
@@ -348,6 +350,7 @@ async fn turn_outcomes_survive_reopen_and_concurrent_reports_without_double_coun
             (a.as_str(), "another-chat", "1", "server_overloaded"),
             (a.as_str(), "chat", "1", "audio_probe_rejected"),
             (a.as_str(), "chat", "1", "server_overloaded"),
+            (b.as_str(), "chat", "1", "astra_buffering_marker_missing"),
             (b.as_str(), "chat", "1", "audio_probe_rejected"),
             (
                 b.as_str(),

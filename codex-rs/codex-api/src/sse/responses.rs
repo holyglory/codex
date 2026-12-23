@@ -73,6 +73,12 @@ pub(crate) fn spawn_response_stream(
         .map(str::to_string);
     let safety_buffering_treatment =
         treatment_from_headers(&stream_response.headers).unwrap_or_default();
+    if let Some(buffering) = outcome_observer
+        .as_ref()
+        .and_then(|observer| observer.astra_buffering())
+    {
+        buffering.observe_headers(&stream_response.headers);
+    }
     if let Some(turn_state) = turn_state.as_ref()
         && let Some(header_value) = stream_response
             .headers
@@ -428,6 +434,22 @@ fn reasoning_removals(response: &Value) -> Option<BTreeMap<ReasoningRemovalReaso
 }
 
 pub(crate) fn process_responses_event_with_headers(
+    event: ResponsesStreamEvent,
+    stream_headers: Option<&HeaderMap>,
+    probe: Option<&crate::AudioProbe>,
+    buffering: Option<&crate::AstraBuffering>,
+) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
+    // Let explicit provider failures keep their original classification.
+    // An interrupted response can carry billing but cannot confirm the marker.
+    let interrupted = event.kind() == "response.incomplete";
+    let decoded = decode_responses_event(event, stream_headers, probe)?;
+    if !interrupted && let (Some(buffering), Some(event)) = (buffering, &decoded) {
+        buffering.check(event).map_err(ResponsesEventError::Api)?;
+    }
+    Ok(decoded)
+}
+
+fn decode_responses_event(
     event: ResponsesStreamEvent,
     stream_headers: Option<&HeaderMap>,
     probe: Option<&crate::AudioProbe>,
@@ -806,7 +828,10 @@ async fn process_sse_with_treatment(
         let probe = outcome_observer
             .as_ref()
             .and_then(|(observer, _)| observer.audio_probe());
-        match process_responses_event_with_headers(event, stream_headers, probe) {
+        let buffering = outcome_observer
+            .as_ref()
+            .and_then(|(observer, _)| observer.astra_buffering());
+        match process_responses_event_with_headers(event, stream_headers, probe, buffering) {
             Ok(Some(event)) => {
                 let is_completed = matches!(event, ResponseEvent::Completed { .. });
                 if is_completed

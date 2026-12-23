@@ -29,7 +29,9 @@ use std::time::Duration;
 fn process_responses_event(
     event: ResponsesStreamEvent,
 ) -> Result<Option<ResponseEvent>, ResponsesEventError> {
-    process_responses_event_with_headers(event, /*stream_headers*/ None, /*probe*/ None)
+    process_responses_event_with_headers(
+        event, /*stream_headers*/ None, /*probe*/ None, /*buffering*/ None,
+    )
 }
 
 #[test]
@@ -208,6 +210,7 @@ fn invalid_value_must_identify_the_injected_audio_on_this_request() {
                 serde_json::from_value(event).unwrap(),
                 /*stream_headers*/ None,
                 Some(&probe),
+                /*buffering*/ None,
             );
             let terminal = matches!(
                 result,

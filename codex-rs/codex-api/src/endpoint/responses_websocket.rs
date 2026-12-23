@@ -1291,20 +1291,23 @@ async fn run_websocket_response_stream(
                     text.as_str(),
                     timing_log_context,
                 );
+                let observer = outcome_observer.filter(|_| interruption.is_none());
+                let buffering = observer.and_then(|observer| observer.astra_buffering());
                 if event.kind() == "codex.response.metadata"
-                    && let Some(etag) =
-                        event
-                            .headers
-                            .as_ref()
-                            .and_then(Value::as_object)
-                            .and_then(|headers| {
-                                json_headers_to_http_headers(headers)
-                                    .get(X_MODELS_ETAG_HEADER)
-                                    .and_then(|value| value.to_str().ok())
-                                    .map(str::to_string)
-                            })
+                    && let Some(headers) = event.headers.as_ref().and_then(Value::as_object)
                 {
-                    let _ = tx_event.send(Ok(ResponseEvent::ModelsEtag(etag))).await;
+                    let headers = json_headers_to_http_headers(headers);
+                    if let Some(buffering) = buffering {
+                        buffering.observe_headers(&headers);
+                    }
+                    if let Some(etag) = headers
+                        .get(X_MODELS_ETAG_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        let _ = tx_event
+                            .send(Ok(ResponseEvent::ModelsEtag(etag.to_string())))
+                            .await;
+                    }
                 }
                 if let Some(response_turn_state) = event.turn_state()
                     && let Some(turn_state) = turn_state
@@ -1321,7 +1324,6 @@ async fn run_websocket_response_stream(
                     continue;
                 }
                 let model = event.response_model();
-                let observer = outcome_observer.filter(|_| interruption.is_none());
                 let is_success = event.kind() == "response.completed";
                 let failure = observer.and_then(|_| {
                     matches!(
@@ -1333,7 +1335,7 @@ async fn run_websocket_response_stream(
                 // Preserve terminal usage before any accompanying notification can block.
                 let probe = observer.and_then(|observer| observer.audio_probe());
                 let event = match process_responses_event_with_headers(
-                    event, /*stream_headers*/ None, probe,
+                    event, /*stream_headers*/ None, probe, buffering,
                 )
                 .map_err(super::super::sse::responses::ResponsesEventError::into_api_error)
                 {
@@ -1724,6 +1726,7 @@ mod tests {
                     let event = serde_json::from_str(&payload).expect("Responses stream event");
                     process_responses_event_with_headers(
                         event, /*stream_headers*/ None, /*probe*/ None,
+                        /*buffering*/ None,
                     )
                     .expect_err("usage limit terminates the stream")
                     .into_api_error()

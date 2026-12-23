@@ -25,6 +25,8 @@ pub enum ModelCapacityOutcome {
     AudioProbeRejected,
     /// The provider rejected disabled reasoning on an Astra generation.
     ReasoningEffortDisabledRejected,
+    /// An Astra generation lost the chat's previously confirmed buffering marker.
+    AstraBufferingMarkerMissing,
     Other,
 }
 
@@ -155,7 +157,8 @@ impl CapacityPenaltyStore {
         match outcome {
             ModelCapacityOutcome::AtCapacity
             | ModelCapacityOutcome::AudioProbeRejected
-            | ModelCapacityOutcome::ReasoningEffortDisabledRejected => {
+            | ModelCapacityOutcome::ReasoningEffortDisabledRejected
+            | ModelCapacityOutcome::AstraBufferingMarkerMissing => {
                 if outcome == ModelCapacityOutcome::AtCapacity {
                     consecutive = previous_streak.saturating_add(1).min(3);
                 }

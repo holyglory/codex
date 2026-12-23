@@ -17,6 +17,7 @@ pub enum AccountTurnOutcome {
     ServerOverloaded,
     AudioProbeRejected,
     ReasoningEffortDisabledRejected,
+    AstraBufferingMarkerMissing,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -44,6 +45,9 @@ impl RegistryStore {
             AccountTurnOutcome::AudioProbeRejected => Some("audio_probe_rejected"),
             AccountTurnOutcome::ReasoningEffortDisabledRejected => {
                 Some("reasoning_effort_disabled_rejected")
+            }
+            AccountTurnOutcome::AstraBufferingMarkerMissing => {
+                Some("astra_buffering_marker_missing")
             }
         }
         .map(|reason| (reason, chrono::Utc::now().timestamp_millis()));
@@ -83,16 +87,19 @@ impl RegistryStore {
         if let Some((reason, observed_at_ms)) = failure {
             // The first version allowed only two reasons. Widen its CHECK in this
             // same write transaction, retaining the key and timestamps for old clients.
-            let migrate = outcome == AccountTurnOutcome::ReasoningEffortDisabledRejected
-                && sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+            let migrate = matches!(
+                outcome,
+                AccountTurnOutcome::ReasoningEffortDisabledRejected
+                    | AccountTurnOutcome::AstraBufferingMarkerMissing
+            ) && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
                     WHERE type = 'table' AND name = 'turn_failure_reasons'
                     AND instr(sql, 'audio_probe_rejected') > 0
-                    AND instr(sql, 'reasoning_effort_disabled_rejected') = 0)",
-                )
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(outcome_storage_error)?;
+                    AND instr(sql, 'astra_buffering_marker_missing') = 0)",
+            )
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(outcome_storage_error)?;
             if migrate {
                 sqlx::query("ALTER TABLE turn_failure_reasons RENAME TO turn_failure_reasons_v1")
                     .execute(&mut *transaction)
@@ -105,7 +112,8 @@ impl RegistryStore {
                 "CREATE TABLE IF NOT EXISTS turn_failure_reasons (
                     account_id TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
                     reason TEXT NOT NULL CHECK (reason IN (
-                        'server_overloaded', 'audio_probe_rejected', 'reasoning_effort_disabled_rejected'
+                        'server_overloaded', 'audio_probe_rejected', 'reasoning_effort_disabled_rejected',
+                        'astra_buffering_marker_missing'
                     )),
                     observed_at_ms INTEGER NOT NULL,
                     PRIMARY KEY(account_id, thread_id, turn_id, reason)
@@ -150,6 +158,63 @@ impl RegistryStore {
             .map_err(outcome_storage_error)?;
         }
         transaction.commit().await.map_err(outcome_storage_error)
+    }
+
+    /// Only a positive observation is durable. A thread stays confirmed across
+    /// account changes without retaining any response, account or header content.
+    pub async fn confirm_astra_buffering(
+        &self,
+        sqlite: &SqliteConfig,
+        thread_id: &str,
+    ) -> Result<(), RegistryStoreError> {
+        let path = self.accounts_dir.join(OUTCOMES_DB);
+        open_private_read_write(&path).map_err(private_storage_error)?;
+        let pool = sqlite
+            .open_read_write_pool(&path)
+            .await
+            .map_err(outcome_storage_error)?;
+        let mut transaction = pool
+            .begin_immediate()
+            .await
+            .map_err(outcome_storage_error)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS astra_buffering_threads (thread_id TEXT PRIMARY KEY) WITHOUT ROWID",
+        )
+        .execute(&mut *transaction).await.map_err(outcome_storage_error)?;
+        sqlx::query("INSERT INTO astra_buffering_threads VALUES (?) ON CONFLICT DO NOTHING")
+            .bind(thread_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(outcome_storage_error)?;
+        transaction.commit().await.map_err(outcome_storage_error)
+    }
+
+    pub async fn has_confirmed_astra_buffering(
+        &self,
+        sqlite: &SqliteConfig,
+        thread_id: &str,
+    ) -> Result<bool, RegistryStoreError> {
+        let path = self.accounts_dir.join(OUTCOMES_DB);
+        if !path.try_exists().map_err(outcome_storage_error)? {
+            return Ok(false);
+        }
+        let pool = sqlite
+            .open_read_only_pool(&path, /*busy_timeout*/ None)
+            .await
+            .map_err(outcome_storage_error)?;
+        let initialized: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'astra_buffering_threads')",
+        ).fetch_one(&pool).await.map_err(outcome_storage_error)?;
+        if !initialized {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM astra_buffering_threads WHERE thread_id = ?)",
+        )
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .map_err(outcome_storage_error)
     }
 
     pub async fn turn_outcome_counts(

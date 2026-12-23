@@ -198,6 +198,30 @@ fn a_non_capacity_result_breaks_the_streak_without_removing_penalties() {
         store
             .active_penalty_counts(/*model*/ None, 14 + PENALTY_DURATION_SECONDS)
             .expect("remaining penalty"),
-        HashMap::from([(account_id, 1)])
+        HashMap::from([(account_id.clone(), 1)])
+    );
+    let now = 16 + PENALTY_DURATION_SECONDS;
+    let missing_marker = store
+        .record(
+            thread_id,
+            &account_id,
+            ModelCapacityOutcome::AstraBufferingMarkerMissing,
+            now,
+        )
+        .expect("missing buffering marker");
+    assert_eq!(
+        missing_marker,
+        ModelCapacityObservation {
+            consecutive: 0,
+            penalty_count: 1,
+            penalty_applied: true,
+            next_expiry_at: Some(now + PENALTY_DURATION_SECONDS),
+        }
+    );
+    assert_eq!(
+        store
+            .active_penalty_counts(/*model*/ None, now + PENALTY_DURATION_SECONDS)
+            .expect("expired penalty"),
+        HashMap::new()
     );
 }

@@ -121,6 +121,7 @@ pub(crate) struct ResponsesStreamRetryState {
 pub(crate) enum AstraRejection {
     AudioProbe,
     DisabledReasoning,
+    MissingBufferingMarker,
 }
 
 impl ResponsesStreamRetryState {
@@ -132,6 +133,13 @@ impl ResponsesStreamRetryState {
                 .is_some_and(|probe| probe.rejected())
         {
             Some(AstraRejection::AudioProbe)
+        } else if matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
+            && self
+                .request_store
+                .get::<codex_api::AstraBuffering>()
+                .is_some_and(|check| check.rejected())
+        {
+            Some(AstraRejection::MissingBufferingMarker)
         } else if codex_api::is_astra_reasoning_rejection(error, model) {
             Some(AstraRejection::DisabledReasoning)
         } else {
@@ -152,6 +160,7 @@ impl ResponsesStreamRetryState {
     }
 
     pub(crate) fn reset_for_account_switch(&mut self) {
+        self.request_store.remove::<codex_api::AstraBuffering>();
         self.request_store.remove::<codex_api::AudioProbe>();
         self.retries = 0;
         self.connection_retries = 0;

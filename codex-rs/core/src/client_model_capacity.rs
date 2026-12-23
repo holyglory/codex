@@ -4,9 +4,11 @@ use super::AstraAudioProbe;
 use super::ModelClient;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
+use crate::session::astra_buffering::AstraBufferingHistory;
 use codex_account_registry::AccountId;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionTrigger;
+use codex_api::AstraBuffering;
 use codex_api::AudioProbe;
 use codex_api::RequestTelemetry;
 use codex_api::ResponsesObserver;
@@ -93,6 +95,7 @@ pub(super) struct ModelCapacityObserver {
     attempt: AtomicU64,
     model: String,
     audio_probe: Option<Arc<AudioProbe>>,
+    astra_buffering: Option<Arc<AstraBuffering>>,
     probe_on_capacity: Option<Arc<ExtensionData>>,
 }
 
@@ -174,9 +177,21 @@ impl ModelClient {
         if let Some(probe) = &audio_probe {
             store.insert_arc(Arc::clone(probe));
         }
-        let probe_on_capacity = (audio_probe.is_none()
-            && self.astra_probe_eligible(auth, metadata, model))
-        .then_some(store);
+        store.remove::<AstraBuffering>();
+        let astra = self.astra_probe_eligible(auth, metadata, model);
+        let astra_buffering = if astra && let Some(history) = store.get::<AstraBufferingHistory>() {
+            let check = Arc::new(match history.as_ref() {
+                AstraBufferingHistory::Unconfirmed => AstraBuffering::default(),
+                AstraBufferingHistory::PendingPersistence | AstraBufferingHistory::Confirmed => {
+                    AstraBuffering::required()
+                }
+            });
+            store.insert_arc(Arc::clone(&check));
+            Some(check)
+        } else {
+            None
+        };
+        let probe_on_capacity = (audio_probe.is_none() && astra).then_some(store);
         Some(Arc::new(ModelCapacityObserver {
             long_rejections: {
                 let streak = Arc::clone(&self.state.long_capacity_rejections);
@@ -191,6 +206,7 @@ impl ModelClient {
             attempt: AtomicU64::new(1),
             model: model.to_owned(),
             audio_probe,
+            astra_buffering,
             probe_on_capacity,
         }))
     }
@@ -342,6 +358,10 @@ impl ResponsesObserver for StreamObserver {
 
     fn audio_probe(&self) -> Option<&AudioProbe> {
         self.observer.audio_probe.as_deref()
+    }
+
+    fn astra_buffering(&self) -> Option<&AstraBuffering> {
+        self.observer.astra_buffering.as_deref()
     }
 }
 

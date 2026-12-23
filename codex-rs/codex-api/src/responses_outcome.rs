@@ -30,6 +30,10 @@ pub trait ResponsesObserver: Send + Sync {
     fn audio_probe(&self) -> Option<&AudioProbe> {
         None
     }
+
+    fn astra_buffering(&self) -> Option<&crate::AstraBuffering> {
+        None
+    }
 }
 
 impl<F: Fn(ResponsesOutcome) + Send + Sync> ResponsesObserver for F {

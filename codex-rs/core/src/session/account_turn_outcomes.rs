@@ -76,6 +76,12 @@ impl Session {
                 "codex.audio_probe_rejection",
                 "invalid_value",
             ),
+            AstraRejection::MissingBufferingMarker => (
+                ModelCapacityOutcome::AstraBufferingMarkerMissing,
+                AccountTurnOutcome::AstraBufferingMarkerMissing,
+                "codex.astra_buffering_rejection",
+                "astra_buffering_marker_missing",
+            ),
             AstraRejection::DisabledReasoning => {
                 let Some(sampling) = turn.extension_data.get::<AccountTurnSampling>() else {
                     return false;

@@ -2415,6 +2415,12 @@ async fn run_sampling_request(
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
         crate::client::AstraAudioProbe::start_sampling(&turn_store, &retry_state.request_store);
+        Box::pin(sess.prepare_astra_buffering(
+            &turn_context,
+            &step_context.settings.model_info.slug,
+            &retry_state.request_store,
+        ))
+        .await?;
         responses_metadata.request_store = Some(Arc::clone(&retry_state.request_store));
         if guardian {
             crate::guardian::prepare_guardian_prompt(
@@ -4157,6 +4163,13 @@ async fn try_run_sampling_request(
                         last_agent_message,
                     });
                 }
+                Box::pin(
+                    sess.remember_astra_buffering(
+                        &turn_context,
+                        &responses_metadata.request_store(),
+                    ),
+                )
+                .await;
                 if let Some(prompt) = retry_prompt {
                     response_completed = false;
                     response_id_for_assessment = None;
