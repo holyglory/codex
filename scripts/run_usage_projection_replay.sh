@@ -41,10 +41,27 @@ flock -s 9
   exec 8<"$source_root/.readers.lock"
   flock -s 8
   python3 - "$source_root" "$root" "$mode" <<'PY'
-import fcntl, json, pathlib, re, shutil, sys
+import fcntl, json, os, pathlib, re, shutil, sys
 source, dest = map(pathlib.Path, sys.argv[1:3])
 global_review = sys.argv[3] in ("global", "chats")
 raw = sys.argv[3] == "raw"
+# Retain the previous complete report in the private recovery fixture. Opening
+# before the manifest pins the published inode even during a replacement.
+if sys.argv[3] == "chats" and os.environ.get("PACKAGED_WORKER_CHECK") == "1":
+    shutil.copyfile(source / "global-review.json", dest / "global-review.json")
+    # The installed verifier checks the published token headline before its
+    # first scoped request. Pin just that single immutable file, never the writer.
+    with (source / ".headline-readers.lock").open("rb") as admission:
+        fcntl.flock(admission, fcntl.LOCK_SH)
+        shutil.copyfile(source / "headline.json", dest / "headline.json")
+        name = json.loads((dest / "headline.json").read_bytes())["data_file"]
+        if not re.fullmatch(r"headline-[\w-]+\.parquet", name):
+            raise SystemExit("Unexpected headline path")
+        data = source / "headline-segments" / name
+        if data.is_symlink() or data.stat().st_size > 64 << 20:
+            raise SystemExit("Unexpected headline file")
+        (dest / "headline-segments").mkdir()
+        shutil.copyfile(data, dest / "headline-segments" / name)
 # Read before the manifest so the chosen compaction runs cannot refer to
 # newer sources than the pinned generation. The segment reader protects them.
 if global_review:
@@ -200,6 +217,10 @@ PYRAW
 fi
 flock -u 9
 touch "$root/.private-replay"
+if [[ "$mode" == chats && "${PACKAGED_WORKER_CHECK:-}" == 1 ]]; then
+  python3 -B scripts/verify_review_worker_17715.py "$root"
+  exit
+fi
 if [[ "$mode" != chats ]]; then export CODEX_USAGE_SCALE_PROFILE_RECOVERY=1; fi
 if [[ "$mode" == global || "$mode" == chats ]]; then export CODEX_USAGE_PROFILE_REPORT=1; fi
 CODEX_USAGE_REPLAY_ROOT="$root" just test --locked "${options[@]}" -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 \

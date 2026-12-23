@@ -920,3 +920,14 @@ for suite in local_deploy_owner local_deploy_rpc local_native_release local_npm_
 done
 python3 -m unittest discover -s codex-cli/tests -p test_build_npm_package.py
 ''']
+
+[test.packaged-review-check]
+timeout_seconds = 6100
+[test.packaged-review-check.env]
+PACKAGED_WORKER_CHECK = "1"
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.packaged-review-check.check]]
+name = "bounded-tool-cold-start-and-index"
+tier = "release"
+timeout_seconds = 6000
+command = ["bash", "scripts/run_usage_projection_replay.sh", "/mnt/build-storage/codex/rebase173-tmp", "chats"]
