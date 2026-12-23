@@ -226,7 +226,19 @@ async fn only_account_specific_provider_errors_trigger_model_access_failover() -
     Ok(())
 }
 
-const ASTRA: &str = "gpt-6.3-astra";
+pub(super) const ASTRA: &str = "gpt-6.3-astra";
+const DISABLED_REASONING: &str = "Unsupported value: ‘disabled’ is not supported with the ‘gpt-6.3-astra’ model. Supported values are: ‘none’, ‘low’, ‘medium’, ‘high’, ‘xhigh’, and ‘max’";
+
+fn disabled_reasoning_error() -> Value {
+    json!({
+        "type":"invalid_request_error", "code":"unsupported_value",
+        "param":"reasoning.effort", "message":DISABLED_REASONING
+    })
+}
+
+pub(super) fn disabled_reasoning_rejection() -> ResponseTemplate {
+    ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error":disabled_reasoning_error()}))
+}
 
 // Check the actual HTTP body or WebSocket delta, including decoded duration.
 // Never include the base64 payload in a test failure.
@@ -271,9 +283,10 @@ fn assert_astra_probe(request: &Value) {
 }
 
 #[derive(Clone, Copy)]
-enum RejectedAudio {
+enum RejectionTransport {
     Http,
     FailedResponse,
+    ErrorEvent,
     WebSocket,
 }
 
@@ -281,36 +294,39 @@ enum RejectedAudio {
 enum RejectionLocation {
     Unspecified,
     Input,
+    DisabledReasoning,
 }
 
-#[test_case::test_case(RejectedAudio::Http, RejectionLocation::Unspecified; "http")]
-#[test_case::test_case(RejectedAudio::FailedResponse, RejectionLocation::Unspecified; "response_failed")]
-#[test_case::test_case(RejectedAudio::WebSocket, RejectionLocation::Unspecified; "websocket")]
-#[test_case::test_case(RejectedAudio::Http, RejectionLocation::Input; "http_input")]
-#[test_case::test_case(RejectedAudio::FailedResponse, RejectionLocation::Input; "response_failed_input")]
-#[test_case::test_case(RejectedAudio::WebSocket, RejectionLocation::Input; "websocket_input_before_created")]
+#[test_case::test_case(RejectionTransport::Http, RejectionLocation::Unspecified; "http")]
+#[test_case::test_case(RejectionTransport::FailedResponse, RejectionLocation::Unspecified; "response_failed")]
+#[test_case::test_case(RejectionTransport::WebSocket, RejectionLocation::Unspecified; "websocket")]
+#[test_case::test_case(RejectionTransport::Http, RejectionLocation::Input; "http_input")]
+#[test_case::test_case(RejectionTransport::FailedResponse, RejectionLocation::Input; "response_failed_input")]
+#[test_case::test_case(RejectionTransport::WebSocket, RejectionLocation::Input; "websocket_input_before_created")]
+#[test_case::test_case(RejectionTransport::Http, RejectionLocation::DisabledReasoning; "disabled_reasoning_http")]
+#[test_case::test_case(RejectionTransport::FailedResponse, RejectionLocation::DisabledReasoning; "disabled_reasoning_response_failed")]
+#[test_case::test_case(RejectionTransport::ErrorEvent, RejectionLocation::DisabledReasoning; "disabled_reasoning_error_event")]
+#[test_case::test_case(RejectionTransport::WebSocket, RejectionLocation::DisabledReasoning; "disabled_reasoning_websocket")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
-    transport: RejectedAudio,
+async fn astra_rejection_switches_once_and_penalizes_the_failed_profile(
+    transport: RejectionTransport,
     location: RejectionLocation,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
     let store = RegistryStore::new(home.path());
-    let (param, message) = match location {
-        RejectionLocation::Unspecified => (
-            None,
-            "Invalid value: 'input_audio'. Supported values are: 'input_text' and 'input_image'.",
-        ),
-        RejectionLocation::Input => (Some("input"), "Audio input is not supported by this model."),
+    let error = match location {
+        RejectionLocation::Unspecified => json!({
+            "type":"invalid_request_error", "code":"invalid_value", "param":null,
+            "message":"Invalid value: 'input_audio'. Supported values are: 'input_text' and 'input_image'."
+        }),
+        RejectionLocation::Input => json!({
+            "type":"invalid_request_error", "code":"invalid_value", "param":"input",
+            "message":"Audio input is not supported by this model."
+        }),
+        RejectionLocation::DisabledReasoning => disabled_reasoning_error(),
     };
-    let error = json!({
-        "code": "invalid_value",
-        "type": "invalid_request_error",
-        "message": message,
-        "param": param,
-    });
     let envelope = json!({"type":"error","status":400,"error":error});
     let accepted = vec![
         responses::ev_response_created("backup"),
@@ -320,7 +336,7 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
     let mut created = responses::ev_response_created("primary");
     created["response"]["model"] = json!(ASTRA);
     let mut builder = failover_builder(Arc::clone(&home), &server).with_model(ASTRA);
-    let ws = if matches!(transport, RejectedAudio::WebSocket) {
+    let ws = if matches!(transport, RejectionTransport::WebSocket) {
         Some(
             responses::start_websocket_server(vec![
                 vec![
@@ -329,7 +345,9 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
                         responses::ev_completed("prewarm"),
                     ],
                     match location {
-                        RejectionLocation::Unspecified => vec![created.clone(), envelope.clone()],
+                        RejectionLocation::Unspecified | RejectionLocation::DisabledReasoning => {
+                            vec![created.clone(), envelope.clone()]
+                        }
                         RejectionLocation::Input => vec![envelope.clone()],
                     },
                 ],
@@ -341,21 +359,27 @@ async fn astra_rejected_audio_switches_once_and_penalizes_the_failed_profile(
         None
     };
     let mut script = match transport {
-        RejectedAudio::Http => vec![
+        RejectionTransport::Http => vec![
             ResponseTemplate::new(/*s*/ 400).set_body_json(match location {
-                RejectionLocation::Unspecified => json!({"error":error}),
+                RejectionLocation::Unspecified | RejectionLocation::DisabledReasoning => {
+                    json!({"error":error})
+                }
                 RejectionLocation::Input => envelope,
             }),
             responses::sse_response(responses::sse(accepted)),
         ],
-        RejectedAudio::FailedResponse => vec![
+        RejectionTransport::FailedResponse => vec![
             responses::sse_response(responses::sse(vec![
                 created,
                 json!({"type":"response.failed","response":{"id":"primary","model":ASTRA,"error":error}}),
             ])),
             responses::sse_response(responses::sse(accepted)),
         ],
-        RejectedAudio::WebSocket => Vec::new(),
+        RejectionTransport::ErrorEvent => vec![
+            responses::sse_response(responses::sse(vec![json!({"type":"error","error":error})])),
+            responses::sse_response(responses::sse(accepted)),
+        ],
+        RejectionTransport::WebSocket => Vec::new(),
     };
     script.push(answer("fresh-chat"));
     let mock = responses::mount_response_sequence(&server, script).await;
@@ -503,15 +527,20 @@ enum InvalidInput {
     PartialOutput,
 }
 
-#[test_case::test_case(InvalidInput::UnrelatedField; "unrelated_invalid_value")]
-#[test_case::test_case(InvalidInput::OtherModel; "different_model")]
-#[test_case::test_case(InvalidInput::Pinned; "pinned_account")]
-#[test_case::test_case(InvalidInput::PartialOutput; "never_replay_started_output")]
-#[test_case::test_case(InvalidInput::BothAccounts; "all_accounts_reject")]
-#[test_case::test_case(InvalidInput::BackupOverloaded; "audio_rejection_then_terminal_overload")]
+#[test_case::test_case(InvalidInput::UnrelatedField, RejectionLocation::Input; "unrelated_invalid_value")]
+#[test_case::test_case(InvalidInput::OtherModel, RejectionLocation::Input; "different_model")]
+#[test_case::test_case(InvalidInput::Pinned, RejectionLocation::Input; "pinned_account")]
+#[test_case::test_case(InvalidInput::PartialOutput, RejectionLocation::Input; "never_replay_started_output")]
+#[test_case::test_case(InvalidInput::BothAccounts, RejectionLocation::Input; "all_accounts_reject")]
+#[test_case::test_case(InvalidInput::BackupOverloaded, RejectionLocation::Input; "audio_rejection_then_terminal_overload")]
+#[test_case::test_case(InvalidInput::OtherModel, RejectionLocation::DisabledReasoning; "disabled_reasoning_different_model")]
+#[test_case::test_case(InvalidInput::Pinned, RejectionLocation::DisabledReasoning; "disabled_reasoning_pinned")]
+#[test_case::test_case(InvalidInput::PartialOutput, RejectionLocation::DisabledReasoning; "disabled_reasoning_partial_output")]
+#[test_case::test_case(InvalidInput::BothAccounts, RejectionLocation::DisabledReasoning; "disabled_reasoning_exhausted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
     case: InvalidInput,
+    location: RejectionLocation,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
@@ -522,19 +551,17 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
     } else {
         ASTRA
     };
-    let (param, message) = if matches!(case, InvalidInput::UnrelatedField) {
-        (
-            Some("reasoning.effort"),
-            "Invalid value for reasoning.effort",
-        )
+    let error = if matches!(location, RejectionLocation::DisabledReasoning) {
+        disabled_reasoning_error()
+    } else if matches!(case, InvalidInput::UnrelatedField) {
+        json!({"type":"invalid_request_error","code":"invalid_value",
+               "param":"reasoning.effort","message":"Invalid value for reasoning.effort"})
     } else {
-        (Some("input"), "Audio input is not supported by this model.")
+        json!({"type":"invalid_request_error","code":"invalid_value",
+               "param":"input","message":"Audio input is not supported by this model."})
     };
-    let error = json!({
-        "type":"invalid_request_error","code":"invalid_value","param":param,"message":message
-    });
     let reject = ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error":error}));
-    let script = match case {
+    let mut script = match case {
         InvalidInput::BothAccounts => vec![reject.clone(), reject],
         InvalidInput::BackupOverloaded => vec![
             reject,
@@ -550,6 +577,11 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
             vec![reject]
         }
     };
+    let continue_after_output = matches!(case, InvalidInput::PartialOutput)
+        && matches!(location, RejectionLocation::DisabledReasoning);
+    if continue_after_output {
+        script.push(answer("continued"));
+    }
     let mock = responses::mount_response_sequence(&server, script).await;
     let test = failover_builder(home, &server)
         .with_model(model)
@@ -569,7 +601,6 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
                 error.codex_error_info == Some(CodexErrorInfo::ServerOverloaded))
         )));
     }
-    test.codex.shutdown_and_wait().await?;
     let failed: usize = match case {
         InvalidInput::Pinned | InvalidInput::PartialOutput => 1,
         InvalidInput::BothAccounts | InvalidInput::BackupOverloaded => 2,
@@ -599,6 +630,71 @@ async fn astra_invalid_input_obeys_the_request_boundary_and_account_policy(
                 }
             ))
             .collect::<HashMap<_, _>>()
+    );
+    if continue_after_output {
+        test.submit_text_turn("Continue on a healthy account")
+            .await?;
+        assert_eq!(
+            mock.requests()
+                .iter()
+                .map(|request| request.header("authorization"))
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+                .map(|id| Some(format!("Bearer {id}-access")))
+                .to_vec(),
+        );
+    }
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn astra_disabled_reasoning_requires_the_specific_provider_rejection() -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home(&server).await?;
+    let store = RegistryStore::new(home.path());
+    let controls = [
+        ("param", "text.verbosity".to_owned()),
+        ("code", "invalid_format".to_owned()),
+        ("type", "server_error".to_owned()),
+        ("message", DISABLED_REASONING.replace("disabled", "minimal")),
+        ("message", DISABLED_REASONING.replace(ASTRA, "gpt-5.5")),
+        ("message", DISABLED_REASONING.replace("xhigh", "disabled")),
+        ("message", "Unsupported value: ‘disabled’".to_owned()),
+    ];
+    let mut script = Vec::new();
+    for (field, value) in &controls {
+        let mut error = disabled_reasoning_error();
+        error[*field] = json!(value);
+        script.push(ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"error":error})));
+    }
+    let message = DISABLED_REASONING.replace(['‘', '’'], "'");
+    script.push(ResponseTemplate::new(/*s*/ 400).set_body_json(json!({"detail":message})));
+    script.push(answer("backup"));
+    let mock = responses::mount_response_sequence(&server, script).await;
+    let test = failover_builder(home, &server)
+        .with_model(ASTRA)
+        .build_with_auto_env(&server)
+        .await?;
+    for (field, _) in &controls {
+        assert_eq!(error_summaries(&turn_events(&test, field).await?).len(), 1);
+    }
+    assert_eq!(
+        store.turn_outcome_counts(&test.config.sqlite).await?,
+        HashMap::new()
+    );
+    test.submit_text_turn("Handle a plain provider detail")
+        .await?;
+    test.codex.shutdown_and_wait().await?;
+    let mut owners = vec![Some("Bearer a-access".to_owned()); controls.len() + 1];
+    owners.push(Some("Bearer b-access".to_owned()));
+    assert_eq!(
+        mock.requests()
+            .iter()
+            .map(|request| request.header("authorization"))
+            .collect::<Vec<_>>(),
+        owners
     );
     Ok(())
 }

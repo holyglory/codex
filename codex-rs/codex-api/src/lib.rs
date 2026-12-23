@@ -1,4 +1,5 @@
 pub(crate) mod api_bridge;
+mod astra_reasoning;
 mod audio_probe;
 pub(crate) mod auth;
 pub(crate) mod common;
@@ -29,6 +30,7 @@ pub use codex_client::ReqwestTransport;
 pub use codex_client::TransportError;
 
 pub use crate::api_bridge::map_api_error;
+pub use crate::astra_reasoning::is_astra_reasoning_rejection;
 pub use crate::audio_probe::AudioProbe;
 pub use crate::auth::AgentIdentityTelemetry;
 pub use crate::auth::AuthError;

@@ -118,13 +118,25 @@ pub(crate) struct ResponsesStreamRetryState {
     connection_retry_delay: Duration,
 }
 
+pub(crate) enum AstraRejection {
+    AudioProbe,
+    DisabledReasoning,
+}
+
 impl ResponsesStreamRetryState {
-    pub(crate) fn audio_probe_rejected(&self, error: &CodexErr) -> bool {
-        matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
+    pub(crate) fn astra_rejection(&self, error: &CodexErr, model: &str) -> Option<AstraRejection> {
+        if matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
             && self
                 .request_store
                 .get::<codex_api::AudioProbe>()
                 .is_some_and(|probe| probe.rejected())
+        {
+            Some(AstraRejection::AudioProbe)
+        } else if codex_api::is_astra_reasoning_rejection(error, model) {
+            Some(AstraRejection::DisabledReasoning)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn capacity_failover_requested(&self, error: &CodexErr) -> bool {

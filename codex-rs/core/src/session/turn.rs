@@ -746,9 +746,13 @@ pub(crate) async fn run_turn(
         }
         let model = &step_context.settings.model_info.slug;
         let switch_account = if let Err(error) = &sampling_request_result {
-            if sampling_retry_state.audio_probe_rejected(error) {
-                sess.record_audio_probe_rejection(&turn_context, client_session.local_profile_id())
-                    .await
+            if let Some(rejection) = sampling_retry_state.astra_rejection(error, model) {
+                sess.record_astra_rejection(
+                    &turn_context,
+                    client_session.local_profile_id(),
+                    rejection,
+                )
+                .await
                     && !response_progress.output_started()
             } else if let CodexErrorDetails::UsageLimitReached(limit) = error.details() {
                 let can_switch = !response_progress.blocks_account_switch(error);
@@ -2484,7 +2488,9 @@ async fn run_sampling_request(
                 CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::Fatal(_) => {
                     return Err(err);
                 }
-                _ if retry_state.audio_probe_rejected(&err)
+                _ if retry_state
+                    .astra_rejection(&err, &step_context.settings.model_info.slug)
+                    .is_some()
                     || is_terminal_sampling_outcome(&err)
                     || super::account_routing::is_model_access_rejection(
                         &err,

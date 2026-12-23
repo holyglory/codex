@@ -454,7 +454,7 @@ async fn run_remote_compaction_request_v2(
                         &step_context,
                         client_session.local_profile_id(),
                         compaction_metadata,
-                        response_progress.blocks_account_switch(&err),
+                        &response_progress,
                         &err,
                         &retry_state.request_store,
                     )

@@ -300,11 +300,13 @@ fn compaction_success(backend: &str) -> ResponseTemplate {
     ]))
 }
 
-#[test_case::test_case(usage_rejection(); "usage_limit")]
-#[test_case::test_case(model_access::rejection("gpt-5.5"); "model_access")]
+#[test_case::test_case(usage_rejection(), "gpt-5.5"; "usage_limit")]
+#[test_case::test_case(model_access::rejection("gpt-5.5"), "gpt-5.5"; "model_access")]
+#[test_case::test_case(model_access::disabled_reasoning_rejection(), model_access::ASTRA; "disabled_reasoning")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn required_compaction_and_following_sampling_can_switch_accounts_in_the_same_turn(
     rejection: ResponseTemplate,
+    model: &str,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     for backend in ["local", "remote"] {
@@ -336,6 +338,7 @@ async fn required_compaction_and_following_sampling_can_switch_accounts_in_the_s
         )
         .await;
         let test = compaction_builder(Arc::clone(&home), &server, backend)
+            .with_model(model)
             .build_with_auto_env(&server)
             .await?;
         let binding = declare_failover_work(&test).await?;
@@ -424,11 +427,15 @@ async fn required_compaction_and_following_sampling_can_switch_accounts_in_the_s
     Ok(())
 }
 
-#[test_case::test_case("local"; "local compaction")]
-#[test_case::test_case("remote"; "remote compaction")]
+#[test_case::test_case("local", usage_rejection(), "gpt-5.5"; "local compaction")]
+#[test_case::test_case("remote", usage_rejection(), "gpt-5.5"; "remote compaction")]
+#[test_case::test_case("local", model_access::disabled_reasoning_rejection(), model_access::ASTRA; "local_disabled_reasoning")]
+#[test_case::test_case("remote", model_access::disabled_reasoning_rejection(), model_access::ASTRA; "remote_disabled_reasoning")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inline_compaction_failover_preserves_completed_tools_and_rebuilds_tool_auth(
     backend: &'static str,
+    rejection: ResponseTemplate,
+    model: &str,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
@@ -448,7 +455,7 @@ async fn inline_compaction_failover_preserves_completed_tools_and_rebuilds_tool_
             }).to_string()),
             responses::ev_completed_with_tokens("renamed", /*total_tokens*/ 200_000),
         ])),
-            usage_rejection(),
+            rejection,
             compaction_success(backend),
             responses::sse_response(responses::sse(vec![
                 responses::ev_function_call_with_namespace(
@@ -474,6 +481,7 @@ async fn inline_compaction_failover_preserves_completed_tools_and_rebuilds_tool_
         |_config| None,
     );
     let test = compaction_builder(Arc::clone(&home), &server, backend)
+        .with_model(model)
         .with_extensions(Arc::new(extensions.build()))
         .build_with_auto_env(&server)
         .await?;
@@ -621,9 +629,13 @@ async fn restarted_chat_verifies_the_profile_selected_by_usage_failover(
     Ok(())
 }
 
+#[test_case::test_case(usage_rejection(), "gpt-5.5"; "usage_limit")]
+#[test_case::test_case(model_access::disabled_reasoning_rejection(), model_access::ASTRA; "disabled_reasoning")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn post_turn_compaction_failover_preserves_the_completed_answer_and_next_turn() -> Result<()>
-{
+async fn post_turn_compaction_failover_preserves_the_completed_answer_and_next_turn(
+    rejection: ResponseTemplate,
+    model: &str,
+) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     for backend in ["local", "remote"] {
         let server = responses::start_mock_server().await;
@@ -635,7 +647,7 @@ async fn post_turn_compaction_failover_preserves_the_completed_answer_and_next_t
                     responses::ev_assistant_message("answer", "Completed answer"),
                     responses::ev_completed_with_tokens("answer", /*total_tokens*/ 200_000),
                 ])),
-                usage_rejection(),
+                rejection.clone(),
                 compaction_success(backend),
                 responses::sse_response(responses::sse(vec![
                     responses::ev_assistant_message("next", "Work continued"),
@@ -645,6 +657,7 @@ async fn post_turn_compaction_failover_preserves_the_completed_answer_and_next_t
         )
         .await;
         let test = compaction_builder(home, &server, backend)
+            .with_model(model)
             .with_config(|config| {
                 config.model_auto_compact_token_limit = Some(100_000);
                 config.model_post_turn_compact_threshold_percent = 1;
@@ -660,6 +673,20 @@ async fn post_turn_compaction_failover_preserves_the_completed_answer_and_next_t
         assert!(events.iter().any(|event| matches!(event, EventMsg::TurnComplete(completed)
             if completed.error.is_none() && completed.last_agent_message.as_deref() == Some("Completed answer"))),
             "{backend}: {:?}", error_summaries(&events));
+        if model == model_access::ASTRA {
+            let store = RegistryStore::new(test.home.path());
+            let rejected = store.read()?.accounts[0].id.clone();
+            assert_eq!(
+                store.turn_outcome_counts(&test.config.sqlite).await?,
+                std::collections::HashMap::from([(
+                    rejected,
+                    codex_account_registry::AccountTurnCounts {
+                        success: 0,
+                        server_overloaded: 1,
+                    }
+                )])
+            );
+        }
         let events = turn_events(&test, "Continue this chat").await?;
         assert!(
             !events
@@ -796,11 +823,13 @@ async fn required_compaction_refuses_started_responses_pins_and_unavailable_back
     Ok(())
 }
 
-#[test_case::test_case(usage_rejection(); "usage_limit")]
-#[test_case::test_case(model_access::rejection("gpt-5.5"); "model_access")]
+#[test_case::test_case(usage_rejection(), "gpt-5.5"; "usage_limit")]
+#[test_case::test_case(model_access::rejection("gpt-5.5"), "gpt-5.5"; "model_access")]
+#[test_case::test_case(model_access::disabled_reasoning_rejection(), model_access::ASTRA; "disabled_reasoning")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_failover_keeps_completed_tools_and_usage_lineage(
     rejection: ResponseTemplate,
+    model: &str,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
@@ -831,6 +860,7 @@ async fn account_failover_keeps_completed_tools_and_usage_lineage(
     }
     let mock = responses::mount_response_sequence(&server, script).await;
     let test = failover_builder(Arc::clone(&home), &server)
+        .with_model(model)
         .build_with_auto_env(&server)
         .await?;
     let binding = declare_failover_work(&test).await?;
@@ -845,6 +875,13 @@ async fn account_failover_keeps_completed_tools_and_usage_lineage(
     let requests = mock.requests();
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[1].input(), requests[2].input());
+    if model == model_access::ASTRA {
+        assert!(requests[1].message_input_audio_urls("user").is_empty());
+        assert_eq!(
+            requests[1].body_json()["reasoning"],
+            requests[2].body_json()["reasoning"]
+        );
+    }
     assert_eq!(
         management_output(&requests[3], "list")["routedAccount"],
         "b"

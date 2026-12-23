@@ -144,6 +144,15 @@ pub(crate) fn parse_terminal_provider_error(
     headers: Option<&HeaderMap>,
 ) -> Option<ApiError> {
     let error = error?;
+    // Keep this rejection terminal on the current account, including statusless
+    // error events and response.failed. HTTP 400s preserve the original body.
+    if status.is_none()
+        && let Some(message) = crate::astra_reasoning::rejection_message(error)
+    {
+        return Some(ApiError::InvalidRequest {
+            message: message.to_owned(),
+        });
+    }
     if matches!(status, None | Some(StatusCode::TOO_MANY_REQUESTS))
         && let Some(usage_limit) = parse_usage_limit_reached(error, headers)
     {

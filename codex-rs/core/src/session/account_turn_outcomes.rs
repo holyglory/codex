@@ -16,6 +16,7 @@ use codex_protocol::protocol::ErrorEvent;
 
 use super::session::Session;
 use super::turn_context::TurnContext;
+use crate::responses_retry::AstraRejection;
 
 /// Shared by the authentication contexts for one regular turn.
 #[derive(Default)]
@@ -54,16 +55,45 @@ impl AccountTurnSampling {
 
 impl Session {
     /// Book even the last rejected account, when no further switch is possible.
-    pub(super) async fn record_audio_probe_rejection(
+    pub(super) async fn record_astra_rejection(
         &self,
         turn: &TurnContext,
         sending_account: Option<&AccountId>,
+        rejection: AstraRejection,
     ) -> bool {
         let Some(lease) = turn.extension_data.get::<AuthManagerLease>() else {
             return false;
         };
-        let Some(account_id) = lease.account_id().filter(|id| Some(*id) == sending_account) else {
+        let Some(account_id) = super::account_routing::managed_chatgpt_profile_id(&lease)
+            .filter(|id| Some(*id) == sending_account)
+        else {
             return false;
+        };
+        let (penalty, outcome, event, kind) = match rejection {
+            AstraRejection::AudioProbe => (
+                ModelCapacityOutcome::AudioProbeRejected,
+                AccountTurnOutcome::AudioProbeRejected,
+                "codex.audio_probe_rejection",
+                "invalid_value",
+            ),
+            AstraRejection::DisabledReasoning => {
+                let Some(sampling) = turn.extension_data.get::<AccountTurnSampling>() else {
+                    return false;
+                };
+                // A completed answer can precede a rejected post-turn compaction.
+                // Keep the answer, but don't overwrite this account's failure on close.
+                let _ = sampling
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take_if(|(id, _)| id == account_id);
+                (
+                    ModelCapacityOutcome::ReasoningEffortDisabledRejected,
+                    AccountTurnOutcome::ReasoningEffortDisabledRejected,
+                    "codex.astra_reasoning_rejection",
+                    "reasoning_effort_disabled_rejected",
+                )
+            }
         };
         let observation = self
             .services
@@ -74,26 +104,22 @@ impl Session {
                     .record_model_capacity_outcome(
                         self.thread_id,
                         account_id,
-                        ModelCapacityOutcome::AudioProbeRejected,
+                        penalty,
                         chrono::Utc::now().timestamp(),
                     )
                     .ok()
             });
         tracing::info!(
-            event.name = "codex.audio_probe_rejection",
-            error.kind = "invalid_value",
+            event.name = event,
+            error.kind = kind,
             local_account_id = account_id.as_str(),
             thread_id = %self.thread_id,
             turn_id = turn.sub_id.as_str(),
             penalty_applied = observation.is_some_and(|value| value.penalty_applied),
-            "The provider rejected the Astra audio check"
+            "The provider rejected an Astra request"
         );
-        self.record_account_turn_outcome(
-            turn,
-            Some(account_id),
-            AccountTurnOutcome::AudioProbeRejected,
-        )
-        .await;
+        self.record_account_turn_outcome(turn, Some(account_id), outcome)
+            .await;
         lease.automatically_selected()
     }
 

@@ -183,7 +183,7 @@ fn is_weekly_window(window: &RateLimitWindow) -> bool {
     window.window_minutes == Some(i64::from(WEEKLY_WINDOW_MINUTES))
 }
 
-fn managed_chatgpt_profile_id(lease: &AuthManagerLease) -> Option<&AccountId> {
+pub(super) fn managed_chatgpt_profile_id(lease: &AuthManagerLease) -> Option<&AccountId> {
     let account_id = lease.account_id()?;
     matches!(
         lease.auth_manager().auth_cached(),

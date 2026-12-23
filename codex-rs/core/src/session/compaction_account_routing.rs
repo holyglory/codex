@@ -6,6 +6,8 @@ use super::turn_context::TurnContext;
 use crate::client::LongCapacityRejections;
 use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::responses_metadata::CompactionTurnMetadata;
+use crate::responses_retry::AstraRejection;
+use crate::responses_retry::ResponseProgress;
 use codex_account_registry::AccountId;
 use codex_account_registry::AccountTurnOutcome;
 use codex_analytics::CompactionImplementation;
@@ -23,7 +25,7 @@ impl Session {
         step: &StepContext,
         sending_account: Option<&AccountId>,
         metadata: CompactionTurnMetadata,
-        response_started: bool,
+        progress: &ResponseProgress,
         error: &CodexErr,
         request_store: &codex_extension_api::ExtensionData,
     ) -> Result<Option<Arc<TurnContext>>> {
@@ -33,12 +35,18 @@ impl Session {
             CompactionImplementation::Responses => &turn.model_info().slug,
             CompactionImplementation::ResponsesCompactionV2 => &step.settings.model_info.slug,
         };
-        let can_switch = !response_started
-            && matches!(metadata.trigger(), CompactionTrigger::Auto)
+        let auto = matches!(metadata.trigger(), CompactionTrigger::Auto)
             && matches!(
                 metadata.phase(),
                 CompactionPhase::PreTurn | CompactionPhase::MidTurn | CompactionPhase::PostTurn
             );
+        let reasoning_rejected = auto && codex_api::is_astra_reasoning_rejection(error, model);
+        let can_switch = auto
+            && if reasoning_rejected {
+                !progress.output_started()
+            } else {
+                !progress.blocks_account_switch(error)
+            };
         let model_rejected =
             can_switch && self.record_model_access_rejection(turn, sending_account, model, error);
         let streak = request_store.get_or_init(LongCapacityRejections::default);
@@ -51,6 +59,15 @@ impl Session {
                 .await
             }
             CodexErrorDetails::ServerOverloaded => streak.reached_threshold(),
+            _ if reasoning_rejected => {
+                streak.reset();
+                self.record_astra_rejection(
+                    turn,
+                    sending_account,
+                    AstraRejection::DisabledReasoning,
+                )
+                .await
+            }
             _ => {
                 streak.reset();
                 model_rejected

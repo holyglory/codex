@@ -13,6 +13,7 @@ pub(crate) fn should_retry_with_current_model(
     current: &TurnContext,
 ) -> bool {
     if crate::responses_retry::is_terminal_sampling_outcome(error)
+        || codex_api::is_astra_reasoning_rejection(error, &previous.model_info().slug)
         || matches!(
             error.details(),
             CodexErrorDetails::TurnAborted

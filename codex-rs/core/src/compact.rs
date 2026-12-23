@@ -379,7 +379,7 @@ async fn run_compact_task_inner_impl(
                         &step_context,
                         client_session.local_profile_id(),
                         compaction_metadata,
-                        response_progress.blocks_account_switch(error),
+                        &response_progress,
                         error,
                         &retry_state.request_store,
                     )
