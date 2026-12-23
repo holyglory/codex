@@ -11,7 +11,7 @@ pub(super) fn rejection(model: &str) -> ResponseTemplate {
     }}))
 }
 
-fn answer(id: &str) -> ResponseTemplate {
+pub(super) fn answer(id: &str) -> ResponseTemplate {
     responses::sse_response(responses::sse(vec![
         responses::ev_assistant_message(id, "continued"),
         responses::ev_completed(id),
@@ -229,7 +229,7 @@ async fn only_account_specific_provider_errors_trigger_model_access_failover() -
 pub(super) const ASTRA: &str = "gpt-6.3-astra";
 const DISABLED_REASONING: &str = "Unsupported value: ‘disabled’ is not supported with the ‘gpt-6.3-astra’ model. Supported values are: ‘none’, ‘low’, ‘medium’, ‘high’, ‘xhigh’, and ‘max’";
 
-fn disabled_reasoning_error() -> Value {
+pub(super) fn disabled_reasoning_error() -> Value {
     json!({
         "type":"invalid_request_error", "code":"unsupported_value",
         "param":"reasoning.effort", "message":DISABLED_REASONING

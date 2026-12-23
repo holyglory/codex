@@ -1329,6 +1329,8 @@ async fn idle_startup_prewarm_does_not_hold_removed_profile() -> Result<()> {
     Ok(())
 }
 
+#[path = "account_astra_buffering_tests.rs"]
+mod astra_buffering;
 #[path = "account_capacity_failover_tests.rs"]
 mod capacity;
 #[path = "account_model_access_tests.rs"]
