@@ -920,3 +920,29 @@ for suite in local_deploy_owner local_deploy_rpc local_native_release local_npm_
 done
 python3 -m unittest discover -s codex-cli/tests -p test_build_npm_package.py
 ''']
+
+[test.windows-handoff-preflight]
+timeout_seconds = 28800
+[test.windows-handoff-preflight.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.windows-handoff-preflight.check]]
+name = "windows-controller"
+tier = "release"
+timeout_seconds = 1500
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_npm_release.py", "-v"]
+[[test.windows-handoff-preflight.check]]
+name = "producer-proof"
+tier = "release"
+timeout_seconds = 1500
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_release_producer_inputs.py", "-v"]
+[[test.windows-handoff-preflight.check]]
+name = "msvc-handoff"
+tier = "release"
+timeout_seconds = 1500
+command = ["python3", "-m", "unittest", "discover", "-s", ".github/scripts", "-p", "test_downstream_windows_native.py", "-v"]
+[[test.windows-handoff-preflight.check]]
+name = "compiler-jobs"
+tier = "release"
+timeout_seconds = 1500
+command = ["python3", "-m", "unittest", "discover", "-s", ".github/scripts", "-p", "test_run_bazel_downstream.py", "-v"]
