@@ -34,11 +34,15 @@ use wiremock::matchers::path;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
     Busy,
+    AllBusy,
+    AllBusyRejection,
     NewWeek,
     LaterReset,
 }
 
 #[test_case::test_case(Admission::Busy; "busy profile then usage rejection")]
+#[test_case::test_case(Admission::AllBusy; "most quota left when all usable profiles are busy")]
+#[test_case::test_case(Admission::AllBusyRejection; "retry on a busy profile after rejection")]
 #[test_case::test_case(Admission::NewWeek; "fresh week beats higher priority")]
 #[test_case::test_case(Admission::LaterReset; "longest reset replaces a busy pool")]
 #[tokio::test]
@@ -46,7 +50,9 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
     let (cap, profiles) = match case {
-        Admission::Busy => (2, [("alpha", 3), ("beta", 2), ("gamma", 1)]),
+        Admission::Busy | Admission::AllBusy | Admission::AllBusyRejection => {
+            (2, [("alpha", 3), ("beta", 2), ("gamma", 1)])
+        }
         Admission::NewWeek => (1, [("alpha", 1000), ("beta", 1), ("gamma", 1000)]),
         Admission::LaterReset => (1, [("alpha", 1000), ("beta", 1000), ("gamma", 1000)]),
     };
@@ -68,6 +74,9 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
             let (used, seconds) = match (case, owner) {
                 (Admission::Busy, "Bearer alpha-access") => (95, 3600),
                 (Admission::Busy, _) => (10, 3600),
+                (Admission::AllBusy | Admission::AllBusyRejection, "Bearer alpha-access") => (98, 3600),
+                (Admission::AllBusy | Admission::AllBusyRejection, "Bearer beta-access") => (91, 3600),
+                (Admission::AllBusy | Admission::AllBusyRejection, _) => (100, 3600),
                 (Admission::NewWeek, "Bearer alpha-access" | "Bearer beta-access") => (0, 604_800),
                 (Admission::NewWeek, _) => (10, 432_000),
                 (Admission::LaterReset, "Bearer alpha-access") => (5, 518_400),
@@ -83,20 +92,28 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
         })
         .mount(&server)
         .await;
+    let all_busy = matches!(case, Admission::AllBusy | Admission::AllBusyRejection);
     let alpha_requests = AtomicUsize::new(0);
+    let beta_requests = AtomicUsize::new(0);
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
         .respond_with(move |request: &wiremock::Request| {
             let owner = request.headers["authorization"].to_str().unwrap();
-            if case == Admission::Busy && owner == "Bearer beta-access" {
+            let beta_request = (owner == "Bearer beta-access")
+                .then(|| beta_requests.fetch_add(1, Ordering::SeqCst));
+            if (case == Admission::Busy && beta_request.is_some())
+                || (case == Admission::AllBusyRejection && beta_request == Some(1))
+            {
                 return ResponseTemplate::new(/*s*/ 429)
                     .insert_header("x-codex-promo-message", "Add credits to continue")
                     .set_body_json(json!({"error":{"type":"usage_limit_reached"}}));
             }
-            let hold = owner == "Bearer alpha-access"
+            let hold_alpha = owner == "Bearer alpha-access"
                 && alpha_requests.fetch_add(1, Ordering::SeqCst) == 1;
-            let event = if hold {
+            let event = if hold_alpha {
                 responses::ev_function_call("hold-alpha", "wait_for_client", "{}")
+            } else if all_busy && beta_request == Some(0) {
+                responses::ev_function_call("hold-beta", "wait_for_client", "{}")
             } else {
                 responses::ev_assistant_message("answer", "Done")
             };
@@ -104,7 +121,7 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
                 event,
                 responses::ev_completed("done"),
             ]));
-            if hold && case != Admission::Busy {
+            if hold_alpha && matches!(case, Admission::NewWeek | Admission::LaterReset) {
                 // The observed reset changes the next admission while Alpha is still running.
                 response
                     .insert_header("x-codex-primary-used-percent", "5")
@@ -153,39 +170,43 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
     drop(app);
     let mut app = start_app().await?;
 
-    // Keep an actual turn open on Alpha while the original chat sends another message.
-    let other = app
-        .start_thread(ThreadStartParams {
-            dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
-                name: "wait_for_client".to_owned(),
-                description: "Wait for the client".to_owned(),
-                input_schema: json!({"type":"object","properties":{}}),
-                output_schema: None,
-                defer_loading: false,
-            })]),
-            ..Default::default()
-        })
-        .await?
-        .thread
-        .id;
-    let held: TurnStartResponse = app
-        .request(|request_id| ClientRequest::TurnStart {
-            request_id,
-            params: turn(&other, "Wait for client input"),
-        })
-        .await?;
-    let ServerRequest::DynamicToolCall { request_id, params } = timeout(
-        Duration::from_secs(/*secs*/ 30),
-        app.read_stream_until_request_message(),
-    )
-    .await??
-    else {
-        anyhow::bail!("expected the second chat to wait for client input")
-    };
-    assert_eq!(
-        (&params.thread_id, &params.turn_id),
-        (&other, &held.turn.id)
-    );
+    // Keep real turns open on Alpha and, for the saturated pool, Beta as well.
+    let mut holds = Vec::new();
+    for _ in 0..if all_busy { 2 } else { 1 } {
+        let other = app
+            .start_thread(ThreadStartParams {
+                dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                    name: "wait_for_client".to_owned(),
+                    description: "Wait for the client".to_owned(),
+                    input_schema: json!({"type":"object","properties":{}}),
+                    output_schema: None,
+                    defer_loading: false,
+                })]),
+                ..Default::default()
+            })
+            .await?
+            .thread
+            .id;
+        let held: TurnStartResponse = app
+            .request(|request_id| ClientRequest::TurnStart {
+                request_id,
+                params: turn(&other, "Wait for client input"),
+            })
+            .await?;
+        let ServerRequest::DynamicToolCall { request_id, params } = timeout(
+            Duration::from_secs(/*secs*/ 30),
+            app.read_stream_until_request_message(),
+        )
+        .await??
+        else {
+            anyhow::bail!("expected the second chat to wait for client input")
+        };
+        assert_eq!(
+            (&params.thread_id, &params.turn_id),
+            (&other, &held.turn.id)
+        );
+        holds.push((request_id, held.turn.id));
+    }
 
     let reopened: ThreadResumeResponse = app
         .request(|request_id| ClientRequest::ThreadResume {
@@ -217,13 +238,15 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
         ),
         (&chat, &TurnStatus::Completed, &None)
     );
-    app.send_response(request_id, json!({"success":true,"contentItems":[]}))
-        .await?;
-    let released: TurnCompletedNotification = app.read_notification("turn/completed").await?;
-    assert_eq!(
-        (&released.turn.id, &released.turn.status),
-        (&held.turn.id, &TurnStatus::Completed)
-    );
+    for (request_id, turn_id) in holds.into_iter().rev() {
+        app.send_response(request_id, json!({"success":true,"contentItems":[]}))
+            .await?;
+        let released: TurnCompletedNotification = app.read_notification("turn/completed").await?;
+        assert_eq!(
+            (released.turn.id, released.turn.status),
+            (turn_id, TurnStatus::Completed)
+        );
+    }
     let next = app
         .start_turn_and_wait_for_completion(turn(&chat, "Next message"))
         .await?;
@@ -245,6 +268,16 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
                 model[3].body_json::<Value>()?["input"]
             );
             vec!["alpha", "alpha", "beta", "gamma", "alpha", "alpha"]
+        }
+        Admission::AllBusy => vec!["alpha", "alpha", "beta", "beta", "beta", "alpha", "alpha"],
+        Admission::AllBusyRejection => {
+            assert_eq!(
+                model[3].body_json::<Value>()?["input"],
+                model[4].body_json::<Value>()?["input"]
+            );
+            vec![
+                "alpha", "alpha", "beta", "beta", "alpha", "beta", "alpha", "alpha",
+            ]
         }
         Admission::NewWeek => vec!["alpha", "alpha", "beta", "alpha", "beta"],
         Admission::LaterReset => vec!["alpha", "alpha", "gamma", "alpha", "gamma"],
