@@ -920,3 +920,19 @@ for suite in local_deploy_owner local_deploy_rpc local_native_release local_npm_
 done
 python3 -m unittest discover -s codex-cli/tests -p test_build_npm_package.py
 ''']
+
+[test.busy-quota-admission]
+timeout_seconds = 28800
+[test.busy-quota-admission.env]
+GNU_VOICE_INPUTS_DIR = "/home/projects/codexmulti/repos/codex/worktrees/usage-reader-memory-1779/CodexMulti/codex-rs/target/stable177-3-voice-gnu"
+RUSTUP_TOOLCHAIN = "1.99.1"
+V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi14-v8-f8a1a4253c-gnu"
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
+PYTHONDONTWRITEBYTECODE = "1"
+INSTA_UPDATE = "no"
+[[test.busy-quota-admission.check]]
+name = "resume-while-busy"
+tier = "release"
+timeout_seconds = 8200
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-app-server", "--test", "all", "--no-tests=fail", "-E", "test(busy_assignment_and_usage_rejection_continue_the_same_chat)"]
