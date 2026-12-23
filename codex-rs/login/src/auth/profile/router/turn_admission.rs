@@ -11,6 +11,8 @@ use std::sync::Mutex;
 
 use codex_account_registry::AccountId;
 use codex_account_registry::AccountRegistry;
+use codex_account_selection::ActiveUsage;
+use codex_account_selection::ReachedReason;
 use codex_protocol::protocol::RateLimitSnapshot;
 use serde::Deserialize;
 use serde::Serialize;
@@ -32,6 +34,7 @@ pub(super) struct TurnRoutingLimits {
 pub(super) struct TurnActivity {
     pub(super) running: HashMap<AccountId, usize>,
     pub(super) limited: HashSet<AccountId>,
+    pub(super) usage: HashMap<AccountId, ActiveUsage>,
 }
 
 pub(super) struct TurnRegistration(Mutex<Option<tempfile::NamedTempFile>>);
@@ -93,11 +96,14 @@ impl SharedTurnAdmission {
                 .map_err(ProfileAuthRouterError::Authentication)?;
             if running > 0 {
                 activity.running.insert(account.id.clone(), running);
-                if read_usage(&directory)
+                if let Some(usage) = read_usage(&directory)
                     .map_err(ProfileAuthRouterError::Authentication)?
-                    .is_some_and(|usage| usage.is_at_threshold(now, threshold))
+                    .and_then(|usage| usage.active_usage(now))
                 {
-                    activity.limited.insert(account.id.clone());
+                    if usage.used_percent >= f64::from(threshold) {
+                        activity.limited.insert(account.id.clone());
+                    }
+                    activity.usage.insert(account.id.clone(), usage);
                 }
             }
         }
@@ -132,8 +138,7 @@ impl SharedTurnAdmission {
         if let Some(previous) = read_usage(&directory)?
             && (previous.observed_at > usage.observed_at
                 || (previous.observed_at == usage.observed_at
-                    && previous.usage_severity(usage.observed_at)
-                        >= usage.usage_severity(usage.observed_at)))
+                    && previous.severity() >= usage.severity()))
         {
             return Ok(());
         }
@@ -244,22 +249,43 @@ impl TurnUsageObservation {
         })
     }
 
-    fn is_at_threshold(&self, now: i64, threshold: u8) -> bool {
-        self.observed_at <= now && self.usage_severity(now) >= f64::from(threshold)
+    fn severity(&self) -> Option<(bool, f64)> {
+        self.active_usage(self.observed_at)
+            .map(|usage| (usage.reached.is_some(), usage.used_percent))
     }
 
-    fn usage_severity(&self, now: i64) -> f64 {
+    fn active_usage(&self, now: i64) -> Option<ActiveUsage> {
+        if self.observed_at > now {
+            return None;
+        }
         // Explicit rejections without a window remain useful until the normal probe interval.
         let fresh = now.saturating_sub(self.observed_at) <= super::MAX_LIMIT_AGE_SECONDS;
-        if self.limit_reached && fresh {
-            return 100.0;
-        }
-        self.windows
-            .iter()
-            .flatten()
-            .filter(|window| window.resets_at.map_or(fresh, |reset| reset > now))
-            .map(|window| window.used_percent)
-            .reduce(f64::max)
-            .unwrap_or(-1.0)
+        let current =
+            |window: &TurnUsageWindow| window.resets_at.map_or(fresh, |reset| reset > now);
+        let reached = if self.limit_reached && fresh {
+            Some(ReachedReason::RateLimit)
+        } else if self.windows[2]
+            .as_ref()
+            .is_some_and(|window| current(window) && window.used_percent >= 100.0)
+        {
+            Some(ReachedReason::SpendControl)
+        } else {
+            None
+        };
+        let used_percent = if reached.is_some() {
+            100.0
+        } else {
+            self.windows
+                .iter()
+                .flatten()
+                .filter(|window| current(window))
+                .map(|window| window.used_percent)
+                .reduce(f64::max)?
+        };
+        Some(ActiveUsage {
+            observed_at: self.observed_at,
+            used_percent,
+            reached,
+        })
     }
 }

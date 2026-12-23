@@ -6,6 +6,7 @@ use codex_protocol::auth::AuthMode;
 use codex_protocol::protocol::RateLimitSnapshot;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 use thiserror::Error;
 
 mod automatic;
@@ -43,10 +44,41 @@ impl BucketObservation {
 
 #[derive(Clone, Debug, Default)]
 pub struct AccountLimitCache {
-    entries: HashMap<AccountId, CachedLimits>,
+    entries: Arc<HashMap<AccountId, CachedLimits>>,
+    active_usage: HashMap<AccountId, ActiveUsage>,
+}
+
+/// Main quota reported by another running turn. This cannot establish eligibility.
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveUsage {
+    pub observed_at: i64,
+    pub used_percent: f64,
+    pub reached: Option<ReachedReason>,
 }
 
 impl AccountLimitCache {
+    /// Attach live usage for this admission decision without refreshing any cached probe.
+    pub fn with_active_usage(&self, active_usage: HashMap<AccountId, ActiveUsage>) -> Self {
+        Self {
+            entries: Arc::clone(&self.entries),
+            active_usage,
+        }
+    }
+
+    fn active_usage(&self, id: &AccountId, limit_id: Option<&str>) -> Option<ActiveUsage> {
+        if limit_id.unwrap_or(DEFAULT_LIMIT_ID) != DEFAULT_LIMIT_ID {
+            return None;
+        }
+        let usage = self.active_usage.get(id)?;
+        let local = self
+            .entries
+            .get(id)
+            .and_then(|entry| snapshot_observed_at(entry, None));
+        local
+            .is_none_or(|at| at <= usage.observed_at)
+            .then_some(*usage)
+    }
+
     pub fn update(
         &mut self,
         account_id: AccountId,
@@ -65,7 +97,7 @@ impl AccountLimitCache {
                 return Err(LimitCacheError::ConflictingObservation);
             }
         }
-        self.entries.insert(
+        Arc::make_mut(&mut self.entries).insert(
             account_id,
             CachedLimits {
                 observed_at,
@@ -151,8 +183,7 @@ impl AccountLimitCache {
 
         // Even an identical stream response consumes the probe's precedence. A second
         // stream with the same timestamp has no reliable ordering relative to the first.
-        let entry = self
-            .entries
+        let entry = Arc::make_mut(&mut self.entries)
             .entry(account_id)
             .or_insert_with(|| CachedLimits {
                 observed_at,
@@ -188,7 +219,7 @@ impl AccountLimitCache {
     }
 
     pub fn remove(&mut self, account_id: &AccountId) {
-        self.entries.remove(account_id);
+        Arc::make_mut(&mut self.entries).remove(account_id);
     }
 
     pub fn eligibility(
@@ -216,20 +247,46 @@ impl AccountLimitCache {
         max_age_seconds: i64,
         threshold_percent: u8,
     ) -> bool {
+        self.peak_usage(account_id, relevant_limit_id, now, max_age_seconds)
+            .is_some_and(|used| used >= f64::from(threshold_percent))
+    }
+
+    fn peak_usage(
+        &self,
+        account_id: &AccountId,
+        relevant_limit_id: Option<&str>,
+        now: i64,
+        max_age_seconds: i64,
+    ) -> Option<f64> {
+        let active = self.active_usage(account_id, relevant_limit_id);
         let Ok(snapshot) = self.fresh_snapshot(account_id, relevant_limit_id, now, max_age_seconds)
         else {
-            return false;
+            return active.map(|usage| usage.used_percent);
         };
-        let threshold = f64::from(threshold_percent);
+        // A more recent reading supersedes the older one. Within a second we cannot
+        // order a probe and a stream event, so keep the stronger evidence.
+        if let Some(usage) = active
+            && self
+                .entries
+                .get(account_id)
+                .and_then(|entry| snapshot_observed_at(entry, relevant_limit_id))
+                != Some(usage.observed_at)
+        {
+            return Some(usage.used_percent);
+        }
         snapshot
             .primary
             .iter()
             .chain(snapshot.secondary.iter())
-            .any(|window| window.used_percent >= threshold)
-            || snapshot
-                .individual_limit
-                .as_ref()
-                .is_some_and(|limit| f64::from(100 - limit.remaining_percent) >= threshold)
+            .map(|window| window.used_percent)
+            .chain(
+                snapshot
+                    .individual_limit
+                    .iter()
+                    .map(|limit| f64::from(100 - limit.remaining_percent)),
+            )
+            .chain(active.map(|usage| usage.used_percent))
+            .reduce(f64::max)
     }
 
     fn fresh_snapshot(
@@ -450,7 +507,8 @@ pub struct SelectionRequest<'a> {
 /// Optional account-routing constraints used by automatic selection.
 ///
 /// `max_accounts` bounds the best eligible profiles considered for this turn. A saved chat
-/// assignment can be retained only within the winning tier of that pool.
+/// assignment can be retained only within the winning tier of that pool. Running profiles
+/// at or above `usage_threshold_percent` compete only when no other profile is eligible.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SelectionConstraints<'a> {
     pub assigned_account_id: Option<&'a AccountId>,

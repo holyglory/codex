@@ -19,7 +19,9 @@ const FULL_WEEK_THRESHOLD: i64 = WEEK_SECONDS - 60;
 /// Only accounts in the same tier compete on concurrent load.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Tier {
+    unblocked: bool,
     penalty: Reverse<usize>,
+    busy_usage: Reverse<u64>,
     full_week: bool,
     priority: u32,
     included: bool,
@@ -33,6 +35,20 @@ struct Candidate<'a> {
     running: usize,
 }
 
+impl Candidate<'_> {
+    fn eligible(&self, candidates: &[Candidate<'_>]) -> bool {
+        match self.capacity {
+            AutomaticCapacity::Included => true,
+            AutomaticCapacity::Credits => !candidates.iter().any(|peer| {
+                (peer.tier.unblocked || !self.tier.unblocked)
+                    && peer.account.priority == self.account.priority
+                    && matches!(peer.capacity, AutomaticCapacity::Unknown(_))
+            }),
+            AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => false,
+        }
+    }
+}
+
 pub(super) fn select_by_priority<'a>(
     registry: &'a AccountRegistry,
     cache: &AccountLimitCache,
@@ -42,14 +58,7 @@ pub(super) fn select_by_priority<'a>(
     let candidates = candidates(registry, cache, request, constraints);
     let mut eligible = candidates
         .iter()
-        .filter(|candidate| match candidate.capacity {
-            AutomaticCapacity::Included => true,
-            AutomaticCapacity::Credits => !candidates.iter().any(|peer| {
-                peer.account.priority == candidate.account.priority
-                    && matches!(peer.capacity, AutomaticCapacity::Unknown(_))
-            }),
-            AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => false,
-        })
+        .filter(|candidate| candidate.eligible(&candidates))
         .collect::<Vec<_>>();
 
     // Neither existing leases nor a saved assignment may displace a better ranked account.
@@ -97,13 +106,16 @@ pub fn next_probe_target(
     let candidates = candidates(registry, cache, request, constraints);
     let best = candidates
         .iter()
-        .filter(|candidate| candidate.tier.included)
+        .filter(|candidate| candidate.eligible(&candidates))
         .map(|candidate| candidate.tier)
         .max();
     candidates
         .iter()
         .filter(|candidate| {
+            // A fresh probe can change the relative headroom of busy peers. Only
+            // consider those probes once there is no verified unblocked choice.
             let possible = Tier {
+                busy_usage: Reverse(0),
                 full_week: true,
                 included: true,
                 ..candidate.tier
@@ -114,6 +126,7 @@ pub fn next_probe_target(
         })
         .max_by_key(|candidate| {
             (
+                candidate.tier.unblocked,
                 request.current_account_id == Some(&candidate.account.id),
                 candidate.account.priority,
                 Reverse(&candidate.account.id),
@@ -136,23 +149,24 @@ fn candidates<'a>(
                 && request.authenticated_accounts.contains(&account.id)
                 && supports_automatic_selection(account.auth_mode)
         })
-        .filter_map(|account| {
+        .map(|account| {
             let running = constraints
                 .running_turns
                 .and_then(|counts| counts.get(&account.id).copied())
                 .unwrap_or_default();
-            if running > 0
-                && let Some(threshold) = constraints.usage_threshold_percent
-                && cache.usage_above_threshold(
-                    &account.id,
-                    request.relevant_limit_id,
-                    request.now,
-                    request.max_limit_age_seconds,
-                    threshold,
-                )
-            {
-                return None;
-            }
+            let busy_usage = constraints
+                .usage_threshold_percent
+                .filter(|_| running > 0)
+                .and_then(|threshold| {
+                    cache
+                        .peak_usage(
+                            &account.id,
+                            request.relevant_limit_id,
+                            request.now,
+                            request.max_limit_age_seconds,
+                        )
+                        .filter(|used| *used >= f64::from(threshold))
+                });
             let penalty = constraints
                 .penalty_counts
                 .and_then(|counts| counts.get(&account.id).copied())
@@ -170,11 +184,14 @@ fn candidates<'a>(
                 }
                 AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => None,
             };
-            Some(Candidate {
+            Candidate {
                 account,
                 capacity,
                 tier: Tier {
+                    unblocked: busy_usage.is_none(),
                     penalty: Reverse(penalty),
+                    // Validated nonnegative percentages sort by their bits, including fractions.
+                    busy_usage: Reverse(busy_usage.unwrap_or_default().abs().to_bits()),
                     full_week: included
                         && request.relevant_limit_id.unwrap_or(DEFAULT_LIMIT_ID)
                             == DEFAULT_LIMIT_ID
@@ -184,7 +201,7 @@ fn candidates<'a>(
                 },
                 reset_in,
                 running,
-            })
+            }
         })
         .collect()
 }

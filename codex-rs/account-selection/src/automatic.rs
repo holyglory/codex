@@ -24,6 +24,14 @@ impl AccountLimitCache {
         now: i64,
         max_age_seconds: i64,
     ) -> AutomaticCapacity {
+        let active = self.active_usage(&account.id, relevant_limit_id);
+        if let Some(reason) = active.and_then(|usage| usage.reached) {
+            return AutomaticCapacity::Reached(reason);
+        }
+        let mut exhausted = active.is_some_and(|usage| usage.used_percent >= 100.0);
+        if exhausted && !account.credit_usage_enabled {
+            return AutomaticCapacity::Reached(ReachedReason::RateLimit);
+        }
         let snapshot =
             match self.fresh_snapshot(&account.id, relevant_limit_id, now, max_age_seconds) {
                 Ok(snapshot) => snapshot,
@@ -44,7 +52,6 @@ impl AccountLimitCache {
             }
         }
         let mut has_window = false;
-        let mut exhausted = false;
         for window in snapshot.primary.iter().chain(snapshot.secondary.iter()) {
             if !window.used_percent.is_finite()
                 || !(0.0..=100.0).contains(&window.used_percent)

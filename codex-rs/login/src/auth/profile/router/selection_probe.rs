@@ -475,7 +475,9 @@ impl SharedProfileAuthRouter {
             })
             .transpose()?
             .unwrap_or_default();
-        if let Some(limits) = routing.limits {
+        if let Some(limits) = routing.limits
+            && (process_pin.is_some() || !registry.auto_selection.enabled)
+        {
             activity.limited.extend(
                 activity
                     .running
@@ -539,15 +541,11 @@ impl SharedProfileAuthRouter {
             return Err(ProfileAuthRouterError::UnknownAccount);
         }
 
-        let available_accounts: HashSet<_> = authenticated_accounts
-            .difference(&activity.limited)
-            .cloned()
-            .collect();
         // Context-only previews can use the chat's profile without admitting a turn.
         // Every automatic turn, including a resumed chat, must go through ranking.
         if matches!(disposition, SelectionStateDisposition::Preview)
             && let Some(account_id) = routing.assigned_account_id
-            && available_accounts.contains(account_id)
+            && authenticated_accounts.contains(account_id)
             && !penalty_counts.contains_key(account_id)
             && let Some(account) = registry
                 .accounts
@@ -561,13 +559,16 @@ impl SharedProfileAuthRouter {
             return Ok(SelectionAttempt::Lease(Some(lease)));
         }
 
+        // A running turn's usage can demote a profile or establish exhaustion, but the
+        // profile still needs fresh local evidence before it can win a fallback.
+        let cache = cache.with_active_usage(activity.usage);
         let request = SelectionRequest {
             current_account_id: routing
                 .assigned_account_id
                 .or_else(|| routing.replacing_lease.map(AccountLease::account_id))
                 .or(current_account_id.as_ref()),
             pinned_account_id: None,
-            authenticated_accounts: &available_accounts,
+            authenticated_accounts: &authenticated_accounts,
             relevant_limit_id: None,
             now,
             max_limit_age_seconds: MAX_LIMIT_AGE_SECONDS,
@@ -578,7 +579,7 @@ impl SharedProfileAuthRouter {
                 running_turns: Some(&activity.running),
                 penalty_counts: Some(&penalty_counts),
                 max_accounts: Some(limits.max_accounts),
-                ..SelectionConstraints::default()
+                usage_threshold_percent: Some(limits.usage_threshold_percent),
             },
             None => SelectionConstraints {
                 penalty_counts: self.model.as_ref().map(|_| &penalty_counts),
@@ -593,37 +594,13 @@ impl SharedProfileAuthRouter {
         }
         let result = router.lease_for_turn_with_authenticated_accounts_and_constraints(
             &cache,
-            request.clone(),
+            request,
             constraints,
         );
         let lease = match result {
             Err(ProfileAuthRouterError::Selection(SelectionError::NoEligibleAccount {
                 ..
             })) if require_auto_selection => return Ok(SelectionAttempt::Lease(None)),
-            Err(
-                error @ ProfileAuthRouterError::Selection(SelectionError::NoEligibleAccount {
-                    ..
-                }),
-            ) if routing.limits.is_some() => {
-                let without_admission = SelectionRequest {
-                    authenticated_accounts: &authenticated_accounts,
-                    ..request
-                };
-                if (!activity.limited.is_empty() && available_accounts.is_empty())
-                    || codex_account_selection::select_account_with_constraints(
-                        &registry,
-                        &cache,
-                        without_admission,
-                        constraints,
-                    )
-                    .is_ok()
-                {
-                    return Err(ProfileAuthRouterError::Selection(
-                        SelectionError::TurnCapacityInUse,
-                    ));
-                }
-                return Err(error);
-            }
             result => result?,
         };
         let lease = register(lease)?;

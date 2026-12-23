@@ -370,7 +370,7 @@ async fn shared_auto_selection_uses_cache_and_retains_selected_account() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial(codex_auth_env)]
-async fn threshold_blocked_profiles_leave_the_pool_until_their_turns_finish() {
+async fn automatic_turns_prefer_free_profiles_then_share_the_least_used_busy_profile() {
     let home = tempdir().expect("home");
     let accounts = [
         seed_chatgpt_account(home.path(), "first"),
@@ -390,7 +390,7 @@ async fn threshold_blocked_profiles_leave_the_pool_until_their_turns_finish() {
         RouterExternalAuthState::default(),
         AuthManager::from_auth_for_testing(CodexAuth::from_api_key("upstream")),
     );
-    let observed_at = Utc::now().timestamp();
+    let observed_at = Utc::now().timestamp() - 5;
     for account in &accounts {
         shared
             .record_rate_limits(account.id.clone(), observed_at, vec![limits(90.0)])
@@ -462,26 +462,76 @@ async fn threshold_blocked_profiles_leave_the_pool_until_their_turns_finish() {
             )
             .await,
         Err(ProfileAuthRouterError::Selection(
-            SelectionError::TurnCapacityInUse
+            SelectionError::NoEligibleAccount { .. }
         )),
     ));
 
     let assigned = first.account_id().clone();
     let retained_by_tool = AuthManagerLease::profile(first.clone());
-    assert!(matches!(
+    let usage = HashMap::from([
+        (assigned.clone(), 98.0),
+        (second.account_id().clone(), 91.25),
+        (third.account_id().clone(), 93.0),
+        (fourth.account_id().clone(), 95.0),
+    ]);
+    for (id, used) in &usage {
         shared
-            .lease_for_turn_with_external_auth_and_probe_and_assignment(
-                RouterExternalAuthState::default(),
-                Some(&assigned),
-                /*max_accounts*/ 3,
-                /*usage_threshold_percent*/ 90,
-                |_| async { panic!("fresh assignment needs no probe") },
-            )
-            .await,
-        Err(ProfileAuthRouterError::Selection(
-            SelectionError::TurnCapacityInUse
-        )),
-    ));
+            .observe_rate_limits(id.clone(), observed_at, vec![limits(*used)])
+            .expect("refine the original observation");
+    }
+    let before = router.running_turn_counts().expect("counts");
+    let other = another_router
+        .lease_for_turn_with_external_auth_and_probe_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&assigned),
+            /*max_accounts*/ 3,
+            /*usage_threshold_percent*/ 90,
+            |lease| {
+                let used = usage[lease.account_id().expect("profile")];
+                async move { Some(vec![limits(used)]) }
+            },
+        )
+        .await
+        .expect("probe busy accounts in a second router")
+        .expect("share the account with the most quota");
+    assert_eq!(other.account_id(), second.account_id());
+    let mut during = before.clone();
+    during.insert(second.account_id().clone(), 2);
+    assert_eq!(router.running_turn_counts().expect("counts"), during);
+    drop(other);
+
+    let acquire = || {
+        shared.lease_for_turn_with_external_auth_and_probe_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&assigned),
+            /*max_accounts*/ 3,
+            /*usage_threshold_percent*/ 90,
+            |_| async { panic!("fresh usage needs no probe") },
+        )
+    };
+    let local = acquire()
+        .await
+        .expect("local selection")
+        .expect("local lease");
+    assert_eq!(local.account_id(), second.account_id());
+    drop(local);
+
+    // Another process can exhaust the best account while this router's local
+    // evidence still shows 91.25%. A weaker reading must not undo the rejection.
+    let now = Utc::now().timestamp();
+    another_router
+        .observe_rate_limits(second.account_id().clone(), now, vec![limits(100.0)])
+        .expect("exhaust second");
+    shared
+        .record_rate_limits(second.account_id().clone(), now, vec![limits(91.25)])
+        .expect("weaker local observation");
+    let next = acquire()
+        .await
+        .expect("shared selection")
+        .expect("next lease");
+    assert_eq!(next.account_id(), third.account_id());
+    drop(next);
+    assert_eq!(router.running_turn_counts().expect("counts"), before);
     retained_by_tool.release_turn();
     assert_eq!(router.running_turn_counts().expect("counts").len(), 3);
     assert_eq!(router.active_lease_counts().expect("leases").len(), 4);

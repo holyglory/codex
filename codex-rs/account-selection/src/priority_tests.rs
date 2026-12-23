@@ -378,38 +378,67 @@ fn pool_membership_precedes_load_and_is_independent_of_weekly_probe_order() {
 }
 
 #[test]
-fn thresholded_account_with_running_turn_is_skipped() {
+fn busy_accounts_are_last_choices_ranked_by_their_tightest_quota() {
     let busy = account("busy", /*priority*/ 1_000);
-    let available = account("available", /*priority*/ 1_000);
+    let peer = account("peer", /*priority*/ 1);
     let mut registry = AccountRegistry::default();
     registry.auto_selection.enabled = true;
     registry.add_account(busy.clone()).expect("add busy");
-    registry
-        .add_account(available.clone())
-        .expect("add available");
-    let authenticated = HashSet::from([busy.id.clone(), available.id.clone()]);
-    let mut cache = AccountLimitCache::default();
-    cache
-        .update(busy.id.clone(), 1_000, vec![snapshot("codex", 95.0)])
-        .expect("cache busy");
-    cache
-        .update(available.id.clone(), 1_000, vec![snapshot("codex", 95.0)])
-        .expect("cache available");
-    let running = HashMap::from([(busy.id, 1), (available.id.clone(), 0)]);
-    let selection = select_account_with_constraints(
-        &registry,
-        &cache,
-        request(None, None, &authenticated),
-        SelectionConstraints {
-            assigned_account_id: None,
-            running_turns: Some(&running),
-            penalty_counts: None,
-            max_accounts: None,
-            usage_threshold_percent: Some(90),
-        },
-    )
-    .expect("selection");
-    assert_eq!(selection.account_id, available.id);
+    registry.add_account(peer.clone()).expect("add peer");
+    let authenticated = HashSet::from([busy.id.clone(), peer.id.clone()]);
+    let mut secondary = snapshot("codex", /*used_percent*/ 10.0);
+    secondary.secondary = snapshot("codex", /*used_percent*/ 97.0).primary;
+    let mut spend = snapshot("codex", /*used_percent*/ 10.0);
+    spend.individual_limit = Some(SpendControlLimitSnapshot {
+        unit: SpendControlUnit::Credit,
+        limit: "100".to_string(),
+        used: "97".to_string(),
+        remaining_percent: 3,
+        resets_at: 2_000,
+    });
+    let quota = |used| snapshot("codex", used);
+    for (assigned, other, other_turns, expected) in [
+        (quota(90.0), quota(99.0), 0, Some(&peer.id)),
+        (quota(90.0), quota(89.0), 2, Some(&peer.id)),
+        (quota(91.5), quota(91.25), 2, Some(&peer.id)),
+        (quota(91.5), quota(91.5), 1, Some(&busy.id)),
+        (secondary, quota(92.0), 2, Some(&peer.id)),
+        (spend, quota(92.0), 2, Some(&peer.id)),
+        (quota(98.0), quota(100.0), 0, Some(&busy.id)),
+        (quota(100.0), quota(100.0), 1, None),
+    ] {
+        let mut cache = AccountLimitCache::default();
+        cache
+            .update(busy.id.clone(), /*observed_at*/ 1_000, vec![assigned])
+            .expect("cache assigned");
+        cache
+            .update(
+                peer.id.clone(),
+                /*observed_at*/ 1_000,
+                vec![other, snapshot("spark", /*used_percent*/ 100.0)],
+            )
+            .expect("cache peer");
+        let running = HashMap::from([(busy.id.clone(), 1), (peer.id.clone(), other_turns)]);
+        let result = select_account_with_constraints(
+            &registry,
+            &cache,
+            request(Some(&busy.id), /*pinned*/ None, &authenticated),
+            SelectionConstraints {
+                assigned_account_id: Some(&busy.id),
+                running_turns: Some(&running),
+                max_accounts: Some(1),
+                usage_threshold_percent: Some(90),
+                ..SelectionConstraints::default()
+            },
+        );
+        match expected {
+            Some(id) => assert_eq!(&result.expect("eligible account").account_id, id),
+            None => assert!(matches!(
+                result,
+                Err(SelectionError::NoEligibleAccount { .. })
+            )),
+        }
+    }
 }
 
 #[test]

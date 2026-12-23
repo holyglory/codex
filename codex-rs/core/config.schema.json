@@ -17,7 +17,7 @@
           "type": "integer"
         },
         "usage_threshold_percent": {
-          "description": "Usage percentage at which a busy account stops accepting additional turns.",
+          "description": "Automatic routing avoids busy accounts at or above this usage percentage. If all eligible accounts are busy at that level, it prefers the one with the most quota remaining among equally penalized accounts.",
           "format": "uint8",
           "maximum": 100.0,
           "minimum": 0.0,

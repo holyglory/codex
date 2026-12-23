@@ -181,7 +181,9 @@ pub struct AccountRoutingToml {
     /// later resets rank first. Running turns keep their existing accounts.
     #[schemars(range(min = 1))]
     pub max_accounts: Option<NonZeroUsize>,
-    /// Usage percentage at which a busy account stops accepting additional turns.
+    /// Automatic routing avoids busy accounts at or above this usage percentage.
+    /// If all eligible accounts are busy at that level, it prefers the one with
+    /// the most quota remaining among equally penalized accounts.
     #[schemars(range(min = 0, max = 100))]
     pub usage_threshold_percent: Option<u8>,
 }
