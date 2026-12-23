@@ -177,4 +177,27 @@ fn a_non_capacity_result_breaks_the_streak_without_removing_penalties() {
             ..rejected
         }
     );
+    let disabled = store
+        .record(
+            thread_id,
+            &account_id,
+            ModelCapacityOutcome::ReasoningEffortDisabledRejected,
+            /*now*/ 16,
+        )
+        .expect("disabled reasoning rejection");
+    assert_eq!(
+        disabled,
+        ModelCapacityObservation {
+            consecutive: 0,
+            penalty_count: 2,
+            penalty_applied: true,
+            next_expiry_at: Some(14 + PENALTY_DURATION_SECONDS),
+        }
+    );
+    assert_eq!(
+        store
+            .active_penalty_counts(/*model*/ None, 14 + PENALTY_DURATION_SECONDS)
+            .expect("remaining penalty"),
+        HashMap::from([(account_id, 1)])
+    );
 }

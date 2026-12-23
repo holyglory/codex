@@ -23,6 +23,8 @@ pub enum ModelCapacityOutcome {
     /// A failed compatibility check applies one immediate penalty, without
     /// adding fictitious overload observations to the chat's streak.
     AudioProbeRejected,
+    /// The provider rejected disabled reasoning on an Astra generation.
+    ReasoningEffortDisabledRejected,
     Other,
 }
 
@@ -151,11 +153,13 @@ impl CapacityPenaltyStore {
         let mut consecutive = 0;
         let mut penalty_applied = false;
         match outcome {
-            ModelCapacityOutcome::AtCapacity | ModelCapacityOutcome::AudioProbeRejected => {
+            ModelCapacityOutcome::AtCapacity
+            | ModelCapacityOutcome::AudioProbeRejected
+            | ModelCapacityOutcome::ReasoningEffortDisabledRejected => {
                 if outcome == ModelCapacityOutcome::AtCapacity {
                     consecutive = previous_streak.saturating_add(1).min(3);
                 }
-                if consecutive == 3 || outcome == ModelCapacityOutcome::AudioProbeRejected {
+                if consecutive == 3 || outcome != ModelCapacityOutcome::AtCapacity {
                     account
                         .penalties
                         .push(now.saturating_add(PENALTY_DURATION_SECONDS));

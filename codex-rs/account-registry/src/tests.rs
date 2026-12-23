@@ -298,6 +298,7 @@ async fn turn_outcomes_survive_reopen_and_concurrent_reports_without_double_coun
     assert_eq!(store.turn_outcome_counts(&sqlite).await?, HashMap::new());
 
     use AccountTurnOutcome::AudioProbeRejected;
+    use AccountTurnOutcome::ReasoningEffortDisabledRejected;
     use AccountTurnOutcome::ServerOverloaded;
     use AccountTurnOutcome::Success;
     let started_at_ms = Utc::now().timestamp_millis();
@@ -306,6 +307,8 @@ async fn turn_outcomes_survive_reopen_and_concurrent_reports_without_double_coun
         other.record_turn_outcome(&sqlite, &a, "chat", "1", Success),
         store.record_turn_outcome(&sqlite, &b, "chat", "1", AudioProbeRejected),
         other.record_turn_outcome(&sqlite, &b, "chat", "1", AudioProbeRejected),
+        store.record_turn_outcome(&sqlite, &b, "chat", "1", ReasoningEffortDisabledRejected),
+        other.record_turn_outcome(&sqlite, &b, "chat", "1", ReasoningEffortDisabledRejected),
         other.record_turn_outcome(&sqlite, &a, "another-chat", "1", ServerOverloaded),
     )?;
     store
@@ -346,6 +349,12 @@ async fn turn_outcomes_survive_reopen_and_concurrent_reports_without_double_coun
             (a.as_str(), "chat", "1", "audio_probe_rejected"),
             (a.as_str(), "chat", "1", "server_overloaded"),
             (b.as_str(), "chat", "1", "audio_probe_rejected"),
+            (
+                b.as_str(),
+                "chat",
+                "1",
+                "reasoning_effort_disabled_rejected"
+            ),
         ]
     );
     assert_eq!(
@@ -395,32 +404,83 @@ async fn turn_failure_reasons_preserve_first_observation_and_leave_legacy_failur
     )
     .execute(&pool)
     .await?;
-    sqlx::query("INSERT INTO turn_outcomes VALUES (?, 'chat', 'old', 0)")
+    sqlx::query("INSERT INTO turn_outcomes VALUES (?, 'chat', 'old', 0), (?, 'chat', 'audio', 0)")
+        .bind(account_id.as_str())
         .bind(account_id.as_str())
         .execute(&pool)
         .await?;
 
-    use AccountTurnOutcome::AudioProbeRejected;
-    store
-        .record_turn_outcome(&sqlite, &account_id, "chat", "new", AudioProbeRejected)
-        .await?;
-    // Give the first report a distinct time without relying on timer resolution.
+    // The previous release only accepted two reasons and indexed their timestamps.
+    sqlx::query(
+        "CREATE TABLE turn_failure_reasons (
+            account_id TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+            reason TEXT NOT NULL CHECK (reason IN ('server_overloaded', 'audio_probe_rejected')),
+            observed_at_ms INTEGER NOT NULL,
+            PRIMARY KEY(account_id, thread_id, turn_id, reason)
+        ) WITHOUT ROWID",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX turn_failure_reasons_by_time ON turn_failure_reasons(observed_at_ms)",
+    )
+    .execute(&pool)
+    .await?;
     let first = timestamp().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO turn_failure_reasons VALUES (?, 'chat', 'audio', 'audio_probe_rejected', ?)",
+    )
+    .bind(account_id.as_str())
+    .bind(first)
+    .execute(&pool)
+    .await?;
+    use AccountTurnOutcome::ReasoningEffortDisabledRejected;
+    store
+        .record_turn_outcome(
+            &sqlite,
+            &account_id,
+            "chat",
+            "new",
+            ReasoningEffortDisabledRejected,
+        )
+        .await?;
+    // Exercise the previous release's insert after the migration, then retry both reports.
+    sqlx::query(
+        "INSERT INTO turn_failure_reasons VALUES (?, 'chat', 'audio', 'audio_probe_rejected', 0)
+         ON CONFLICT(account_id, thread_id, turn_id, reason) DO NOTHING",
+    )
+    .bind(account_id.as_str())
+    .execute(&pool)
+    .await?;
     sqlx::query("UPDATE turn_failure_reasons SET observed_at_ms = ? WHERE turn_id = 'new'")
-        .bind(first)
+        .bind(first + 1)
         .execute(&pool)
         .await?;
     store
-        .record_turn_outcome(&sqlite, &account_id, "chat", "new", AudioProbeRejected)
+        .record_turn_outcome(
+            &sqlite,
+            &account_id,
+            "chat",
+            "new",
+            ReasoningEffortDisabledRejected,
+        )
         .await?;
     let reasons = sqlx::query_as::<_, (String, String, i64)>(
-        "SELECT turn_id, reason, observed_at_ms FROM turn_failure_reasons",
+        "SELECT turn_id, reason, observed_at_ms FROM turn_failure_reasons
+         INDEXED BY turn_failure_reasons_by_time ORDER BY observed_at_ms",
     )
     .fetch_all(&pool)
     .await?;
     assert_eq!(
         reasons,
-        vec![("new".to_owned(), "audio_probe_rejected".to_owned(), first)]
+        vec![
+            ("audio".to_owned(), "audio_probe_rejected".to_owned(), first),
+            (
+                "new".to_owned(),
+                "reasoning_effort_disabled_rejected".to_owned(),
+                first + 1
+            ),
+        ]
     );
     assert_eq!(
         store.turn_outcome_counts(&sqlite).await?,
@@ -428,7 +488,7 @@ async fn turn_failure_reasons_preserve_first_observation_and_leave_legacy_failur
             account_id,
             AccountTurnCounts {
                 success: 0,
-                server_overloaded: 2
+                server_overloaded: 3
             }
         )])
     );
