@@ -699,7 +699,7 @@ command = ["bash", "-ec", "if [[ -f codex-rs/target/review-thread-id ]]; then ex
 name = "review-storage"
 tier = "release"
 timeout_seconds = 9400
-command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--retries", "0", "--test-threads", "4"]
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "just", "test", "--locked", "-p", "codex-usage", "--retries", "0", "--test-threads", "1"]
 
 [test.review-record-capacity]
 timeout_seconds = 3600
