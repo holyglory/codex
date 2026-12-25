@@ -8,12 +8,18 @@ use tokio::time::Instant;
 
 /// The earliest time a server advised making a follow-up request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RetryAfter(Instant);
+pub struct RetryAfter {
+    deadline: Instant,
+    original_delay: Duration,
+}
 
 impl RetryAfter {
     /// Captures an interval measured from receipt of the server's advice.
     pub fn from_delay(delay: Duration) -> Option<Self> {
-        Instant::now().checked_add(delay).map(Self)
+        Some(Self {
+            deadline: Instant::now().checked_add(delay)?,
+            original_delay: delay,
+        })
     }
 
     /// Reads either nonnegative delay seconds or an HTTP date from `Retry-After`.
@@ -35,17 +41,25 @@ impl RetryAfter {
                 .duration_since(now)
                 .unwrap_or_default()
         };
-        received_at.checked_add(delay).map(Self)
+        Some(Self {
+            deadline: received_at.checked_add(delay)?,
+            original_delay: delay,
+        })
     }
 
     /// Returns the original deadline for callers that pass advice on or sleep until it.
     pub fn deadline(self) -> Instant {
-        self.0
+        self.deadline
+    }
+
+    /// The duration advised on receipt, unaffected by time spent handling the response.
+    pub fn original_delay(self) -> Duration {
+        self.original_delay
     }
 
     /// Returns the remaining delay, or zero after the deadline has passed.
     pub fn remaining_delay(self) -> Duration {
-        self.0.saturating_duration_since(Instant::now())
+        self.deadline.saturating_duration_since(Instant::now())
     }
 }
 
