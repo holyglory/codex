@@ -240,7 +240,11 @@ shell_snapshot_v2 = false
     )?;
     fs::write(
         test.cwd_path().join("patch.sh"),
-        "if cat \"$HOME/outside-workspace.txt\" >/dev/null 2>&1; then exit 99; fi\napply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: patched.txt\n+through the nested alias\n*** End Patch\nPATCH\n",
+        "if cat \"$HOME/outside-workspace.txt\" >/dev/null 2>&1; then exit 99; fi\n\
+         if ls -A \"$HOME\" >/dev/null 2>&1; then exit 98; fi\n\
+         if test -r \"$HOME/config.toml\"; then exit 97; fi\n\
+         if touch \"$HOME/created-by-shell\" 2>/dev/null; then exit 96; fi\n\
+         apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: patched.txt\n+through the nested alias\n*** End Patch\nPATCH\n",
     )?;
     let server = start_mock_server().await;
     let mock = mount_sse_sequence(
@@ -293,6 +297,7 @@ shell_snapshot_v2 = false
         fs::read_to_string(test.cwd_path().join("patched.txt"))?,
         "through the nested alias\n"
     );
+    assert!(!test.home_path().join("created-by-shell").exists());
     Ok(())
 }
 

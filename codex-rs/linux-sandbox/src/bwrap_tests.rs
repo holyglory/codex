@@ -928,13 +928,11 @@ fn restricted_read_only_uses_scoped_read_roots_instead_of_erroring() {
     let readable_root = temp_dir.path().join("readable");
     std::fs::create_dir(&readable_root).expect("create readable root");
 
-    let policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
-        path: AbsolutePathBuf::try_from(readable_root.as_path())
-            .expect("absolute readable root")
-            .into(),
-        access: FileSystemAccessMode::Read,
-        missing_path_behavior: None,
-    }]);
+    let allowed = AbsolutePathBuf::try_from(readable_root.as_path()).expect("readable root");
+    let mut policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+        allowed.into(),
+        FileSystemAccessMode::Read,
+    )]);
 
     let args = create_filesystem_args(&policy, temp_dir.path(), BwrapOptions::default())
         .expect("filesystem args");
@@ -950,6 +948,38 @@ fn restricted_read_only_uses_scoped_read_roots_instead_of_erroring() {
                 readable_root_str.as_str(),
             ]
     }));
+
+    let denied = AbsolutePathBuf::try_from(temp_dir.path()).expect("temporary home");
+    let parent = path_to_string(temp_dir.path());
+    policy.entries.push(FileSystemSandboxEntry::new(
+        denied.clone().into(),
+        FileSystemAccessMode::Deny,
+    ));
+    let scoped = create_filesystem_args(&policy, temp_dir.path(), BwrapOptions::default())
+        .expect("synthetic parent");
+    let on_parent = |arguments: Vec<String>| {
+        arguments
+            .windows(4)
+            .filter(|window| window[3] == parent)
+            .map(|window| window[..3].to_vec())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        on_parent(scoped.args),
+        vec![vec!["--perms", "111", "--dir"]]
+    );
+    // A real host bind above the denial must retain its full mask.
+    policy.entries.push(FileSystemSandboxEntry::new(
+        denied.parent().expect("home parent").into(),
+        FileSystemAccessMode::Read,
+    ));
+    let mounted = create_filesystem_args(&policy, temp_dir.path(), BwrapOptions::default())
+        .expect("host-backed parent");
+    assert!(
+        on_parent(mounted.args)
+            .iter()
+            .any(|args| args == &["--perms", "000", "--tmpfs"])
+    );
 }
 
 #[test]
