@@ -4,224 +4,130 @@ use pretty_assertions::assert_eq;
 use tempfile::tempdir;
 
 #[test]
-fn three_consecutive_rejections_persist_a_four_hour_penalty() {
-    let home = tempdir().expect("home");
-    let account_id = AccountId::generate();
-    let thread_id = ThreadId::from_u128(1);
+fn one_long_overload_excludes_until_the_configured_expiry_across_restart() -> io::Result<()> {
+    let home = tempdir()?;
+    let account = AccountId::generate();
     let store = CapacityPenaltyStore::new(home.path());
-
+    for now in 100..105 {
+        assert_eq!(
+            store.record(&account, ModelCapacityOutcome::AtCapacity, now)?,
+            ModelCapacityObservation {
+                consecutive: 0,
+                penalty_count: 0,
+                penalty_applied: false,
+                next_expiry_at: None,
+            }
+        );
+    }
+    let outcome = ModelCapacityOutcome::LongOverload {
+        penalty_seconds: 75,
+    };
     assert_eq!(
-        store
-            .record(
-                thread_id,
-                &account_id,
-                ModelCapacityOutcome::AtCapacity,
-                100
-            )
-            .expect("first rejection"),
+        store.record(&account, outcome, /*now*/ 105)?,
         ModelCapacityObservation {
-            consecutive: 1,
-            penalty_count: 0,
-            penalty_applied: false,
-            next_expiry_at: None,
+            consecutive: 0,
+            penalty_count: 1,
+            penalty_applied: true,
+            next_expiry_at: Some(180),
         }
     );
-    assert_eq!(
-        store
-            .record(
-                thread_id,
-                &account_id,
-                ModelCapacityOutcome::AtCapacity,
-                101
-            )
-            .expect("second rejection"),
-        ModelCapacityObservation {
-            consecutive: 2,
-            penalty_count: 0,
-            penalty_applied: false,
-            next_expiry_at: None,
-        }
-    );
-    let applied = store
-        .record(
-            thread_id,
-            &account_id,
-            ModelCapacityOutcome::AtCapacity,
-            102,
-        )
-        .expect("third rejection");
-    assert_eq!(applied.consecutive, 3);
-    assert_eq!(applied.penalty_count, 1);
-    assert!(applied.penalty_applied);
-    assert_eq!(applied.next_expiry_at, Some(102 + PENALTY_DURATION_SECONDS));
-
     let reopened = CapacityPenaltyStore::new(home.path());
+    reopened.record(&account, ModelCapacityOutcome::Other, /*now*/ 106)?;
     assert_eq!(
-        reopened
-            .active_penalty_counts(/*model*/ None, /*now*/ 102)
-            .expect("persisted penalty"),
-        HashMap::from([(account_id, 1)])
+        account_penalties(home.path(), /*now*/ 179)?,
+        HashMap::from([(
+            account,
+            vec![AccountPenalty {
+                reason: "long_overload".to_string(),
+                expires_at: 180,
+            }]
+        )])
     );
     assert!(
         reopened
-            .active_penalty_counts(/*model*/ None, 102 + PENALTY_DURATION_SECONDS)
-            .expect("expired penalty")
+            .exclusions(None, /*now*/ 180)?
+            .penalized_until
             .is_empty()
     );
+    assert!(account_penalties(home.path(), /*now*/ 180)?.is_empty());
+    Ok(())
 }
 
 #[test]
 fn model_access_rejection_expires_independently_of_capacity() -> io::Result<()> {
     let home = tempdir()?;
     let account = AccountId::generate();
-    let thread = ThreadId::new();
     let store = CapacityPenaltyStore::new(home.path());
     let expiry = store.record_model_access_rejection(&account, "restricted", /*now*/ 10)?;
-    assert_eq!(expiry, 10 + PENALTY_DURATION_SECONDS);
-    // Neither repeated rejections nor a capacity streak reset can extend or erase it.
+    assert_eq!(expiry, 10 + MODEL_ACCESS_SECONDS);
     assert_eq!(
         store.record_model_access_rejection(&account, "restricted", /*now*/ 11)?,
         expiry
     );
-    store.record(
-        thread,
-        &account,
-        ModelCapacityOutcome::AtCapacity,
-        /*now*/ 12,
-    )?;
-    store.record(
-        thread,
-        &account,
-        ModelCapacityOutcome::Other,
-        /*now*/ 13,
-    )?;
     let reopened = CapacityPenaltyStore::new(home.path());
     assert!(
         reopened
-            .active_penalty_counts(Some("other"), /*now*/ 14)?
+            .exclusions(Some("other"), /*now*/ 14)?
+            .incompatible
             .is_empty()
     );
     assert_eq!(
-        reopened.active_penalty_counts(Some("restricted"), expiry - 1)?,
-        HashMap::from([(account, 1)])
+        reopened
+            .exclusions(Some("restricted"), expiry - 1)?
+            .incompatible,
+        HashSet::from([account])
     );
     assert!(
         reopened
-            .active_penalty_counts(Some("restricted"), expiry)?
+            .exclusions(Some("restricted"), expiry)?
+            .incompatible
             .is_empty()
     );
     Ok(())
 }
 
 #[test]
-fn a_non_capacity_result_breaks_the_streak_without_removing_penalties() {
-    let home = tempdir().expect("home");
-    let account_id = AccountId::generate();
-    let thread_id = ThreadId::from_u128(2);
+fn compatibility_failures_persist_independent_reasons_and_twelve_hour_expiry() -> io::Result<()> {
+    let home = tempdir()?;
+    let account = AccountId::generate();
     let store = CapacityPenaltyStore::new(home.path());
-
-    for now in [10, 11] {
-        store
-            .record(
-                thread_id,
-                &account_id,
-                ModelCapacityOutcome::AtCapacity,
-                now,
-            )
-            .expect("rejection");
+    let thread = ThreadId::new();
+    // Existing expiry-only records remain exclusions. The retired streak cannot be carried forward.
+    let old = serde_json::json!({"accounts": { (account.as_str()): {
+        "chats": { (thread.to_string()): { "consecutive": 2 } }, "penalties": [30]
+    }}});
+    std::fs::write(home.path().join(STATE_FILE), old.to_string())?;
+    assert_eq!(
+        store.exclusions(None, /*now*/ 10)?.penalized_until,
+        HashMap::from([(account.clone(), 30)])
+    );
+    for (now, outcome) in [
+        (11, ModelCapacityOutcome::AudioProbeRejected),
+        (12, ModelCapacityOutcome::ReasoningEffortDisabledRejected),
+        (13, ModelCapacityOutcome::AstraBufferingMarkerMissing),
+    ] {
+        store.record(&account, outcome, now)?;
     }
-    let reset = store
-        .record(thread_id, &account_id, ModelCapacityOutcome::Other, 12)
-        .expect("successful result");
-    assert_eq!(reset.consecutive, 0);
-    assert_eq!(reset.penalty_count, 0);
-    assert!(!reset.penalty_applied);
-    assert_eq!(reset.next_expiry_at, None);
-
-    let next = store
-        .record(thread_id, &account_id, ModelCapacityOutcome::AtCapacity, 13)
-        .expect("new streak");
-    assert_eq!(next.consecutive, 1);
-
-    // A rejected probe costs a single penalty immediately. It is not a third overload.
-    let rejected = store
-        .record(
-            thread_id,
-            &account_id,
-            ModelCapacityOutcome::AudioProbeRejected,
-            /*now*/ 14,
-        )
-        .expect("probe rejection");
+    let expected = [
+        "audio_probe_failed",
+        "disabled_reasoning_rejected",
+        "safety_buffering_missing",
+    ]
+    .into_iter()
+    .zip(11..=13)
+    .map(|(reason, at)| AccountPenalty {
+        reason: reason.to_string(),
+        expires_at: at + 43_200,
+    })
+    .collect();
     assert_eq!(
-        rejected,
-        ModelCapacityObservation {
-            consecutive: 0,
-            penalty_count: 1,
-            penalty_applied: true,
-            next_expiry_at: Some(14 + PENALTY_DURATION_SECONDS),
-        }
-    );
-    let resumed = CapacityPenaltyStore::new(home.path())
-        .record(
-            thread_id,
-            &account_id,
-            ModelCapacityOutcome::AtCapacity,
-            /*now*/ 15,
-        )
-        .expect("new streak after probe rejection");
-    assert_eq!(
-        resumed,
-        ModelCapacityObservation {
-            consecutive: 1,
-            penalty_applied: false,
-            ..rejected
-        }
-    );
-    let disabled = store
-        .record(
-            thread_id,
-            &account_id,
-            ModelCapacityOutcome::ReasoningEffortDisabledRejected,
-            /*now*/ 16,
-        )
-        .expect("disabled reasoning rejection");
-    assert_eq!(
-        disabled,
-        ModelCapacityObservation {
-            consecutive: 0,
-            penalty_count: 2,
-            penalty_applied: true,
-            next_expiry_at: Some(14 + PENALTY_DURATION_SECONDS),
-        }
+        account_penalties(home.path(), /*now*/ 30)?,
+        HashMap::from([(account.clone(), expected)])
     );
     assert_eq!(
-        store
-            .active_penalty_counts(/*model*/ None, 14 + PENALTY_DURATION_SECONDS)
-            .expect("remaining penalty"),
-        HashMap::from([(account_id.clone(), 1)])
+        store.exclusions(None, /*now*/ 30)?.penalized_until,
+        HashMap::from([(account, 43_213)])
     );
-    let now = 16 + PENALTY_DURATION_SECONDS;
-    let missing_marker = store
-        .record(
-            thread_id,
-            &account_id,
-            ModelCapacityOutcome::AstraBufferingMarkerMissing,
-            now,
-        )
-        .expect("missing buffering marker");
-    assert_eq!(
-        missing_marker,
-        ModelCapacityObservation {
-            consecutive: 0,
-            penalty_count: 1,
-            penalty_applied: true,
-            next_expiry_at: Some(now + PENALTY_DURATION_SECONDS),
-        }
-    );
-    assert_eq!(
-        store
-            .active_penalty_counts(/*model*/ None, now + PENALTY_DURATION_SECONDS)
-            .expect("expired penalty"),
-        HashMap::new()
-    );
+    assert!(account_penalties(home.path(), /*now*/ 43_213)?.is_empty());
+    Ok(())
 }

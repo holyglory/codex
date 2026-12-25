@@ -46,6 +46,7 @@ pub use management::update_managed_account;
 pub use pending::PendingProfileLogin;
 pub use pending::PendingProfileLoginError;
 pub use router::AccountLease;
+pub use router::AccountPenalty;
 pub use router::AuthManagerLease;
 pub use router::ExternalAuthConflictSource;
 pub use router::ModelCapacityObservation;
@@ -56,6 +57,8 @@ pub use router::ProfileAuthRouterError;
 pub use router::ProfileRemovalOutcome;
 pub use router::RouterExternalAuthState;
 pub use router::SharedProfileAuthRouter;
+pub use router::account_penalties;
+pub use router::active_account_turns;
 
 const ACCOUNTS_DIRECTORY: &str = "accounts";
 const PENDING_REMOVAL_FILE: &str = ".pending-profile-removal-v1.json";

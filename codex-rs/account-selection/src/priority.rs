@@ -10,39 +10,48 @@ use super::AutomaticCapacity;
 use super::DEFAULT_LIMIT_ID;
 use super::SelectionConstraints;
 use super::SelectionRequest;
-use super::snapshot_observed_at;
 use super::supports_automatic_selection;
 
-const WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
-const FULL_WEEK_THRESHOLD: i64 = WEEK_SECONDS - 60;
+const HOURLY_PERCENT: f64 = 0.55;
 
-/// Only accounts in the same tier compete on concurrent load.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct Tier {
-    unblocked: bool,
-    penalty: Reverse<usize>,
-    busy_usage: Reverse<u64>,
-    full_week: bool,
+enum Affinity {
+    General,
+    Repository,
+    Parent,
+    Assigned,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Rank {
+    affinity: Affinity,
     priority: u32,
     included: bool,
+    under_hourly_limit: bool,
+    rate: Option<Reverse<u64>>,
+    running: Reverse<usize>,
+    used: Option<Reverse<u64>>,
+    reset_in: Option<i64>,
+    current: bool,
 }
 
 struct Candidate<'a> {
     account: &'a AccountMetadata,
     capacity: AutomaticCapacity,
-    tier: Tier,
-    reset_in: Option<i64>,
-    running: usize,
+    rank: Rank,
 }
 
 impl Candidate<'_> {
     fn eligible(&self, candidates: &[Candidate<'_>]) -> bool {
         match self.capacity {
             AutomaticCapacity::Included => true,
+            // Never authorize spending if included quota might still be available in this tier.
             AutomaticCapacity::Credits => !candidates.iter().any(|peer| {
-                (peer.tier.unblocked || !self.tier.unblocked)
-                    && peer.account.priority == self.account.priority
-                    && matches!(peer.capacity, AutomaticCapacity::Unknown(_))
+                peer.account.priority == self.account.priority
+                    && matches!(
+                        peer.capacity,
+                        AutomaticCapacity::Included | AutomaticCapacity::Unknown(_)
+                    )
             }),
             AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => false,
         }
@@ -56,46 +65,15 @@ pub(super) fn select_by_priority<'a>(
     constraints: SelectionConstraints<'_>,
 ) -> Option<&'a AccountMetadata> {
     let candidates = candidates(registry, cache, request, constraints);
-    let mut eligible = candidates
+    candidates
         .iter()
         .filter(|candidate| candidate.eligible(&candidates))
-        .collect::<Vec<_>>();
-
-    // Neither existing leases nor a saved assignment may displace a better ranked account.
-    eligible.sort_unstable_by_key(|candidate| {
-        (
-            Reverse(candidate.tier),
-            Reverse(candidate.reset_in),
-            &candidate.account.id,
-        )
-    });
-    let best = eligible.first()?.tier;
-    eligible
-        .into_iter()
-        .take(
-            constraints
-                .max_accounts
-                .filter(|limit| *limit != 0)
-                .unwrap_or(usize::MAX),
-        )
-        .take_while(|candidate| candidate.tier == best)
-        .min_by_key(|candidate| {
-            let id = &candidate.account.id;
-            let assigned = constraints.assigned_account_id == Some(id)
-                && best.included
-                && best.penalty == Reverse(0);
-            (
-                !assigned,
-                candidate.running,
-                Reverse(candidate.reset_in),
-                request.current_account_id != Some(id),
-            )
-        })
+        .max_by_key(|candidate| (candidate.rank, Reverse(&candidate.account.id)))
         .map(|candidate| candidate.account)
 }
 
-/// Choose an unobserved account that could still win, even if a chat has a saved assignment.
-/// A probe can reveal a full week of included capacity at any ordinary priority.
+/// Probe an unknown assignment first. Once its capacity is confirmed, unrelated profiles
+/// cannot displace it. A better affinity can outrank priority for an unassigned chat.
 pub fn next_probe_target(
     registry: &AccountRegistry,
     cache: &AccountLimitCache,
@@ -107,32 +85,31 @@ pub fn next_probe_target(
     let best = candidates
         .iter()
         .filter(|candidate| candidate.eligible(&candidates))
-        .map(|candidate| candidate.tier)
+        .map(|candidate| (candidate.rank.affinity, candidate.rank.priority))
         .max();
     candidates
         .iter()
         .filter(|candidate| {
-            // A fresh probe can change the relative headroom of busy peers. Only
-            // consider those probes once there is no verified unblocked choice.
-            let possible = Tier {
-                busy_usage: Reverse(0),
-                full_week: true,
-                included: true,
-                ..candidate.tier
-            };
             matches!(candidate.capacity, AutomaticCapacity::Unknown(_))
                 && !attempted.contains(&candidate.account.id)
-                && best.is_none_or(|best| possible >= best)
+                && best
+                    .is_none_or(|best| (candidate.rank.affinity, candidate.rank.priority) >= best)
         })
         .max_by_key(|candidate| {
             (
-                candidate.tier.unblocked,
-                request.current_account_id == Some(&candidate.account.id),
+                candidate.rank.affinity,
                 candidate.account.priority,
+                candidate.rank.current,
                 Reverse(&candidate.account.id),
             )
         })
         .map(|candidate| candidate.account.id.clone())
+}
+
+// Nonnegative finite percentages sort by their bit representation. A missing measurement
+// sorts after every real value, including a measured zero.
+fn consumption(value: f64) -> Option<Reverse<u64>> {
+    (value.is_finite() && value >= 0.0).then(|| Reverse(value.abs().to_bits()))
 }
 
 fn candidates<'a>(
@@ -148,59 +125,68 @@ fn candidates<'a>(
             account.enabled
                 && request.authenticated_accounts.contains(&account.id)
                 && supports_automatic_selection(account.auth_mode)
+                && constraints
+                    .penalized_until
+                    .and_then(|blocked| blocked.get(&account.id))
+                    .is_none_or(|until| *until <= request.now)
         })
         .map(|account| {
-            let running = constraints
-                .running_turns
-                .and_then(|counts| counts.get(&account.id).copied())
-                .unwrap_or_default();
-            let busy_usage = constraints
-                .usage_threshold_percent
-                .filter(|_| running > 0)
-                .and_then(|threshold| {
-                    cache
-                        .peak_usage(
-                            &account.id,
-                            request.relevant_limit_id,
-                            request.now,
-                            request.max_limit_age_seconds,
-                        )
-                        .filter(|used| *used >= f64::from(threshold))
-                });
-            let penalty = constraints
-                .penalty_counts
-                .and_then(|counts| counts.get(&account.id).copied())
-                .unwrap_or_default();
+            let id = &account.id;
+            let usage = constraints.weekly_usage.and_then(|usage| usage.get(id));
+            let hour = usage.and_then(|usage| usage.last_hour_percent);
+            let under_hourly_limit =
+                hour.is_some_and(|value| (0.0..HOURLY_PERCENT).contains(&value));
+            let affinity = if constraints.assigned_account_id == Some(id) {
+                Affinity::Assigned
+            } else if under_hourly_limit && constraints.parent_account_id == Some(id) {
+                Affinity::Parent
+            } else if under_hourly_limit
+                && constraints
+                    .repository_accounts
+                    .is_some_and(|accounts| accounts.contains(id))
+            {
+                Affinity::Repository
+            } else {
+                Affinity::General
+            };
+            let rate = if matches!(affinity, Affinity::Repository | Affinity::Parent) {
+                hour
+            } else {
+                usage.and_then(|usage| usage.average_hour_percent)
+            };
             let capacity = cache.automatic_capacity(
                 account,
                 request.relevant_limit_id,
                 request.now,
                 request.max_limit_age_seconds,
             );
-            let included = capacity == AutomaticCapacity::Included;
-            let reset_in = match capacity {
-                AutomaticCapacity::Included | AutomaticCapacity::Credits => {
-                    reset_in(cache, &account.id, request)
-                }
-                AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => None,
+            let rank = Rank {
+                affinity,
+                priority: account.priority,
+                included: capacity == AutomaticCapacity::Included,
+                under_hourly_limit,
+                rate: rate.and_then(consumption),
+                running: Reverse(
+                    constraints
+                        .running_turns
+                        .and_then(|counts| counts.get(id).copied())
+                        .unwrap_or_default(),
+                ),
+                used: cache
+                    .peak_usage(
+                        id,
+                        request.relevant_limit_id,
+                        request.now,
+                        request.max_limit_age_seconds,
+                    )
+                    .and_then(consumption),
+                reset_in: reset_in(cache, id, request),
+                current: request.current_account_id == Some(id),
             };
             Candidate {
                 account,
                 capacity,
-                tier: Tier {
-                    unblocked: busy_usage.is_none(),
-                    penalty: Reverse(penalty),
-                    // Validated nonnegative percentages sort by their bits, including fractions.
-                    busy_usage: Reverse(busy_usage.unwrap_or_default().abs().to_bits()),
-                    full_week: included
-                        && request.relevant_limit_id.unwrap_or(DEFAULT_LIMIT_ID)
-                            == DEFAULT_LIMIT_ID
-                        && reset_in.is_some_and(|seconds| seconds >= FULL_WEEK_THRESHOLD),
-                    priority: account.priority,
-                    included,
-                },
-                reset_in,
-                running,
+                rank,
             }
         })
         .collect()
@@ -236,11 +222,5 @@ fn reset_in(
         .filter_map(|(_, reset)| reset)
         .filter(|reset| *reset > request.now)
         .min()?;
-    // An unused moving week advertises the same duration on every probe. Rank equal
-    // observations together for their cache lifetime, without extending a used window.
-    let observed_at = snapshot_observed_at(cached, request.relevant_limit_id)?;
-    if preferred == class(0.0) && reset.checked_sub(observed_at) == Some(WEEK_SECONDS) {
-        return Some(WEEK_SECONDS);
-    }
     Some(reset.saturating_sub(request.now))
 }

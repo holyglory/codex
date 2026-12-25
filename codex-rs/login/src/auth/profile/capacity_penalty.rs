@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
@@ -6,7 +7,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_account_registry::AccountId;
-use codex_protocol::ThreadId;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -14,14 +14,19 @@ use sha2::Sha256;
 
 const STATE_FILE: &str = ".model-capacity-v1.json";
 const LOCK_FILE: &str = ".model-capacity-v1.lock";
-const PENALTY_DURATION_SECONDS: i64 = 4 * 60 * 60;
+const MODEL_ACCESS_SECONDS: i64 = 4 * 60 * 60;
+const COMPATIBILITY_SECONDS: i64 = 12 * 60 * 60;
 const MAX_REJECTED_MODELS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelCapacityOutcome {
+    /// Short overloads follow the provider retry advice without excluding a profile.
     AtCapacity,
-    /// A failed compatibility check applies one immediate penalty, without
-    /// adding fictitious overload observations to the chat's streak.
+    /// The provider advised a delay longer than the configured maximum.
+    LongOverload {
+        penalty_seconds: u64,
+    },
+    /// The independent compatibility request failed.
     AudioProbeRejected,
     /// The provider rejected disabled reasoning on an Astra generation.
     ReasoningEffortDisabledRejected,
@@ -45,16 +50,53 @@ struct CapacityState {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct AccountCapacityState {
-    chats: HashMap<String, ChatCapacityState>,
+    // Retain the existing on-disk expiry array for in-place upgrades and rollbacks.
+    // Old entries had no recorded reason. Old chat streaks are no longer relevant.
+    #[serde(skip_deserializing)]
+    chats: HashMap<String, ()>,
     penalties: Vec<i64>,
-    // Keep model access separate from overload streaks and account-wide penalties.
+    #[serde(default)]
+    reasons: Vec<String>,
+    // Model-specific rejection must never block use of a different model.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     rejected_models: HashMap<String, i64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-struct ChatCapacityState {
-    consecutive: u8,
+/// An active account-wide exclusion, with a Unix timestamp in seconds.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPenalty {
+    pub reason: String,
+    pub expires_at: i64,
+}
+
+/// Read the same account-wide exclusions used at admission, without exposing model names.
+pub fn account_penalties(
+    codex_home: &Path,
+    now: i64,
+) -> io::Result<HashMap<AccountId, Vec<AccountPenalty>>> {
+    let store = CapacityPenaltyStore::new(codex_home);
+    let mut state = store.load()?;
+    prune_expired(&mut state, now);
+    Ok(state
+        .accounts
+        .into_iter()
+        .filter_map(|(id, account)| {
+            let penalties: Vec<_> = account
+                .penalties
+                .into_iter()
+                .zip(account.reasons)
+                .map(|(expires_at, reason)| AccountPenalty { reason, expires_at })
+                .collect();
+            (!penalties.is_empty()).then_some((id, penalties))
+        })
+        .collect())
+}
+
+#[derive(Default)]
+pub(super) struct Exclusions {
+    pub(super) penalized_until: HashMap<AccountId, i64>,
+    pub(super) incompatible: HashSet<AccountId>,
 }
 
 #[derive(Clone)]
@@ -69,41 +111,28 @@ impl CapacityPenaltyStore {
         }
     }
 
-    pub(super) fn active_penalty_counts(
-        &self,
-        model: Option<&str>,
-        now: i64,
-    ) -> io::Result<HashMap<AccountId, usize>> {
-        let _lock = self.lock()?;
-        let mut state = self.load()?;
-        let changed = prune_expired(&mut state, now);
-        if changed {
-            self.save(&state)?;
+    pub(super) fn exclusions(&self, model: Option<&str>, now: i64) -> io::Result<Exclusions> {
+        // Writers replace the complete file atomically. No reader holds a lock across a wait.
+        let state = self.load()?;
+        let key = model.map(model_key);
+        let mut exclusions = Exclusions::default();
+        for (id, account) in state.accounts {
+            if key
+                .as_ref()
+                .and_then(|key| account.rejected_models.get(key))
+                .is_some_and(|expiry| *expiry > now)
+            {
+                exclusions.incompatible.insert(id);
+            } else if let Some(expiry) = account
+                .penalties
+                .into_iter()
+                .filter(|expiry| *expiry > now)
+                .max()
+            {
+                exclusions.penalized_until.insert(id, expiry);
+            }
         }
-        let model_key = model.map(model_key);
-        // Prefer every otherwise eligible profile to a known rejection. Preserve the
-        // ordinary capacity ranking within each group, including when all rejected.
-        let access_penalty = state
-            .accounts
-            .values()
-            .map(|account| account.penalties.len())
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1);
-        Ok(state
-            .accounts
-            .into_iter()
-            .filter_map(|(account_id, account)| {
-                let mut count = account.penalties.len();
-                if model_key
-                    .as_ref()
-                    .is_some_and(|key| account.rejected_models.contains_key(key))
-                {
-                    count = count.saturating_add(access_penalty);
-                }
-                (count > 0).then_some((account_id, count))
-            })
-            .collect())
+        Ok(exclusions)
     }
 
     pub(super) fn record_model_access_rejection(
@@ -129,7 +158,7 @@ impl CapacityPenaltyStore {
         {
             account.rejected_models.remove(&oldest);
         }
-        let expiry = now.saturating_add(PENALTY_DURATION_SECONDS);
+        let expiry = now.saturating_add(MODEL_ACCESS_SECONDS);
         account.rejected_models.insert(key, expiry);
         self.save(&state)?;
         Ok(expiry)
@@ -137,59 +166,43 @@ impl CapacityPenaltyStore {
 
     pub(super) fn record(
         &self,
-        thread_id: ThreadId,
         account_id: &AccountId,
         outcome: ModelCapacityOutcome,
         now: i64,
     ) -> io::Result<ModelCapacityObservation> {
-        let _lock = self.lock()?;
+        let penalty = match outcome {
+            ModelCapacityOutcome::AtCapacity | ModelCapacityOutcome::Other => None,
+            ModelCapacityOutcome::LongOverload { penalty_seconds } => {
+                let seconds = i64::try_from(penalty_seconds).unwrap_or(i64::MAX);
+                (seconds > 0).then_some(("long_overload", seconds))
+            }
+            ModelCapacityOutcome::AudioProbeRejected => {
+                Some(("audio_probe_failed", COMPATIBILITY_SECONDS))
+            }
+            ModelCapacityOutcome::ReasoningEffortDisabledRejected => {
+                Some(("disabled_reasoning_rejected", COMPATIBILITY_SECONDS))
+            }
+            ModelCapacityOutcome::AstraBufferingMarkerMissing => {
+                Some(("safety_buffering_missing", COMPATIBILITY_SECONDS))
+            }
+        };
+        let _lock = penalty.map(|_| self.lock()).transpose()?;
         let mut state = self.load()?;
-        let _ = prune_expired(&mut state, now);
+        prune_expired(&mut state, now);
         let account = state.accounts.entry(account_id.clone()).or_default();
-        let chat_key = thread_id.to_string();
-        let previous_streak = account
-            .chats
-            .get(&chat_key)
-            .map(|chat| chat.consecutive)
-            .unwrap_or_default();
-        let mut consecutive = 0;
-        let mut penalty_applied = false;
-        match outcome {
-            ModelCapacityOutcome::AtCapacity
-            | ModelCapacityOutcome::AudioProbeRejected
-            | ModelCapacityOutcome::ReasoningEffortDisabledRejected
-            | ModelCapacityOutcome::AstraBufferingMarkerMissing => {
-                if outcome == ModelCapacityOutcome::AtCapacity {
-                    consecutive = previous_streak.saturating_add(1).min(3);
-                }
-                if consecutive == 3 || outcome != ModelCapacityOutcome::AtCapacity {
-                    account
-                        .penalties
-                        .push(now.saturating_add(PENALTY_DURATION_SECONDS));
-                    account.chats.remove(&chat_key);
-                    penalty_applied = true;
-                } else {
-                    account
-                        .chats
-                        .insert(chat_key, ChatCapacityState { consecutive });
-                }
-            }
-            ModelCapacityOutcome::Other => {
-                if previous_streak > 0 {
-                    account.chats.remove(&chat_key);
-                } else {
-                    return Ok(observation(account, consecutive, false));
-                }
-            }
+        if let Some((reason, seconds)) = penalty {
+            account.penalties.push(now.saturating_add(seconds));
+            account.reasons.push(reason.to_owned());
         }
-        let observation = observation(account, consecutive, penalty_applied);
-        if account.chats.is_empty()
-            && account.penalties.is_empty()
-            && account.rejected_models.is_empty()
-        {
-            state.accounts.remove(account_id);
+        let observation = ModelCapacityObservation {
+            consecutive: 0,
+            penalty_count: account.penalties.len(),
+            penalty_applied: penalty.is_some(),
+            next_expiry_at: account.penalties.iter().copied().min(),
+        };
+        if penalty.is_some() {
+            self.save(&state)?;
         }
-        self.save(&state)?;
         Ok(observation)
     }
 
@@ -234,34 +247,22 @@ fn model_key(model: &str) -> String {
     format!("{digest:x}")
 }
 
-fn observation(
-    account: &AccountCapacityState,
-    consecutive: u8,
-    penalty_applied: bool,
-) -> ModelCapacityObservation {
-    ModelCapacityObservation {
-        consecutive,
-        penalty_count: account.penalties.len(),
-        penalty_applied,
-        next_expiry_at: account.penalties.iter().copied().min(),
-    }
-}
-
-fn prune_expired(state: &mut CapacityState, now: i64) -> bool {
-    let mut changed = false;
+fn prune_expired(state: &mut CapacityState, now: i64) {
     state.accounts.retain(|_, account| {
-        let old_len = account.penalties.len();
-        account.penalties.retain(|expiry| *expiry > now);
-        changed |= old_len != account.penalties.len();
-        let old_models = account.rejected_models.len();
+        let mut reasons = std::mem::take(&mut account.reasons).into_iter();
+        account.penalties.retain(|expiry| {
+            let reason = reasons.next();
+            if *expiry <= now {
+                return false;
+            }
+            account
+                .reasons
+                .push(reason.unwrap_or_else(|| "legacy_penalty".to_string()));
+            true
+        });
         account.rejected_models.retain(|_, expiry| *expiry > now);
-        changed |= old_models != account.rejected_models.len();
-        account.chats.retain(|_, chat| chat.consecutive > 0);
-        !account.chats.is_empty()
-            || !account.penalties.is_empty()
-            || !account.rejected_models.is_empty()
+        !account.penalties.is_empty() || !account.rejected_models.is_empty()
     });
-    changed
 }
 
 #[cfg(test)]

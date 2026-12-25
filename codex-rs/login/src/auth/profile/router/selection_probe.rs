@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
+use codex_account_registry::AccountHealthStore;
 use codex_account_registry::AccountId;
 use codex_account_registry::AccountRegistry;
 use codex_account_selection::AutomaticCapacity;
@@ -13,6 +16,7 @@ use codex_account_selection::SelectionError;
 use codex_account_selection::SelectionRequest;
 use codex_account_selection::next_probe_target;
 use codex_account_selection::supports_automatic_selection;
+use codex_protocol::ThreadId;
 use codex_protocol::protocol::RateLimitSnapshot;
 
 use super::AccountLease;
@@ -20,12 +24,11 @@ use super::AuthManagerLease;
 use super::MAX_LIMIT_AGE_SECONDS;
 use super::ProfileAuthRouter;
 use super::ProfileAuthRouterError;
-use super::ProfileSelection;
 use super::RouterExternalAuthState;
 use super::SharedProfileAuthRouter;
 use super::router_state_error;
+use super::turn_admission::ChatRouting;
 use super::turn_admission::SharedTurnAdmission;
-use super::turn_admission::TurnRoutingLimits;
 use super::turn_admission::TurnUsageObservation;
 
 enum SelectionAttempt {
@@ -34,7 +37,8 @@ enum SelectionAttempt {
 }
 
 #[derive(Clone, Copy)]
-enum SelectionStateDisposition {
+pub(super) enum SelectionStateDisposition {
+    Register,
     Commit,
     Preview,
 }
@@ -42,7 +46,6 @@ enum SelectionStateDisposition {
 #[derive(Clone, Copy, Default)]
 struct AccountRoutingConstraints<'a> {
     assigned_account_id: Option<&'a AccountId>,
-    limits: Option<TurnRoutingLimits>,
     replacing_lease: Option<&'a AccountLease>,
 }
 
@@ -50,12 +53,46 @@ impl SharedProfileAuthRouter {
     /// Rank automatic candidates for the exact model about to be requested.
     pub fn for_model(&self, model: &str) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
             model: Some(Arc::from(model)),
+            ..self.clone()
         }
     }
 
-    /// Deprioritize this account for one model without changing its quota or priority.
+    /// Attach affinity only to this turn, keeping the shared router safe for concurrent chats.
+    pub fn for_chat(
+        &self,
+        thread_id: ThreadId,
+        parent: Option<ThreadId>,
+        repository: Option<String>,
+        parent_assignment: Option<AccountId>,
+    ) -> Self {
+        Self {
+            chat: Some(Arc::new(ChatRouting {
+                thread_id,
+                parent,
+                repository,
+                parent_assignment,
+            })),
+            ..self.clone()
+        }
+    }
+
+    /// The caller will resume selection from a cancellable task once admission is pending.
+    pub fn defer_penalty_wait(mut self) -> Self {
+        self.defer_penalty_wait = true;
+        self
+    }
+
+    pub fn account_penalized(&self, id: &AccountId) -> Result<bool, ProfileAuthRouterError> {
+        let exclusions = self
+            .inner
+            .capacity_penalties
+            .exclusions(self.model.as_deref(), Utc::now().timestamp())
+            .map_err(ProfileAuthRouterError::Authentication)?;
+        Ok(exclusions.penalized_until.contains_key(id) || exclusions.incompatible.contains(id))
+    }
+
+    /// Exclude this account for one model without changing its quota or priority.
     pub fn record_model_access_rejection(
         &self,
         account_id: &AccountId,
@@ -117,14 +154,11 @@ impl SharedProfileAuthRouter {
         .await
     }
 
-    /// Acquires a turn lease, preferring automatic chat assignments and applying account
-    /// pool constraints after probing. Manual default changes apply to the next unpinned turn.
+    /// Acquires a turn lease after confirming availability of the saved assignment or a replacement.
     pub async fn lease_for_turn_with_external_auth_and_probe_and_assignment<Probe, ProbeFuture>(
         &self,
         external_auth: RouterExternalAuthState,
         assigned_account_id: Option<&AccountId>,
-        max_accounts: usize,
-        usage_threshold_percent: u8,
         probe: Probe,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError>
     where
@@ -134,15 +168,11 @@ impl SharedProfileAuthRouter {
         let excluded_account_ids = HashSet::new();
         self.lease_with_external_auth_and_probe(
             external_auth,
-            SelectionStateDisposition::Commit,
+            SelectionStateDisposition::Register,
             &excluded_account_ids,
             /*require_auto_selection*/ false,
             AccountRoutingConstraints {
                 assigned_account_id,
-                limits: Some(TurnRoutingLimits {
-                    max_accounts,
-                    usage_threshold_percent,
-                }),
                 replacing_lease: None,
             },
             probe,
@@ -185,7 +215,6 @@ impl SharedProfileAuthRouter {
             /*require_auto_selection*/ false,
             AccountRoutingConstraints {
                 assigned_account_id,
-                limits: None,
                 replacing_lease: None,
             },
             probe,
@@ -222,8 +251,7 @@ impl SharedProfileAuthRouter {
         .await
     }
 
-    /// Acquires a different automatically selected profile after a usage-limit rejection while
-    /// applying the configured account-pool and usage-threshold limits.
+    /// Admit a running replacement with no previous admission marker.
     pub async fn lease_for_usage_limit_failover_with_external_auth_and_probe_and_assignment<
         Probe,
         ProbeFuture,
@@ -231,8 +259,6 @@ impl SharedProfileAuthRouter {
         &self,
         external_auth: RouterExternalAuthState,
         excluded_account_ids: &HashSet<AccountId>,
-        max_accounts: usize,
-        usage_threshold_percent: u8,
         probe: Probe,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError>
     where
@@ -244,15 +270,11 @@ impl SharedProfileAuthRouter {
         }
         self.lease_with_external_auth_and_probe(
             external_auth,
-            SelectionStateDisposition::Commit,
+            SelectionStateDisposition::Register,
             excluded_account_ids,
             /*require_auto_selection*/ true,
             AccountRoutingConstraints {
                 assigned_account_id: None,
-                limits: Some(TurnRoutingLimits {
-                    max_accounts,
-                    usage_threshold_percent,
-                }),
                 replacing_lease: None,
             },
             probe,
@@ -260,38 +282,29 @@ impl SharedProfileAuthRouter {
         .await
     }
 
-    /// Replaces the rejected turn's admission marker only after an eligible backup starts.
+    /// The caller retains the old turn until the candidate passes any required diagnostic.
+    /// Dropping or cancelling a provisional replacement leaves the original registration intact.
     pub async fn replace_rejected_turn_with_external_auth_and_probe<Probe, ProbeFuture>(
         &self,
         external_auth: RouterExternalAuthState,
         rejected_lease: &AuthManagerLease,
         excluded_account_ids: &HashSet<AccountId>,
-        max_accounts: usize,
-        usage_threshold_percent: u8,
         probe: Probe,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError>
     where
         Probe: Fn(AuthManagerLease) -> ProbeFuture + Send + Sync,
         ProbeFuture: Future<Output = Option<Vec<RateLimitSnapshot>>> + Send,
     {
-        let Some(rejected_lease) = rejected_lease
-            ._account_lease
-            .as_ref()
-            .filter(|lease| excluded_account_ids.contains(lease.account_id()))
-        else {
+        let Some(rejected_lease) = rejected_lease._account_lease.as_ref() else {
             return Ok(None);
         };
         self.lease_with_external_auth_and_probe(
             external_auth,
-            SelectionStateDisposition::Commit,
+            SelectionStateDisposition::Register,
             excluded_account_ids,
             /*require_auto_selection*/ true,
             AccountRoutingConstraints {
                 assigned_account_id: None,
-                limits: Some(TurnRoutingLimits {
-                    max_accounts,
-                    usage_threshold_percent,
-                }),
                 replacing_lease: Some(rejected_lease),
             },
             probe,
@@ -303,7 +316,7 @@ impl SharedProfileAuthRouter {
         &self,
         external_auth: RouterExternalAuthState,
         assigned_account_id: Option<&AccountId>,
-        limits: Option<TurnRoutingLimits>,
+        disposition: SelectionStateDisposition,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
         let Some(router) = self
             .router_if_configured_with_external(external_auth)
@@ -314,12 +327,11 @@ impl SharedProfileAuthRouter {
         match self
             .attempt_selection(
                 &router,
-                SelectionStateDisposition::Commit,
+                disposition,
                 &HashSet::new(),
                 /*require_auto_selection*/ false,
                 AccountRoutingConstraints {
                     assigned_account_id,
-                    limits,
                     replacing_lease: None,
                 },
                 /*attempted_probes*/ None,
@@ -362,10 +374,26 @@ impl SharedProfileAuthRouter {
                     routing,
                     Some(&attempted),
                 )
-                .await?
+                .await
             {
-                SelectionAttempt::Lease(lease) => return Ok(lease),
-                SelectionAttempt::Probe(account_id) => account_id,
+                Ok(SelectionAttempt::Lease(lease)) => return Ok(lease),
+                Ok(SelectionAttempt::Probe(account_id)) => account_id,
+                Err(error) => {
+                    let Some(retry_at) = error.penalty_retry_at().filter(|_| {
+                        matches!(disposition, SelectionStateDisposition::Register)
+                            && !self.defer_penalty_wait
+                    }) else {
+                        return Err(error);
+                    };
+                    // attempt_selection has dropped all cache and admission guards. Do not retain
+                    // the coalesced probe permit while sleeping. Dropping this future cancels it.
+                    drop(probe_guard.take());
+                    attempted.clear();
+                    // An account can be added, enabled or recover while we wait.
+                    let delay = retry_at.saturating_sub(Utc::now().timestamp()).clamp(1, 60);
+                    tokio::time::sleep(Duration::from_secs(delay as u64)).await;
+                    continue;
+                }
             };
             // Only callers needing fresh capacity wait here. After waiting, recheck both
             // capacity and admission because another caller may have refreshed or used a slot.
@@ -423,12 +451,21 @@ impl SharedProfileAuthRouter {
         } else {
             None
         };
+        let now = Utc::now().timestamp();
+        let exclusions = self
+            .inner
+            .capacity_penalties
+            .exclusions(self.model.as_deref(), now)
+            .map_err(ProfileAuthRouterError::Authentication)?;
         let authenticated_accounts: HashSet<_> = router
             .manager_snapshot()?
             .into_iter()
             .filter(|(_, manager)| manager.auth_cached().is_some())
             .map(|(account_id, _)| account_id)
-            .filter(|account_id| !excluded_account_ids.contains(account_id))
+            .filter(|account_id| {
+                !excluded_account_ids.contains(account_id)
+                    && !exclusions.incompatible.contains(account_id)
+            })
             .collect();
         let current_account_id = {
             let selected = self
@@ -436,7 +473,9 @@ impl SharedProfileAuthRouter {
                 .selected_account
                 .lock()
                 .map_err(|_| router_state_error())?;
-            if selected.observed_default_account_id != registry.default_account_id {
+            if self.chat.is_some()
+                || selected.observed_default_account_id != registry.default_account_id
+            {
                 registry.default_account_id.clone()
             } else {
                 selected
@@ -445,58 +484,34 @@ impl SharedProfileAuthRouter {
                     .or_else(|| registry.default_account_id.clone())
             }
         };
-        let penalty_counts = self
-            .inner
-            .capacity_penalties
-            .active_penalty_counts(self.model.as_deref(), Utc::now().timestamp())
-            .map_err(ProfileAuthRouterError::Authentication)?;
+        let store = AccountHealthStore::new(&router.inner.root_home);
+        let weekly_usage: HashMap<_, _> = authenticated_accounts
+            .iter()
+            .filter_map(|id| match store.usage(id, now) {
+                Ok(usage) => Some((id.clone(), usage)),
+                Err(error) => {
+                    tracing::warn!(%error, "weekly consumption unavailable for account ranking");
+                    None
+                }
+            })
+            .collect();
         let cache = self
             .inner
             .limit_cache
             .lock()
             .map_err(|_| router_state_error())?;
-        // Decide whether to probe or admit from the same activity snapshot. The lock also
-        // covers registration, including the transfer of a rejected turn's existing slot.
-        let admission = routing
-            .limits
-            .map(|_| SharedTurnAdmission::lock(&router.inner.root_home))
+        // Never hold the decision lock across a probe or a wait.
+        let admission = matches!(disposition, SelectionStateDisposition::Register)
+            .then(|| SharedTurnAdmission::lock(&router.inner.root_home))
             .transpose()?;
-        let now = Utc::now().timestamp();
-        let mut activity = admission
+        let chat = self.chat.as_deref();
+        let activity = admission
             .as_ref()
-            .zip(routing.limits)
-            .map(|(admission, limits)| {
-                admission.activity(
-                    &registry,
-                    now,
-                    limits.usage_threshold_percent,
-                    replacing_turn,
-                )
-            })
+            .map(|admission| admission.activity(&registry, now, chat, replacing_turn))
             .transpose()?
             .unwrap_or_default();
-        if let Some(limits) = routing.limits
-            && (process_pin.is_some() || !registry.auto_selection.enabled)
-        {
-            activity.limited.extend(
-                activity
-                    .running
-                    .keys()
-                    .filter(|account_id| {
-                        cache.usage_above_threshold(
-                            account_id,
-                            None,
-                            now,
-                            MAX_LIMIT_AGE_SECONDS,
-                            limits.usage_threshold_percent,
-                        )
-                    })
-                    .cloned(),
-            );
-        }
-
         let register = |lease| match &admission {
-            Some(admission) => admission.register_turn(lease),
+            Some(admission) => admission.register_turn(lease, chat),
             None => Ok(lease),
         };
         let fixed_account_id = process_pin.or_else(|| {
@@ -505,34 +520,10 @@ impl SharedProfileAuthRouter {
                 .flatten()
         });
         if let Some(account_id) = fixed_account_id {
-            if let Some(attempted) = attempted_probes
-                && activity.running.contains_key(account_id)
-                && !activity.limited.contains(account_id)
-                && authenticated_accounts.contains(account_id)
-                && !attempted.contains(account_id)
-                && let Some(account) = registry
-                    .accounts
-                    .iter()
-                    .find(|account| &account.id == account_id)
-                && account.enabled
-                && supports_automatic_selection(account.auth_mode)
-                && matches!(
-                    cache.automatic_capacity(account, None, now, MAX_LIMIT_AGE_SECONDS),
-                    AutomaticCapacity::Unknown(_)
-                )
-            {
-                return Ok(SelectionAttempt::Probe(account_id.clone()));
-            }
-            let lease = router.lease(&registry, account_id)?;
-            if activity.limited.contains(account_id) {
-                return Err(ProfileAuthRouterError::Selection(
-                    SelectionError::TurnCapacityInUse,
-                ));
-            }
-            let lease = register(lease)?;
+            let lease = register(router.lease(&registry, account_id)?)?;
             if process_pin.is_none()
                 && routing.assigned_account_id.is_none()
-                && matches!(disposition, SelectionStateDisposition::Commit)
+                && !matches!(disposition, SelectionStateDisposition::Preview)
             {
                 self.update_selected_account(&registry, lease.account_id())?;
             }
@@ -541,26 +532,7 @@ impl SharedProfileAuthRouter {
             return Err(ProfileAuthRouterError::UnknownAccount);
         }
 
-        // Context-only previews can use the chat's profile without admitting a turn.
-        // Every automatic turn, including a resumed chat, must go through ranking.
-        if matches!(disposition, SelectionStateDisposition::Preview)
-            && let Some(account_id) = routing.assigned_account_id
-            && authenticated_accounts.contains(account_id)
-            && !penalty_counts.contains_key(account_id)
-            && let Some(account) = registry
-                .accounts
-                .iter()
-                .find(|account| &account.id == account_id)
-            && account.enabled
-            && supports_automatic_selection(account.auth_mode)
-        {
-            let mut lease = register(router.lease(&registry, account_id)?)?;
-            lease.selection = ProfileSelection::Automatic { switched: false };
-            return Ok(SelectionAttempt::Lease(Some(lease)));
-        }
-
-        // A running turn's usage can demote a profile or establish exhaustion, but the
-        // profile still needs fresh local evidence before it can win a fallback.
+        // A running turn may establish exhaustion but cannot stand in for a fresh quota probe.
         let cache = cache.with_active_usage(activity.usage);
         let request = SelectionRequest {
             current_account_id: routing
@@ -573,18 +545,16 @@ impl SharedProfileAuthRouter {
             now,
             max_limit_age_seconds: MAX_LIMIT_AGE_SECONDS,
         };
-        let constraints = match routing.limits {
-            Some(limits) => SelectionConstraints {
-                assigned_account_id: routing.assigned_account_id,
-                running_turns: Some(&activity.running),
-                penalty_counts: Some(&penalty_counts),
-                max_accounts: Some(limits.max_accounts),
-                usage_threshold_percent: Some(limits.usage_threshold_percent),
-            },
-            None => SelectionConstraints {
-                penalty_counts: self.model.as_ref().map(|_| &penalty_counts),
-                ..SelectionConstraints::default()
-            },
+        let constraints = SelectionConstraints {
+            assigned_account_id: routing.assigned_account_id,
+            running_turns: Some(&activity.running),
+            repository_accounts: Some(&activity.repository_accounts),
+            parent_account_id: activity
+                .parent_account_id
+                .as_ref()
+                .or_else(|| chat.and_then(|chat| chat.parent_assignment.as_ref())),
+            weekly_usage: Some(&weekly_usage),
+            penalized_until: Some(&exclusions.penalized_until),
         };
         if let Some(attempted) = attempted_probes
             && let Some(account_id) =
@@ -598,17 +568,53 @@ impl SharedProfileAuthRouter {
             constraints,
         );
         let lease = match result {
-            Err(ProfileAuthRouterError::Selection(SelectionError::NoEligibleAccount {
-                ..
-            })) if require_auto_selection => return Ok(SelectionAttempt::Lease(None)),
+            Err(
+                error @ ProfileAuthRouterError::Selection(SelectionError::NoEligibleAccount {
+                    ..
+                }),
+            ) => {
+                // Quota reads are allowed for a blocked account only when no healthy choice
+                // remains. Exhaustion, unknown capacity or model rejection never causes a wait.
+                let mut earliest = None;
+                for account in &registry.accounts {
+                    let Some(&until) = exclusions.penalized_until.get(&account.id) else {
+                        continue;
+                    };
+                    if !account.enabled
+                        || !authenticated_accounts.contains(&account.id)
+                        || !supports_automatic_selection(account.auth_mode)
+                    {
+                        continue;
+                    }
+                    match cache.automatic_capacity(account, None, now, MAX_LIMIT_AGE_SECONDS) {
+                        AutomaticCapacity::Included | AutomaticCapacity::Credits => {
+                            earliest =
+                                Some(earliest.map_or(until, |previous: i64| previous.min(until)));
+                        }
+                        AutomaticCapacity::Unknown(_)
+                            if attempted_probes
+                                .is_some_and(|attempted| !attempted.contains(&account.id)) =>
+                        {
+                            return Ok(SelectionAttempt::Probe(account.id.clone()));
+                        }
+                        AutomaticCapacity::Reached(_) | AutomaticCapacity::Unknown(_) => {}
+                    }
+                }
+                if let Some(retry_at) = earliest {
+                    return Err(ProfileAuthRouterError::Selection(
+                        SelectionError::AllPenalized { retry_at },
+                    ));
+                }
+                if require_auto_selection {
+                    return Ok(SelectionAttempt::Lease(None));
+                }
+                return Err(error);
+            }
             result => result?,
         };
         let lease = register(lease)?;
-        if matches!(disposition, SelectionStateDisposition::Commit) {
+        if !matches!(disposition, SelectionStateDisposition::Preview) {
             self.update_selected_account(&registry, lease.account_id())?;
-        }
-        if let Some(replacing_turn) = replacing_turn {
-            replacing_turn.release();
         }
         Ok(SelectionAttempt::Lease(Some(lease)))
     }

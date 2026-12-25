@@ -55,20 +55,13 @@ fn same_second_stream_replaces_the_probe_reset_before_the_next_chat_turn() {
     registry.auto_selection.enabled = true;
     registry.accounts = vec![alpha.clone(), gamma.clone()];
     let authenticated = HashSet::from([alpha.id.clone(), gamma.id.clone()]);
-    let running = HashMap::from([(alpha.id.clone(), 1)]);
     let choose = |cache: &AccountLimitCache| {
-        select_account_with_constraints(
+        select_account(
             &registry,
             cache,
             request(Some(&alpha.id), /*pinned*/ None, &authenticated),
-            SelectionConstraints {
-                assigned_account_id: Some(&alpha.id),
-                running_turns: Some(&running),
-                max_accounts: Some(1),
-                ..SelectionConstraints::default()
-            },
         )
-        .expect("rank the saved chat")
+        .expect("rank a new chat")
         .account_id
     };
     let weekly = |seconds: i64| {
@@ -159,7 +152,7 @@ fn reset_ranking_uses_the_next_used_main_quota_window() {
             .update(
                 current.id.clone(),
                 /*observed_at*/ 1_000,
-                vec![snapshot("codex", /*used_percent*/ 10.0), auxiliary],
+                vec![snapshot("codex", /*used_percent*/ 20.0), auxiliary],
             )
             .expect("cache current");
         cache
@@ -273,171 +266,141 @@ fn later_resets_do_not_override_priority_eligibility_or_pins() {
 }
 
 #[test]
-fn full_week_precedes_a_higher_priority_saved_assignment_only_while_fresh() {
-    let high = account("high", /*priority*/ 1_000);
-    let low = account("ja-vr-ae", /*priority*/ 1);
+fn assignment_then_parent_then_repository_precede_general_ranking() {
+    let parent = account("parent", /*priority*/ 1);
+    let first = account("first", /*priority*/ 20);
+    let second = account("second", /*priority*/ 20);
+    let outside = account("outside", /*priority*/ 500);
     let mut registry = AccountRegistry::default();
     registry.auto_selection.enabled = true;
-    registry.accounts = vec![high.clone(), low.clone()];
-    let authenticated = HashSet::from([high.id.clone(), low.id.clone()]);
-    let running = HashMap::from([(low.id.clone(), 2)]);
-    for (used, observed_at, advertised, expected) in [
-        (10.0, 1_100, 604_739, &high.id),
-        (10.0, 1_100, 604_740, &low.id),
-        (10.0, 1_100, 604_741, &low.id),
-        (10.0, 1_100, 604_900, &low.id),
-        (10.0, 1_000, 604_800, &high.id),
-        (0.0, 1_000, 604_799, &high.id),
-        (0.0, 800, 604_800, &low.id),
-        (0.0, 799, 604_800, &high.id),
-        (100.0, 1_100, 604_800, &high.id),
+    registry.accounts = vec![
+        parent.clone(),
+        first.clone(),
+        second.clone(),
+        outside.clone(),
+    ];
+    let authenticated = registry
+        .accounts
+        .iter()
+        .map(|account| account.id.clone())
+        .collect();
+    let repository = HashSet::from([parent.id.clone(), first.id.clone(), second.id.clone()]);
+    let mut cache = AccountLimitCache::default();
+    for account in &registry.accounts {
+        let mut limits = snapshot("codex", /*used_percent*/ 99.5);
+        if account.id == outside.id {
+            limits.primary.as_mut().expect("weekly").resets_at = Some(605_900);
+        }
+        cache
+            .update(account.id.clone(), /*observed_at*/ 1_000, vec![limits])
+            .expect("cache limits");
+    }
+    for (saved, parent_hour, first_hour, second_hour, expected) in [
+        (
+            Some(&second.id),
+            Some(0.0),
+            Some(0.1),
+            Some(5.0),
+            &second.id,
+        ),
+        (None, Some(0.549_999), Some(0.1), Some(0.3), &parent.id),
+        (None, Some(0.55), Some(0.1), Some(0.3), &first.id),
+        (None, None, Some(0.54), Some(0.01), &second.id),
+        (None, Some(0.8), Some(0.55), None, &outside.id),
+        (None, None, None, None, &outside.id),
     ] {
-        let mut cache = AccountLimitCache::default();
-        cache
-            .update(
-                high.id.clone(),
-                /*observed_at*/ 1_000,
-                vec![snapshot("codex", 10.0)],
-            )
-            .expect("cache high");
-        let mut weekly = snapshot("codex", used);
-        let window = weekly.primary.as_mut().expect("primary");
-        window.window_minutes = Some(10_080);
-        window.resets_at = Some(observed_at + advertised);
-        cache
-            .update(low.id.clone(), observed_at, vec![weekly])
-            .expect("cache low");
-        for max_accounts in [1, 5] {
-            let selection = select_account_with_constraints(
-                &registry,
-                &cache,
-                request(Some(&high.id), /*pinned*/ None, &authenticated),
-                SelectionConstraints {
-                    assigned_account_id: Some(&high.id),
-                    max_accounts: Some(max_accounts),
-                    running_turns: Some(&running),
-                    ..SelectionConstraints::default()
+        let usage = [
+            (&parent.id, parent_hour),
+            (&first.id, first_hour),
+            (&second.id, second_hour),
+        ]
+        .map(|(id, last_hour_percent)| {
+            (
+                id.clone(),
+                codex_account_registry::WeeklyUsage {
+                    last_hour_percent,
+                    ..Default::default()
                 },
             )
-            .expect("selection");
-            assert_eq!(
-                &selection.account_id, expected,
-                "usage {used}, observation {observed_at}, reset {advertised}, cap {max_accounts}"
-            );
-        }
+        })
+        .into_iter()
+        .collect();
+        let selection = select_account_with_constraints(
+            &registry,
+            &cache,
+            request(saved, /*pinned*/ None, &authenticated),
+            SelectionConstraints {
+                assigned_account_id: saved,
+                parent_account_id: Some(&parent.id),
+                repository_accounts: Some(&repository),
+                weekly_usage: Some(&usage),
+                ..Default::default()
+            },
+        )
+        .expect("choose an account");
+        assert_eq!(&selection.account_id, expected);
     }
 }
 
 #[test]
-fn pool_membership_precedes_load_and_is_independent_of_weekly_probe_order() {
-    let mut accounts =
-        ["a", "b", "c", "d", "e", "f"].map(|alias| account(alias, /*priority*/ 1_000));
-    accounts.sort_by(|left, right| left.id.cmp(&right.id));
+fn general_ranking_respects_priority_then_rates_load_and_remaining_quota() {
+    let a = account("a", /*priority*/ 1_000);
+    let b = account("b", /*priority*/ 1_000);
     let mut registry = AccountRegistry::default();
     registry.auto_selection.enabled = true;
-    registry.accounts = accounts.iter().rev().cloned().collect();
-    let authenticated = accounts.iter().map(|account| account.id.clone()).collect();
-    let mut running = HashMap::new();
-    let mut weekly = AccountLimitCache::default();
-    let mut ordinary = AccountLimitCache::default();
-    for (index, account) in accounts.iter().enumerate() {
-        running.insert(account.id.clone(), 5 - index);
-        let offset = i64::try_from(index).expect("index");
-        let observed_at = 1_000 + offset;
-        let mut limits = snapshot("codex", /*used_percent*/ 0.0);
-        let window = limits.primary.as_mut().expect("primary");
-        window.window_minutes = Some(10_080);
-        window.resets_at = Some(observed_at + 604_800);
-        weekly
-            .update(account.id.clone(), observed_at, vec![limits])
-            .expect("cache weekly");
-        let mut limits = snapshot("codex", /*used_percent*/ 10.0);
-        limits.primary.as_mut().expect("primary").resets_at = Some(3_000 - offset);
-        ordinary
-            .update(account.id.clone(), observed_at, vec![limits])
-            .expect("cache ordinary");
-    }
-    for cache in [&weekly, &ordinary] {
-        for (limit, assigned, expected) in [(1, 5, 0), (5, 5, 4), (5, 1, 1)] {
-            let saved = &accounts[assigned].id;
-            let selection = select_account_with_constraints(
-                &registry,
-                cache,
-                request(Some(saved), /*pinned*/ None, &authenticated),
-                SelectionConstraints {
-                    assigned_account_id: Some(saved),
-                    running_turns: Some(&running),
-                    max_accounts: Some(limit),
-                    ..SelectionConstraints::default()
-                },
-            )
-            .expect("selection");
-            assert_eq!(selection.account_id, accounts[expected].id);
-        }
-    }
-}
-
-#[test]
-fn busy_accounts_are_last_choices_ranked_by_their_tightest_quota() {
-    let busy = account("busy", /*priority*/ 1_000);
-    let peer = account("peer", /*priority*/ 1);
-    let mut registry = AccountRegistry::default();
-    registry.auto_selection.enabled = true;
-    registry.add_account(busy.clone()).expect("add busy");
-    registry.add_account(peer.clone()).expect("add peer");
-    let authenticated = HashSet::from([busy.id.clone(), peer.id.clone()]);
-    let mut secondary = snapshot("codex", /*used_percent*/ 10.0);
-    secondary.secondary = snapshot("codex", /*used_percent*/ 97.0).primary;
-    let mut spend = snapshot("codex", /*used_percent*/ 10.0);
-    spend.individual_limit = Some(SpendControlLimitSnapshot {
-        unit: SpendControlUnit::Credit,
-        limit: "100".to_string(),
-        used: "97".to_string(),
-        remaining_percent: 3,
-        resets_at: 2_000,
-    });
-    let quota = |used| snapshot("codex", used);
-    for (assigned, other, other_turns, expected) in [
-        (quota(90.0), quota(99.0), 0, Some(&peer.id)),
-        (quota(90.0), quota(89.0), 2, Some(&peer.id)),
-        (quota(91.5), quota(91.25), 2, Some(&peer.id)),
-        (quota(91.5), quota(91.5), 1, Some(&busy.id)),
-        (secondary, quota(92.0), 2, Some(&peer.id)),
-        (spend, quota(92.0), 2, Some(&peer.id)),
-        (quota(98.0), quota(100.0), 0, Some(&busy.id)),
-        (quota(100.0), quota(100.0), 1, None),
-    ] {
-        let mut cache = AccountLimitCache::default();
-        cache
-            .update(busy.id.clone(), /*observed_at*/ 1_000, vec![assigned])
-            .expect("cache assigned");
+    registry.accounts = vec![a.clone(), b.clone()];
+    let authenticated = HashSet::from([a.id.clone(), b.id.clone()]);
+    let mut cache = AccountLimitCache::default();
+    for (account, used) in [(&a, 99.99), (&b, 91.25)] {
         cache
             .update(
-                peer.id.clone(),
+                account.id.clone(),
                 /*observed_at*/ 1_000,
-                vec![other, snapshot("spark", /*used_percent*/ 100.0)],
+                vec![snapshot("codex", used)],
             )
-            .expect("cache peer");
-        let running = HashMap::from([(busy.id.clone(), 1), (peer.id.clone(), other_turns)]);
+            .expect("capacity below actual exhaustion");
+    }
+    for (priority, hour, average, turns, expected) in [
+        (1_001, None, None, 3, &a.id),
+        (1_000, Some(0.55), Some(0.0), 0, &b.id),
+        (1_000, None, Some(0.0), 0, &b.id),
+        (1_000, Some(0.54), None, 0, &b.id),
+        (1_000, Some(0.54), Some(0.1), 3, &a.id),
+        (1_000, Some(0.01), Some(0.2), 0, &a.id),
+        (1_000, Some(0.01), Some(0.2), 1, &b.id),
+    ] {
+        registry.accounts[0].priority = priority;
+        let usage = HashMap::from([
+            (
+                a.id.clone(),
+                codex_account_registry::WeeklyUsage {
+                    last_hour_percent: hour,
+                    average_hour_percent: average,
+                    ..Default::default()
+                },
+            ),
+            (
+                b.id.clone(),
+                codex_account_registry::WeeklyUsage {
+                    last_hour_percent: Some(0.1),
+                    average_hour_percent: Some(0.2),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let running = HashMap::from([(a.id.clone(), turns), (b.id.clone(), 1)]);
         let result = select_account_with_constraints(
             &registry,
             &cache,
-            request(Some(&busy.id), /*pinned*/ None, &authenticated),
+            request(Some(&a.id), /*pinned*/ None, &authenticated),
             SelectionConstraints {
-                assigned_account_id: Some(&busy.id),
+                weekly_usage: Some(&usage),
                 running_turns: Some(&running),
-                max_accounts: Some(1),
-                usage_threshold_percent: Some(90),
-                ..SelectionConstraints::default()
+                ..Default::default()
             },
-        );
-        match expected {
-            Some(id) => assert_eq!(&result.expect("eligible account").account_id, id),
-            None => assert!(matches!(
-                result,
-                Err(SelectionError::NoEligibleAccount { .. })
-            )),
-        }
+        )
+        .expect("select a new chat");
+        assert_eq!(&result.account_id, expected);
     }
 }
 
@@ -464,9 +427,7 @@ fn a_busy_current_account_does_not_override_a_less_busy_peer() {
         SelectionConstraints {
             assigned_account_id: None,
             running_turns: Some(&running),
-            penalty_counts: None,
-            max_accounts: None,
-            usage_threshold_percent: None,
+            ..Default::default()
         },
     )
     .expect("selection");
@@ -474,7 +435,7 @@ fn a_busy_current_account_does_not_override_a_less_busy_peer() {
 }
 
 #[test]
-fn lower_penalty_precedes_priority() {
+fn an_active_penalty_excludes_even_a_saved_high_priority_account() {
     let current = account("current", /*priority*/ 1_000);
     let peer = account("peer", /*priority*/ 1);
     let mut registry = AccountRegistry::default();
@@ -488,17 +449,15 @@ fn lower_penalty_precedes_priority() {
             .update(candidate.id.clone(), 1_000, vec![snapshot("codex", 10.0)])
             .expect("cache limits");
     }
-    let penalties = HashMap::from([(current.id.clone(), 1)]);
+    let penalties = HashMap::from([(current.id.clone(), 1_101)]);
     let selection = select_account_with_constraints(
         &registry,
         &cache,
         request(Some(&current.id), None, &authenticated),
         SelectionConstraints {
-            assigned_account_id: None,
-            running_turns: None,
-            penalty_counts: Some(&penalties),
-            max_accounts: None,
-            usage_threshold_percent: None,
+            assigned_account_id: Some(&current.id),
+            penalized_until: Some(&penalties),
+            ..Default::default()
         },
     )
     .expect("selection");

@@ -235,20 +235,13 @@ impl AccountLimitCache {
         }
     }
 
-    /// Returns whether a fresh usage snapshot is at or above the configured threshold.
-    ///
-    /// Missing or stale usage data is treated as below the threshold. Capacity eligibility still
-    /// handles the fail-closed path for accounts whose availability cannot be established.
-    pub fn usage_above_threshold(
-        &self,
-        account_id: &AccountId,
-        relevant_limit_id: Option<&str>,
-        now: i64,
-        max_age_seconds: i64,
-        threshold_percent: u8,
-    ) -> bool {
-        self.peak_usage(account_id, relevant_limit_id, now, max_age_seconds)
-            .is_some_and(|used| used >= f64::from(threshold_percent))
+    /// Diagnostics require a current included window, not only a credit balance.
+    pub fn has_available_quota(&self, id: &AccountId, now: i64, max_age_seconds: i64) -> bool {
+        self.fresh_snapshot(id, None, now, max_age_seconds)
+            .is_ok_and(|snapshot| {
+                (snapshot.primary.is_some() || snapshot.secondary.is_some())
+                    && evaluate_snapshot(snapshot, now) == Eligibility::Eligible
+            })
     }
 
     fn peak_usage(
@@ -504,18 +497,15 @@ pub struct SelectionRequest<'a> {
     pub max_limit_age_seconds: i64,
 }
 
-/// Optional account-routing constraints used by automatic selection.
-///
-/// `max_accounts` bounds the best eligible profiles considered for this turn. A saved chat
-/// assignment can be retained only within the winning tier of that pool. Running profiles
-/// at or above `usage_threshold_percent` compete only when no other profile is eligible.
+/// Chat identity, live repository activity and measured weekly consumption for a single decision.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SelectionConstraints<'a> {
     pub assigned_account_id: Option<&'a AccountId>,
+    pub parent_account_id: Option<&'a AccountId>,
+    pub repository_accounts: Option<&'a HashSet<AccountId>>,
     pub running_turns: Option<&'a HashMap<AccountId, usize>>,
-    pub penalty_counts: Option<&'a HashMap<AccountId, usize>>,
-    pub max_accounts: Option<usize>,
-    pub usage_threshold_percent: Option<u8>,
+    pub weekly_usage: Option<&'a HashMap<AccountId, codex_account_registry::WeeklyUsage>>,
+    pub penalized_until: Option<&'a HashMap<AccountId, i64>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
@@ -528,8 +518,8 @@ pub enum SelectionError {
     NotAuthenticated,
     #[error("selected account has reached its limit")]
     LimitReached(ReachedReason),
-    #[error("account profile is busy near its usage limit. Retry after its running turn finishes")]
-    TurnCapacityInUse,
+    #[error("all available account profiles are temporarily penalized")]
+    AllPenalized { retry_at: i64 },
     #[error("selected account capacity is unknown")]
     CapacityUnknown(UnknownReason),
     #[error("no eligible account is available")]

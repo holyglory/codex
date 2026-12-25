@@ -40,8 +40,6 @@ async fn persistent_removal_rejects_reactivation_and_routes_assigned_threads_to_
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
             Some(&a.id),
-            /*max_accounts*/ 1,
-            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("route first turn")
@@ -73,8 +71,6 @@ async fn persistent_removal_rejects_reactivation_and_routes_assigned_threads_to_
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
             Some(&a.id),
-            /*max_accounts*/ 1,
-            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("route assigned thread")

@@ -9,10 +9,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use codex_account_registry::AccountHealthStore;
 use codex_account_registry::AccountId;
 use codex_account_registry::AccountRegistry;
 use codex_account_selection::ActiveUsage;
 use codex_account_selection::ReachedReason;
+use codex_protocol::ThreadId;
 use codex_protocol::protocol::RateLimitSnapshot;
 use serde::Deserialize;
 use serde::Serialize;
@@ -24,16 +26,18 @@ const ACTIVITY_DIRECTORY: &str = "account-turn-activity-v1";
 const TURN_FILE_PREFIX: &str = "turn-";
 const USAGE_FILE: &str = "usage.json";
 
-#[derive(Clone, Copy)]
-pub(super) struct TurnRoutingLimits {
-    pub(super) max_accounts: usize,
-    pub(super) usage_threshold_percent: u8,
+pub(super) struct ChatRouting {
+    pub(super) thread_id: ThreadId,
+    pub(super) parent: Option<ThreadId>,
+    pub(super) parent_assignment: Option<AccountId>,
+    pub(super) repository: Option<String>,
 }
 
 #[derive(Default)]
 pub(super) struct TurnActivity {
     pub(super) running: HashMap<AccountId, usize>,
-    pub(super) limited: HashSet<AccountId>,
+    pub(super) repository_accounts: HashSet<AccountId>,
+    pub(super) parent_account_id: Option<AccountId>,
     pub(super) usage: HashMap<AccountId, ActiveUsage>,
 }
 
@@ -79,7 +83,7 @@ impl SharedTurnAdmission {
         &self,
         registry: &AccountRegistry,
         now: i64,
-        threshold: u8,
+        chat: Option<&ChatRouting>,
         replacing_turn: Option<&TurnRegistration>,
     ) -> Result<TurnActivity, ProfileAuthRouterError> {
         let replacing_marker = replacing_turn.and_then(|turn| {
@@ -92,17 +96,28 @@ impl SharedTurnAdmission {
         let mut activity = TurnActivity::default();
         for account in &registry.accounts {
             let directory = self.directory.join(account.id.as_str());
-            let running = count_live_turns(&directory, replacing_marker.as_deref())
+            let running = live_turns(&directory, replacing_marker.as_deref())
                 .map_err(ProfileAuthRouterError::Authentication)?;
-            if running > 0 {
-                activity.running.insert(account.id.clone(), running);
+            if !running.is_empty() {
+                if let Some(chat) = chat
+                    && let Some(repository) = chat.repository.as_ref()
+                {
+                    for marker in running
+                        .iter()
+                        .flatten()
+                        .filter(|marker| marker.repository == *repository)
+                    {
+                        activity.repository_accounts.insert(account.id.clone());
+                        if chat.parent == Some(marker.thread_id) {
+                            activity.parent_account_id = Some(account.id.clone());
+                        }
+                    }
+                }
+                activity.running.insert(account.id.clone(), running.len());
                 if let Some(usage) = read_usage(&directory)
                     .map_err(ProfileAuthRouterError::Authentication)?
                     .and_then(|usage| usage.active_usage(now))
                 {
-                    if usage.used_percent >= f64::from(threshold) {
-                        activity.limited.insert(account.id.clone());
-                    }
                     activity.usage.insert(account.id.clone(), usage);
                 }
             }
@@ -113,11 +128,27 @@ impl SharedTurnAdmission {
     pub(super) fn register_turn(
         &self,
         mut lease: AccountLease,
+        chat: Option<&ChatRouting>,
     ) -> Result<AccountLease, ProfileAuthRouterError> {
         let directory = self.directory.join(lease.account_id.as_str());
         std::fs::create_dir_all(&directory).map_err(ProfileAuthRouterError::Authentication)?;
+        // The filename can be inspected even on platforms where an OS lock denies reads.
+        // Only opaque identifiers are permitted, never a path or remote.
+        let prefix = match chat {
+            Some(chat) => {
+                let repository = chat
+                    .repository
+                    .as_deref()
+                    .filter(|id| {
+                        id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    })
+                    .unwrap_or_default();
+                format!("{TURN_FILE_PREFIX}{}.{repository}.", chat.thread_id)
+            }
+            None => TURN_FILE_PREFIX.to_string(),
+        };
         let marker = tempfile::Builder::new()
-            .prefix(TURN_FILE_PREFIX)
+            .prefix(&prefix)
             .tempfile_in(directory)
             .map_err(ProfileAuthRouterError::Authentication)?;
         marker
@@ -153,13 +184,46 @@ impl SharedTurnAdmission {
     }
 }
 
-fn count_live_turns(directory: &Path, replacing_marker: Option<&Path>) -> io::Result<usize> {
+struct LiveTurn {
+    thread_id: ThreadId,
+    repository: String,
+}
+
+/// Every item represents a live OS-locked turn. Older markers count even without a thread ID.
+pub fn active_account_turns(home: &Path) -> io::Result<HashMap<AccountId, Vec<Option<ThreadId>>>> {
+    let admission = SharedTurnAdmission::lock(home).map_err(io::Error::other)?;
+    let mut active = HashMap::new();
+    for entry in std::fs::read_dir(&admission.directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(id) = entry.file_name().to_string_lossy().parse::<AccountId>() else {
+            continue;
+        };
+        let running = live_turns(&entry.path(), /*replacing_marker*/ None)?;
+        if !running.is_empty() {
+            let mut ids: Vec<_> = running
+                .into_iter()
+                .map(|marker| marker.map(|marker| marker.thread_id))
+                .collect();
+            ids.sort_unstable_by_key(|id| id.map(|id| id.to_string()));
+            active.insert(id, ids);
+        }
+    }
+    Ok(active)
+}
+
+fn live_turns(
+    directory: &Path,
+    replacing_marker: Option<&Path>,
+) -> io::Result<Vec<Option<LiveTurn>>> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let mut running = 0;
+    let mut running = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry
@@ -185,7 +249,22 @@ fn count_live_turns(directory: &Path, replacing_marker: Option<&Path>) -> io::Re
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             },
-            Err(std::fs::TryLockError::WouldBlock) => running += 1,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let name = entry.file_name();
+                let mut parts = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(TURN_FILE_PREFIX))
+                    .unwrap_or_default()
+                    .split('.');
+                let turn = parts
+                    .next()
+                    .and_then(|id| ThreadId::from_string(id).ok())
+                    .map(|thread_id| LiveTurn {
+                        thread_id,
+                        repository: parts.next().unwrap_or_default().to_owned(),
+                    });
+                running.push(turn);
+            }
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
     }
@@ -211,6 +290,8 @@ pub(super) struct TurnUsageObservation {
 
 #[derive(Deserialize, Serialize)]
 struct TurnUsageWindow {
+    #[serde(default)]
+    weekly: bool,
     used_percent: f64,
     resets_at: Option<i64>,
 }
@@ -225,10 +306,12 @@ impl TurnUsageObservation {
             .find(|snapshot| snapshot.limit_id.as_deref().is_none_or(|id| id == "codex"))?;
         let windows = [
             snapshot.primary.as_ref().map(|window| TurnUsageWindow {
+                weekly: window.window_minutes == Some(10_080),
                 used_percent: window.used_percent,
                 resets_at: window.resets_at,
             }),
             snapshot.secondary.as_ref().map(|window| TurnUsageWindow {
+                weekly: window.window_minutes == Some(10_080),
                 used_percent: window.used_percent,
                 resets_at: window.resets_at,
             }),
@@ -236,6 +319,7 @@ impl TurnUsageObservation {
                 .individual_limit
                 .as_ref()
                 .map(|window| TurnUsageWindow {
+                    weekly: false,
                     used_percent: f64::from(100_i32.saturating_sub(window.remaining_percent)),
                     resets_at: Some(window.resets_at),
                 }),
@@ -247,6 +331,19 @@ impl TurnUsageObservation {
             windows,
             limit_reached,
         })
+    }
+
+    pub(super) fn record_weekly(&self, home: &Path, account_id: &AccountId) {
+        if let Some(window) = self.windows.iter().flatten().find(|window| window.weekly)
+            && let Err(error) = AccountHealthStore::new(home).record_weekly(
+                account_id,
+                self.observed_at,
+                window.used_percent,
+                window.resets_at,
+            )
+        {
+            tracing::warn!(%error, "could not record weekly quota observation");
+        }
     }
 
     fn severity(&self) -> Option<(bool, f64)> {

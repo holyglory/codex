@@ -4,7 +4,7 @@ use pretty_assertions::assert_eq;
 #[cfg(unix)]
 #[tokio::test]
 #[serial(codex_auth_env)]
-async fn full_weeks_replace_a_busy_pool_before_retaining_a_saved_chat() {
+async fn fresh_saved_chats_keep_their_own_account_as_new_capacity_appears() {
     let home = tempdir().expect("home");
     let mut accounts = ["a", "b", "c", "d", "e", "ja-vr-ae", "peer", "backup"]
         .map(|alias| seed_chatgpt_account(home.path(), alias));
@@ -30,8 +30,6 @@ async fn full_weeks_replace_a_busy_pool_before_retaining_a_saved_chat() {
             .lease_for_turn_with_external_auth_and_assignment(
                 RouterExternalAuthState::default(),
                 Some(&account.id),
-                /*max_accounts*/ 5,
-                /*usage_threshold_percent*/ 90,
             )
             .await
             .expect("admit initial turn")
@@ -39,37 +37,31 @@ async fn full_weeks_replace_a_busy_pool_before_retaining_a_saved_chat() {
         assert_eq!(turn.account_id(), &account.id);
         turns.push(turn);
     }
-    let mut fresh = HashSet::from([accounts[5].id.clone(), accounts[6].id.clone()]);
+    for account in &accounts[5..] {
+        let mut weekly = limits(0.0);
+        let window = weekly.primary.as_mut().expect("primary");
+        window.window_minutes = Some(10_080);
+        window.resets_at = Some(now + 604_800);
+        shared
+            .record_rate_limits(account.id.clone(), now, vec![weekly])
+            .expect("full week");
+    }
     for account in &accounts[..2] {
         let next = shared
             .lease_for_turn_with_external_auth_and_probe_and_assignment(
                 RouterExternalAuthState::default(),
                 Some(&account.id),
-                /*max_accounts*/ 5,
-                /*usage_threshold_percent*/ 90,
-                |lease| {
-                    let id = lease.account_id().expect("probe");
-                    assert!(
-                        fresh.contains(id),
-                        "a known full week beats a worse priority"
-                    );
-                    let mut weekly = limits(0.0);
-                    let window = weekly.primary.as_mut().expect("primary");
-                    window.window_minutes = Some(10_080);
-                    window.resets_at = Some(Utc::now().timestamp() + 604_800);
-                    async move { Some(vec![weekly]) }
-                },
+                |_| async { panic!("saved account has confirmed capacity") },
             )
             .await
-            .expect("select from fresh profiles")
+            .expect("select saved profile")
             .expect("lease");
-        assert!(next.automatic_switched());
-        assert!(fresh.remove(next.account_id()));
+        assert!(!next.automatic_switched());
+        assert_eq!(next.account_id(), &account.id);
         turns.push(next);
     }
-    assert!(fresh.is_empty());
     let router = shared.require_router().await.expect("router");
-    assert_eq!(router.running_turn_counts().expect("counts").len(), 7);
+    assert_eq!(router.running_turn_counts().expect("counts").len(), 5);
 }
 
 #[cfg(unix)]
@@ -136,7 +128,7 @@ async fn selection_probe_compares_all_peers_then_rechecks_resets_on_the_next_tur
     assert!(first.automatic_switched());
     assert_eq!(
         *calls.lock().expect("calls"),
-        vec![earlier.id, later.id.clone(), lower.id]
+        vec![earlier.id, later.id.clone()]
     );
 
     shared.remove_rate_limits(&current.id);
@@ -180,8 +172,6 @@ async fn shared_usage_without_a_reset_expires_at_the_probe_horizon() {
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
             /*assigned_account_id*/ None,
-            /*max_accounts*/ 1,
-            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("first turn can start")
@@ -190,8 +180,6 @@ async fn shared_usage_without_a_reset_expires_at_the_probe_horizon() {
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
             /*assigned_account_id*/ None,
-            /*max_accounts*/ 1,
-            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("stale usage with no reset permits a second turn")
@@ -205,7 +193,7 @@ async fn shared_usage_without_a_reset_expires_at_the_probe_horizon() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial(codex_auth_env)]
-async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
+async fn actual_exhaustion_refreshes_the_next_tier_without_displacing_a_healthy_sibling() {
     let home = tempdir().expect("home");
     let mut busy = seed_chatgpt_account(home.path(), "busy");
     let next = seed_chatgpt_account(home.path(), "next");
@@ -241,8 +229,6 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
             /*assigned_account_id*/ None,
-            /*max_accounts*/ 2,
-            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("select highest priority")
@@ -251,8 +237,6 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
         .lease_for_turn_with_external_auth_and_assignment(
             RouterExternalAuthState::default(),
             Some(&lower.id),
-            /*max_accounts*/ 2,
-            /*usage_threshold_percent*/ 90,
         )
         .await
         .expect("select the assigned lower priority account")
@@ -260,13 +244,24 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
     assert_eq!(historical.account_id(), &lower.id);
     drop(historical);
 
+    let retained = shared
+        .lease_for_turn_with_external_auth_and_probe_and_assignment(
+            RouterExternalAuthState::default(),
+            Some(&busy.id),
+            |_| async { panic!("a healthy saved assignment needs no other probe") },
+        )
+        .await
+        .expect("retain busy")
+        .expect("busy lease");
+    assert_eq!(retained.account_id(), first.account_id());
+    shared
+        .record_usage_limit_rejection(busy.id.clone(), observed_at, limits(100.0))
+        .expect("exhaust busy account");
     let next_id = next.id.clone();
     let second = shared
         .lease_for_turn_with_external_auth_and_probe_and_assignment(
             RouterExternalAuthState::default(),
             Some(&busy.id),
-            /*max_accounts*/ 2,
-            /*usage_threshold_percent*/ 90,
             move |lease| {
                 assert_eq!(lease.account_id(), Some(&next_id));
                 async { Some(vec![limits(10.0)]) }
@@ -283,12 +278,10 @@ async fn threshold_blocked_priority_tier_refreshes_the_next_viable_tier() {
         .lease_for_turn_with_external_auth_and_probe_and_assignment(
             RouterExternalAuthState::default(),
             Some(&lower.id),
-            /*max_accounts*/ 2,
-            /*usage_threshold_percent*/ 90,
             |_| async { panic!("both allowed profiles have fresh capacity observations") },
         )
         .await
-        .expect("retain the highest eligible priority despite a lower assignment")
+        .expect("retain the healthy lower priority assignment")
         .expect("third lease");
-    assert_eq!(third.account_id(), &next.id);
+    assert_eq!(third.account_id(), &lower.id);
 }

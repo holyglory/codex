@@ -35,12 +35,15 @@ mod removal;
 mod selection_probe;
 mod turn_admission;
 
+pub use self::capacity_penalty::AccountPenalty;
 use self::capacity_penalty::CapacityPenaltyStore;
 pub use self::capacity_penalty::ModelCapacityObservation;
 pub use self::capacity_penalty::ModelCapacityOutcome;
+pub use self::capacity_penalty::account_penalties;
 use self::turn_admission::SharedTurnAdmission;
 use self::turn_admission::TurnRegistration;
 use self::turn_admission::TurnUsageObservation;
+pub use self::turn_admission::active_account_turns;
 
 use super::ProfileAuthStorage;
 use super::migrate_legacy_auth_if_needed;
@@ -164,6 +167,15 @@ impl From<RegistryStoreError> for ProfileAuthRouterError {
 }
 
 impl ProfileAuthRouterError {
+    /// Only a live penalty on an otherwise available account can defer a turn.
+    pub fn penalty_retry_at(&self) -> Option<i64> {
+        if let Self::Selection(SelectionError::AllPenalized { retry_at }) = self {
+            Some(*retry_at)
+        } else {
+            None
+        }
+    }
+
     pub fn safe_message(&self) -> String {
         match self {
             Self::Selection(SelectionError::CapacityUnknown(UnknownReason::Stale))
@@ -180,7 +192,6 @@ impl ProfileAuthRouterError {
             Self::Selection(SelectionError::LimitReached(_)) => {
                 "selected account has reached its limit".to_string()
             }
-            Self::Selection(error @ SelectionError::TurnCapacityInUse) => error.to_string(),
             error => error.to_string(),
         }
     }
@@ -232,6 +243,8 @@ pub struct SharedProfileAuthRouter {
     inner: Arc<SharedRouterInner>,
     // Per-call selection hint. Never change the model used by another concurrent turn.
     model: Option<Arc<str>>,
+    chat: Option<Arc<turn_admission::ChatRouting>>,
+    defer_penalty_wait: bool,
 }
 
 impl fmt::Debug for SharedProfileAuthRouter {
@@ -244,6 +257,8 @@ impl SharedProfileAuthRouter {
     pub fn new(auth_config: AuthConfig) -> Self {
         Self {
             model: None,
+            chat: None,
+            defer_penalty_wait: false,
             inner: Arc::new(SharedRouterInner {
                 capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
                 auth_config,
@@ -265,6 +280,8 @@ impl SharedProfileAuthRouter {
     ) -> Self {
         Self {
             model: None,
+            chat: None,
+            defer_penalty_wait: false,
             inner: Arc::new(SharedRouterInner {
                 capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
                 auth_config,
@@ -287,6 +304,8 @@ impl SharedProfileAuthRouter {
     ) -> Self {
         Self {
             model: None,
+            chat: None,
+            defer_penalty_wait: false,
             inner: Arc::new(SharedRouterInner {
                 capacity_penalties: CapacityPenaltyStore::new(&auth_config.codex_home),
                 auth_config,
@@ -450,42 +469,47 @@ impl SharedProfileAuthRouter {
         &self,
         external_auth: RouterExternalAuthState,
     ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
-        self.lease_using_cached_capacity(external_auth, None, None)
-            .await
-    }
-
-    /// Acquires a turn lease while preferring the chat's automatic assignment and applying
-    /// the configured account-pool and usage-threshold limits.
-    pub async fn lease_for_turn_with_external_auth_and_assignment(
-        &self,
-        external_auth: RouterExternalAuthState,
-        assigned_account_id: Option<&AccountId>,
-        max_accounts: usize,
-        usage_threshold_percent: u8,
-    ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
         self.lease_using_cached_capacity(
             external_auth,
-            assigned_account_id,
-            Some(turn_admission::TurnRoutingLimits {
-                max_accounts,
-                usage_threshold_percent,
-            }),
+            None,
+            selection_probe::SelectionStateDisposition::Commit,
         )
         .await
     }
 
-    /// Records a provider model-capacity result for one chat and account.
+    /// Admit a running turn using cached limits and the chat's current assignment.
+    pub async fn lease_for_turn_with_external_auth_and_assignment(
+        &self,
+        external_auth: RouterExternalAuthState,
+        assigned_account_id: Option<&AccountId>,
+    ) -> Result<Option<AccountLease>, ProfileAuthRouterError> {
+        self.lease_using_cached_capacity(
+            external_auth,
+            assigned_account_id,
+            selection_probe::SelectionStateDisposition::Register,
+        )
+        .await
+    }
+
+    /// Record an account-wide signal from a provider response or an independent diagnostic.
     pub fn record_model_capacity_outcome(
         &self,
-        thread_id: codex_protocol::ThreadId,
         account_id: &AccountId,
         outcome: ModelCapacityOutcome,
         now: i64,
     ) -> Result<ModelCapacityObservation, ProfileAuthRouterError> {
         self.inner
             .capacity_penalties
-            .record(thread_id, account_id, outcome, now)
+            .record(account_id, outcome, now)
             .map_err(ProfileAuthRouterError::Authentication)
+    }
+
+    /// Only confirmed included allowance can fund a background diagnostic.
+    pub fn has_available_quota(&self, account_id: &AccountId, now: i64) -> bool {
+        self.inner
+            .limit_cache
+            .lock()
+            .is_ok_and(|cache| cache.has_available_quota(account_id, now, MAX_LIMIT_AGE_SECONDS))
     }
 
     pub fn record_rate_limits(
@@ -527,7 +551,7 @@ impl SharedProfileAuthRouter {
             &updated,
             Ok(_) | Err(LimitCacheError::ConflictingObservation)
         ) {
-            // Even an unordered stream conflict can raise the shared usage threshold.
+            // A same-second conflict can still establish exhaustion in another process.
             self.share_turn_usage(&account_id, usage);
         }
         updated
@@ -535,6 +559,7 @@ impl SharedProfileAuthRouter {
 
     fn share_turn_usage(&self, account_id: &AccountId, usage: Option<TurnUsageObservation>) {
         if let Some(usage) = usage {
+            usage.record_weekly(&self.inner.auth_config.codex_home, account_id);
             let result = SharedTurnAdmission::lock(&self.inner.auth_config.codex_home).and_then(
                 |admission| {
                     admission
@@ -683,7 +708,7 @@ impl AuthManagerLease {
     pub fn automatically_selected(&self) -> bool {
         self._account_lease
             .as_ref()
-            .is_some_and(|lease| matches!(lease.selection, ProfileSelection::Automatic { .. }))
+            .is_some_and(AccountLease::automatically_selected)
     }
 
     /// Releases the running-turn slot once execution ends, even if a tool retains credentials.
@@ -739,6 +764,10 @@ impl AccountLease {
 
     pub fn auth_manager(&self) -> &Arc<AuthManager> {
         &self.auth_manager
+    }
+
+    pub fn automatically_selected(&self) -> bool {
+        matches!(self.selection, ProfileSelection::Automatic { .. })
     }
 
     pub fn automatic_switched(&self) -> bool {
@@ -1142,7 +1171,7 @@ impl ProfileAuthRouter {
             .activity(
                 &registry,
                 Utc::now().timestamp(),
-                /*threshold*/ 90,
+                /*chat*/ None,
                 /*replacing_turn*/ None,
             )?
             .running)

@@ -39,6 +39,17 @@ fn automatic_credits_follow_included_allowance_within_each_priority() {
         )
         .expect("select known capacity")
     };
+    let reassigned = select_account_with_constraints(
+        &registry,
+        &cache,
+        request(Some(&credit.id), /*pinned*/ None, &authenticated),
+        SelectionConstraints {
+            assigned_account_id: Some(&credit.id),
+            ..Default::default()
+        },
+    )
+    .expect("included allowance still available in this priority tier");
+    assert_eq!(reassigned.account_id, peer.id);
     assert_eq!(choose(&registry, &cache).account_id, peer.id);
     cache
         .update(
@@ -224,9 +235,11 @@ fn credit_permission_preserves_manual_and_pinned_limit_checks() {
     let mut account = account("credit", /*priority*/ 1_000);
     account.credit_usage_enabled = true;
     let authenticated = HashSet::from([account.id.clone()]);
-    let mut registry = AccountRegistry::default();
-    registry.accounts = vec![account.clone()];
-    registry.default_account_id = Some(account.id.clone());
+    let mut registry = AccountRegistry {
+        accounts: vec![account.clone()],
+        default_account_id: Some(account.id.clone()),
+        ..Default::default()
+    };
     let mut cache = AccountLimitCache::default();
     cache
         .update(
