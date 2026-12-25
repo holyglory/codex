@@ -377,6 +377,11 @@ async fn schedule_startup_prewarm_inner(
         .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
         .await;
     let mut client_session = startup_turn_context.model_client(&session)?.new_session();
+    // Even generate=false can send restored history. Leave an unchecked profile
+    // cold. The real turn owns the first-use check and any resulting failover.
+    if !startup_turn_context.permits_account_prewarm() {
+        return Ok(client_session);
+    }
     let websocket_ready = client_session.is_websocket_prewarmed().await;
     // Count the decision before preparation can fail; fresh clients also need prewarm.
     session.services.session_telemetry.counter(

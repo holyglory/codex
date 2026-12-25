@@ -389,6 +389,18 @@ async fn run_remote_compaction_request_v2(
     let interrupt_request = step_context.turn_cancellation.child_token();
     let interrupt_at_boundary = SamplingInterrupt::enabled(turn_context);
     loop {
+        if let Some(next) = sess
+            .check_compaction_account(&step_context, compaction_metadata, &response_progress)
+            .await?
+        {
+            retry_state.reset_for_account_switch();
+            response_progress = ResponseProgress::default();
+            **client_session = next.model_client(sess)?.new_session();
+            step_context = Arc::new(StepContext {
+                turn: next,
+                ..step_context.as_ref().clone()
+            });
+        }
         let turn_context = &step_context.turn;
         let settings = &step_context.settings;
         let cancellation = &step_context.turn_cancellation;

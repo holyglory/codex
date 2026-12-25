@@ -176,15 +176,17 @@ pub struct RolloutTraceToml {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AccountRoutingToml {
-    /// Number of top-ranked eligible profiles considered for each automatic turn.
-    /// A main reset at least 6d 23h 59m away outranks ordinary priority. At equal priority,
-    /// later resets rank first. Running turns keep their existing accounts.
+    /// Check managed Astra accounts with an independent empty-WAV request. Defaults to true.
+    pub wav_diagnostic: Option<bool>,
+    /// Penalize one overloaded request when the suggested retry delay exceeds this many seconds.
+    /// Defaults to 100. A missing retry delay never triggers this penalty.
+    pub overload_retry_threshold_seconds: Option<u64>,
+    /// How long to exclude a profile after a qualifying overload. Defaults to one hour.
     #[schemars(range(min = 1))]
+    pub overload_penalty_seconds: Option<NonZeroU64>,
+    /// Ignored. All eligible managed profiles participate in selection.
     pub max_accounts: Option<NonZeroUsize>,
-    /// Automatic routing avoids busy accounts at or above this usage percentage.
-    /// If all eligible accounts are busy at that level, it prefers the one with
-    /// the most quota remaining among equally penalized accounts.
-    #[schemars(range(min = 0, max = 100))]
+    /// Ignored. A chat may use its account until actual quota exhaustion.
     pub usage_threshold_percent: Option<u8>,
 }
 

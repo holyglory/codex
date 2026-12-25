@@ -463,7 +463,7 @@ impl Session {
         let storage_originator = AuthStorageOriginator::from_client_name(&turn_context.originator);
         let span_link = codex_otel::SpanLink::capture(&task_span);
         let task_future = async move {
-            let ctx_for_finish = Arc::clone(&ctx);
+            let mut ctx_for_finish = Arc::clone(&ctx);
             let mut _tool_result_capture = None;
             let mut task_result = async {
                 let input = match host_admission {
@@ -475,6 +475,15 @@ impl Session {
                         &task_cancellation_token,
                     ).await?,
                     None => task_input,
+                };
+                let (ctx, input) = if ctx.awaiting_account_admission() {
+                    let admitted = admission::admit_account(
+                        &session, &ctx, task_kind, input, &task_cancellation_token,
+                    ).await?;
+                    ctx_for_finish = Arc::clone(&admitted.0);
+                    admitted
+                } else {
+                    (ctx, input)
                 };
                 if task_kind == TaskKind::Regular
                     && session.services.executed_tool_calls.captures_result_bodies()

@@ -79,6 +79,7 @@ async fn rejected_profiles_survive_same_turn_reentry_and_authentication_forks() 
         TurnAuth {
             lease: Some(AuthManagerLease::profile(lease)),
             error: None,
+            pending: false,
         },
     );
     session
@@ -99,6 +100,27 @@ async fn rejected_profiles_survive_same_turn_reentry_and_authentication_forks() 
         &accounts[0].id
     );
 
+    // CLI inspection uses the actual saved assignment, ignoring transient files and links.
+    let mut persistent = (*initial.config).clone();
+    persistent.ephemeral = false;
+    session
+        .save_thread_account_assignment(&persistent, /*previous*/ None, &accounts[0].id)
+        .await?;
+    let assignments = home.path().join("thread-account-assignments");
+    std::fs::write(
+        assignments.join(ThreadId::new().to_string()),
+        b"not an account",
+    )?;
+    std::fs::write(assignments.join(".temporary"), accounts[0].id.as_str())?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        assignments.join(session.thread_id().to_string()),
+        assignments.join(ThreadId::new().to_string()),
+    )?;
+    assert_eq!(
+        assigned_account_threads(home.path())?,
+        std::collections::HashMap::from([(accounts[0].id.clone(), vec![session.thread_id()])])
+    );
     let loaded_router = router.require_router().await?;
     let unavailable = store.registry_path().with_extension("unavailable");
     std::fs::rename(store.registry_path(), &unavailable)?;
@@ -126,6 +148,17 @@ async fn rejected_profiles_survive_same_turn_reentry_and_authentication_forks() 
             initial.client_turn_id.as_deref(),
             initial.history_sequence_at_start,
         )
+    );
+    session
+        .save_thread_account_assignment(&persistent, Some(&accounts[0].id), &accounts[1].id)
+        .await?;
+    // A deferred admission and the subsequent publication can both save the same assignment.
+    session
+        .save_thread_account_assignment(&persistent, /*previous*/ None, &accounts[1].id)
+        .await?;
+    assert_eq!(
+        assigned_account_threads(home.path())?,
+        std::collections::HashMap::from([(accounts[1].id.clone(), vec![session.thread_id()])])
     );
     // Both profiles still have available cached capacity. Only this logical turn's rejection
     // history prevents returning to A when B rejects after the sampling loop is entered again.

@@ -3,7 +3,7 @@
 use super::session::Session;
 use super::step_context::StepContext;
 use super::turn_context::TurnContext;
-use crate::client::LongCapacityRejections;
+use crate::client::CapacityFailover;
 use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::AstraRejection;
@@ -49,18 +49,18 @@ impl Session {
             };
         let model_rejected =
             can_switch && self.record_model_access_rejection(turn, sending_account, model, error);
-        let streak = request_store.get_or_init(LongCapacityRejections::default);
+        let signal = request_store.get_or_init(CapacityFailover::default);
         let rejected = match error.details() {
             CodexErrorDetails::UsageLimitReached(limit) => {
-                streak.reset();
+                signal.reset();
                 self.record_usage_limit_rejection(
                     turn, limit, /*unaccepted_sampling_account*/ None,
                 )
                 .await
             }
-            CodexErrorDetails::ServerOverloaded => streak.reached_threshold(),
+            CodexErrorDetails::ServerOverloaded => signal.reached_threshold(),
             _ if reasoning_rejected => {
-                streak.reset();
+                signal.reset();
                 self.record_astra_rejection(
                     turn,
                     sending_account,
@@ -69,7 +69,7 @@ impl Session {
                 .await
             }
             _ => {
-                streak.reset();
+                signal.reset();
                 model_rejected
             }
         };
@@ -91,7 +91,83 @@ impl Session {
         {
             return Ok(None);
         }
-        let Some(next) = Box::pin(self.failover_turn_auth(turn, model)).await else {
+        let Some(next) = self
+            .transfer_compaction_account(step, model, previous)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if matches!(error.details(), CodexErrorDetails::ServerOverloaded)
+            && matches!(
+                metadata.phase(),
+                CompactionPhase::PreTurn | CompactionPhase::MidTurn
+            )
+        {
+            let lease = turn.extension_data.get::<AuthManagerLease>();
+            self.record_account_turn_outcome(
+                turn,
+                lease.as_deref().and_then(AuthManagerLease::account_id),
+                AccountTurnOutcome::ServerOverloaded,
+            )
+            .await;
+        }
+        signal.reset();
+        Ok(Some(next))
+    }
+
+    pub(crate) async fn check_compaction_account(
+        &self,
+        step: &StepContext,
+        metadata: CompactionTurnMetadata,
+        progress: &ResponseProgress,
+    ) -> Result<Option<Arc<TurnContext>>> {
+        if !matches!(metadata.trigger(), CompactionTrigger::Auto)
+            || !matches!(
+                metadata.phase(),
+                CompactionPhase::PreTurn | CompactionPhase::MidTurn | CompactionPhase::PostTurn
+            )
+        {
+            return Ok(None);
+        }
+        let model = match metadata.implementation() {
+            CompactionImplementation::Responses => &step.turn.model_info().slug,
+            CompactionImplementation::ResponsesCompactionV2 => &step.settings.model_info.slug,
+        };
+        if !self.turn_account_penalized(&step.turn, model)? {
+            return Ok(None);
+        }
+        if progress.output_started() {
+            return Err(CodexErr::Fatal(
+                "Account became unavailable during compaction. Retry the turn.".into(),
+            ));
+        }
+        let previous = self
+            .turn_context_for_sub_id(&step.turn.sub_id)
+            .await
+            .ok_or(CodexErr::TurnAborted)?;
+        let replacement = self
+            .transfer_compaction_account(step, model, previous)
+            .await?;
+        if replacement.is_none() {
+            return Err(CodexErr::Fatal(
+                "No eligible account for compaction. Retry the turn.".into(),
+            ));
+        }
+        Ok(replacement)
+    }
+
+    async fn transfer_compaction_account(
+        &self,
+        step: &StepContext,
+        model: &str,
+        previous: Arc<TurnContext>,
+    ) -> Result<Option<Arc<TurnContext>>> {
+        let turn = &step.turn;
+        let Some(next) = (tokio::select! {
+            biased;
+            _ = step.turn_cancellation.cancelled() => return Err(CodexErr::TurnAborted),
+            next = Box::pin(self.failover_turn_auth(turn, model)) => next,
+        }) else {
             return Ok(None);
         };
         let next = Arc::new(next);
@@ -108,21 +184,6 @@ impl Session {
         };
         self.publish_failover_turn_auth(&previous, &authority)
             .await?;
-        if matches!(error.details(), CodexErrorDetails::ServerOverloaded)
-            && matches!(
-                metadata.phase(),
-                CompactionPhase::PreTurn | CompactionPhase::MidTurn
-            )
-        {
-            let lease = turn.extension_data.get::<AuthManagerLease>();
-            self.record_account_turn_outcome(
-                turn,
-                lease.as_deref().and_then(AuthManagerLease::account_id),
-                AccountTurnOutcome::ServerOverloaded,
-            )
-            .await;
-        }
-        streak.reset();
         Ok(Some(next))
     }
 

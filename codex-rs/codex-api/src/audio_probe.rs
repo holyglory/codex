@@ -1,55 +1,38 @@
-//! Identifies a rejection of the synthetic input on one generation request.
-//! Keep only its position and whether a recording could make the error ambiguous.
-
+//! Classify only the isolated, empty-WAV check. Never interpret a user's audio
+//! validation error as evidence about an account.
 use crate::ApiError;
+use crate::ResponsesObserver;
+use crate::ResponsesOutcome;
 use crate::TransportError;
-use codex_protocol::models::AudioReference;
-use codex_protocol::models::ContentItem;
-use codex_protocol::models::ResponseItem;
 use http::StatusCode;
 use serde_json::Value;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 
-pub struct AudioProbe {
-    index: Option<usize>,
-    only_audio: bool,
-    rejected: AtomicBool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioProbeResult {
+    TooShort,
+    Unsupported,
+}
+
+#[derive(Default)]
+pub struct AudioProbe(OnceLock<AudioProbeResult>);
+
+impl ResponsesObserver for AudioProbe {
+    fn observe(&self, _outcome: ResponsesOutcome) {}
+
+    fn audio_probe(&self) -> Option<&Self> {
+        Some(self)
+    }
 }
 
 impl AudioProbe {
-    /// The caller appended one standalone message to the final, possibly incremental
-    /// input. Look for competing audio in the full prompt before this addition.
-    pub fn from_input(input: &[ResponseItem], full_input: &[ResponseItem]) -> Self {
-        let index = input.split_last().and_then(|(item, before)| {
-            let ResponseItem::Message { role, content, .. } = item else {
-                return None;
-            };
-            (role == "user"
-                && matches!(
-                    content.as_slice(),
-                    [ContentItem::InputAudio {
-                        audio: AudioReference::Inline { .. }
-                    }]
-                ))
-            .then_some(before.len())
-        });
-        Self {
-            index,
-            only_audio: !full_input
-                .iter()
-                .any(|item| item.audio_parts().next().is_some()),
-            rejected: AtomicBool::new(false),
-        }
-    }
-
-    pub fn rejected(&self) -> bool {
-        self.rejected.load(Ordering::Relaxed)
+    pub fn result(&self) -> Option<AudioProbeResult> {
+        self.0.get().copied()
     }
 
     pub(crate) fn http_rejection(&self, error: &ApiError) -> Option<ApiError> {
         let ApiError::Transport(TransportError::Http {
-            status: StatusCode::BAD_REQUEST,
+            status: StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY,
             body: Some(body),
             ..
         }) = error
@@ -61,32 +44,12 @@ impl AudioProbe {
     }
 
     pub(crate) fn rejection(&self, error: &Value) -> Option<ApiError> {
-        let index = self.index?;
-        if error.get("code")?.as_str()? != "invalid_value" {
-            return None;
-        }
-        // A provider can name the entire input instead of the rejected part. In
-        // that case require the same unambiguous audio error as an omitted path.
-        let param = match error.get("param") {
-            Some(Value::String(path)) if matches!(path.as_str(), "input" | "response.input") => {
-                None
+        let result = match error.get("code")?.as_str()? {
+            "audio_too_short" => AudioProbeResult::TooShort,
+            "unsupported_audio" | "unsupported_audio_input" | "audio_input_not_supported" => {
+                AudioProbeResult::Unsupported
             }
-            Some(Value::Array(path)) if matches!(path.as_slice(), [key] if key == "input") => None,
-            param => param,
-        };
-        let matches = match param {
-            Some(Value::String(path)) => {
-                let path = path.strip_prefix("response.").unwrap_or(path);
-                path.strip_prefix(&format!("input[{index}].content[0]"))
-                    .or_else(|| path.strip_prefix(&format!("input.{index}.content.0")))
-                    .is_some_and(|field| matches!(field, "" | ".type" | ".audio_url"))
-            }
-            Some(Value::Array(path)) => matches!(path.as_slice(),
-                [input, position, content, part, field @ ..]
-                    if input == "input" && position.as_u64() == u64::try_from(index).ok()
-                        && content == "content" && part.as_u64() == Some(0)
-                        && (field.is_empty() || matches!(field, [key] if key == "type" || key == "audio_url"))),
-            None | Some(Value::Null) if self.only_audio => {
+            "invalid_value" | "unsupported_value" | "invalid_request_error" => {
                 let message = error.get("message")?.as_str()?.to_ascii_lowercase();
                 // A list of supported values can mention audio while rejecting an image.
                 let invalid = message
@@ -105,20 +68,21 @@ impl AudioProbe {
                 ]
                 .into_iter()
                 .any(|phrase| invalid.contains(phrase));
-                (audio_input && (unsupported || invalid.contains("invalid value")))
-                    || (unsupported
+                if !(audio_input && (unsupported || invalid.contains("invalid value"))
+                    || unsupported
                         && words.any(|word| word == "audio")
                         && !invalid.contains("output")
                         && !invalid.contains("format"))
+                {
+                    return None;
+                }
+                AudioProbeResult::Unsupported
             }
-            _ => false,
+            _ => return None,
         };
-        if !matches {
-            return None;
-        }
-        self.rejected.store(true, Ordering::Relaxed);
+        let _ = self.0.set(result);
         Some(ApiError::InvalidRequest {
-            message: "The provider rejected the Astra audio check (invalid_value).".to_owned(),
+            message: "The provider responded to the Astra audio diagnostic.".to_owned(),
         })
     }
 }

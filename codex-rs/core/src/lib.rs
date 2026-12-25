@@ -217,6 +217,8 @@ pub use thread_spawn::ThreadSpawnResult;
 pub(crate) mod web_search;
 pub(crate) mod windows_sandbox_read_grants;
 pub use agent::control::ThreadEvictionOutcome;
+pub use session::account_health::run_account_health_monitor;
+pub use session::account_routing::assigned_account_threads;
 pub use session::account_routing::router_external_auth_state;
 pub use thread_manager::AgentTreeShutdown;
 pub use thread_manager::AgentTreeShutdownFailure;

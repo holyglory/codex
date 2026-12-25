@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::client::LongCapacityRejections;
+use crate::client::CapacityFailover;
 use crate::client::ModelClientSession;
 use crate::client_common::ResponseEvent;
 use crate::context::ContentFilterGuidance;
@@ -112,6 +112,8 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
 }
 
 pub(crate) struct ResponsesStreamRetryState {
+    /// A replacement selected at a dispatch boundary, before generating any output.
+    pub(crate) replacement: Option<Arc<TurnContext>>,
     pub(crate) request_store: Arc<codex_extension_api::ExtensionData>,
     retries: u64,
     connection_retries: u64,
@@ -119,7 +121,6 @@ pub(crate) struct ResponsesStreamRetryState {
 }
 
 pub(crate) enum AstraRejection {
-    AudioProbe,
     DisabledReasoning,
     MissingBufferingMarker,
 }
@@ -127,13 +128,6 @@ pub(crate) enum AstraRejection {
 impl ResponsesStreamRetryState {
     pub(crate) fn astra_rejection(&self, error: &CodexErr, model: &str) -> Option<AstraRejection> {
         if matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
-            && self
-                .request_store
-                .get::<codex_api::AudioProbe>()
-                .is_some_and(|probe| probe.rejected())
-        {
-            Some(AstraRejection::AudioProbe)
-        } else if matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
             && self
                 .request_store
                 .get::<codex_api::AstraBuffering>()
@@ -148,25 +142,22 @@ impl ResponsesStreamRetryState {
     }
 
     pub(crate) fn capacity_failover_requested(&self, error: &CodexErr) -> bool {
-        let streak = self
-            .request_store
-            .get_or_init(LongCapacityRejections::default);
+        let signal = self.request_store.get_or_init(CapacityFailover::default);
         if matches!(error.details(), CodexErrorDetails::ServerOverloaded) {
-            streak.reached_threshold()
+            signal.reached_threshold()
         } else {
-            streak.reset();
+            signal.reset();
             false
         }
     }
 
     pub(crate) fn reset_for_account_switch(&mut self) {
         self.request_store.remove::<codex_api::AstraBuffering>();
-        self.request_store.remove::<codex_api::AudioProbe>();
         self.retries = 0;
         self.connection_retries = 0;
         self.connection_retry_delay = INITIAL_CONNECTION_RETRY_DELAY;
         self.request_store
-            .get_or_init(LongCapacityRejections::default)
+            .get_or_init(CapacityFailover::default)
             .reset();
     }
 }
@@ -174,6 +165,7 @@ impl ResponsesStreamRetryState {
 impl Default for ResponsesStreamRetryState {
     fn default() -> Self {
         Self {
+            replacement: None,
             request_store: Arc::new(codex_extension_api::ExtensionData::new("model_retry_chain")),
             retries: 0,
             connection_retries: 0,

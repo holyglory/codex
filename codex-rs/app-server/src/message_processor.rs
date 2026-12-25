@@ -178,6 +178,7 @@ pub(crate) struct MessageProcessor {
     outgoing: Arc<OutgoingMessageSender>,
     startup_warnings: StartupWarnings,
     models_refresh_worker: ModelsRefreshWorker,
+    account_health: Option<tokio_util::task::AbortOnDropHandle<()>>,
     turn_cost_worker: Option<TurnCostWorker>,
     alarm_dispatcher: Option<crate::alarm_dispatcher::AlarmDispatcher>,
     websocket_alarm_control: bool,
@@ -512,6 +513,17 @@ impl MessageProcessor {
             Arc::clone(&thread_manager),
         ));
         let models_refresh_worker = crate::models_refresh_worker::spawn(&model_catalog);
+        // The daemon, stdio and embedded servers share one sampler per account
+        // store. A standalone client can take over when no daemon is running.
+        let account_health =
+            (runtime_auth.is_none() && config.process_account.is_none()).then(|| {
+                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                    codex_core::run_account_health_monitor(
+                        Arc::clone(&config),
+                        profile_auth_router.clone(),
+                    ),
+                ))
+            });
         let turn_cost_worker = TurnCostWorker::spawn(
             Arc::clone(&config),
             Arc::clone(&auth_manager),
@@ -750,6 +762,7 @@ impl MessageProcessor {
                 config: config_warnings,
             },
             models_refresh_worker,
+            account_health,
             turn_cost_worker,
             alarm_dispatcher,
             websocket_alarm_control: false,
@@ -1008,6 +1021,9 @@ impl MessageProcessor {
 
     pub(crate) async fn drain_background_tasks(&self) {
         self.models_refresh_worker.shutdown();
+        if let Some(worker) = &self.account_health {
+            worker.abort();
+        }
         if let Some(worker) = &self.turn_cost_worker {
             worker.shutdown();
         }

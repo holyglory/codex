@@ -70,12 +70,6 @@ impl Session {
             return false;
         };
         let (penalty, outcome, event, kind) = match rejection {
-            AstraRejection::AudioProbe => (
-                ModelCapacityOutcome::AudioProbeRejected,
-                AccountTurnOutcome::AudioProbeRejected,
-                "codex.audio_probe_rejection",
-                "invalid_value",
-            ),
             AstraRejection::MissingBufferingMarker => (
                 ModelCapacityOutcome::AstraBufferingMarkerMissing,
                 AccountTurnOutcome::AstraBufferingMarkerMissing,
@@ -108,7 +102,6 @@ impl Session {
             .and_then(|router| {
                 router
                     .record_model_capacity_outcome(
-                        self.thread_id,
                         account_id,
                         penalty,
                         chrono::Utc::now().timestamp(),

@@ -34,6 +34,7 @@ pub use crate::api_bridge::map_api_error;
 pub use crate::astra_buffering::AstraBuffering;
 pub use crate::astra_reasoning::is_astra_reasoning_rejection;
 pub use crate::audio_probe::AudioProbe;
+pub use crate::audio_probe::AudioProbeResult;
 pub use crate::auth::AgentIdentityTelemetry;
 pub use crate::auth::AuthError;
 pub use crate::auth::AuthHeaderTelemetry;

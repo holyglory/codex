@@ -11,6 +11,7 @@ use codex_login::AuthOwner;
 use codex_login::CodexAuth;
 use codex_login::RouterExternalAuthState;
 use codex_login::SharedProfileAuthRouter;
+use codex_protocol::ThreadId;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::error::ADD_CREDITS_LIMIT_PROMO;
 use codex_protocol::error::CodexErr;
@@ -21,19 +22,50 @@ use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::RateLimitWindow;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 mod model_access;
 mod thread_assignment;
 
 pub(crate) use model_access::is_model_access_rejection;
+pub use thread_assignment::assigned_account_threads;
 
 const WEEKLY_WINDOW_MINUTES: u16 = 7 * 24 * 60;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AdmissionWait {
+    Defer,
+    Wait,
+}
 
 #[derive(Default)]
 pub(super) struct TurnAuth {
     pub(super) lease: Option<AuthManagerLease>,
     error: Option<String>,
+    pending: bool,
+}
+
+impl TurnAuth {
+    pub(super) fn awaiting_admission() -> Self {
+        Self {
+            lease: None,
+            error: Some("Account selection is still pending".to_string()),
+            pending: true,
+        }
+    }
+
+    pub(super) fn is_awaiting_admission(&self) -> bool {
+        self.pending
+    }
+
+    pub(super) fn into_result(self) -> Result<Option<AuthManagerLease>> {
+        match self.error {
+            Some(error) => Err(CodexErr::Fatal(error)),
+            None => Ok(self.lease),
+        }
+    }
 }
 
 struct TurnModelClient {
@@ -43,7 +75,19 @@ struct TurnModelClient {
 }
 
 #[derive(Default)]
-struct RejectedProfiles(tokio::sync::Mutex<HashSet<AccountId>>);
+struct RejectedProfiles {
+    profiles: std::sync::Mutex<HashSet<AccountId>>,
+    replacing: AtomicBool,
+}
+
+// A dropped probe or cancelled cooldown leaves the previous assignment usable for another attempt.
+struct Replacement<'a>(&'a AtomicBool);
+
+impl Drop for Replacement<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 enum ProfileUsageLimit<'a> {
     Codex,
@@ -426,10 +470,76 @@ impl Session {
             && eligible().await
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "only one caller may transfer the turn's admission slot, and competing callers use try_lock"
-    )]
+    async fn chat_router(
+        &self,
+        router: &SharedProfileAuthRouter,
+        config: &Config,
+        model: &str,
+        parent_thread_id: Option<ThreadId>,
+    ) -> SharedProfileAuthRouter {
+        let repository = crate::usage_identity::repository_id(config.cwd.as_path());
+        // A host can start or resume a child with its own local session. Look up the
+        // declared parent in this manager and verify the account registry and Git
+        // repository. A live turn marker takes precedence over an idle assignment.
+        let parent_assignment = if let Some(parent_id) = parent_thread_id
+            && parent_id != self.thread_id()
+            && repository.is_some()
+            && let Ok(manager) = self.services.local_agent_runtime.upgrade()
+            && let Ok(parent) = manager.get_thread(parent_id).await
+        {
+            let parent_config = parent.config().await;
+            let environments = parent.session.services.turn_environments.snapshot_now();
+            let cwd = environments.single_local_environment_cwd();
+            if parent_config.codex_home == config.codex_home
+                && cwd
+                    .as_ref()
+                    .and_then(|cwd| crate::usage_identity::repository_id(cwd.as_path()))
+                    == repository
+            {
+                parent
+                    .session
+                    .thread_account_assignment(&parent_config)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        router.for_model(model).for_chat(
+            self.thread_id(),
+            parent_thread_id,
+            repository,
+            parent_assignment,
+        )
+    }
+
+    pub(super) fn turn_account_penalized(&self, turn: &TurnContext, model: &str) -> Result<bool> {
+        let Some(lease) = turn
+            .extension_data
+            .get::<AuthManagerLease>()
+            .filter(|lease| lease.automatically_selected())
+        else {
+            return Ok(false);
+        };
+        let Some(id) = managed_chatgpt_profile_id(&lease) else {
+            return Ok(false);
+        };
+        let Some(router) = self
+            .services
+            .thread_extension_data
+            .get::<SharedProfileAuthRouter>()
+        else {
+            return Ok(false);
+        };
+        router
+            .for_model(model)
+            .account_penalized(id)
+            .map_err(|error| CodexErr::Fatal(error.safe_message()))
+    }
+
     pub(super) async fn failover_turn_auth(
         &self,
         turn: &TurnContext,
@@ -438,44 +548,60 @@ impl Session {
         let lease = turn.extension_data.get::<AuthManagerLease>()?;
         let account_id = managed_chatgpt_profile_id(lease.as_ref())?;
         let rejected = turn.extension_data.get_or_init(RejectedProfiles::default);
-        // Only one caller can replace this turn's lease while a capacity probe is in flight.
-        let mut rejected = rejected.0.try_lock().ok()?;
-        let mut excluded = rejected.clone();
-        if !excluded.insert(account_id.clone()) {
+        if rejected.replacing.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let _reservation = Replacement(&rejected.replacing);
+        let mut excluded = rejected.profiles.lock().ok()?.clone();
+        if excluded.contains(account_id) {
             return None;
         }
         let router = self
             .services
             .thread_extension_data
             .get::<SharedProfileAuthRouter>()?;
+        let router = self
+            .chat_router(&router, &turn.config, model, turn.parent_thread_id)
+            .await;
+        // A temporary penalty may be the only thing blocking a viable account. Let the router
+        // retry after expiry, but never retry a genuine quota rejection in the same logical turn.
+        if !router.account_penalized(account_id).ok()? {
+            excluded.insert(account_id.clone());
+        }
         let mut external = router_external_auth_state(&turn.config);
         external.header_or_host |= self.services.model_client.runtime_auth_is_owned();
-        let max_accounts = turn.config.account_routing.max_accounts.get();
-        let usage_threshold_percent = turn.config.account_routing.usage_threshold_percent;
         let base_url = turn.config.chatgpt_base_url.clone();
         let factory = turn.config.http_client_factory();
-        let lease = router
-            .for_model(model)
-            .replace_rejected_turn_with_external_auth_and_probe(
-                external,
-                lease.as_ref(),
-                &excluded,
-                max_accounts,
-                usage_threshold_percent,
-                move |lease| {
-                    codex_backend_client::fetch_profile_rate_limits(
-                        lease,
-                        base_url.clone(),
-                        factory.clone(),
-                    )
-                },
-            )
-            .await
-            .ok()??;
-        // The router transferred the admission slot. A miss or cancelled probe leaves
-        // the original lease available for another selection attempt.
-        *rejected = excluded;
-        Some(turn.with_auth_lease(self, AuthManagerLease::profile(lease)))
+        loop {
+            let candidate = router
+                .replace_rejected_turn_with_external_auth_and_probe(
+                    external,
+                    lease.as_ref(),
+                    &excluded,
+                    |lease| {
+                        codex_backend_client::fetch_profile_rate_limits(
+                            lease,
+                            base_url.clone(),
+                            factory.clone(),
+                        )
+                    },
+                )
+                .await
+                .ok()??;
+            if !self
+                .check_account_diagnostic(&turn.config, model, &candidate, AdmissionWait::Wait)
+                .await
+                .ok()?
+            {
+                return None;
+            }
+            if router.account_penalized(candidate.account_id()).ok()? {
+                continue;
+            }
+            *rejected.profiles.lock().ok()? = excluded;
+            lease.release_turn();
+            return Some(turn.with_auth_lease(self, AuthManagerLease::profile(candidate)));
+        }
     }
 
     pub(super) async fn publish_failover_turn_auth(
@@ -498,7 +624,8 @@ impl Session {
             task.turn_context = Arc::clone(next);
         }
         previous.release_account_turn();
-        if let Some(lease) = next.extension_data.get::<AuthManagerLease>()
+        if next.config.process_account.is_none()
+            && let Some(lease) = next.extension_data.get::<AuthManagerLease>()
             && let Some(account_id) = lease.account_id()
         {
             let previous_lease = previous.extension_data.get::<AuthManagerLease>();
@@ -519,6 +646,8 @@ impl Session {
         config: &Config,
         model: &str,
         mode: TurnContextBuildMode,
+        parent_thread_id: Option<ThreadId>,
+        wait: AdmissionWait,
     ) -> TurnAuth {
         let Some(router) = self
             .services
@@ -553,61 +682,109 @@ impl Session {
                     return TurnAuth {
                         lease: None,
                         error: Some(error.to_string()),
+                        pending: false,
                     };
                 }
             }
         };
-        let router = router.for_model(model);
-        let result = match mode {
-            TurnContextBuildMode::StartupPrewarm
-            | TurnContextBuildMode::ContextOnly
-            | TurnContextBuildMode::RealtimeConnection => {
-                router
-                    .lease_for_profile_preview(external, assigned_account_id.as_ref(), probe)
-                    .await
-            }
-            TurnContextBuildMode::Full | TurnContextBuildMode::InjectItems => {
-                router
-                    .lease_for_turn_with_external_auth_and_probe_and_assignment(
-                        external,
-                        assigned_account_id.as_ref(),
-                        config.account_routing.max_accounts.get(),
-                        config.account_routing.usage_threshold_percent,
-                        probe,
-                    )
-                    .await
-            }
+        let mut router = self
+            .chat_router(&router, config, model, parent_thread_id)
+            .await;
+        if wait == AdmissionWait::Defer {
+            router = router.defer_penalty_wait();
+        }
+        let failed = |message| TurnAuth {
+            lease: None,
+            error: Some(message),
+            pending: false,
         };
-        match result {
-            Ok(Some(lease)) => {
-                if matches!(
-                    mode,
-                    TurnContextBuildMode::Full | TurnContextBuildMode::RealtimeConnection
-                ) && config.process_account.is_none()
-                    && assigned_account_id.as_ref() != Some(lease.account_id())
-                    && let Err(error) = self
-                        .save_thread_account_assignment(
-                            config,
+        loop {
+            let result = match mode {
+                TurnContextBuildMode::StartupPrewarm
+                | TurnContextBuildMode::ContextOnly
+                | TurnContextBuildMode::RealtimeConnection => {
+                    router
+                        .lease_for_profile_preview(external, assigned_account_id.as_ref(), &probe)
+                        .await
+                }
+                TurnContextBuildMode::Full | TurnContextBuildMode::InjectItems => {
+                    router
+                        .lease_for_turn_with_external_auth_and_probe_and_assignment(
+                            external,
                             assigned_account_id.as_ref(),
-                            lease.account_id(),
+                            &probe,
                         )
                         .await
-                {
-                    return TurnAuth {
-                        lease: None,
-                        error: Some(error.to_string()),
-                    };
                 }
-                TurnAuth {
-                    lease: Some(AuthManagerLease::profile(lease)),
-                    error: None,
+            };
+            let lease = match result {
+                Ok(Some(lease)) => lease,
+                Ok(None) => return TurnAuth::default(),
+                Err(error)
+                    if matches!(mode, TurnContextBuildMode::Full)
+                        && wait == AdmissionWait::Defer
+                        && error.penalty_retry_at().is_some() =>
+                {
+                    return TurnAuth::awaiting_admission();
+                }
+                Err(error) => return failed(error.safe_message()),
+            };
+            if matches!(mode, TurnContextBuildMode::Full)
+                && matches!(
+                    lease.auth_manager().auth_cached(),
+                    Some(CodexAuth::Chatgpt(_))
+                )
+            {
+                let automatic = lease.automatically_selected();
+                let fixed_penalty =
+                    "The selected account is temporarily unavailable due to a penalty.";
+                if !automatic {
+                    match router.account_penalized(lease.account_id()) {
+                        Ok(true) => return failed(fixed_penalty.to_string()),
+                        Ok(false) => {}
+                        Err(error) => return failed(error.safe_message()),
+                    }
+                }
+                if automatic
+                    || router
+                        .has_available_quota(lease.account_id(), chrono::Utc::now().timestamp())
+                {
+                    match self
+                        .check_account_diagnostic(config, model, &lease, wait)
+                        .await
+                    {
+                        Ok(false) => return TurnAuth::awaiting_admission(),
+                        Ok(true) => {}
+                        Err(error) => return failed(error.to_string()),
+                    }
+                    match router.account_penalized(lease.account_id()) {
+                        Ok(true) if automatic => continue,
+                        Ok(true) => return failed(fixed_penalty.to_string()),
+                        Ok(false) => {}
+                        Err(error) => return failed(error.safe_message()),
+                    }
                 }
             }
-            Ok(None) => TurnAuth::default(),
-            Err(error) => TurnAuth {
-                lease: None,
-                error: Some(error.safe_message()),
-            },
+            if matches!(
+                mode,
+                TurnContextBuildMode::Full | TurnContextBuildMode::RealtimeConnection
+            ) && config.process_account.is_none()
+                && assigned_account_id.as_ref() != Some(lease.account_id())
+                && let Err(error) = self
+                    .save_thread_account_assignment(
+                        config,
+                        assigned_account_id.as_ref(),
+                        lease.account_id(),
+                    )
+                    .await
+            {
+                return failed(error.to_string());
+            }
+            return TurnAuth {
+                lease: Some(AuthManagerLease::profile(lease)),
+                error: None,
+                pending: false,
+            };
         }
     }
 }
@@ -626,6 +803,7 @@ impl TurnContext {
             TurnAuth {
                 lease: Some(lease),
                 error: None,
+                pending: false,
             },
         );
         turn.retarget_usage_capture(session);

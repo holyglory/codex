@@ -362,6 +362,19 @@ async fn run_compact_task_inner_impl(
         responses_metadata.request_store = Some(Arc::clone(&retry_state.request_store));
         let mut prompt = Arc::new(prompt);
         let attempt_result = loop {
+            if let Some(next) = sess
+                .check_compaction_account(&step_context, compaction_metadata, &response_progress)
+                .await?
+            {
+                retry_state.reset_for_account_switch();
+                response_progress = ResponseProgress::default();
+                client_session = next.model_client(&sess)?.new_session();
+                step_context = Arc::new(StepContext {
+                    turn: Arc::clone(&next),
+                    ..step_context.as_ref().clone()
+                });
+                turn_context = next;
+            }
             let result = drain_to_completed(
                 &mut request,
                 &sess,

@@ -254,6 +254,7 @@ use codex_protocol::error::Result as CodexResult;
 #[cfg(test)]
 use codex_protocol::exec_output::StreamOutput;
 
+pub(crate) mod account_health;
 pub(crate) mod account_routing;
 pub(crate) mod account_turn_outcomes;
 pub(crate) mod astra_buffering;

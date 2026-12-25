@@ -22,8 +22,8 @@ pub enum ResponsesOutcome {
 }
 
 /// Observes one generation without exposing request or response content.
-/// Plain callbacks observe outcomes. A request-aware observer can additionally
-/// identify the injected audio before the transport drops structured error fields.
+/// The isolated WAV diagnostic can read structured validation errors before
+/// normal error mapping discards the original code.
 pub trait ResponsesObserver: Send + Sync {
     fn observe(&self, outcome: ResponsesOutcome);
 

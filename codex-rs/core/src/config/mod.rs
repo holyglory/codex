@@ -654,21 +654,17 @@ pub struct GuardianInferenceProvider {
 /// Resolved automatic account-routing settings used at turn boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountRoutingConfig {
-    /// Number of top-ranked eligible profiles considered for each automatic turn.
-    /// A main reset at least 6d 23h 59m away outranks ordinary priority. At equal priority,
-    /// later resets rank first. Running turns keep their existing accounts.
-    pub max_accounts: NonZeroUsize,
-    /// Automatic routing avoids busy accounts at or above this usage percentage.
-    /// If all eligible accounts are busy at that level, it prefers the one with
-    /// the most quota remaining among equally penalized accounts.
-    pub usage_threshold_percent: u8,
+    pub wav_diagnostic: bool,
+    pub overload_retry_threshold_seconds: u64,
+    pub overload_penalty_seconds: u64,
 }
 
 impl Default for AccountRoutingConfig {
     fn default() -> Self {
         Self {
-            max_accounts: NonZeroUsize::MIN,
-            usage_threshold_percent: 90,
+            wav_diagnostic: true,
+            overload_retry_threshold_seconds: 100,
+            overload_penalty_seconds: 3600,
         }
     }
 }
@@ -3617,17 +3613,6 @@ impl Config {
                 "model_post_turn_compact_threshold_percent must be between 0 and 100",
             ));
         }
-        if cfg
-            .account_routing
-            .as_ref()
-            .and_then(|routing| routing.usage_threshold_percent)
-            .is_some_and(|percent| percent > 100)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "account_routing.usage_threshold_percent must be between 0 and 100",
-            ));
-        }
         let async_compaction_threshold_percent = cfg.features.as_ref()
             .and_then(|features| features.async_compaction.as_ref())
             .and_then(|feature| match feature {
@@ -4907,15 +4892,17 @@ impl Config {
             profile_workspace_roots,
         )
         .map_err(std::io::Error::from)?;
-        let account_routing = cfg
-            .account_routing
-            .map(|routing| AccountRoutingConfig {
-                max_accounts: routing
-                    .max_accounts
-                    .unwrap_or(NonZeroUsize::MIN),
-                usage_threshold_percent: routing.usage_threshold_percent.unwrap_or(90),
-            })
-            .unwrap_or_default();
+        let routing = cfg.account_routing.unwrap_or_default();
+        let defaults = AccountRoutingConfig::default();
+        let account_routing = AccountRoutingConfig {
+            wav_diagnostic: routing.wav_diagnostic.unwrap_or(defaults.wav_diagnostic),
+            overload_retry_threshold_seconds: routing
+                .overload_retry_threshold_seconds
+                .unwrap_or(defaults.overload_retry_threshold_seconds),
+            overload_penalty_seconds: routing
+                .overload_penalty_seconds
+                .map_or(defaults.overload_penalty_seconds, std::num::NonZeroU64::get),
+        };
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
         let mut config = Self {
             plugins: cfg.plugins,

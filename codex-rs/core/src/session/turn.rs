@@ -729,21 +729,6 @@ pub(crate) async fn run_turn(
             Ok(Some((output, notifications, next)))
         }
         .await;
-        // Sampling publishes capacity failover before returning so no second
-        // long retry wait can occur. Adopt its new account and fresh transport.
-        if matches!(&sampling_request_result, Err(error)
-            if matches!(error.details(), CodexErrorDetails::ServerOverloaded))
-        {
-            let next_turn = sess.reconcile_turn_auth(&turn_context).await;
-            if !Arc::ptr_eq(&next_turn, &turn_context) {
-                client_session = next_turn.model_client(&sess)?.new_session();
-                turn_context = next_turn;
-                sampling_retry_state.reset_for_account_switch();
-                turn_context.turn_timing_state.record_sampling_retry();
-                can_drain_pending_input = false;
-                continue;
-            }
-        }
         let model = &step_context.settings.model_info.slug;
         let switch_account = if let Err(error) = &sampling_request_result {
             if let Some(rejection) = sampling_retry_state.astra_rejection(error, model) {
@@ -777,12 +762,15 @@ pub(crate) async fn run_turn(
             false
         };
         // Keep profile probing out of the common turn future's inline storage.
-        if switch_account
-            && let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context, model))
+        let replacement = if switch_account {
+            Box::pin(sess.failover_turn_auth(&turn_context, model))
                 .or_cancel(&cancellation_token)
                 .await?
-        {
-            let next_turn = Arc::new(next_turn);
+                .map(Arc::new)
+        } else {
+            sampling_retry_state.replacement.take()
+        };
+        if let Some(next_turn) = replacement {
             let next_client_session = next_turn.model_client(&sess)?.new_session();
             sess.publish_failover_turn_auth(&turn_context, &next_turn)
                 .or_cancel(&cancellation_token)
@@ -2335,6 +2323,21 @@ async fn run_sampling_request(
     let mut executed_tool_calls_by_output = HashMap::new();
     let mut sampling_request = SamplingRequest::new(SamplingKind::Sampling);
     loop {
+        let model = &step_context.settings.model_info.slug;
+        // A separate diagnostic or another concurrent turn may have excluded
+        // this account since the last tool result or retry timer.
+        if !response_progress.output_started()
+            && sess.turn_account_penalized(&turn_context, model)?
+        {
+            let next = Box::pin(sess.failover_turn_auth(&turn_context, model))
+                .or_cancel(&cancellation_token)
+                .await?
+                .ok_or_else(|| {
+                    CodexErr::Fatal("No eligible account is available for this request.".to_owned())
+                })?;
+            retry_state.replacement = Some(Arc::new(next));
+            return Ok(None);
+        }
         // Running code-mode cells can request review while this response is in flight.
         // Keep the latest received ID until response.created replaces it.
         let first_attempt = initial_input.is_some();
@@ -2414,7 +2417,6 @@ async fn run_sampling_request(
         let mut responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
-        crate::client::AstraAudioProbe::start_sampling(&turn_store, &retry_state.request_store);
         Box::pin(sess.prepare_astra_buffering(
             &turn_context,
             &step_context.settings.model_info.slug,
@@ -2548,31 +2550,30 @@ async fn run_sampling_request(
                 .insert(rejected_audio::RejectedAudioFileIds(ids));
             return Err(err);
         }
-        if matches!(err.details(), CodexErrorDetails::ServerOverloaded) {
-            retry_state
-                .request_store
-                .insert(crate::client::AstraAudioProbe);
-        }
-        if retry_state.capacity_failover_requested(&err)
-            && !response_progress.blocks_account_switch(&err)
-            && let Some(next_turn) = Box::pin(
-                sess.failover_turn_auth(&turn_context, &step_context.settings.model_info.slug),
-            )
-            .or_cancel(&cancellation_token)
-            .await?
-        {
-            sess.publish_failover_turn_auth(&turn_context, &Arc::new(next_turn))
-                .or_cancel(&cancellation_token)
-                .await??;
-            sess.record_account_turn_outcome(
-                &turn_context,
-                client_session.local_profile_id(),
-                AccountTurnOutcome::ServerOverloaded,
-            )
-            .await;
-            tracing::info!(turn_id = %turn_context.sub_id,
-                "Switching accounts after two consecutive long model-capacity rejections");
-            return Err(err);
+        if retry_state.capacity_failover_requested(&err) {
+            if response_progress.blocks_account_switch(&err) {
+                return Err(err);
+            }
+            if turn_context
+                .extension_data
+                .get::<codex_login::AuthManagerLease>()
+                .is_some_and(|lease| lease.automatically_selected())
+            {
+                let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context, model))
+                    .or_cancel(&cancellation_token)
+                    .await?
+                else {
+                    return Err(err);
+                };
+                sess.record_account_turn_outcome(
+                    &turn_context,
+                    client_session.local_profile_id(),
+                    AccountTurnOutcome::ServerOverloaded,
+                )
+                .await;
+                retry_state.replacement = Some(Arc::new(next_turn));
+                return Ok(None);
+            }
         }
         let retry = handle_response_stream_error(
             retry_state,

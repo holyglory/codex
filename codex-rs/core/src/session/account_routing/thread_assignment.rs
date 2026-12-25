@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Read;
@@ -5,6 +6,7 @@ use std::io::Write;
 use std::path::Path;
 
 use codex_account_registry::AccountId;
+use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 
@@ -15,6 +17,39 @@ use crate::config::Config;
 struct ThreadAccountAssignment(AccountId);
 
 const ASSIGNMENT_DIRECTORY: &str = "thread-account-assignments";
+
+/// Enumerate persisted, valid chat assignments. Active and ephemeral turns are reported separately.
+pub fn assigned_account_threads(home: &Path) -> io::Result<HashMap<AccountId, Vec<ThreadId>>> {
+    let directory = home.join(ASSIGNMENT_DIRECTORY);
+    let mut assignments: HashMap<AccountId, Vec<ThreadId>> = HashMap::new();
+    match directory.symlink_metadata() {
+        Ok(metadata) if !metadata.is_dir() => return Ok(assignments),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(assignments),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(thread_id) = ThreadId::from_string(name) else {
+            continue;
+        };
+        if thread_id.to_string() != name || !entry.file_type()?.is_file() {
+            continue;
+        }
+        match read_assignment(&entry.path()) {
+            Ok(Some(account)) => assignments.entry(account).or_default().push(thread_id),
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for ids in assignments.values_mut() {
+        ids.sort_unstable_by_key(ToString::to_string);
+    }
+    Ok(assignments)
+}
 
 impl Session {
     pub(super) async fn thread_account_assignment(

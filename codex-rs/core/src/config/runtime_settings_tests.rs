@@ -52,20 +52,39 @@ async fn load_config_resolves_account_routing_defaults_and_overrides() -> std::i
         codex_home.abs(),
     )
     .await?;
-    assert_eq!(defaults.account_routing.max_accounts.get(), 1);
-    assert_eq!(defaults.account_routing.usage_threshold_percent, 90);
+    assert_eq!(
+        defaults.account_routing,
+        AccountRoutingConfig {
+            wav_diagnostic: true,
+            overload_retry_threshold_seconds: 100,
+            overload_penalty_seconds: 3600,
+        }
+    );
 
-    let configured: ConfigToml =
-        toml::from_str("[account_routing]\nmax_accounts = 3\nusage_threshold_percent = 75\n")
-            .expect("account routing settings should parse");
+    let configured: ConfigToml = toml::from_str(
+        r#"[account_routing]
+        max_accounts = 3
+        usage_threshold_percent = 75
+        wav_diagnostic = false
+        overload_retry_threshold_seconds = 42
+        overload_penalty_seconds = 600
+        "#,
+    )
+    .expect("routing settings should parse alongside legacy keys");
     let config = Config::load_from_base_config_with_overrides(
         configured,
         ConfigOverrides::default(),
         codex_home.abs(),
     )
     .await?;
-    assert_eq!(config.account_routing.max_accounts.get(), 3);
-    assert_eq!(config.account_routing.usage_threshold_percent, 75);
+    assert_eq!(
+        config.account_routing,
+        AccountRoutingConfig {
+            wav_diagnostic: false,
+            overload_retry_threshold_seconds: 42,
+            overload_penalty_seconds: 600,
+        }
+    );
     Ok(())
 }
 

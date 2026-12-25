@@ -1241,12 +1241,6 @@ async fn run_websocket_response_stream(
                                 .ok()
                                 .and_then(ResponsesStreamEvent::error_request_id),
                         ));
-                        if let Some(rejection) = observer
-                            .audio_probe()
-                            .and_then(|probe| probe.http_rejection(&error))
-                        {
-                            return Err(rejection);
-                        }
                     }
                     return Err(error);
                 }
@@ -1333,9 +1327,8 @@ async fn run_websocket_response_stream(
                     .then(|| event.error_request_id())
                 });
                 // Preserve terminal usage before any accompanying notification can block.
-                let probe = observer.and_then(|observer| observer.audio_probe());
                 let event = match process_responses_event_with_headers(
-                    event, /*stream_headers*/ None, probe, buffering,
+                    event, /*stream_headers*/ None, /*probe*/ None, buffering,
                 )
                 .map_err(super::super::sse::responses::ResponsesEventError::into_api_error)
                 {
