@@ -369,8 +369,9 @@ async fn three_accounts_exchange_messages_in_both_directions() -> color_eyre::Re
     MockResponsesConfig::new(&format!("http://{address}"))
             .with_model("gpt-5.5")
             .with_provider_name("OpenAI")
-            .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
-            .with_root_config(&format!("cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"\naccount_routing.max_accounts = 3", usage.uri()))
+            .with_root_config("account_routing.wav_diagnostic = false")
+        .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
+            .with_root_config(&format!("cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"\naccount_routing.max_accounts = 1", usage.uri()))
             .enable_feature(Feature::CliResumeAccountCheck)
             .disable_feature(Feature::EnableRequestCompression)
             .disable_feature(Feature::UseAgentIdentity)
@@ -405,10 +406,6 @@ async fn installed_daemon_exchanges_account_messages() -> color_eyre::Result<()>
     use codex_app_server_client::verified_local_daemon_socket;
     let home = std::path::PathBuf::from(std::env::var("CODEXMULTI_ROUTING_LIVE_HOME")?);
     let config = ConfigBuilder::default().codex_home(home).build().await?;
-    ensure!(
-        config.account_routing.max_accounts.get() >= 3,
-        "the live pool needs at least three eligible accounts"
-    );
     let advertised = app_server_control_socket_path(config.codex_home.as_path())?;
     let socket_path = verified_local_daemon_socket(advertised.as_path())?
         .ok_or_else(|| eyre!("missing local daemon"))?;

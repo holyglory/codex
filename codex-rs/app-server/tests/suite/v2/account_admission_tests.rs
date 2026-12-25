@@ -41,17 +41,18 @@ enum Admission {
 }
 
 #[test_case::test_case(Admission::Busy; "busy profile then usage rejection")]
-#[test_case::test_case(Admission::AllBusy; "most quota left when all usable profiles are busy")]
+#[test_case::test_case(Admission::AllBusy; "resumed chat keeps its busy profile above ninety percent")]
 #[test_case::test_case(Admission::AllBusyRejection; "retry on a busy profile after rejection")]
-#[test_case::test_case(Admission::NewWeek; "fresh week beats higher priority")]
-#[test_case::test_case(Admission::LaterReset; "longest reset replaces a busy pool")]
+#[test_case::test_case(Admission::NewWeek; "a new week elsewhere does not move the chat")]
+#[test_case::test_case(Admission::LaterReset; "a later reset elsewhere does not move the chat")]
 #[tokio::test]
 async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admission) -> Result<()> {
     let server = responses::start_mock_server().await;
     let home = TempDir::new()?;
     let (cap, profiles) = match case {
-        Admission::Busy | Admission::AllBusy | Admission::AllBusyRejection => {
-            (2, [("alpha", 3), ("beta", 2), ("gamma", 1)])
+        Admission::Busy => (1, [("alpha", 3), ("beta", 2), ("gamma", 1)]),
+        Admission::AllBusy | Admission::AllBusyRejection => {
+            (1, [("alpha", 3), ("beta", 3), ("gamma", 1)])
         }
         Admission::NewWeek => (1, [("alpha", 1000), ("beta", 1), ("gamma", 1000)]),
         Admission::LaterReset => (1, [("alpha", 1000), ("beta", 1000), ("gamma", 1000)]),
@@ -59,6 +60,7 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
     write_managed_chatgpt_profiles(home.path(), &profiles)?;
     MockResponsesConfig::new(&server.uri())
         .with_provider_name("OpenAI")
+        .with_root_config("account_routing.wav_diagnostic = false")
         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
         .with_root_config(&format!(
             "cli_auth_credentials_store = \"file\"\naccount_routing.max_accounts = {cap}\nchatgpt_base_url = \"{}/backend-api\"",
@@ -70,12 +72,12 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
     Mock::given(method("GET"))
         .and(path("/backend-api/wham/usage"))
         .respond_with(move |request: &wiremock::Request| {
-            let owner = request.headers["authorization"].to_str().unwrap();
+            let owner = request.headers["authorization"].to_str().expect("test authorization header");
             let (used, seconds) = match (case, owner) {
                 (Admission::Busy, "Bearer alpha-access") => (95, 3600),
                 (Admission::Busy, _) => (10, 3600),
-                (Admission::AllBusy | Admission::AllBusyRejection, "Bearer alpha-access") => (98, 3600),
-                (Admission::AllBusy | Admission::AllBusyRejection, "Bearer beta-access") => (91, 3600),
+                (Admission::AllBusy | Admission::AllBusyRejection, "Bearer alpha-access") => (91, 3600),
+                (Admission::AllBusy | Admission::AllBusyRejection, "Bearer beta-access") => (98, 3600),
                 (Admission::AllBusy | Admission::AllBusyRejection, _) => (100, 3600),
                 (Admission::NewWeek, "Bearer alpha-access" | "Bearer beta-access") => (0, 604_800),
                 (Admission::NewWeek, _) => (10, 432_000),
@@ -98,18 +100,22 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
         .respond_with(move |request: &wiremock::Request| {
-            let owner = request.headers["authorization"].to_str().unwrap();
+            let owner = request.headers["authorization"]
+                .to_str()
+                .expect("test authorization header");
             let beta_request = (owner == "Bearer beta-access")
                 .then(|| beta_requests.fetch_add(1, Ordering::SeqCst));
+            let alpha_request = (owner == "Bearer alpha-access")
+                .then(|| alpha_requests.fetch_add(1, Ordering::SeqCst));
             if (case == Admission::Busy && beta_request.is_some())
-                || (case == Admission::AllBusyRejection && beta_request == Some(1))
+                || (matches!(case, Admission::Busy | Admission::AllBusyRejection)
+                    && alpha_request == Some(2))
             {
                 return ResponseTemplate::new(/*s*/ 429)
                     .insert_header("x-codex-promo-message", "Add credits to continue")
                     .set_body_json(json!({"error":{"type":"usage_limit_reached"}}));
             }
-            let hold_alpha = owner == "Bearer alpha-access"
-                && alpha_requests.fetch_add(1, Ordering::SeqCst) == 1;
+            let hold_alpha = alpha_request == Some(1);
             let event = if hold_alpha {
                 responses::ev_function_call("hold-alpha", "wait_for_client", "{}")
             } else if all_busy && beta_request == Some(0) {
@@ -122,7 +128,7 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
                 responses::ev_completed("done"),
             ]));
             if hold_alpha && matches!(case, Admission::NewWeek | Admission::LaterReset) {
-                // The observed reset changes the next admission while Alpha is still running.
+                // A change in the reset order must leave the reopened chat on Alpha.
                 response
                     .insert_header("x-codex-primary-used-percent", "5")
                     .insert_header("x-codex-primary-window-minutes", "10080")
@@ -267,20 +273,23 @@ async fn busy_assignment_and_usage_rejection_continue_the_same_chat(case: Admiss
                 model[2].body_json::<Value>()?["input"],
                 model[3].body_json::<Value>()?["input"]
             );
-            vec!["alpha", "alpha", "beta", "gamma", "alpha", "alpha"]
+            assert_eq!(
+                model[3].body_json::<Value>()?["input"],
+                model[4].body_json::<Value>()?["input"]
+            );
+            vec!["alpha", "alpha", "alpha", "beta", "gamma", "alpha", "gamma"]
         }
-        Admission::AllBusy => vec!["alpha", "alpha", "beta", "beta", "beta", "alpha", "alpha"],
+        Admission::AllBusy => vec!["alpha", "alpha", "beta", "alpha", "beta", "alpha", "alpha"],
         Admission::AllBusyRejection => {
             assert_eq!(
                 model[3].body_json::<Value>()?["input"],
                 model[4].body_json::<Value>()?["input"]
             );
             vec![
-                "alpha", "alpha", "beta", "beta", "alpha", "beta", "alpha", "alpha",
+                "alpha", "alpha", "beta", "alpha", "beta", "beta", "alpha", "beta",
             ]
         }
-        Admission::NewWeek => vec!["alpha", "alpha", "beta", "alpha", "beta"],
-        Admission::LaterReset => vec!["alpha", "alpha", "gamma", "alpha", "gamma"],
+        Admission::NewWeek | Admission::LaterReset => vec!["alpha"; 5],
     };
     assert_eq!(
         owners,

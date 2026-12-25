@@ -82,6 +82,23 @@ async fn astra_buffering_marker_blocks_unconfirmed_tools_and_text_before_deliver
         "the rejected rename was not executed"
     );
     let accounts = registry.accounts;
+    let health = codex_account_registry::AccountHealthStore::new(test.home.path());
+    let now = chrono::Utc::now().timestamp();
+    let mut measurements = Vec::new();
+    for account in &accounts {
+        let counts = health.summary(&account.id, now)?.lifetime;
+        measurements.push((
+            counts.requests,
+            counts.buffering_true,
+            counts.buffering_missing,
+            counts.buffering_rejected,
+            counts.overloads,
+        ));
+    }
+    assert_eq!(
+        measurements,
+        vec![(4, 1, 3, 1, 0), (1, 0, 1, 1, 0), (1, 1, 0, 0, 0)]
+    );
     assert_eq!(
         store.turn_outcome_counts(&test.config.sqlite).await?,
         HashMap::from([
@@ -234,7 +251,7 @@ async fn astra_buffering_marker_is_per_websocket_generation_and_ignores_prewarm(
 #[test_case::test_case(Some("a"); "pinned")]
 #[test_case::test_case(None; "exhausted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn astra_buffering_marker_stops_at_the_last_eligible_account(
+async fn astra_buffering_marker_respects_pins_and_waits_after_exhaustion(
     pin: Option<&'static str>,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
@@ -255,9 +272,13 @@ async fn astra_buffering_marker_stops_at_the_last_eligible_account(
         .build_with_auto_env(&server)
         .await?;
     test.submit_text_turn("Check this response").await?;
-    let errors = error_summaries(&turn_events(&test, "No usable response").await?);
-    assert_eq!(errors.len(), 1);
-    assert!(errors[0].contains("did not confirm safety buffering"));
+    if pin.is_none() {
+        interrupt_after_all_accounts_rejected(&test, "Wait for an eligible account").await?;
+    } else {
+        let errors = error_summaries(&turn_events(&test, "No usable response").await?);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("did not confirm safety buffering"));
+    }
     assert_eq!(mock.requests().len(), expected);
     test.codex.shutdown_and_wait().await?;
     Ok(())

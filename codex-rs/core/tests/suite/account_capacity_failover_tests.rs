@@ -28,14 +28,13 @@ enum RejectionPrefix {
 #[test_case::test_case(false, 4, true, RejectionPrefix::NullAnswerModeration; "sse_null_answer_moderation_then_overloaded")]
 #[test_case::test_case(true, 4, false, RejectionPrefix::NullAnswerModeration; "websocket_null_answer_moderation_then_overloaded")]
 #[tokio::test(flavor = "current_thread")]
-async fn second_long_overload_switches_account_without_another_wait(
+async fn single_long_overload_switches_account_without_waiting(
     websocket: bool,
     request_retries: u64,
     sse_failure: bool,
     prefix: RejectionPrefix,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
-    let mut telemetry = RetryTelemetryCapture::install();
     let probes = responses::start_mock_server().await;
     let home = failover_home(&probes).await?;
     let response_prefix = |response_id: &str| {
@@ -66,13 +65,13 @@ async fn second_long_overload_switches_account_without_another_wait(
             events.push(json!({
                 "type": "response.failed",
                 "response": {"id": response_id, "error": {
-                    "code": "server_is_overloaded", "headers": {"Retry-After": "332"}
+                    "code": "server_is_overloaded", "headers": {"Retry-After": "101"}
                 }}
             }));
             responses::sse_response(responses::sse(events))
         } else {
             ResponseTemplate::new(/*s*/ 503)
-                .insert_header("Retry-After", "332")
+                .insert_header("Retry-After", "101")
                 .set_body_json(json!({"error":{"code":"server_is_overloaded"}}))
         }
     };
@@ -89,7 +88,6 @@ async fn second_long_overload_switches_account_without_another_wait(
                 &probes,
                 vec![
                     rejection("rejected-first"),
-                    rejection("rejected-second"),
                     responses::sse_response(responses::sse(success.clone())),
                 ],
             )
@@ -102,10 +100,10 @@ async fn second_long_overload_switches_account_without_another_wait(
             json!({"type":"error", "response_id":response_id, "sequence_number":3,
                 "error":{"type":"server_error", "code":"server_is_overloaded",
                     "message":"Model is at capacity", "param":null,
-                    "headers":{"retry-after":"332"}}})
+                    "headers":{"retry-after":"101"}}})
         } else {
             json!({"type":"error","status":503,
-                "error":{"code":"server_is_overloaded"}, "headers":{"Retry-After":"332"}})
+                "error":{"code":"server_is_overloaded"}, "headers":{"Retry-After":"101"}})
         }
     };
     let mut first_rejection = response_prefix("rejected-first");
@@ -113,8 +111,6 @@ async fn second_long_overload_switches_account_without_another_wait(
         json!({"type":"response.metadata","headers":{"x-codex-turn-state":"account-a-route"}}),
         ws_error("rejected-first"),
     ]);
-    let mut second_rejection = response_prefix("rejected-second");
-    second_rejection.push(ws_error("rejected-second"));
     let ws = responses::start_websocket_server(vec![
         vec![
             vec![
@@ -123,7 +119,6 @@ async fn second_long_overload_switches_account_without_another_wait(
             ],
             first_rejection,
         ],
-        vec![second_rejection],
         vec![success],
     ])
     .await;
@@ -143,13 +138,6 @@ async fn second_long_overload_switches_account_without_another_wait(
             text_elements: vec![],
         }]))
         .await?;
-    let retry = telemetry.next_retry().await;
-    assert!(retry.delay > Duration::from_secs(300));
-    // Skip only the first mandated wait; the second rejection must not schedule another.
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(333)).await;
-    tokio::time::resume();
     let mut errors = vec![];
     let complete = tokio::time::timeout(
         Duration::from_secs(20),
@@ -161,7 +149,7 @@ async fn second_long_overload_switches_account_without_another_wait(
         }),
     )
     .await
-    .context("second rejection must switch immediately, without another 332s wait")?;
+    .context("the first long rejection must switch before the provider retry deadline")?;
     assert_eq!(errors, Vec::<String>::new());
     assert!(matches!(complete, EventMsg::TurnComplete(event) if event.error.is_none()));
     let (first, backup, first_route, backup_route) = if websocket {
@@ -173,17 +161,12 @@ async fn second_long_overload_switches_account_without_another_wait(
                 .collect::<Vec<_>>(),
             vec![
                 Some("Bearer a-access".into()),
-                Some("Bearer a-access".into()),
                 Some("Bearer b-access".into())
             ]
         );
         let requests = ws.connections();
         assert_eq!(
             requests[1][0].body_json()["client_metadata"]["x-codex-turn-state"],
-            "account-a-route"
-        );
-        assert_eq!(
-            requests[2][0].body_json()["client_metadata"]["x-codex-turn-state"],
             Value::Null
         );
         let mut first = requests[0][1].body_json();
@@ -202,11 +185,11 @@ async fn second_long_overload_switches_account_without_another_wait(
         }
         (
             first,
-            requests[2][0].body_json(),
+            requests[1][0].body_json(),
             handshakes[0]
                 .header("thread-id")
                 .expect("initial account thread route header"),
-            handshakes[2]
+            handshakes[1]
                 .header("thread-id")
                 .expect("replacement account thread route header"),
         )
@@ -219,17 +202,16 @@ async fn second_long_overload_switches_account_without_another_wait(
                 .collect::<Vec<_>>(),
             vec![
                 Some("Bearer a-access".into()),
-                Some("Bearer a-access".into()),
                 Some("Bearer b-access".into())
             ]
         );
         (
             requests[0].body_json(),
-            requests[2].body_json(),
+            requests[1].body_json(),
             requests[0]
                 .header("thread-id")
                 .expect("initial account thread route header"),
-            requests[2]
+            requests[1]
                 .header("thread-id")
                 .expect("replacement account thread route header"),
         )
@@ -245,6 +227,21 @@ async fn second_long_overload_switches_account_without_another_wait(
     test.codex.shutdown_and_wait().await?;
     let store = RegistryStore::new(test.home.path());
     let accounts = store.read()?.accounts;
+    let health = codex_account_registry::AccountHealthStore::new(test.home.path());
+    let now = chrono::Utc::now().timestamp();
+    let first = health.summary(&accounts[0].id, now)?.lifetime;
+    let second = health.summary(&accounts[1].id, now)?.lifetime;
+    assert_eq!(
+        (
+            first.requests,
+            first.overloads,
+            first.retry_after.above_threshold,
+            first.retry_after.total_ms,
+            second.requests,
+            second.overloads
+        ),
+        (1, 1, 1, 101_000, 1, 0)
+    );
     assert_eq!(
         store.turn_outcome_counts(&test.config.sqlite).await?,
         HashMap::from([
@@ -269,7 +266,7 @@ async fn second_long_overload_switches_account_without_another_wait(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn capacity_failover_retries_selection_when_backup_becomes_available() -> Result<()> {
+async fn capacity_failover_uses_newly_available_backup_without_replaying_tools() -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let mut telemetry = RetryTelemetryCapture::install();
     let server = responses::start_mock_server().await;
@@ -295,8 +292,9 @@ async fn capacity_failover_retries_selection_when_backup_becomes_available() -> 
                 ),
                 responses::ev_completed("tool"),
             ])),
-            rejection.clone(),
-            rejection.clone(),
+            ResponseTemplate::new(/*s*/ 503)
+                .insert_header("Retry-After", "1")
+                .set_body_json(json!({"error":{"code":"server_is_overloaded"}})),
             rejection,
             responses::sse_response(responses::sse(vec![
                 responses::ev_response_created("backup"),
@@ -318,15 +316,8 @@ async fn capacity_failover_retries_selection_when_backup_becomes_available() -> 
         .await?;
     let _retry = telemetry.next_retry().await;
     assert_eq!(mock.requests().len(), 2);
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(333)).await;
-    tokio::time::resume();
-
-    // The second retry is scheduled after the failed selection. Enable the backup while
-    // the same turn still owns its original lease, before the next provider rejection.
-    let _retry = telemetry.next_retry().await;
-    assert_eq!(mock.requests().len(), 3);
+    // Make another account available during the short retry. Its next
+    // request should follow the single long rejection without repeating the tool.
     let after_tool = store.read()?;
     assert_eq!(after_tool.accounts[0].alias.as_str(), "active");
     store.compare_and_swap(after_tool.generation, |registry| {
@@ -337,17 +328,10 @@ async fn capacity_failover_retries_selection_when_backup_becomes_available() -> 
     tokio::time::advance(Duration::from_secs(333)).await;
     tokio::time::resume();
 
-    let (complete, extra_retry) = tokio::select! {
-        event = wait_for_event(&test.codex, |event| matches!(event, EventMsg::TurnComplete(_))) => (event, None),
-        retry = telemetry.next_retry() => {
-            // Let the turn finish so the request trace shows whether it used the backup.
-            tokio::task::yield_now().await;
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(333)).await;
-            tokio::time::resume();
-            (wait_for_event(&test.codex, |event| matches!(event, EventMsg::TurnComplete(_))).await, Some(retry))
-        },
-    };
+    let complete = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
     let EventMsg::TurnComplete(complete) = complete else {
         unreachable!("waited for the turn to complete");
     };
@@ -360,12 +344,12 @@ async fn capacity_failover_retries_selection_when_backup_becomes_available() -> 
             .iter()
             .map(|request| request.header("authorization"))
             .collect::<Vec<_>>(),
-        ["a", "a", "a", "a", "b"]
+        ["a", "a", "a", "b"]
             .map(|alias| Some(format!("Bearer {alias}-access")))
             .to_vec()
     );
-    assert_eq!(requests[1].input(), requests[4].input());
-    assert!(requests[4].function_call_output_text("rename").is_some());
+    assert_eq!(requests[1].input(), requests[3].input());
+    assert!(requests[3].function_call_output_text("rename").is_some());
     test.codex.shutdown_and_wait().await?;
     let records = codex_usage::UsageJournal::new(
         home.path()
@@ -383,14 +367,14 @@ async fn capacity_failover_retries_selection_when_backup_becomes_available() -> 
             .count(),
         1
     );
-    assert_eq!(extra_retry, None);
     Ok(())
 }
 
 #[test_case::test_case("pinned")]
 #[test_case::test_case("manual")]
 #[test_case::test_case("only_account")]
-#[test_case::test_case("five_minutes")]
+#[test_case::test_case("threshold")]
+#[test_case::test_case("custom_threshold")]
 #[tokio::test(flavor = "current_thread")]
 async fn capacity_switch_preserves_selection_boundaries_and_normal_retry(case: &str) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
@@ -407,7 +391,12 @@ async fn capacity_switch_preserves_selection_boundaries_and_normal_retry(case: &
             |registry| registry.auto_selection.enabled = false,
         )?;
     }
-    let seconds = if case == "five_minutes" { "300" } else { "332" };
+    let seconds = match case {
+        "threshold" | "only_account" => "100",
+        "custom_threshold" => "300",
+        _ => "332",
+    };
+    let custom = case == "custom_threshold";
     let rejection = ResponseTemplate::new(/*s*/ 503)
         .insert_header("Retry-After", seconds)
         .set_body_json(json!({"error":{"code":"server_is_overloaded"}}));
@@ -429,6 +418,9 @@ async fn capacity_switch_preserves_selection_boundaries_and_normal_retry(case: &
         .with_config(move |config| {
             config.model_provider.request_max_retries = Some(4);
             config.model_provider.stream_max_retries = Some(5);
+            if custom {
+                config.account_routing.overload_retry_threshold_seconds = 300;
+            }
             if pinned {
                 config.process_account = Some("a".into());
             }
@@ -470,6 +462,18 @@ async fn capacity_switch_preserves_selection_boundaries_and_normal_retry(case: &
     test.codex.shutdown_and_wait().await?;
     let store = RegistryStore::new(test.home.path());
     let primary = store.read()?.accounts[0].id.clone();
+    let counts = codex_account_registry::AccountHealthStore::new(test.home.path())
+        .summary(&primary, chrono::Utc::now().timestamp())?
+        .lifetime;
+    let long = matches!(case, "pinned" | "manual");
+    assert_eq!(
+        (
+            counts.requests,
+            counts.overloads,
+            counts.retry_after.above_threshold
+        ),
+        (3, 2, if long { 2 } else { 0 })
+    );
     assert_eq!(
         store.turn_outcome_counts(&test.config.sqlite).await?,
         HashMap::from([(
@@ -502,7 +506,7 @@ async fn unsuccessful_capacity_turn_counts_only_terminal_overload(
     let server = responses::start_mock_server().await;
     let home = failover_home_with_aliases(&server, &["a"]).await?;
     let rejection = ResponseTemplate::new(/*s*/ 503)
-        .insert_header("Retry-After", "332")
+        .insert_header("Retry-After", "100")
         .set_body_json(json!({"error":{"code":"server_is_overloaded"}}));
     let (script, expected_error) = match outcome {
         UnsuccessfulCapacityTurn::ExhaustedRetries => (
@@ -583,11 +587,10 @@ enum ProtectedProgress {
 #[test_case::test_case(ProtectedProgress::Output; "partial_output")]
 #[test_case::test_case(ProtectedProgress::AnswerModeration; "answer_moderation")]
 #[tokio::test(flavor = "current_thread")]
-async fn long_capacity_rejections_after_response_progress_do_not_replay_on_another_account(
+async fn long_overload_after_response_progress_never_replays_partial_work(
     progress: ProtectedProgress,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
-    let mut telemetry = RetryTelemetryCapture::install();
     let probes = responses::start_mock_server().await;
     let home = failover_home(&probes).await?;
     let error = json!({"type":"error","status":503,"error":{"code":"server_is_overloaded"},
@@ -603,27 +606,20 @@ async fn long_capacity_rejections_after_response_progress_do_not_replay_on_anoth
             }}
         }),
     };
-    let ws = responses::start_websocket_server(vec![
+    let ws = responses::start_websocket_server(vec![vec![
         vec![
-            vec![
-                responses::ev_response_created("prewarm"),
-                responses::ev_completed("prewarm"),
-            ],
-            vec![
-                responses::ev_response_created("already-started"),
-                protected_event,
-                json!({"type": "response.metadata", "metadata": {
-                    "openai_chatgpt_moderation_metadata": {}
-                }}),
-                error.clone(),
-            ],
+            responses::ev_response_created("prewarm"),
+            responses::ev_completed("prewarm"),
         ],
-        vec![vec![error]],
-        vec![vec![
-            responses::ev_response_created("same-account"),
-            responses::ev_completed("same-account"),
-        ]],
-    ])
+        vec![
+            responses::ev_response_created("already-started"),
+            protected_event,
+            json!({"type": "response.metadata", "metadata": {
+                "openai_chatgpt_moderation_metadata": {}
+            }}),
+            error,
+        ],
+    ]])
     .await;
     let test = failover_builder(home, &probes)
         .with_config(|config| {
@@ -637,23 +633,17 @@ async fn long_capacity_rejections_after_response_progress_do_not_replay_on_anoth
             text_elements: vec![],
         }]))
         .await?;
-    for _ in 0..2 {
-        let _retry = telemetry.next_retry().await;
-        tokio::task::yield_now().await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(333)).await;
-        tokio::time::resume();
-    }
-    wait_for_event(&test.codex, |event| {
+    let complete = wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    assert!(matches!(complete, EventMsg::TurnComplete(done) if done.error.is_some()));
     assert_eq!(
         ws.handshakes()
             .iter()
             .map(|h| h.header("authorization"))
             .collect::<Vec<_>>(),
-        vec![Some("Bearer a-access".into()); 3]
+        vec![Some("Bearer a-access".into())]
     );
     test.codex.shutdown_and_wait().await?;
     ws.shutdown().await;
@@ -667,13 +657,12 @@ async fn long_capacity_rejections_after_response_progress_do_not_replay_on_anoth
 #[test_case::test_case("local", true, true; "local_created_then_quota_rejection")]
 #[test_case::test_case("remote", true, true; "remote_created_then_quota_rejection")]
 #[tokio::test(flavor = "current_thread")]
-async fn required_compaction_switches_after_two_long_capacity_rejections(
+async fn required_compaction_switches_after_one_long_capacity_rejection(
     backend: &'static str,
     created_before_rejection: bool,
     backup_quota_rejection: bool,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
-    let mut telemetry = RetryTelemetryCapture::install();
     let server = responses::start_mock_server().await;
     let home = if backup_quota_rejection {
         failover_home_with_aliases(&server, &["a", "b", "c"]).await?
@@ -699,7 +688,6 @@ async fn required_compaction_switches_after_two_long_capacity_rejections(
             responses::ev_completed_with_tokens("seed", /*total_tokens*/ 200_000),
         ])),
         rejection("compact-rejected-first"),
-        rejection("compact-rejected-second"),
     ];
     if backup_quota_rejection {
         sequence.push(usage_rejection());
@@ -726,21 +714,6 @@ async fn required_compaction_switches_after_two_long_capacity_rejections(
             text_elements: vec![],
         }]))
         .await?;
-    if backend == "local" && created_before_rejection {
-        // Local compaction exposes stream retries through its chat event, while
-        // transport retries and remote compaction also emit retry telemetry.
-        wait_for_event(&test.codex, |event| {
-            matches!(event, EventMsg::StreamError(_))
-        })
-        .await;
-    } else {
-        let retry = telemetry.next_retry().await;
-        assert!(retry.delay > Duration::from_secs(300));
-    }
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(333)).await;
-    tokio::time::resume();
     let mut errors = vec![];
     tokio::time::timeout(
         Duration::from_secs(20),
@@ -755,9 +728,9 @@ async fn required_compaction_switches_after_two_long_capacity_rejections(
     .context("required compaction must continue on the backup without another wait")?;
     assert_eq!(errors, Vec::<String>::new());
     let requests = mock.requests();
-    let completed_compaction = if backup_quota_rejection { 4 } else { 3 };
+    let completed_compaction = if backup_quota_rejection { 3 } else { 2 };
     let final_alias = if backup_quota_rejection { "c" } else { "b" };
-    let mut owners = vec!["a", "a", "a"];
+    let mut owners = vec!["a", "a"];
     if backup_quota_rejection {
         owners.push("b");
     }
@@ -784,10 +757,10 @@ async fn required_compaction_switches_after_two_long_capacity_rejections(
     if backup_quota_rejection {
         assert_eq!(
             requests[1].body_json()["input"],
-            requests[3].body_json()["input"]
+            requests[2].body_json()["input"]
         );
         assert_ne!(
-            requests[3].header("thread-id"),
+            requests[2].header("thread-id"),
             requests[completed_compaction].header("thread-id")
         );
     }
@@ -800,7 +773,7 @@ async fn required_compaction_switches_after_two_long_capacity_rejections(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn consecutive_capacity_rejections_survive_resuming_the_same_chat() -> Result<()> {
+async fn one_long_rejection_keeps_the_next_turn_on_the_replacement() -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
@@ -810,21 +783,21 @@ async fn consecutive_capacity_rejections_survive_resuming_the_same_chat() -> Res
     let mock = responses::mount_response_sequence(
         &server,
         vec![
-            rejection.clone(),
             rejection,
             responses::sse_response(responses::sse(vec![
                 responses::ev_assistant_message("backup", "continued"),
                 responses::ev_completed("backup"),
             ])),
+            super::model_access::answer("next"),
         ],
     )
     .await;
     let test = failover_builder(home, &server)
         .build_with_auto_env(&server)
         .await?;
-    // No retry budget: the first turn ends, but its qualifying rejection still counts.
+    // Even without a retry budget an available replacement can finish the turn.
     let first = turn_events(&test, "Try this context").await?;
-    assert_eq!(error_summaries(&first).len(), 1);
+    assert!(error_summaries(&first).is_empty());
     let second = turn_events(&test, "Resume the same chat").await?;
     assert_eq!(error_summaries(&second), Vec::<String>::new());
     let requests = mock.requests();
@@ -835,18 +808,171 @@ async fn consecutive_capacity_rejections_survive_resuming_the_same_chat() -> Res
             .collect::<Vec<_>>(),
         vec![
             Some("Bearer a-access".into()),
-            Some("Bearer a-access".into()),
+            Some("Bearer b-access".into()),
             Some("Bearer b-access".into())
         ]
     );
-    assert_eq!(
+    assert_ne!(
         requests[0].header("thread-id"),
         requests[1].header("thread-id")
     );
-    assert_ne!(
+    assert_eq!(
         requests[1].header("thread-id"),
         requests[2].header("thread-id")
     );
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[test_case::test_case(false; "sse")]
+#[test_case::test_case(true; "websocket")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_stream_and_retry_each_count_once(websocket: bool) -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home(&server).await?;
+    let accounts = RegistryStore::new(home.path()).read()?.accounts;
+    let mut builder = failover_builder(home, &server)
+        .with_model(super::model_access::ASTRA)
+        .with_config(|config| config.model_provider.stream_max_retries = Some(2));
+    let interrupted = vec![responses::ev_response_created("interrupted")];
+    let accepted = vec![
+        responses::ev_response_created("success"),
+        responses::ev_assistant_message("message", "continued"),
+        responses::ev_completed("success"),
+    ];
+    let (test, ws) = if websocket {
+        let ws = responses::start_websocket_server(vec![
+            vec![
+                vec![
+                    responses::ev_response_created("prewarm"),
+                    responses::ev_completed("prewarm"),
+                ],
+                interrupted,
+            ],
+            vec![accepted],
+        ])
+        .await;
+        (builder.build_with_websocket_server(&ws).await?, Some(ws))
+    } else {
+        responses::mount_response_sequence(
+            &server,
+            vec![
+                responses::sse_response(responses::sse(interrupted)),
+                responses::sse_response(responses::sse(accepted)),
+            ],
+        )
+        .await;
+        (builder.build_with_auto_env(&server).await?, None)
+    };
+    let events = turn_events(&test, "Recover after the connection closes").await?;
+    assert_eq!(error_summaries(&events), Vec::<String>::new());
+    test.codex.shutdown_and_wait().await?;
+    if let Some(ws) = ws {
+        assert_eq!(
+            ws.connections().iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        ws.shutdown().await;
+    } else {
+        assert_eq!(
+            responses::received_responses_requests(&server).await.len(),
+            2
+        );
+    }
+    let counts = codex_account_registry::AccountHealthStore::new(test.home.path())
+        .summary(&accounts[0].id, chrono::Utc::now().timestamp())?
+        .lifetime;
+    assert_eq!(
+        (
+            counts.requests,
+            counts.overloads,
+            counts.buffering_missing,
+            counts.buffering_rejected
+        ),
+        (2, 0, 1, 0)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sole_eligible_account_resumes_after_its_short_configured_penalty() -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home_with_aliases(&server, &["a"]).await?;
+    let mock = responses::mount_response_sequence(
+        &server,
+        vec![
+            ResponseTemplate::new(/*s*/ 503)
+                .insert_header("Retry-After", "90")
+                .set_body_json(json!({"error":{"code":"server_is_overloaded"}})),
+            super::model_access::answer("available-again"),
+        ],
+    )
+    .await;
+    let test = failover_builder(home, &server)
+        .with_config(|config| {
+            config.account_routing.overload_retry_threshold_seconds = 89;
+            config.account_routing.overload_penalty_seconds = 2;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let start = tokio::time::Instant::now();
+    let events = tokio::time::timeout(
+        Duration::from_secs(12),
+        turn_events(&test, "Retry after expiry"),
+    )
+    .await??;
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(error_summaries(&events), Vec::<String>::new());
+    assert_eq!(mock.requests().len(), 2);
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_penalized_account_admission_is_visible_and_interruptible() -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home_with_aliases(&server, &["a"]).await?;
+    let account = RegistryStore::new(home.path()).read()?.accounts.remove(0);
+    let test = failover_builder(home, &server)
+        .build_with_auto_env(&server)
+        .await?;
+    let router = test
+        .thread_manager
+        .profile_auth_router()
+        .expect("managed profiles");
+    router.record_model_capacity_outcome(
+        &account.id,
+        codex_login::ModelCapacityOutcome::AstraBufferingMarkerMissing,
+        chrono::Utc::now().timestamp(),
+    )?;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        test.codex
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "Wait for a healthy account".into(),
+                text_elements: vec![],
+            }]))
+            .await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnStarted(_))
+        })
+        .await;
+        test.codex.submit(Op::Interrupt).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnAborted(_))
+        })
+        .await;
+        anyhow::Ok(())
+    })
+    .await??;
+    assert!(
+        responses::received_responses_requests(&server)
+            .await
+            .is_empty()
+    );
+    assert!(codex_login::active_account_turns(test.home.path())?.is_empty());
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }

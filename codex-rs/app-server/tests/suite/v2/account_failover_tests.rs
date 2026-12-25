@@ -8,7 +8,6 @@ use app_test_support::packaged_codex_home;
 use app_test_support::write_managed_chatgpt_profiles;
 use codex_account_registry::RegistryStore;
 use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::TurnCompletedNotification;
@@ -105,7 +104,7 @@ enum CapacityTransport {
 #[test_case::test_case(CapacityTransport::Http; "http retries")]
 #[test_case::test_case(CapacityTransport::Sse; "sse retries")]
 #[tokio::test]
-async fn the_next_turn_uses_another_account_after_three_model_capacity_rejections(
+async fn one_long_overload_switches_immediately_and_keeps_the_replacement(
     transport: CapacityTransport,
 ) -> Result<()> {
     let packaged_cli = std::env::var_os("CODEX_ACCOUNT_TEST_EXECUTABLE").map(PathBuf::from);
@@ -116,6 +115,7 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
     let alpha = &registry.accounts[0].id;
     MockResponsesConfig::new(&server.uri())
         .with_provider_name("OpenAI")
+        .with_root_config("account_routing.wav_diagnostic = false")
         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
         .with_root_config(&format!(
             "cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"\naccount_routing.max_accounts = 2",
@@ -146,7 +146,7 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
             let requests = AtomicUsize::new(0);
             move |_: &wiremock::Request| {
                 let index = requests.fetch_add(1, Ordering::SeqCst);
-                // This successful response must clear the first two rejections.
+                // Short retry advice must not incur a penalty.
                 if index == 2 {
                     return responses::sse_response(responses::sse(vec![
                         responses::ev_assistant_message("seed", "Prior answer from Alpha"),
@@ -163,17 +163,12 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
                         let reply = ResponseTemplate::new(/*s*/ 503)
                             .insert_header("x-request-id", request_id.as_str())
                             .set_body_json(json!({ "error": error }));
-                        if index < 5 {
-                            reply.insert_header("retry-after", "0")
-                        } else {
-                            reply
-                        }
+                        reply.insert_header("retry-after", if index < 5 { "0" } else { "101" })
                     }
                     CapacityTransport::Sse => {
                         error["headers"] = json!({"X-Oai-Request-Id": request_id});
-                        if index < 5 {
-                            error["headers"]["Retry-After"] = json!("0");
-                        }
+                        error["headers"]["Retry-After"] =
+                            json!(if index < 5 { "0" } else { "101" });
                         responses::sse_response(responses::sse(vec![json!({
                             "type": "response.failed",
                             "response": {"error": error}
@@ -192,7 +187,7 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
             responses::ev_assistant_message("beta", "The same chat continued on Beta"),
             responses::ev_completed("beta"),
         ])))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -235,8 +230,8 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
         ),
         (
             "Ask the overloaded model",
-            Some(CodexErrorInfo::ServerOverloaded),
             None,
+            Some("The same chat continued on Beta"),
         ),
         (
             "Continue on the available account",
@@ -295,8 +290,13 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
     }
 
     let requests = responses::received_responses_requests(&server).await;
-    assert_eq!(requests.len(), 7);
-    let continued = &requests[6];
+    assert_eq!(requests.len(), 8);
+    assert_eq!(
+        requests[6].header("authorization").as_deref(),
+        Some("Bearer beta-access")
+    );
+    assert!(requests[6].body_contains_text("Ask the overloaded model"));
+    let continued = &requests[7];
     assert_eq!(
         continued.header("authorization").as_deref(),
         Some("Bearer beta-access")
@@ -313,7 +313,7 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
         CapacityTransport::Http => ("http_response", 503, "http_retry"),
         CapacityTransport::Sse => ("sse_event", 200, "handed_to_sampling_retry_policy"),
     };
-    for (index, consecutive) in [(0, 1), (1, 2), (3, 1), (4, 2), (5, 3)] {
+    for index in [0, 1, 3, 4, 5] {
         let request_id = format!("req-model-capacity-{index}");
         let log = app_server
             .wait_for_matching_json_log_event(
@@ -327,19 +327,21 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
             .await?;
         let fields = &log["fields"];
         let penalty_applied = index == 5;
-        assert_eq!(fields["consecutive"], consecutive);
         assert_eq!(fields["penalty_applied"], penalty_applied);
         assert_eq!(fields["penalty_count"], if penalty_applied { 1 } else { 0 });
         assert_eq!(fields["penalty_expires_at"].is_number(), penalty_applied);
         assert_eq!(
             fields["retry_disposition"],
             if penalty_applied {
-                "terminal_without_retry_advice"
+                "switch_account"
             } else {
                 retry_disposition
             }
         );
-        assert_eq!(fields["retry_after_ms"].is_number(), !penalty_applied);
+        assert_eq!(
+            fields["retry_after_ms"],
+            if penalty_applied { 101_000 } else { 0 }
+        );
         assert_eq!(fields["local_account_id"], alpha.as_str());
         assert_eq!(fields["http_status"], http_status);
         assert_eq!(fields["origin"], origin);
@@ -392,6 +394,14 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
         String::from_utf8_lossy(&output.stderr)
     );
     let list: Value = serde_json::from_slice(&output.stdout)?;
+    let health = &list["accounts"][0]["health"]["last24h"];
+    assert_eq!(health["requests"], 6);
+    assert_eq!(health["overloads"], 5);
+    assert_eq!(health["retryAfter"]["aboveThreshold"], 1);
+    assert_eq!(
+        list["accounts"][0]["penalties"][0]["reason"],
+        "long_overload"
+    );
     let turn_rates = list["accounts"]
         .as_array()
         .context("account list must include profiles")?
@@ -407,7 +417,7 @@ async fn the_next_turn_uses_another_account_after_three_model_capacity_rejection
         turn_rates,
         vec![
             json!({"alias":"alpha","turnSuccessRate":{"success":1,"total":2,"percentage":50.0}}),
-            json!({"alias":"beta","turnSuccessRate":{"success":1,"total":1,"percentage":100.0}}),
+            json!({"alias":"beta","turnSuccessRate":{"success":2,"total":2,"percentage":100.0}}),
         ]
     );
     Ok(())
@@ -437,6 +447,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
     write_managed_chatgpt_profiles(home.path(), &[("alpha", 1001), ("beta", 1000)])?;
     MockResponsesConfig::new(&server.uri())
         .with_provider_name("OpenAI")
+        .with_root_config("account_routing.wav_diagnostic = false")
         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
         .with_root_config(&format!(
             "cli_auth_credentials_store = \"file\"\nchatgpt_base_url = \"{}/backend-api\"",
@@ -460,14 +471,17 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
         .write(home.path())?;
 
     // Capacity can change after the pre-turn probe, while a chat is still running.
+    // The global sampler and a chat can read quota concurrently. The provider
+    // starts reporting exhaustion once it rejects the second sampling request.
+    let rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if confirm_weekly {
-        let calls = AtomicUsize::new(0);
+        let rejected = std::sync::Arc::clone(&rejected);
         Mock::given(method("GET"))
             .and(path("/backend-api/wham/usage"))
             .and(header("authorization", "Bearer alpha-access"))
             .and(header("chatgpt-account-id", "alpha-workspace"))
             .respond_with(move |_: &wiremock::Request| {
-                let exhausted = calls.fetch_add(1, Ordering::SeqCst) != 0;
+                let exhausted = rejected.load(Ordering::SeqCst);
                 ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
                     "plan_type": "pro", "rate_limit": {
                         "allowed": !exhausted, "limit_reached": exhausted,
@@ -479,7 +493,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                 }))
             })
             .with_priority(/*p*/ 1)
-            .expect(/*r*/ 2)
+            .expect(/*r*/ 2..)
             .mount(&server)
             .await;
     }
@@ -546,6 +560,7 @@ async fn exercise_account_limit(phase: LimitPhase) -> Result<()> {
                             AddCreditsLimit::StructuredPromo | AddCreditsLimit::LegacyStreamMessage | AddCreditsLimit::ReserveFallback => response,
                         };
                     }
+                    rejected.store(true, Ordering::SeqCst);
                     return match limit {
                         AddCreditsLimit::PremiumWithConfirmedWeeklyDrift =>
                             ResponseTemplate::new(/*s*/ 429)

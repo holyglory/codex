@@ -61,6 +61,9 @@ fn failover_builder(home: Arc<TempDir>, server: &MockServer) -> TestCodexBuilder
         .with_config(move |config| {
             config.cli_auth_credentials_store_mode = AuthCredentialsStoreMode::File;
             config.chatgpt_base_url = backend;
+            // These fixtures script real chat dispatches. Cases that exercise
+            // the independent diagnostic opt in after this shared setup.
+            config.account_routing.wav_diagnostic = false;
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(0);
             config
@@ -93,6 +96,42 @@ async fn turn_events(test: &TestCodex, prompt: &str) -> Result<Vec<EventMsg>> {
     })
     .await;
     Ok(events)
+}
+
+// Once every eligible account has a temporary penalty the turn waits for
+// expiry. Interrupt it after the last failure is durably recorded.
+async fn interrupt_after_all_accounts_rejected(test: &TestCodex, prompt: &str) -> Result<()> {
+    let store = RegistryStore::new(test.home.path());
+    let expected = store.read()?.accounts.len();
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: prompt.to_owned(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let counts = store.turn_outcome_counts(&test.config.sqlite).await?;
+            if counts
+                .values()
+                .filter(|row| row.server_overloaded > 0)
+                .count()
+                == expected
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    test.codex
+        .submit(codex_protocol::protocol::Op::Interrupt)
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnAborted(_))
+    })
+    .await;
+    Ok(())
 }
 
 fn error_summaries(events: &[EventMsg]) -> Vec<String> {
@@ -537,11 +576,11 @@ async fn inline_compaction_failover_preserves_completed_tools_and_rebuilds_tool_
     Ok(())
 }
 
-#[test_case::test_case("a"; "recovered primary is preferred")]
-#[test_case::test_case("b"; "exhausted primary keeps backup")]
+#[test_case::test_case(false; "saved replacement remains assigned after the primary recovers")]
+#[test_case::test_case(true; "exhausted primary keeps backup")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restarted_chat_verifies_the_profile_selected_by_usage_failover(
-    expected: &str,
+    primary_exhausted: bool,
 ) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
@@ -570,7 +609,7 @@ async fn restarted_chat_verifies_the_profile_selected_by_usage_failover(
         error_summaries(&events)
     );
 
-    if expected == "b" {
+    if primary_exhausted {
         Mock::given(method("GET"))
             .and(path("/backend-api/wham/usage"))
             .and(header("chatgpt-account-id", "a-workspace"))
@@ -622,7 +661,7 @@ async fn restarted_chat_verifies_the_profile_selected_by_usage_failover(
             .iter()
             .map(|request| request.header("authorization"))
             .collect::<Vec<_>>(),
-        ["a", "b", expected]
+        ["a", "b", "b"]
             .map(|alias| Some(format!("Bearer {alias}-access")))
             .to_vec(),
     );
@@ -1329,8 +1368,12 @@ async fn idle_startup_prewarm_does_not_hold_removed_profile() -> Result<()> {
     Ok(())
 }
 
+#[path = "account_affinity_tests.rs"]
+mod affinity;
 #[path = "account_astra_buffering_tests.rs"]
 mod astra_buffering;
+#[path = "account_astra_diagnostic_tests.rs"]
+mod astra_diagnostic;
 #[path = "account_capacity_failover_tests.rs"]
 mod capacity;
 #[path = "account_model_access_tests.rs"]
