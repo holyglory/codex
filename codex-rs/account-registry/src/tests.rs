@@ -14,6 +14,9 @@ use tempfile::tempdir;
 
 use super::*;
 
+#[path = "health_tests.rs"]
+mod health_tests;
+
 fn id(value: u8) -> AccountId {
     format!("acct_{value:032x}")
         .parse()

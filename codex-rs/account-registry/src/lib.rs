@@ -1,9 +1,18 @@
 //! Durable, credential-free account profile metadata.
 
+mod health;
 mod migration;
 mod model;
 mod store;
 
+pub use health::AccountHealthCounts;
+pub use health::AccountHealthStore;
+pub use health::AccountHealthSummary;
+pub use health::BufferingResult;
+pub use health::DiagnosticState;
+pub use health::RetryAfterStats;
+pub use health::WavResult;
+pub use health::WeeklyUsage;
 pub use migration::LegacyMigrationJournal;
 pub use migration::LegacyMigrationStage;
 pub use migration::MigrationJournalError;
