@@ -17,8 +17,8 @@ fn parser_exposes_only_implemented_account_commands() {
     assert_eq!(
         names,
         vec![
-            "list", "current", "show", "add", "limits", "reset", "rename", "edit", "priority",
-            "use", "enable", "disable", "remove", "auto", "doctor",
+            "list", "info", "current", "show", "add", "limits", "reset", "rename", "edit",
+            "priority", "use", "enable", "disable", "remove", "auto", "doctor",
         ]
     );
 }

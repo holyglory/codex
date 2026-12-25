@@ -52,6 +52,12 @@ pub(crate) struct AccountCommand {
 enum AccountAction {
     /// List account profiles with service limits, remaining credits and reset times.
     List,
+    /// Show weekly consumption, diagnostic history, overload delays and active chats.
+    Info {
+        /// An alias or local profile ID. Omit to inspect every account.
+        #[arg(value_name = "ALIAS")]
+        account: Option<String>,
+    },
     /// Show the current default account profile.
     Current,
     /// Show one account profile.
@@ -304,6 +310,9 @@ async fn execute(
     }
     match action {
         AccountAction::List => view::list_with_limits(config, &store, json).await,
+        AccountAction::Info { account } => {
+            view::info(config, &store, account.as_deref(), json).await
+        }
         AccountAction::Current => view::current(config, &store, json),
         AccountAction::Show(reference) => view::show(config, &store, &reference.account, json),
         AccountAction::Add(args) => add::run(config, &store, args, json).await,

@@ -205,6 +205,44 @@ async fn account_tables_preserve_unicode_alignment_notes_and_command_order() -> 
             .record_turn_outcome(&sqlite, account, "thread", turn, outcome)
             .await?;
     }
+    let health = codex_account_registry::AccountHealthStore::new(codex_home.path());
+    let now = chrono::Utc::now().timestamp();
+    health.record_weekly(
+        &alpha,
+        now - 82_800,
+        /*used_percent*/ 12.0,
+        Some(now + 3600),
+    )?;
+    health.record_weekly(
+        &alpha,
+        now - 3540,
+        /*used_percent*/ 59.0,
+        Some(now + 3600),
+    )?;
+    health.record_weekly(&alpha, now, /*used_percent*/ 60.0, Some(now + 3600))?;
+    assert!(health.claim_diagnostic(&alpha, now * 1000, /*active*/ true)?);
+    health.finish_diagnostic(
+        &alpha,
+        now,
+        codex_account_registry::WavResult::Passed,
+        (now + 1200) * 1000,
+    )?;
+    health.record_request(
+        &alpha,
+        now,
+        /*overload*/ None,
+        Some(codex_account_registry::BufferingResult::Present),
+    )?;
+    health.record_diagnostic_request(
+        &alpha,
+        now,
+        Some(Some(std::time::Duration::from_secs(125))),
+    )?;
+    health.record_request(&alpha, now - 90_000, Some(None), /*buffering*/ None)?;
+    let assignment = codex_home.path().join("thread-account-assignments");
+    std::fs::create_dir(&assignment)?;
+    let thread = codex_protocol::ThreadId::new().to_string();
+    std::fs::write(assignment.join(&thread), alpha.as_str())?;
     let output = account_command(codex_home.path())?
         .arg("list")
         .assert()
@@ -213,10 +251,10 @@ async fn account_tables_preserve_unicode_alignment_notes_and_command_order() -> 
         .stdout
         .clone();
     insta::assert_snapshot!(String::from_utf8(output)?, @r"
-    ALIAS   PRIORITY  NOTE       CREDITS  CREDIT USE  BANKED RESETS  LIMITS                           RESET IN  PLAN          TURN SUCCESS
-     beta   10                   unknown  disabled    unknown        unknown (credentialUnavailable)  unknown   n/a           0/1,0%
-    *alpha  1000      東京 team  unknown  enabled     unknown        unknown (credentialUnavailable)  unknown   Plus (saved)  2/3,66.7%
-     gamma  1000      short      unknown  disabled    unknown        unknown (credentialUnavailable)  unknown   unknown       0/0,n/a
+    ALIAS   PRIORITY  NOTE       CREDITS  CREDIT USE  BANKED RESETS  LIMITS                           RESET IN  PLAN          TURN SUCCESS  USAGE HOUR(DAY)  WAV       SAFETY BUFFERING  OVERLOADED  PENALTY
+     beta   10                   unknown  disabled    unknown        unknown (credentialUnavailable)  unknown   n/a           0/1,0%        n/a(n/a)         0/0,n/a   0/0,n/a           0/0,n/a     none
+    *alpha  1000      東京 team  unknown  enabled     unknown        unknown (credentialUnavailable)  unknown   Plus (saved)  2/3,66.7%     2.09%(48%)       1/1,100%  1/1,100%          1/2,50%     none
+     gamma  1000      short      unknown  disabled    unknown        unknown (credentialUnavailable)  unknown   unknown       0/0,n/a       n/a(n/a)         0/0,n/a   0/0,n/a           0/0,n/a     none
     ");
     let output = account_command(codex_home.path())?
         .args(["list", "--json"])
@@ -249,6 +287,78 @@ async fn account_tables_preserve_unicode_alignment_notes_and_command_order() -> 
             ),
         ]
     );
+    let info = account_command(codex_home.path())?
+        .args(["info", "alpha", "--json"])
+        .assert()
+        .success();
+    let info: Value = serde_json::from_slice(&info.get_output().stdout)?;
+    let [profile] = info["accounts"]
+        .as_array()
+        .expect("account list")
+        .as_slice()
+    else {
+        anyhow::bail!("single profile expected");
+    };
+    assert_eq!(profile["alias"], "alpha");
+    assert_eq!(profile["assignedThreads"], json!([thread]));
+    assert_eq!(profile["health"]["weekly"]["lastHourPercent"], 1.0);
+    assert_eq!(profile["health"]["last24h"]["requests"], 2);
+    assert_eq!(profile["health"]["last24h"]["retryAfter"]["p95Ms"], 125_000);
+    assert_eq!(profile["health"]["lifetime"]["overloads"], 2);
+    let all = account_command(codex_home.path())?
+        .args(["info", "--json"])
+        .assert()
+        .success();
+    let all: Value = serde_json::from_slice(&all.get_output().stdout)?;
+    assert_eq!(all["accounts"].as_array().expect("all profiles").len(), 3);
+    let text = account_command(codex_home.path())?
+        .args(["info", "alpha"])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&text.get_output().stdout);
+    let at = |seconds| {
+        DateTime::from_timestamp(seconds, /*nsecs*/ 0)
+            .expect("fixture timestamp")
+            .format("%Y-%m-%d %H:%M:%S UTC")
+            .to_string()
+    };
+    let text = text
+        .replace(&thread, "<thread>")
+        .replace(&at(now), "<checked>")
+        .replace(&at(now + 1200), "<next>");
+    insta::assert_snapshot!(text, @r"
+    WAV diagnostic enabled   Overload penalty 3600s for advice above 100s
+
+    alpha   Plus (saved)   Priority 1000   signed out
+      Credits unknown   Credit use enabled   Banked resets unknown
+      Quota unavailable (credentialUnavailable)
+      Turn success 2/3,66.67%
+      Penalty none
+      Assigned chats 1
+        <thread>
+      Running turns 0
+      Weekly quota consumed   Last hour 1%   Last 24h 48%   Average 2.09%/h
+      Coverage   Last hour 59 min (2 readings)   Last 24h 1380 min (3 readings)
+      Last WAV passed at <checked>   Next on use after <next>
+      Last 24h
+        WAV 1 passed, 0 failed, 0 inconclusive
+        Safety buffering 1 confirmed, 0 missing (0 rejected)
+        Overloaded 1/2,50%   Above threshold 1   Without advice 0
+        WAV requests 1   Overloaded 1
+        Retry delays   Min 125s   Mean 125.000s   Median 125s   P95 125s   Max 125s
+        Delays in seconds   ≤1 0   >1–5 0   >5–10 0   >10–30 0   >30–60 0   >60–100 0   >100–300 1   >300 0
+      Lifetime
+        WAV 1 passed, 0 failed, 0 inconclusive
+        Safety buffering 1 confirmed, 0 missing (0 rejected)
+        Overloaded 2/3,66.67%   Above threshold 1   Without advice 1
+        WAV requests 1   Overloaded 1
+        Retry delays   Min 125s   Mean 125.000s   Median 125s   P95 125s   Max 125s
+        Delays in seconds   ≤1 0   >1–5 0   >5–10 0   >10–30 0   >30–60 0   >60–100 0   >100–300 1   >300 0
+    ");
+    account_command(codex_home.path())?
+        .args(["info", "missing"])
+        .assert()
+        .failure();
     let output = account_command(codex_home.path())?
         .args(["priority", "list"])
         .assert()
@@ -319,10 +429,10 @@ async fn account_list_shows_each_live_plan_and_marks_unavailable_claims_as_saved
     }
     let output = account_command(home.path())?.arg("list").assert().success();
     insta::assert_snapshot!(String::from_utf8_lossy(&output.get_output().stdout), @r"
-    ALIAS   PRIORITY  CREDITS  CREDIT USE  BANKED RESETS  LIMITS              RESET IN  PLAN             TURN SUCCESS
-    *alpha  1         unknown  disabled    none           25%                 unknown   Plus             0/0,n/a
-     beta   2         unknown  disabled    none           25%                 unknown   Pro 500          0/0,n/a
-     gamma  3         unknown  disabled    unknown        unknown (disabled)  unknown   Pro 200 (saved)  0/0,n/a
+    ALIAS   PRIORITY  CREDITS  CREDIT USE  BANKED RESETS  LIMITS              RESET IN  PLAN             TURN SUCCESS  USAGE HOUR(DAY)  WAV      SAFETY BUFFERING  OVERLOADED  PENALTY
+    *alpha  1         unknown  disabled    none           25%                 unknown   Plus             0/0,n/a       n/a(n/a)         0/0,n/a  0/0,n/a           0/0,n/a     none
+     beta   2         unknown  disabled    none           25%                 unknown   Pro 500          0/0,n/a       n/a(n/a)         0/0,n/a  0/0,n/a           0/0,n/a     none
+     gamma  3         unknown  disabled    unknown        unknown (disabled)  unknown   Pro 200 (saved)  0/0,n/a       n/a(n/a)         0/0,n/a  0/0,n/a           0/0,n/a     none
     ");
     let json = account_command(home.path())?
         .args(["list", "--json"])
@@ -348,3 +458,6 @@ async fn account_list_shows_each_live_plan_and_marks_unavailable_claims_as_saved
     );
     Ok(())
 }
+
+#[path = "account_credit_usage/daemon.rs"]
+mod daemon;

@@ -24,7 +24,10 @@ use super::read_registry;
 use super::resolve_account;
 
 mod credits;
+mod health;
 mod table;
+
+pub(super) use health::info;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +113,10 @@ struct AccountListEntry<'a> {
     limits: Option<&'a AccountLimitsJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_success_rate: Option<TurnSuccessRate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health: Option<health::RollingHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    penalties: Option<Vec<codex_login::AccountPenalty>>,
 }
 
 #[derive(Serialize)]
@@ -198,6 +205,13 @@ fn render_list(
             .then_with(|| left.alias.cmp(&right.alias))
             .then_with(|| left.id.cmp(&right.id))
     });
+    let now = chrono::Utc::now().timestamp();
+    let health = codex_account_registry::AccountHealthStore::new(config.codex_home.as_path());
+    let mut penalties = if limits.is_empty() {
+        None
+    } else {
+        codex_login::account_penalties(config.codex_home.as_path(), now).ok()
+    };
     let views = accounts
         .into_iter()
         .map(|account| -> Result<_, AccountCommandError> {
@@ -206,6 +220,17 @@ fn render_list(
                 limits: limits
                     .iter()
                     .find(|limit| limit.id == account.id.to_string()),
+                health: if limits.is_empty() {
+                    None
+                } else {
+                    health
+                        .summary(&account.id, now)
+                        .ok()
+                        .map(health::RollingHealth::from)
+                },
+                penalties: penalties
+                    .as_mut()
+                    .map(|map| map.remove(&account.id).unwrap_or_default()),
                 turn_success_rate: counts
                     .map(|counts| counts.get(&account.id).copied().unwrap_or_default().into()),
             })

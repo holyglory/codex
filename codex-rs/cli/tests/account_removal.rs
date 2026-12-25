@@ -264,6 +264,7 @@ async fn cli_drains_a_real_app_server_turn_and_the_same_chat_continues() -> Resu
     // a second slot for the other chat to start on beta in the meantime.
     MockResponsesConfig::new(&server.uri())
         .with_provider_name("OpenAI")
+        .with_root_config("account_routing.wav_diagnostic = false")
         .with_provider_config("requires_openai_auth = true\nsupports_websockets = false")
         .with_root_config(&format!(
             "cli_auth_credentials_store = \"file\"\naccount_routing.max_accounts = 2\nchatgpt_base_url = \"{}/backend-api\"",

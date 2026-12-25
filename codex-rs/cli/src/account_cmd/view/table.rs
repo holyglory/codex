@@ -48,6 +48,11 @@ pub(super) fn print(mut entries: Vec<AccountListEntry<'_>>) {
             "RESET IN",
             "PLAN",
             "TURN SUCCESS",
+            "USAGE HOUR(DAY)",
+            "WAV",
+            "SAFETY BUFFERING",
+            "OVERLOADED",
+            "PENALTY",
         ]);
     }
     let mut rows = vec![
@@ -140,25 +145,7 @@ pub(super) fn print(mut entries: Vec<AccountListEntry<'_>>) {
             } else {
                 row.extend(std::iter::repeat_n(("unknown".to_string(), plain), 3));
             }
-            let live_plan = entry
-                .limits
-                .and_then(limits::AccountLimitsJson::observed_codex_bucket)
-                .and_then(|bucket| bucket.plan_type)
-                .filter(|plan| *plan != PlanType::Unknown);
-            let plan = if let Some(plan) = live_plan {
-                plan_type_display_name(plan)
-            } else if account.auth_mode == AuthMode::ApiKey {
-                "n/a".to_string()
-            } else if let Some(plan) = account
-                .token_plan
-                .into_iter()
-                .chain(account.plan_type.map(PlanType::from))
-                .find(|plan| *plan != PlanType::Unknown)
-            {
-                format!("{} (saved)", plan_type_display_name(plan))
-            } else {
-                "unknown".to_string()
-            };
+            let plan = plan_label(&account, entry.limits);
             row.push((plan, plain));
             let rate = match entry.turn_success_rate {
                 Some(rate) => {
@@ -170,6 +157,11 @@ pub(super) fn print(mut entries: Vec<AccountListEntry<'_>>) {
                 None => "unavailable".to_string(),
             };
             row.push((rate, plain));
+            row.extend(super::health::columns(entry.health.as_ref()).map(|value| (value, plain)));
+            row.push((
+                super::health::penalty_label(entry.penalties.as_deref(), now),
+                plain,
+            ));
         }
         rows.push(row);
     }
@@ -199,5 +191,29 @@ pub(super) fn print(mut entries: Vec<AccountListEntry<'_>>) {
             }
         }
         println!("{}", line.trim_end());
+    }
+}
+
+pub(super) fn plan_label(
+    account: &super::AccountView,
+    limits: Option<&limits::AccountLimitsJson>,
+) -> String {
+    let live_plan = limits
+        .and_then(limits::AccountLimitsJson::observed_codex_bucket)
+        .and_then(|bucket| bucket.plan_type)
+        .filter(|plan| *plan != PlanType::Unknown);
+    if let Some(plan) = live_plan {
+        plan_type_display_name(plan)
+    } else if account.auth_mode == AuthMode::ApiKey {
+        "n/a".to_string()
+    } else if let Some(plan) = account
+        .token_plan
+        .into_iter()
+        .chain(account.plan_type.clone().map(PlanType::from))
+        .find(|plan| *plan != PlanType::Unknown)
+    {
+        format!("{} (saved)", plan_type_display_name(plan))
+    } else {
+        "unknown".to_string()
     }
 }
