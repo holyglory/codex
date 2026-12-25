@@ -118,10 +118,39 @@ CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0
 PYTHONDONTWRITEBYTECODE = "1"
 INSTA_UPDATE = "no"
 [[test.stable177-3-workspace.check]]
+name = "workspace-mounts"
+tier = "release"
+timeout_seconds = 180
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_run_isolated_workspace_tests.py"]
+
+[[test.stable177-3-workspace.check]]
 name = "complete-frozen-workspace"
 tier = "release"
+requires = ["workspace-mounts"]
 timeout_seconds = 27600
-command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4"]
+command = [
+    "bash", "scripts/run_isolated_workspace_tests.sh", "--workspace-mounts",
+    "/mnt/build-storage/codex/rebase173-tmp", "bash", "-ec", '''
+set -o pipefail
+# Cargo test binaries run in debug/deps. Supply their packaged fallback for
+# Linux environments where the system helper cannot be used.
+cargo build --manifest-path codex-rs/Cargo.toml --locked -p codex-bwrap --bin bwrap
+helper="$CARGO_TARGET_DIR/debug/bwrap"
+resources="$CARGO_TARGET_DIR/debug/codex-resources"
+"$helper" --help | grep -F -- --as-pid-1 >/dev/null
+mkdir -- "$resources"
+ln -- "$helper" "$resources/bwrap"
+fixture=$(stat -c '%d:%i' -- "$resources/bwrap")
+cleanup_sandbox_fixture() {
+    if [[ $(stat -c '%d:%i' -- "$resources/bwrap") == "$fixture" ]]; then
+        unlink -- "$resources/bwrap"
+        rmdir -- "$resources"
+    fi
+}
+trap cleanup_sandbox_fixture EXIT
+python3 scripts/run_multi1_verified_tests.py --locked --retries 0 --test-threads 4
+''',
+]
 
 [test.local-thread-bridge]
 timeout_seconds = 10800

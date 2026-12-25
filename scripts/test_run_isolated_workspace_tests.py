@@ -25,11 +25,14 @@ def fixture_root():
         shutil.rmtree(root)
 
 
-def run_wrapper(scratch, body, *arguments, private_tmp_root=False):
+def run_wrapper(
+    scratch, body, *arguments, private_tmp_root=False, workspace_mounts=False
+):
     return subprocess.run(
         [
             "bash",
             str(WRAPPER),
+            *(["--workspace-mounts"] if workspace_mounts else []),
             *(["--private-tmp-root"] if private_tmp_root else []),
             str(scratch),
             sys.executable,
@@ -45,6 +48,30 @@ def run_wrapper(scratch, body, *arguments, private_tmp_root=False):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux namespace isolation only")
 class IsolatedWorkspaceCleanupTests(unittest.TestCase):
+    def test_workspace_mounts_exclude_container_layers_and_preserve_test_inputs(self):
+        with fixture_root() as root:
+            scratch = root / "scratch"
+            scratch.mkdir()
+            result = run_wrapper(
+                scratch,
+                "import shutil, subprocess, sys, tempfile\n"
+                "from pathlib import Path\n"
+                "mounts = Path('/proc/self/mountinfo').read_text().splitlines()\n"
+                "assert not any(row.split()[4].startswith('/var/lib/docker') for row in mounts)\n"
+                "assert not Path('/var/lib/docker').exists()\n"
+                "assert not list(Path('/etc/codex').iterdir())\n"
+                "assert not list((Path.home()/'.agents').iterdir())\n"
+                "assert Path(sys.argv[1]).is_file() and shutil.which('git')\n"
+                "assert Path(tempfile.gettempdir()).samefile('/tmp')\n"
+                "subprocess.run(['/bin/sh', '-c', 'test -r /proc/self/mountinfo'], check=True)\n"
+                "Path('/tmp/result').write_text('ok')\n",
+                WRAPPER,
+                workspace_mounts=True,
+            )
+            self.assertEqual(
+                (result.returncode, list(scratch.iterdir())), (0, []), result.stderr
+            )
+
     def test_success_removes_read_only_cache_without_touching_link_targets(self):
         with fixture_root() as root:
             scratch = root / "scratch"
