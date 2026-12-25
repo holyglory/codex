@@ -54,11 +54,13 @@ class IsolatedWorkspaceCleanupTests(unittest.TestCase):
             scratch.mkdir()
             result = run_wrapper(
                 scratch,
-                "import shutil, subprocess, sys, tempfile\n"
+                "import os, shutil, subprocess, sys, tempfile\n"
                 "from pathlib import Path\n"
                 "mounts = Path('/proc/self/mountinfo').read_text().splitlines()\n"
                 "assert not any(row.split()[4].startswith('/var/lib/docker') for row in mounts)\n"
                 "assert not Path('/var/lib/docker').exists()\n"
+                "assert Path('/').stat().st_uid == Path('/usr').stat().st_uid\n"
+                "assert os.statvfs('/').f_flag & os.ST_RDONLY\n"
                 "assert not list(Path('/etc/codex').iterdir())\n"
                 "assert not list((Path.home()/'.agents').iterdir())\n"
                 "assert Path(sys.argv[1]).is_file() and shutil.which('git')\n"
