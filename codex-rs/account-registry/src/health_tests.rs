@@ -82,6 +82,24 @@ fn weekly_change_uses_only_observed_intervals_across_restart_and_reset() -> io::
         /*resets_at*/ None,
     )?;
     assert_eq!(store.usage(&account, later + DAY)?.day_percent, None);
+
+    let t = later + DAY;
+    let new_reset = t + MINUTE + 7 * DAY;
+    // A changed deadline without a counter drop is a correction. The next
+    // reading rolls over early, then increases within the new window.
+    for (minutes, used, deadline) in [
+        (1, 81.0, t + HOUR),
+        (2, 0.2, new_reset),
+        (3, 0.3, new_reset),
+        (4, 0.29, new_reset + 1),
+        (5, 0.4, new_reset + 1),
+    ] {
+        store.record_weekly(&account, t + minutes * MINUTE, used, Some(deadline))?;
+    }
+    assert_eq!(
+        store.usage(&account, t + 5 * MINUTE)?.day_percent,
+        Some(1.4)
+    );
     Ok(())
 }
 

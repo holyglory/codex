@@ -10,6 +10,8 @@ use super::read;
 use super::update;
 use crate::AccountId;
 
+const WEEK_SECONDS: i64 = 7 * DAY_MINUTES * 60;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeeklyUsage {
@@ -75,9 +77,15 @@ impl AccountHealthStore {
                     for _ in 1..elapsed {
                         history.changes.push_front(None);
                     }
-                    // A revised future deadline alone doesn't start a new week.
-                    // Within one week a downward correction must not be recharged.
-                    if previous.resets_at.is_some_and(|reset| reset <= now) {
+                    // A banked reset can replace a still-open week. Require both a
+                    // counter drop and a newly reported week starting between samples.
+                    // Ordinary downward corrections must not be charged twice.
+                    let early_reset = used_percent < previous.high_water
+                        && current.resets_at.is_some_and(|reset| {
+                            previous.resets_at.is_none_or(|old| reset > old)
+                                && (previous.at..=now).contains(&reset.saturating_sub(WEEK_SECONDS))
+                        });
+                    if early_reset || previous.resets_at.is_some_and(|reset| reset <= now) {
                         change = used_percent;
                     } else {
                         current.resets_at = current.resets_at.or(previous.resets_at);

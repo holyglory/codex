@@ -25,6 +25,8 @@ async fn account_health_survives_daemon_restart_and_is_visible_in_the_cli() -> R
         .disable_feature(Feature::EnableRequestCompression)
         .write(home.path())?;
 
+    let observed = chrono::Utc::now().timestamp();
+    let weekly_reset = observed - 60 + 604_800;
     for alias in ["alpha", "beta", "gamma"] {
         let exhausted = alias == "gamma";
         Mock::given(method("GET"))
@@ -34,8 +36,8 @@ async fn account_health_survives_daemon_restart_and_is_visible_in_the_cli() -> R
                 "plan_type": "pro", "rate_limit": {
                     "allowed": !exhausted, "limit_reached": exhausted,
                     "primary_window": {"used_percent": if exhausted {100} else {10},
-                        "limit_window_seconds": 604800, "reset_after_seconds": 3600,
-                        "reset_at": 2000000000}
+                        "limit_window_seconds": 604800, "reset_after_seconds": 604740,
+                        "reset_at": weekly_reset}
                 }
             })))
             .mount(&server)
@@ -56,6 +58,22 @@ async fn account_health_survives_daemon_restart_and_is_visible_in_the_cli() -> R
     }
     let profiles = RegistryStore::new(home.path()).read()?.accounts;
     let health = AccountHealthStore::new(home.path());
+    // The sample taken by the server starts a new weekly window even though
+    // the previous deadline is still in the future (a banked reset).
+    let alpha = &profiles[0].id;
+    let original_reset = Some(observed + 3600);
+    health.record_weekly(
+        alpha,
+        observed - 180,
+        /*used_percent*/ 78.0,
+        original_reset,
+    )?;
+    health.record_weekly(
+        alpha,
+        observed - 120,
+        /*used_percent*/ 80.0,
+        original_reset,
+    )?;
     for start in 1..=2 {
         let daemon = TestAppServer::builder()
             .with_program(&cargo_bin("codex")?)
@@ -114,6 +132,8 @@ async fn account_health_survives_daemon_restart_and_is_visible_in_the_cli() -> R
         .success();
     let report: Value = serde_json::from_slice(&output.get_output().stdout)?;
     let alpha = &report["accounts"][0];
+    assert_eq!(alpha["health"]["weekly"]["lastHourPercent"], 12.0);
+    assert_eq!(alpha["health"]["weekly"]["dayPercent"], 12.0);
     assert_eq!(alpha["health"]["lifetime"]["wavFailed"], 1);
     assert_eq!(alpha["health"]["lifetime"]["wavRequests"], 1);
     assert_eq!(alpha["health"]["lifetime"]["requests"], 1);
