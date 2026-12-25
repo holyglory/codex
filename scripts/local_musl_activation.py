@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from local_deploy_owner import digest, package_digest, peer
-from local_deploy_rpc import planned_account_pool, read_installed_account_routing
+from local_deploy_rpc import read_account_health_settings
 from local_native_artifacts import (
     REMINDER_RESTART_TEST,
     file_info,
@@ -35,9 +35,8 @@ TARGET = "x86_64-unknown-linux-musl"
 OWNER_HOME = Path("/home/holyglory")
 STATE_ROOT = Path("/mnt/build-storage/codex/state")
 NOFILE = 524288
-ACCOUNT_USAGE_THRESHOLD_PERCENT = 90
 ACCOUNT_OUTCOME_TEST = (
-    "the_next_turn_uses_another_account_after_three_model_capacity_rejections"
+    "one_long_overload_switches_immediately_and_keeps_the_replacement"
 )
 
 
@@ -177,7 +176,9 @@ def prepare(args, run_id):
         "codexHome": str(codex_home),
         "ownerHome": str(OWNER_HOME),
         "ownerUid": old["uid"],
-        "accountRoutingMaxAccounts": planned_account_pool(endpoint, codex_home, old),
+        "accountHealthSettings": read_account_health_settings(
+            endpoint, codex_home, old
+        ),
         "preserveAccountRouting": True,
         "raiseNofileToHardLimit": True,
         "verificationCwd": str(ROOT),
@@ -225,13 +226,12 @@ def qualify(args, run_id):
         reminder_proof["executable_sha256"] == executable_sha256,
         "Reminder restart was checked on a different executable",
     )
-    count = read_installed_account_routing(
-        endpoint,
-        codex_home,
-        serving,
-        source["version"],
-        plan["accountRoutingMaxAccounts"],
-        usage_threshold_percent=ACCOUNT_USAGE_THRESHOLD_PERCENT,
+    settings = read_account_health_settings(
+        endpoint, codex_home, serving, source["version"]
+    )
+    require(
+        settings == plan["accountHealthSettings"],
+        "Effective account health settings changed during handover",
     )
     list_command = [selected, "account", "list"]
     list_env = {**os.environ, "CODEX_HOME": str(codex_home), "NO_COLOR": "1"}
@@ -263,12 +263,43 @@ def qualify(args, run_id):
     ).splitlines()
     require(
         len(table) == len(listed) + 1
-        and re.split(r" {2,}", table[0])[-3:] == ["RESET IN", "PLAN", "TURN SUCCESS"]
+        and re.split(r" {2,}", table[0])[-8:]
+        == [
+            "RESET IN",
+            "PLAN",
+            "TURN SUCCESS",
+            "USAGE HOUR(DAY)",
+            "WAV",
+            "SAFETY BUFFERING",
+            "OVERLOADED",
+            "PENALTY",
+        ]
         and all(
-            re.search(r"  \S+(?: \S+)*  +\d+/\d+,(?:\d+(?:\.\d+)?%|n/a)$", line)
+            len(re.split(r" {2,}", line.strip())) >= 8
+            and re.fullmatch(
+                r"\d+/\d+,(?:\d+(?:\.\d+)?%|n/a)", re.split(r" {2,}", line.strip())[-6]
+            )
             for line in table[1:]
+        )
+        and all(
+            isinstance(row.get("health", {}).get("last24h"), dict)
+            and isinstance(row.get("penalties"), list)
+            for row in listed
         ),
-        "The installed CLI did not display a plan and turn success rate on each row",
+        "The installed CLI did not display turn success and account health on each row",
+    )
+    info = json.loads(
+        subprocess.check_output(
+            [selected, "account", "info", "--json"], env=list_env, timeout=150
+        )
+    )
+    require(
+        sorted(entry["alias"] for entry in info["accounts"])
+        == sorted(row["alias"] for row in listed)
+        and all(
+            isinstance(entry["health"]["lifetime"], dict) for entry in info["accounts"]
+        ),
+        "Account info did not return lifetime health for every profile",
     )
     require(
         resource.prlimit(serving["pid"], resource.RLIMIT_NOFILE) == (NOFILE, NOFILE)
@@ -305,10 +336,10 @@ def qualify(args, run_id):
             **source,
             "serving": serving,
             "serving_nofile": owner["servingNofile"],
-            "account_pool_size": count,
+            "account_health_settings": settings,
             "accounts_with_turn_success_rate": len(listed),
             "accounts_with_plan_column": len(table) - 1,
-            "account_routing_usage_threshold_percent": ACCOUNT_USAGE_THRESHOLD_PERCENT,
+            "accounts_with_health": len(info["accounts"]),
         },
         "reminder-restart.json": reminder_proof,
         "completion.json": {
@@ -322,8 +353,8 @@ def qualify(args, run_id):
                     "state": "real_e2e",
                     "expected_result": (
                         "The installed daemon serves the release with 524288 open files "
-                        f"and a {count}-account routing pool with a 90% usage threshold. "
-                        "The installed CLI displays the plan and turn success rate for every account."
+                        "and preserves the account health settings. The installed CLI displays "
+                        "plan, turn success and account health for every profile."
                     ),
                     "evidence_refs": [f"run/{run_id}/{check}"],
                 },

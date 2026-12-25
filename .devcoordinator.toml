@@ -106,7 +106,7 @@ name = "capture-inheritance-and-public-rpc"
 tier = "release"
 requires = ["build-integration-fixtures"]
 timeout_seconds = 27600
-command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-p", "codex-code-mode-host", "-p", "codex-login", "-p", "codex-account-selection", "-p", "codex-git-utils", "-p", "codex-account-registry", "-E", "package(codex-account-registry) | test(disabled_reasoning) | test(astra_) | package(codex-git-utils) | test(usage_capture) | test(usage_activity) | package(codex-account-selection) | test(busy_assignment_and_usage_rejection) | test(the_next_turn_uses_another_account_after_three_model_capacity_rejections) | test(weekly_limit_continues) | test(streamed_five_hour_limit_continues) | test(add_credits_limit_resumes) | test(premium_metadata_rejection) | test(streamed_workspace_spend_limit_keeps) | package(codex-login) | test(account_profiles::) | test(pre_sampling_compact_falls_back) | test(session::account_routing) | test(local_usage) | test(usage_stats) | test(hook_transcript_path) | test(pre_tool_use) | test(post_tool_use) | test(review_worker_enforces_memory_deadline_and_abandoned_pipe) | test(automatic_reminders) | test(unified_exec_exports_declared_review_context_and_falls_back_when_unavailable) | test(configured_local_coordinator_mcp_calls_register_only_healthy_bound_work) | test(websocket_wake_policy_requires_authenticated_control) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(step_settings::code_mode_notifications::) | test(code_mode_notify_injects_additional_exec_tool_output_into_active_context) | test(code_mode_wait_id_stays_known_after_compaction) | test(task_finish_preserves_notification_budget_and_queued_user_input) | test(normalize_removes_orphan) | test(normalize_preserves_named_function_call_output_without_call_id) | test(normalize_bounds_delayed_exec_notifications_without_rewriting_history) | test(normalize_rejects_named_exec_output_without_producer_budget) | test(approval_review_contributor_skips_existing_guardian_model_call) | test(recovery_preserves_durable_turn_attribution)"]
+command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4", "-p", "codex-core", "-p", "codex-app-server", "-p", "codex-code-mode-host", "-p", "codex-login", "-p", "codex-account-selection", "-p", "codex-git-utils", "-p", "codex-account-registry", "-E", "package(codex-account-registry) | test(disabled_reasoning) | test(astra_) | package(codex-git-utils) | test(usage_capture) | test(usage_activity) | package(codex-account-selection) | test(busy_assignment_and_usage_rejection) | test(one_long_overload_switches_immediately_and_keeps_the_replacement) | test(weekly_limit_continues) | test(streamed_five_hour_limit_continues) | test(add_credits_limit_resumes) | test(premium_metadata_rejection) | test(streamed_workspace_spend_limit_keeps) | package(codex-login) | test(account_profiles::) | test(pre_sampling_compact_falls_back) | test(session::account_routing) | test(local_usage) | test(usage_stats) | test(hook_transcript_path) | test(pre_tool_use) | test(post_tool_use) | test(review_worker_enforces_memory_deadline_and_abandoned_pipe) | test(automatic_reminders) | test(unified_exec_exports_declared_review_context_and_falls_back_when_unavailable) | test(configured_local_coordinator_mcp_calls_register_only_healthy_bound_work) | test(websocket_wake_policy_requires_authenticated_control) | test(token_usage_rollout) | test(responses_websocket_preserves_credit_usage_metadata) | test(usage_work) | test(usage_metadata_preserves) | test(step_settings::code_mode_notifications::) | test(code_mode_notify_injects_additional_exec_tool_output_into_active_context) | test(code_mode_wait_id_stays_known_after_compaction) | test(task_finish_preserves_notification_budget_and_queued_user_input) | test(normalize_removes_orphan) | test(normalize_preserves_named_function_call_output_without_call_id) | test(normalize_bounds_delayed_exec_notifications_without_rewriting_history) | test(normalize_rejects_named_exec_output_without_producer_budget) | test(approval_review_contributor_skips_existing_guardian_model_call) | test(recovery_preserves_durable_turn_attribution)"]
 [test.stable177-3-workspace]
 timeout_seconds = 28800
 [test.stable177-3-workspace.env]
@@ -170,7 +170,7 @@ command = ["just", "test", "--locked", "-p", "codex-login", "-p", "codex-account
 name = "resume-failover-and-desktop"
 tier = "release"
 timeout_seconds = 10000
-command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(weekly_limit_continues) | test(streamed_five_hour_limit_continues) | test(add_credits_limit_resumes) | test(premium_metadata_rejection) | test(busy_assignment_and_usage_rejection) | test(streamed_workspace_spend_limit_keeps) | test(the_next_turn_uses_another_account_after_three_model_capacity_rejections) | test(send_to_dot) | test(thread_resume_account_check)", "--retries", "0"]
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(weekly_limit_continues) | test(streamed_five_hour_limit_continues) | test(add_credits_limit_resumes) | test(premium_metadata_rejection) | test(busy_assignment_and_usage_rejection) | test(streamed_workspace_spend_limit_keeps) | test(one_long_overload_switches_immediately_and_keeps_the_replacement) | test(send_to_dot) | test(thread_resume_account_check)", "--retries", "0"]
 [[test.account-routing.check]]
 name = "streamed-account-exhaustion"
 tier = "release"
@@ -302,7 +302,7 @@ command = ["just", "test", "--locked", "-p", "codex-api", "--lib", "--retries", 
 name = "capacity-failover-and-observability"
 tier = "release"
 timeout_seconds = 10000
-command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(the_next_turn_uses_another_account_after_three_model_capacity_rejections)", "--retries", "0"]
+command = ["just", "test", "--locked", "-p", "codex-app-server", "--test", "all", "-E", "test(one_long_overload_switches_immediately_and_keeps_the_replacement)", "--retries", "0"]
 
 [test.stable177-3-focused]
 timeout_seconds = 14400
@@ -623,29 +623,78 @@ tier = "release"
 command = ["bash", "-ec", "plan=codex-rs/target/stable177-3-m15-local-plan.json; if [[ -e codex-rs/target/stable177-3-m15-desktop-plan.json ]]; then plan=codex-rs/target/stable177-3-m15-desktop-plan.json; fi; exec python3 scripts/local_musl_activation.py qualify --plan \"$plan\" --artifact stable177-3-installed --output codex-rs/target/stable177-3-m15-installed"]
 retained_artifacts = [{name = "stable177-3-installed", path = "codex-rs/target/stable177-3-m15-installed", max_bytes = 1073741824}]
 
+[test.account-cli-preview]
+timeout_seconds = 8200
+[test.account-cli-preview.env]
+RUSTUP_TOOLCHAIN = "1.99.1"
+RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi15-v8-a7c4452098-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
+RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi15-v8-a7c4452098-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
+PYTHONDONTWRITEBYTECODE = "1"
+INSTA_UPDATE = "no"
+
+[[test.account-cli-preview.check]]
+name = "build-account-cli"
+tier = "release"
+timeout_seconds = 7200
+command = ["cargo", "build", "--locked", "--manifest-path", "codex-rs/Cargo.toml", "-p", "codex-cli", "--bin", "codex"]
+
+[[test.account-cli-preview.check]]
+name = "account-cli-preview"
+requires = ["build-account-cli"]
+tier = "release"
+timeout_seconds = 600
+command = [
+    "bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp",
+    "python3", "scripts/verify_account_cli_preview.py",
+]
+retained_artifacts = [{name = "account-cli-preview", path = "codex-rs/target/account-cli-preview", max_bytes = 1073741824}]
+
 [test.account-turn-outcomes]
 timeout_seconds = 28800
 [test.account-turn-outcomes.env]
+CODEX_REPO_ROOT = "."
 RUSTUP_TOOLCHAIN = "1.99.1"
 V8_HANDOFF_DIR = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi15-v8-a7c4452098-gnu"
 RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi15-v8-a7c4452098-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz"
 RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi15-v8-a7c4452098-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 GNU_VOICE_INPUTS_DIR = "codex-rs/target/stable177-3-voice-gnu"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
-CARGO_TARGET_DIR = "/mnt/build-storage/codex/rebase177-check"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-review-1779"
 PYTHONDONTWRITEBYTECODE = "1"
 INSTA_UPDATE = "no"
 [[test.account-turn-outcomes.check]]
 name = "account-outcome-storage"
 tier = "release"
 timeout_seconds = 5000
-command = ["just", "test", "--locked", "-p", "codex-account-registry", "-p", "codex-account-selection", "--retries", "0"]
+command = [
+    "bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp",
+    "just", "test", "--locked", "-p", "codex-account-registry", "-p", "codex-account-selection",
+    "-p", "codex-login", "-p", "codex-config", "-p", "codex-http-client", "-p", "codex-api",
+    "--retries", "0", "--test-threads", "4",
+]
 
 [[test.account-turn-outcomes.check]]
 name = "native-release-contracts"
 tier = "release"
 timeout_seconds = 240
 command = ["python3", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_local_native_release.py"]
+
+[[test.account-turn-outcomes.check]]
+name = "account-handover"
+requires = ["build-integration-fixtures"]
+tier = "release"
+timeout_seconds = 240
+command = [
+    "bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp",
+    "bash", "-ec", '''
+export CODEX_MULTI_VERIFY_BINARY="$CARGO_TARGET_DIR/debug/codex"
+CODEX_MULTI_VERIFY_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("codex-rs/Cargo.toml","rb"))["workspace"]["package"]["version"])')
+export CODEX_MULTI_VERIFY_VERSION
+exec python3 -m unittest discover -s scripts -p 'test_local_deploy*.py'
+''',
+]
 
 [[test.account-turn-outcomes.check]]
 name = "build-integration-fixtures"
@@ -668,8 +717,8 @@ timeout_seconds = 14400
 command = [
     "bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp",
     "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--no-tests=fail", "--retries", "0", "--test-threads", "4",
-    "-p", "codex-core", "-p", "codex-account-registry", "-p", "codex-cli", "-p", "codex-app-server", "-E",
-    "package(codex-account-registry) | test(account_routing) | test(account_capacity) | test(capacity_failover) | test(capacity_switch) | test(second_long_overload) | test(unsuccessful_capacity_turn) | test(account_tables_preserve) | test(the_next_turn_uses_another_account_after_three_model_capacity_rejections)",
+    "-p", "codex-core", "-p", "codex-account-registry", "-p", "codex-cli", "-p", "codex-app-server", "-p", "codex-tui", "-E",
+    "package(codex-account-registry) | test(account) | test(astra) | test(capacity) | test(overload) | test(retry_after) | test(retry_delay) | test(response_progress)",
 ]
 [[test.account-turn-outcomes.check]]
 name = "affected-crates"
@@ -679,7 +728,7 @@ timeout_seconds = 14000
 command = [
     "bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp",
     "python3", "scripts/run_multi1_verified_tests.py", "--locked", "--retries", "0", "--test-threads", "4",
-    "-p", "codex-core", "-p", "codex-account-registry", "-p", "codex-cli", "-p", "codex-app-server",
+    "-p", "codex-core", "-p", "codex-account-registry", "-p", "codex-cli", "-p", "codex-app-server", "-p", "codex-tui",
 ]
 
 [test.review-storage]

@@ -450,17 +450,21 @@ class NativeReleaseTest(unittest.TestCase):
             patch.object(activation, "OWNER_HOME", operator_home),
             patch.object(activation, "STATE_ROOT", self.base),
             patch.object(activation, "peer", return_value=old),
-            patch.object(activation, "planned_account_pool", return_value=15) as pool,
+            patch.object(
+                activation,
+                "read_account_health_settings",
+                return_value={"wav_diagnostic": False},
+            ) as settings,
             patch.object(activation.resource, "prlimit", return_value=(1024, 524288)),
         ):
             activation.prepare(args, "t20261205T000000Z-a1")
             value = artifacts.load_json(plan)
             self.assertEqual(value["restartPolicy"], "force-matching-unmanaged")
             home = operator_home / ".codex"
-            pool.assert_called_once_with(
+            settings.assert_called_once_with(
                 home / "app-server-control/app-server-control.sock", home, old
             )
-            self.assertEqual(value["accountRoutingMaxAccounts"], 15)
+            self.assertEqual(value["accountHealthSettings"], {"wav_diagnostic": False})
             self.assertIs(value["preserveAccountRouting"], True)
             self.assertIs(value["raiseNofileToHardLimit"], True)
             self.assertEqual(

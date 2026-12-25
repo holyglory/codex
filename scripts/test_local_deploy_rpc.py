@@ -20,6 +20,7 @@ from local_deploy_owner import digest
 from local_deploy_rehearsal import PRESERVED_FILES
 from local_deploy_rpc import (
     RpcError,
+    account_health_settings,
     configure_account_routing,
     planned_account_pool,
     read_installed_account_routing,
@@ -849,6 +850,32 @@ class LocalDeployAccountRoutingTests(unittest.TestCase):
             ["initialize", "config/read"],
         )
         rpc.call.assert_called_with("config/read", {"includeLayers": False})
+
+    def test_account_health_handover_preserves_only_effective_controls(self):
+        rpc = Mock()
+        rpc.call.return_value = {
+            "config": {
+                "account_routing": {
+                    "max_accounts": 15,
+                    "usage_threshold_percent": 85,
+                    "wav_diagnostic": False,
+                    "overload_retry_threshold_seconds": 37,
+                }
+            }
+        }
+        self.assertEqual(
+            account_health_settings(rpc),
+            {
+                "wav_diagnostic": False,
+                "overload_retry_threshold_seconds": 37,
+                "overload_penalty_seconds": 3600,
+            },
+        )
+        rpc.call.return_value["config"]["account_routing"][
+            "overload_penalty_seconds"
+        ] = 0
+        with self.assertRaisesRegex(RuntimeError, "invalid-account-routing-setting"):
+            account_health_settings(rpc)
 
     def test_installed_config_check_rejects_a_threshold_override(self):
         home = Path("/fixture/codex")

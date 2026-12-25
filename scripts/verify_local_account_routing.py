@@ -8,7 +8,7 @@ import subprocess
 import time
 
 from local_deploy_owner import digest, peer
-from local_deploy_rpc import read_installed_account_routing
+from local_deploy_rpc import read_account_health_settings
 from qualify_local_delivery import authoritative_source_sha256, governed_worktree_id
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,10 +56,9 @@ def main():
     if home != Path(plan["codexHome"]):
         raise RuntimeError("local verification home does not match the activation plan")
     proof = json.loads((PACKAGE_ROOT / "package-proof.json").read_text())
-    max_accounts = plan["accountRoutingMaxAccounts"]
+    settings = plan["accountHealthSettings"]
     if (
-        type(max_accounts) is not int
-        or max_accounts < 1
+        not isinstance(settings, dict)
         or plan.get("preserveAccountRouting") is not True
         or plan["version"] != proof["version"]
         or plan["packageSha256"] != proof["package_sha256"]
@@ -80,9 +79,11 @@ def main():
         or peer(socket) != serving
     ):
         raise RuntimeError("the live peer does not match the verified handover")
-    read_installed_account_routing(
-        socket, home, serving, proof["version"], max_accounts
-    )
+    if (
+        read_account_health_settings(socket, home, serving, proof["version"])
+        != settings
+    ):
+        raise RuntimeError("the installed account health settings changed")
 
     subprocess.run(
         [
@@ -103,9 +104,11 @@ def main():
         cwd=ROOT,
         check=True,
     )
-    read_installed_account_routing(
-        socket, home, serving, proof["version"], max_accounts
-    )
+    if (
+        read_account_health_settings(socket, home, serving, proof["version"])
+        != settings
+    ):
+        raise RuntimeError("the installed account health settings changed")
     source = authoritative_source_sha256(ROOT)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     file = "codex"
@@ -123,7 +126,7 @@ def main():
                 "id": "local-account-routing",
                 "scope": "product",
                 "state": "real_e2e",
-                "expected_result": f"The installed daemon preserves the {max_accounts}-account pool. Three concurrent local chats use distinct eligible profiles and retain their assignments across subsequent turns.",
+                "expected_result": "The installed daemon preserves health settings. Three concurrent local chats use distinct eligible profiles and retain their assignments across subsequent turns.",
                 "evidence_refs": [evidence],
             },
             {
@@ -149,7 +152,7 @@ def main():
     for name, value in [("completion", completion), ("delivery", verification)]:
         (OUTPUT / f"{name}.json").write_text(json.dumps(value, indent=2) + "\n")
     print(
-        f"{proof['version']} verified a pool of {max_accounts} accounts, three profiles, "
+        f"{proof['version']} verified account health settings, three profiles, "
         "and six delivered messages with acknowledgements"
     )
 

@@ -59,6 +59,22 @@ path = "junit.xml"
 inherits = "default"
 
 [[profile.local.overrides]]
+# These event and latency checks share the local runner. Preserve their existing deadlines.
+filter = '''
+    (package(codex-core) & binary(=all) & (
+        test(suite::skills_extension::discovery_grants_tests::executor_discovery_uses_current_environment_grants::) |
+        test(=suite::skills_extension::repository_skill_discovery_uses_session_grants) |
+        test(=suite::skills_extension::repository_skill_grant_excludes_a_parent_after_a_nested_repository_is_created)
+    )) |
+    (package(codex-app-server) & binary(=all) & (
+        test(=suite::v2::local_usage::local_usage_summary_joins_only_explicit_sidecar_bindings) |
+        test(=suite::v2::local_usage::local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ipc)
+    )) |
+    (package(codex-voice-host) & test(=transport::tests::negotiates_after_early_packet_loss_and_slow_tcp_connect))
+'''
+threads-required = "num-test-threads"
+
+[[profile.local.overrides]]
 # These fixtures share OAuth callback ports 1455/1457. nextest runs each case
 # in a separate process, so #[serial(login_port)] cannot serialize them.
 # Keep this exact family before broader app-server group overrides.

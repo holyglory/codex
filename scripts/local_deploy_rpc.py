@@ -541,6 +541,38 @@ def initialize_routing_rpc(rpc, home, client, version=None):
         raise RuntimeError("account-routing-rpc-identity-mismatch")
 
 
+def account_health_settings(rpc):
+    """Only these settings affect diagnostics and overload penalties."""
+    config = rpc.call("config/read", {"includeLayers": False})["config"]
+    routing = config.get("account_routing") or {}
+    if not isinstance(routing, dict):
+        raise RuntimeError("invalid-account-routing-settings")
+    settings = {}
+    for key, default in (
+        ("wav_diagnostic", True),
+        ("overload_retry_threshold_seconds", 100),
+        ("overload_penalty_seconds", 3600),
+    ):
+        value = routing.get(key)
+        if value is None:
+            value = default
+        if type(value) is not type(default) or (
+            type(value) is int and value < int(key == "overload_penalty_seconds")
+        ):
+            raise RuntimeError("invalid-account-routing-setting")
+        settings[key] = value
+    return settings
+
+
+def read_account_health_settings(endpoint, home, expected_peer, version=None):
+    rpc = Rpc(endpoint, expected_peer=expected_peer)
+    try:
+        initialize_routing_rpc(rpc, home, "local_routing_verification", version)
+        return account_health_settings(rpc)
+    finally:
+        rpc.connection.close()
+
+
 def planned_account_pool(endpoint, home, expected_peer):
     """Pin the operator's saved and effective pool size without changing settings."""
     rpc = Rpc(endpoint, expected_peer=expected_peer)
@@ -662,7 +694,7 @@ def read_installed_account_routing(
 def verify(plan):
     endpoint = Path(plan["codexHome"]) / "app-server-control/app-server-control.sock"
     expected_peer = None
-    if "accountRoutingMaxAccounts" in plan:
+    if "accountRoutingMaxAccounts" in plan or "accountHealthSettings" in plan:
         receipt = json.loads((Path(plan["state"]) / "receipt.json").read_text())
         expected_peer = receipt["serving"]
         if expected_peer["executableSha256"] != plan["executableSha256"]:
@@ -688,6 +720,9 @@ def verify_connection(rpc, plan):
         initialized["codexHome"]
     ) != Path(plan["codexHome"]):
         raise RuntimeError("initialize-identity-mismatch")
+    if "accountHealthSettings" in plan:
+        if account_health_settings(rpc) != plan["accountHealthSettings"]:
+            raise RuntimeError("serving-account-health-settings-mismatch")
     max_accounts = None
     if "accountRoutingMaxAccounts" in plan:
         max_accounts = verify_account_routing(rpc, plan["accountRoutingMaxAccounts"])
@@ -924,6 +959,8 @@ def verify_connection(rpc, plan):
         "usageToolRequested": False,
         "checkedAtMs": int(time.time() * 1000),
     }
+    if "accountHealthSettings" in plan:
+        proof["accountHealthSettings"] = plan["accountHealthSettings"]
     if max_accounts is not None:
         proof["accountRoutingMaxAccounts"] = max_accounts
     if plan.get("verification") == "model-tools":
