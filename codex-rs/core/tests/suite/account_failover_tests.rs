@@ -776,7 +776,14 @@ async fn required_compaction_refuses_started_responses_pins_and_unavailable_back
 {
     core_test_support::skip_if_no_network!(Ok(()));
     for backend in ["local", "remote"] {
-        for case in ["started", "pinned", "unknown", "exhausted", "manual"] {
+        for case in [
+            "started",
+            "pinned",
+            "unknown",
+            "exhausted",
+            "manual",
+            "manual_overload",
+        ] {
             let server = responses::start_mock_server().await;
             let home = failover_home(&server).await?;
             if case == "unknown" {
@@ -797,7 +804,13 @@ async fn required_compaction_refuses_started_responses_pins_and_unavailable_back
                     responses::ev_response_created("partial"),
                 ])));
             }
-            script.push(usage_rejection());
+            script.push(if case == "manual_overload" {
+                ResponseTemplate::new(/*s*/ 503)
+                    .insert_header("Retry-After", "101")
+                    .set_body_json(json!({"error":{"code":"server_is_overloaded"}}))
+            } else {
+                usage_rejection()
+            });
             if case == "exhausted" {
                 script.push(usage_rejection());
             }
@@ -814,7 +827,7 @@ async fn required_compaction_refuses_started_responses_pins_and_unavailable_back
                 .build_with_auto_env(&server)
                 .await?;
             turn_events(&test, "Seed the compacted history").await?;
-            let events = if case == "manual" {
+            let events = if matches!(case, "manual" | "manual_overload") {
                 test.codex
                     .submit(codex_protocol::protocol::Op::Compact)
                     .await?;
@@ -837,9 +850,36 @@ async fn required_compaction_refuses_started_responses_pins_and_unavailable_back
                 );
                 events
             };
-            assert!(events.iter().any(|event| matches!(event, EventMsg::Error(error)
-                if error.codex_error_info == Some(codex_protocol::protocol::CodexErrorInfo::UsageLimitExceeded))),
-                "{backend}/{case}: {:?}", error_summaries(&events));
+            let expected_error = if case == "manual_overload" {
+                // A manual compact cannot move the chat. The rejected request
+                // still affects account health for subsequent automatic routing.
+                let primary = RegistryStore::new(test.home.path()).read()?.accounts[0]
+                    .id
+                    .clone();
+                let penalties = codex_login::account_penalties(
+                    test.home.path(),
+                    chrono::Utc::now().timestamp(),
+                )?;
+                assert_eq!(
+                    penalties
+                        .get(&primary)
+                        .and_then(|entries| entries.first())
+                        .map(|entry| entry.reason.as_str()),
+                    Some("long_overload"),
+                    "{backend}/{case}"
+                );
+                codex_protocol::protocol::CodexErrorInfo::ServerOverloaded
+            } else {
+                codex_protocol::protocol::CodexErrorInfo::UsageLimitExceeded
+            };
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, EventMsg::Error(error)
+                if error.codex_error_info.as_ref() == Some(&expected_error))),
+                "{backend}/{case}: {:?}",
+                error_summaries(&events)
+            );
             let expected = match case {
                 "started" => vec!["a", "a", "a"],
                 "exhausted" => vec!["a", "a", "b"],

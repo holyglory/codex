@@ -32,7 +32,7 @@ use uuid::Uuid;
 /// Only required foreground compaction may affect the chat's account route.
 pub(crate) struct ForegroundCompactionCapacity;
 
-fn counts_capacity_request(
+fn supports_capacity_failover(
     kind: Option<CodexResponsesRequestKind>,
     store: &codex_extension_api::ExtensionData,
 ) -> bool {
@@ -88,6 +88,7 @@ impl std::fmt::Debug for AccountHealth {
 
 pub(super) struct ModelCapacityObserver {
     failover: Arc<CapacityFailover>,
+    can_switch: bool,
     router: Option<Arc<SharedProfileAuthRouter>>,
     health: Option<Arc<AccountHealth>>,
     account_id: AccountId,
@@ -133,20 +134,20 @@ impl ModelClient {
         }
         let account_id = self._auth_lease.as_ref()?.account_id()?.clone();
         let store = metadata.request_store();
-        // Keep routing decisions scoped to foreground work. Other real requests
-        // still belong in the account's statistics.
-        let router = self.model_capacity_router.clone().filter(|_| {
-            counts_capacity_request(metadata.request_kind, &store)
-                && !self.state.session_source.is_internal()
-                && !crate::guardian::is_basic_session_source(&self.state.session_source)
-                && metadata.turn_id.is_some()
-        });
+        // Long overloads affect this account even on manual or background work.
+        // Only a foreground request can transfer the chat to another account.
+        let router = self.model_capacity_router.clone();
+        let can_switch = router.is_some()
+            && supports_capacity_failover(metadata.request_kind, &store)
+            && !self.state.session_source.is_internal()
+            && !crate::guardian::is_basic_session_source(&self.state.session_source)
+            && metadata.turn_id.is_some();
         let failover = Arc::new(CapacityFailover::default());
-        if router.is_some() {
+        if can_switch {
             store.insert_arc(Arc::clone(&failover));
         }
         store.remove::<AstraBuffering>();
-        let astra_buffering = if router.is_some()
+        let astra_buffering = if can_switch
             && model == "gpt-6.3-astra"
             && matches!(metadata.request_kind, Some(CodexResponsesRequestKind::Turn))
             && self.uses_codex_backend(auth)
@@ -165,6 +166,7 @@ impl ModelClient {
         };
         Some(Arc::new(ModelCapacityObserver {
             failover,
+            can_switch,
             router,
             health: self.account_health.clone(),
             account_id,
@@ -317,7 +319,8 @@ impl ModelCapacityObserver {
             .record_model_capacity_outcome(&self.account_id, routing_outcome, now)
             .ok();
         let retry_disposition = match (http_retry, retry_after) {
-            _ if long => "switch_account",
+            _ if long && self.can_switch => "switch_account",
+            _ if long => "penalize_account",
             (true, _) => "http_retry",
             (false, Some(_)) => "handed_to_sampling_retry_policy",
             (false, None) => "terminal_without_retry_advice",

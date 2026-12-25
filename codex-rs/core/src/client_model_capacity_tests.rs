@@ -5,9 +5,9 @@ use codex_analytics::CompactionReason;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn capacity_observation_excludes_prewarm_manual_and_background_compaction() {
+fn capacity_failover_excludes_prewarm_manual_and_background_compaction() {
     let store = codex_extension_api::ExtensionData::new("capacity-test");
-    assert!(counts_capacity_request(
+    assert!(supports_capacity_failover(
         Some(CodexResponsesRequestKind::Turn),
         &store
     ));
@@ -16,7 +16,7 @@ fn capacity_observation_excludes_prewarm_manual_and_background_compaction() {
         Some(CodexResponsesRequestKind::Prewarm),
         Some(CodexResponsesRequestKind::Memory),
     ] {
-        assert!(!counts_capacity_request(kind, &store));
+        assert!(!supports_capacity_failover(kind, &store));
     }
     for phase in [
         CompactionPhase::PreTurn,
@@ -33,10 +33,10 @@ fn capacity_observation_excludes_prewarm_manual_and_background_compaction() {
             ),
         ));
         // The identical metadata is used by optional background requests.
-        assert!(!counts_capacity_request(kind, &store));
+        assert!(!supports_capacity_failover(kind, &store));
         store.insert(ForegroundCompactionCapacity);
         assert_eq!(
-            counts_capacity_request(kind, &store),
+            supports_capacity_failover(kind, &store),
             !matches!(phase, CompactionPhase::StandaloneTurn)
         );
         let manual = Some(CodexResponsesRequestKind::Compaction(
@@ -47,7 +47,7 @@ fn capacity_observation_excludes_prewarm_manual_and_background_compaction() {
                 phase,
             ),
         ));
-        assert!(!counts_capacity_request(manual, &store));
+        assert!(!supports_capacity_failover(manual, &store));
         let _ = store.remove::<ForegroundCompactionCapacity>();
     }
 }
