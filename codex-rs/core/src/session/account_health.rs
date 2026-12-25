@@ -1,4 +1,4 @@
-//! Account monitoring is owned by one serving process per home. Checks have a
+//! One serving process samples each profile at a time. Diagnostics have a
 //! separate lease so a foreground first use can race startup without probing twice.
 use super::Session;
 use super::account_routing::AdmissionWait;
@@ -23,6 +23,9 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use futures::StreamExt;
 use rand::Rng;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,11 +35,10 @@ const ASTRA: &str = "gpt-6.3-astra";
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Run until server shutdown. Only processes serving a managed account registry
-/// participate. The sampling lock survives timer ticks, never registry updates.
+/// Run until server shutdown. Keep only the sampler locks across ticks, never
+/// account leases. Each client with a process pin can sample just that account.
 pub async fn run_account_health_monitor(config: Arc<Config>, router: SharedProfileAuthRouter) {
-    if config.process_account.is_some() || crate::router_external_auth_state(&config).header_or_host
-    {
+    if crate::router_external_auth_state(&config).header_or_host {
         return;
     }
     let home = config.codex_home.as_path();
@@ -44,79 +46,90 @@ pub async fn run_account_health_monitor(config: Arc<Config>, router: SharedProfi
     let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let router = router.for_model(ASTRA);
-    loop {
-        ticks.tick().await;
-        let Ok(Some(profiles)) = router.router_if_configured().await else {
-            continue;
-        };
-        let _sampler = match health.try_claim_sampler() {
-            Ok(Some(lock)) => lock,
-            Ok(None) => continue,
-            Err(_) => {
-                tracing::warn!("Could not acquire the account usage sampler");
+    let (refresh, mut ready) = tokio::sync::watch::channel(Vec::<AccountId>::new());
+    let sample = async {
+        let mut owned = HashMap::new();
+        loop {
+            ticks.tick().await;
+            let Ok(Some(profiles)) = router.router_if_configured().await else {
+                owned.clear();
+                refresh.send_replace(Vec::new());
                 continue;
-            }
-        };
-        // Keep the quota clock independent of the diagnostic clock. The
-        // per-account deadline can fall anywhere between minute samples.
-        let refreshed = tokio::sync::Notify::new();
-        let sample = async {
-            let mut profiles = profiles;
-            loop {
-                if let Ok(registry) = RegistryStore::new(home).read() {
-                    let profiles = &profiles;
-                    let router = &router;
-                    let config = config.as_ref();
-                    futures::stream::iter(registry.accounts.into_iter().filter(|account| {
-                        account.enabled && account.auth_mode == AuthMode::Chatgpt
-                    }))
-                    .for_each_concurrent(16, |account| async move {
-                        let Ok(lease) = profiles.lease_for_account(&account.id).await else {
-                            return;
-                        };
-                        let Some(limits) = codex_backend_client::fetch_profile_rate_limits(
-                            AuthManagerLease::profile(lease),
-                            config.chatgpt_base_url.clone(),
-                            config.http_client_factory(),
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        let _ =
-                            router.record_rate_limits(account.id, Utc::now().timestamp(), limits);
-                    })
-                    .await;
-                    refreshed.notify_one();
-                }
-                ticks.tick().await;
-                let Ok(Some(current)) = router.router_if_configured().await else {
-                    break;
-                };
-                profiles = current;
-            }
-        };
-        let diagnose = async {
-            refreshed.notified().await;
-            loop {
-                let due = dispatch_diagnostics(&config, &router, &health).await;
-                let delay = due
-                    .map(|at| {
-                        Duration::from_millis(
-                            at.saturating_sub(Utc::now().timestamp_millis()).max(1) as u64,
-                        )
-                    })
-                    .unwrap_or(SAMPLE_INTERVAL);
-                tokio::select! {
-                    _ = refreshed.notified() => {},
-                    _ = tokio::time::sleep(delay) => {},
+            };
+            let Ok(registry) = RegistryStore::new(home).read() else {
+                continue;
+            };
+            let pin = profiles.process_pin_account_id();
+            let targets = registry
+                .accounts
+                .into_iter()
+                .filter(|a| {
+                    a.enabled
+                        && a.auth_mode == AuthMode::Chatgpt
+                        && pin.as_ref().is_none_or(|id| id == &a.id)
+                })
+                .map(|a| a.id)
+                .collect::<HashSet<_>>();
+            owned.retain(|id, _| targets.contains(id));
+            for id in targets {
+                if let Entry::Vacant(entry) = owned.entry(id) {
+                    match health.try_claim_sampler(entry.key()) {
+                        Ok(Some(lock)) => {
+                            entry.insert(lock);
+                        }
+                        Ok(None) => {}
+                        Err(_) => tracing::warn!("Could not acquire the account usage sampler"),
+                    }
                 }
             }
-        };
-        tokio::select! {
-            _ = sample => {},
-            _ = diagnose => {},
+            let profiles = &profiles;
+            let router = &router;
+            let config = config.as_ref();
+            let ids = owned.keys().cloned().collect::<Vec<_>>();
+            futures::stream::iter(ids.clone())
+                .for_each_concurrent(16, |id| async move {
+                    if let Ok(lease) = profiles.lease_for_account(&id).await {
+                        refresh_quota(config, router, lease).await;
+                    }
+                })
+                .await;
+            refresh.send_replace(ids);
         }
+    };
+    // A diagnostic deadline can fall anywhere between minute samples.
+    let diagnose = async {
+        loop {
+            let ids = ready.borrow_and_update().clone();
+            let due = dispatch_diagnostics(&config, &router, &health, ids).await;
+            let delay = due
+                .map(|at| {
+                    Duration::from_millis(
+                        at.saturating_sub(Utc::now().timestamp_millis()).max(1) as u64
+                    )
+                })
+                .unwrap_or(SAMPLE_INTERVAL);
+            tokio::select! {
+                _ = ready.changed() => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+        }
+    };
+    tokio::select! {
+        _ = sample => {},
+        _ = diagnose => {},
+    }
+}
+
+async fn refresh_quota(config: &Config, router: &SharedProfileAuthRouter, lease: AccountLease) {
+    let id = lease.account_id().clone();
+    if let Some(limits) = codex_backend_client::fetch_profile_rate_limits(
+        AuthManagerLease::profile(lease),
+        config.chatgpt_base_url.clone(),
+        config.http_client_factory(),
+    )
+    .await
+    {
+        let _ = router.record_rate_limits(id, Utc::now().timestamp(), limits);
     }
 }
 
@@ -124,23 +137,19 @@ async fn dispatch_diagnostics(
     config: &Config,
     router: &SharedProfileAuthRouter,
     health: &AccountHealthStore,
+    ids: Vec<AccountId>,
 ) -> Option<i64> {
-    if !config.account_routing.wav_diagnostic {
+    if ids.is_empty() || !config.account_routing.wav_diagnostic {
         return None;
     }
     let home = config.codex_home.as_path();
     let profiles = router.router_if_configured().await.ok()??;
-    let registry = RegistryStore::new(home).read().ok()?;
     let active = codex_login::active_account_turns(home).ok()?;
     let now = Utc::now().timestamp_millis();
     let mut next = None;
     let mut ready = Vec::new();
-    for account in registry.accounts {
-        let id = account.id;
-        if !account.enabled
-            || account.auth_mode != AuthMode::Chatgpt
-            || !router.has_available_quota(&id, now.div_euclid(1000))
-        {
+    for id in ids {
+        if !router.has_available_quota(&id, now.div_euclid(1000)) {
             continue;
         }
         let Ok(state) = health.diagnostic_state(&id, now.div_euclid(1000)) else {
@@ -296,7 +305,7 @@ impl Session {
         let id = lease.account_id();
         loop {
             let now = Utc::now().timestamp();
-            if !router.has_available_quota(id, now) {
+            if lease.automatically_selected() && !router.has_available_quota(id, now) {
                 return Ok(true);
             }
             let state = health.diagnostic_state(id, now).map_err(diagnostic_error)?;
@@ -313,6 +322,14 @@ impl Session {
             if state.diagnostic_in_flight {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
+            }
+            // Manual selection and explicit pins bypass the automatic quota
+            // lookup. Verify included allowance before probing a cold profile.
+            if !lease.automatically_selected() && !router.has_available_quota(id, now) {
+                Box::pin(refresh_quota(config, &router, lease.clone())).await;
+                if !router.has_available_quota(id, Utc::now().timestamp()) {
+                    return Ok(true);
+                }
             }
             run_diagnostic(config, &router, lease, /*active*/ true)
                 .await

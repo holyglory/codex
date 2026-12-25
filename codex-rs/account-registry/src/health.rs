@@ -139,10 +139,11 @@ impl AccountHealthStore {
         self.root.join(account.as_str()).join(file)
     }
 
-    /// Keep the returned file open for the lifetime of the sampling loop.
-    pub fn try_claim_sampler(&self) -> io::Result<Option<File>> {
-        let lock =
-            open_private_read_write(&self.root.join("sampler.lock")).map_err(io::Error::other)?;
+    /// Only one process should sample this account. A process pinned to another
+    /// profile can run at the same time. Drop the file to relinquish ownership.
+    pub fn try_claim_sampler(&self, account: &AccountId) -> io::Result<Option<File>> {
+        let lock = open_private_read_write(&self.path(account, "sampler.lock"))
+            .map_err(io::Error::other)?;
         match lock.try_lock() {
             Ok(()) => Ok(Some(lock)),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),

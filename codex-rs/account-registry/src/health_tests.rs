@@ -222,7 +222,9 @@ fn independent_processes_share_sampler_claim_and_never_lose_health_updates() -> 
     if let Some(home) = std::env::var_os(CHILD) {
         let home = std::path::PathBuf::from(home);
         let store = AccountHealthStore::new(&home);
-        assert!(store.try_claim_sampler()?.is_none());
+        assert!(store.try_claim_sampler(&a)?.is_none());
+        let b = id(/*value*/ 2);
+        assert!(store.try_claim_sampler(&b)?.is_some());
         fs::write(home.join("ready"), b"")?;
         wait_for_path(&home.join("start"));
         if store.claim_diagnostic(&a, START * 1000, /*active*/ false)? {
@@ -236,7 +238,7 @@ fn independent_processes_share_sampler_claim_and_never_lose_health_updates() -> 
 
     let home = tempdir()?;
     let store = AccountHealthStore::new(home.path());
-    let sampler = store.try_claim_sampler()?.expect("first sampler");
+    let sampler = store.try_claim_sampler(&a)?.expect("first sampler");
     let mut child = Command::new(std::env::current_exe()?)
         .args(["--exact", "tests::health_tests::independent_processes_share_sampler_claim_and_never_lose_health_updates"])
         .env(CHILD, home.path())
@@ -257,7 +259,7 @@ fn independent_processes_share_sampler_claim_and_never_lose_health_updates() -> 
     assert!(wait_for_child(&mut child).success());
     drop(sampler);
     let reopened = AccountHealthStore::new(home.path());
-    assert!(reopened.try_claim_sampler()?.is_some());
+    assert!(reopened.try_claim_sampler(&a)?.is_some());
     let expected = AccountHealthCounts {
         requests: 16,
         overloads: 8,

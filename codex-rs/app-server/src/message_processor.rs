@@ -513,17 +513,16 @@ impl MessageProcessor {
             Arc::clone(&thread_manager),
         ));
         let models_refresh_worker = crate::models_refresh_worker::spawn(&model_catalog);
-        // The daemon, stdio and embedded servers share one sampler per account
-        // store. A standalone client can take over when no daemon is running.
-        let account_health =
-            (runtime_auth.is_none() && config.process_account.is_none()).then(|| {
-                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                    codex_core::run_account_health_monitor(
-                        Arc::clone(&config),
-                        profile_auth_router.clone(),
-                    ),
-                ))
-            });
+        // The daemon, stdio and embedded servers share one sampler per profile.
+        // Pinned clients can only own monitoring for the selected account.
+        let account_health = runtime_auth.is_none().then(|| {
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                codex_core::run_account_health_monitor(
+                    Arc::clone(&config),
+                    profile_auth_router.clone(),
+                ),
+            ))
+        });
         let turn_cost_worker = TurnCostWorker::spawn(
             Arc::clone(&config),
             Arc::clone(&auth_manager),

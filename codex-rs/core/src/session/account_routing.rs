@@ -745,24 +745,19 @@ impl Session {
                         Err(error) => return failed(error.safe_message()),
                     }
                 }
-                if automatic
-                    || router
-                        .has_available_quota(lease.account_id(), chrono::Utc::now().timestamp())
+                match self
+                    .check_account_diagnostic(config, model, &lease, wait)
+                    .await
                 {
-                    match self
-                        .check_account_diagnostic(config, model, &lease, wait)
-                        .await
-                    {
-                        Ok(false) => return TurnAuth::awaiting_admission(),
-                        Ok(true) => {}
-                        Err(error) => return failed(error.to_string()),
-                    }
-                    match router.account_penalized(lease.account_id()) {
-                        Ok(true) if automatic => continue,
-                        Ok(true) => return failed(fixed_penalty.to_string()),
-                        Ok(false) => {}
-                        Err(error) => return failed(error.safe_message()),
-                    }
+                    Ok(false) => return TurnAuth::awaiting_admission(),
+                    Ok(true) => {}
+                    Err(error) => return failed(error.to_string()),
+                }
+                match router.account_penalized(lease.account_id()) {
+                    Ok(true) if automatic => continue,
+                    Ok(true) => return failed(fixed_penalty.to_string()),
+                    Ok(false) => {}
+                    Err(error) => return failed(error.safe_message()),
                 }
             }
             if matches!(

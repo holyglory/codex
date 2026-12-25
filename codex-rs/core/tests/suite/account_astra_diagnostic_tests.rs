@@ -305,8 +305,73 @@ async fn overloaded_diagnostic_respects_the_configured_threshold_before_sending_
     Ok(())
 }
 
+#[test_case::test_case(None; "manual_default")]
+#[test_case::test_case(Some("b"); "process_pin")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_fixed_selection_checks_quota_before_hosted_astra_turn(
+    pin: Option<&'static str>,
+) -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let home = failover_home(&server).await?;
+    if pin.is_none() {
+        RegistryStore::new(home.path()).compare_and_swap(
+            /*expected_generation*/ 1,
+            |registry| registry.auto_selection.enabled = false,
+        )?;
+    }
+    let mock = responses::mount_response_sequence(
+        &server,
+        vec![audio_too_short(), answer("real"), answer("next")],
+    )
+    .await;
+    let test = failover_builder(home, &server)
+        .with_model(ASTRA)
+        .with_config(move |config| {
+            config.account_routing.wav_diagnostic = true;
+            config.process_account = pin.map(str::to_owned);
+        })
+        .with_thread_extension(codex_core::AgentRuntimeOwnership::Host)
+        .with_thread_extension(Arc::new(crate::suite::agent_control::HostRuntime)
+            as Arc<dyn codex_core::AgentTurnAdmission>)
+        .build_with_auto_env(&server)
+        .await?;
+    for prompt in ["First", "Second"] {
+        let events = turn_events(&test, prompt).await?;
+        assert!(error_summaries(&events).is_empty());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, EventMsg::TurnStarted(_)))
+                .count(),
+            1
+        );
+    }
+    test.codex.shutdown_and_wait().await?;
+    let requests = mock.requests();
+    let alias = pin.unwrap_or("a");
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.header("authorization"))
+            .collect::<Vec<_>>(),
+        vec![Some(format!("Bearer {alias}-access")); 3]
+    );
+    assert_diagnostic(&requests[0])?;
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|r| r.message_input_audio_urls("user").is_empty())
+    );
+    Ok(())
+}
+
+#[test_case::test_case(None; "all_profiles")]
+#[test_case::test_case(Some("b"); "pinned_profile_only")]
 #[tokio::test]
-async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs() -> Result<()> {
+async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs(
+    pin: Option<&'static str>,
+) -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let home = failover_home(&server).await?;
@@ -314,7 +379,10 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs() -> 
     let mock = responses::mount_response_once(&server, audio_too_short()).await;
     let test = failover_builder(home, &server)
         .with_model(ASTRA)
-        .with_config(|config| config.account_routing.wav_diagnostic = true)
+        .with_config(move |config| {
+            config.account_routing.wav_diagnostic = true;
+            config.process_account = pin.map(str::to_owned);
+        })
         .build_with_auto_env(&server)
         .await?;
     // Two completed initial checks are past due, but neither profile is active.
@@ -344,13 +412,18 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs() -> 
             .filter(|request| request.url.path() == "/backend-api/wham/usage")
             .count()
     };
+    let sampled = if pin.is_some() {
+        &accounts[1..]
+    } else {
+        &accounts[..]
+    };
     let before = usage_reads().await;
     let monitor = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
         codex_core::run_account_health_monitor(Arc::new(test.config.clone()), router.clone()),
     ));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while usage_reads().await < before + 2
-            || accounts.iter().any(|account| {
+        while usage_reads().await < before + sampled.len()
+            || sampled.iter().any(|account| {
                 !router.has_available_quota(&account.id, chrono::Utc::now().timestamp())
             })
         {
@@ -360,6 +433,11 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs() -> 
     .await?;
     assert!(mock.requests().is_empty());
     let quota_before_tick = usage_reads().await;
+    assert_eq!(quota_before_tick, before + sampled.len());
+    assert_eq!(
+        router.has_available_quota(&accounts[0].id, chrono::Utc::now().timestamp()),
+        pin.is_none()
+    );
     let active = router
         .lease_for_turn_with_external_auth_and_assignment(
             codex_login::RouterExternalAuthState::default(),
@@ -375,7 +453,7 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs() -> 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let at = chrono::Utc::now().timestamp();
-            if usage_reads().await >= quota_before_tick + 2
+            if usage_reads().await >= quota_before_tick + sampled.len()
                 && health
                     .summary(&accounts[1].id, at)
                     .is_ok_and(|s| s.lifetime.wav_passed == 2)
