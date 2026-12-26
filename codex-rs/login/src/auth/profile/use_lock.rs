@@ -7,7 +7,16 @@ use std::path::Path;
 const PROFILE_USE_LOCK_VERSION: u32 = 1;
 
 pub(super) struct ProfileUseGuard {
-    _file: File,
+    file: File,
+}
+
+// A concurrent child can inherit the open file description until exec. Closing
+// our descriptor alone can then leave a completed sign-in looking busy when
+// rollback immediately tries to take the exclusive lock.
+impl Drop for ProfileUseGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl fmt::Debug for ProfileUseGuard {
@@ -20,7 +29,13 @@ impl fmt::Debug for ProfileUseGuard {
 }
 
 pub(super) struct ProfileRemovalGuard {
-    _file: File,
+    file: File,
+}
+
+impl Drop for ProfileRemovalGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl fmt::Debug for ProfileRemovalGuard {
@@ -35,13 +50,14 @@ impl fmt::Debug for ProfileRemovalGuard {
 pub(super) fn acquire_profile_use(profile_home: &Path) -> io::Result<ProfileUseGuard> {
     let file = open_lock(profile_home)?;
     File::lock_shared(&file)?;
-    Ok(ProfileUseGuard { _file: file })
+    Ok(ProfileUseGuard { file })
 }
 
 /// Wait outside all other locks. Release the exclusive lock before reacquiring the registry.
 pub(super) fn wait_for_profile_idle(profile_home: &Path) -> io::Result<()> {
     let file = open_lock(profile_home)?;
-    file.lock()
+    file.lock()?;
+    file.unlock()
 }
 
 pub(super) fn try_acquire_profile_removal(
@@ -49,7 +65,7 @@ pub(super) fn try_acquire_profile_removal(
 ) -> io::Result<Option<ProfileRemovalGuard>> {
     let file = open_lock(profile_home)?;
     match File::try_lock(&file) {
-        Ok(()) => Ok(Some(ProfileRemovalGuard { _file: file })),
+        Ok(()) => Ok(Some(ProfileRemovalGuard { file })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
@@ -77,3 +93,7 @@ fn set_private_file_permissions(file: &File) -> io::Result<()> {
 fn set_private_file_permissions(_file: &File) -> io::Result<()> {
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[path = "use_lock_tests.rs"]
+mod tests;
