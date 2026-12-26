@@ -405,24 +405,45 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs(
         .thread_manager
         .profile_auth_router()
         .expect("managed profiles");
+    // A cold chat may check quota for startup prewarm at the same time. Give the
+    // sampler a separate metering endpoint so only its own reads count here.
+    let metering = MockServer::start().await;
+    for account in &accounts {
+        mount_available_quota(&metering, account.alias.as_str()).await;
+    }
+    let mut config = test.config.clone();
+    config.chatgpt_base_url = format!("{}/backend-api", metering.uri());
     let usage_reads = || async {
-        let requests = server.received_requests().await.expect("quota requests");
-        requests
-            .iter()
+        let mut workspaces = metering
+            .received_requests()
+            .await
+            .expect("quota requests")
+            .into_iter()
             .filter(|request| request.url.path() == "/backend-api/wham/usage")
-            .count()
+            .map(|request| {
+                request.headers["chatgpt-account-id"]
+                    .to_str()
+                    .expect("fixture workspace")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        workspaces.sort();
+        workspaces
     };
     let sampled = if pin.is_some() {
         &accounts[1..]
     } else {
         &accounts[..]
     };
-    let before = usage_reads().await;
+    let expected = sampled
+        .iter()
+        .map(|account| format!("{}-workspace", account.alias))
+        .collect::<Vec<_>>();
     let monitor = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-        codex_core::run_account_health_monitor(Arc::new(test.config.clone()), router.clone()),
+        codex_core::run_account_health_monitor(Arc::new(config), router.clone()),
     ));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while usage_reads().await < before + sampled.len()
+        while usage_reads().await.len() < sampled.len()
             || sampled.iter().any(|account| {
                 !router.has_available_quota(&account.id, chrono::Utc::now().timestamp())
             })
@@ -432,8 +453,7 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs(
     })
     .await?;
     assert!(mock.requests().is_empty());
-    let quota_before_tick = usage_reads().await;
-    assert_eq!(quota_before_tick, before + sampled.len());
+    assert_eq!(usage_reads().await, expected);
     assert_eq!(
         router.has_available_quota(&accounts[0].id, chrono::Utc::now().timestamp()),
         pin.is_none()
@@ -453,7 +473,7 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs(
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let at = chrono::Utc::now().timestamp();
-            if usage_reads().await >= quota_before_tick + sampled.len()
+            if usage_reads().await.len() >= 2 * sampled.len()
                 && health
                     .summary(&accounts[1].id, at)
                     .is_ok_and(|s| s.lifetime.wav_passed == 2)
@@ -472,6 +492,10 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs(
             .is_cancelled()
     );
     drop(active);
+    let mut both_ticks = expected;
+    both_ticks.extend_from_within(..);
+    both_ticks.sort();
+    assert_eq!(usage_reads().await, both_ticks);
     let at = chrono::Utc::now().timestamp();
     let idle = health.summary(&accounts[0].id, at)?;
     let running = health.summary(&accounts[1].id, at)?;

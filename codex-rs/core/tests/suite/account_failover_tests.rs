@@ -35,22 +35,26 @@ async fn failover_home_with_aliases(server: &MockServer, aliases: &[&str]) -> Re
         },
     )?;
     for alias in aliases {
-        Mock::given(method("GET"))
-            .and(path("/backend-api/wham/usage"))
-            .and(header("chatgpt-account-id", format!("{alias}-workspace")))
-            .respond_with(ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
-                "plan_type": "pro", "rate_limit": {
-                    "allowed": true, "limit_reached": false,
-                    "primary_window": {"used_percent": 0, "limit_window_seconds": 18000,
-                        "reset_after_seconds": 3600, "reset_at": 2000000000},
-                    "secondary_window": {"used_percent": 10, "limit_window_seconds": 604800,
-                        "reset_after_seconds": 3600, "reset_at": 2000000000}
-                }
-            })))
-            .mount(server)
-            .await;
+        mount_available_quota(server, alias).await;
     }
     Ok(home)
+}
+
+async fn mount_available_quota(server: &MockServer, alias: &str) {
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/usage"))
+        .and(header("chatgpt-account-id", format!("{alias}-workspace")))
+        .respond_with(ResponseTemplate::new(/*s*/ 200).set_body_json(json!({
+            "plan_type": "pro", "rate_limit": {
+                "allowed": true, "limit_reached": false,
+                "primary_window": {"used_percent": 0, "limit_window_seconds": 18000,
+                    "reset_after_seconds": 3600, "reset_at": 2000000000},
+                "secondary_window": {"used_percent": 10, "limit_window_seconds": 604800,
+                    "reset_after_seconds": 3600, "reset_at": 2000000000}
+            }
+        })))
+        .mount(server)
+        .await;
 }
 
 fn failover_builder(home: Arc<TempDir>, server: &MockServer) -> TestCodexBuilder {
