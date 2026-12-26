@@ -217,6 +217,10 @@ def compile_target(args):
     environment["CODEX_BWRAP_SHA256"] = bwrap["sha256"]
     if args.target == "aarch64-unknown-linux-musl":
         add_arm_cxx_runtime(runner, args.zig.resolve(), args.target)
+    binaries = list(driver.BINARIES)
+    if args.target == "x86_64-unknown-linux-musl":
+        # The local archive checks also exercise the standalone server variant.
+        binaries.append("codex-app-server")
     runner.run(
         "build-release",
         [
@@ -226,7 +230,7 @@ def compile_target(args):
             "--release",
             "--target",
             args.target,
-            *(value for binary in driver.BINARIES for value in ("--bin", binary)),
+            *(value for binary in binaries for value in ("--bin", binary)),
         ],
     )
     runner.run(
