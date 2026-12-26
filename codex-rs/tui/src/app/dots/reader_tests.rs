@@ -854,7 +854,7 @@ async fn pending_dot_open_respects_escape_and_account_changes() -> Result<()> {
     app.chat_widget.local_settings.tui.animations = false;
     app.chat_widget
         .apply_external_edit("unfinished draft".into());
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut server = start_dot_fixture_server(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
     app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
@@ -960,7 +960,7 @@ async fn ctrl_slash_cycles_through_docked_agents_and_recovers_from_dot_open_fail
     app.config.features.enable(Feature::TuiDots)?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut server = start_dot_fixture_server(&app.config).await?;
     let started = server.start_thread(&app.config).await?;
     let parent = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
@@ -1017,6 +1017,37 @@ pub(super) async fn mock_dot_account(http: &wiremock::MockServer) {
         )
         .mount(http)
         .await;
+}
+
+pub(super) async fn start_dot_fixture_server(config: &Config) -> Result<AppServerSession> {
+    use std::io::Write as _;
+    use tokio::sync::OnceCell;
+    use wiremock::MockServer;
+
+    // The embedded server reloads its workspace endpoint from disk on
+    // connect. Keep discovery separate from the room recorder so only
+    // room actions affect its request counts. The reply echoes each
+    // synthetic account ID and the server retains no request history.
+    static BACKEND: OnceCell<MockServer> = OnceCell::const_new();
+    let backend = BACKEND
+        .get_or_init(|| async {
+            let backend = MockServer::builder()
+                .disable_request_recording()
+                .start()
+                .await;
+            app_test_support::mount_workspace_routing(&backend).await;
+            backend
+        })
+        .await;
+    let url = backend.uri();
+    let mut settings = std::fs::File::create_new(config.codex_home.join("config.toml"))?;
+    writeln!(
+        settings,
+        "chatgpt_base_url = '{url}/backend-api'\nopenai_base_url = '{url}/v1'"
+    )?;
+    let mut config = config.clone();
+    config.model_catalog = Some(codex_models_manager::bundled_models_response()?);
+    crate::start_embedded_app_server_for_picker(&config).await
 }
 
 pub(super) fn seed_dot_login(app: &App) -> String {
@@ -3052,7 +3083,7 @@ pub(super) fn install_fixture_dot(app: &mut App, tui: &mut tui::Tui, client: Cli
 pub(super) async fn connect_fixture_dot(app: &mut App) -> Result<(AppServerSession, Client)> {
     app.config.chatgpt_base_url = "http://127.0.0.1:1".into();
     let _ = seed_dot_login(app);
-    let server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let server = start_dot_fixture_server(&app.config).await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .expect("connect with fixture login");
@@ -3097,7 +3128,7 @@ async fn only_visible_room_files_request_a_preview_and_stale_results_are_ignored
         .await;
     app.config.chatgpt_base_url = format!("{}/backend-api", http.uri());
     seed_dot_login(&app);
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut server = start_dot_fixture_server(&app.config).await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .unwrap();

@@ -48,6 +48,8 @@ pub(crate) struct ActiveTurn {
     pub(crate) finishing: Option<CancellationToken>,
     /// Hosted mail can leave the queue before its ID is visible in history.
     pub(crate) injected_mail_ids: HashSet<ResponseItemId>,
+    /// Set by task completion and cancelled after it releases the turn slot.
+    pub(crate) completion_slot_released: Option<CancellationToken>,
     pub(crate) prompts: Prompts,
     pub(crate) turn_state: Arc<Mutex<TurnState>>,
 }
@@ -82,6 +84,7 @@ impl Default for ActiveTurn {
             sampling_interrupt: None,
             finishing: None,
             injected_mail_ids: HashSet::new(),
+            completion_slot_released: None,
             prompts: Prompts::default(),
             turn_state: Arc::new(Mutex::new(TurnState::default())),
         }

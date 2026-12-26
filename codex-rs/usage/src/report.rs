@@ -1,0 +1,328 @@
+//! Content-free performance evidence. Missing facts stay explicitly unknown.
+use serde_json::Value;
+use serde_json::json;
+
+use crate::Result;
+use crate::TimeRange;
+use crate::UsageFilter;
+use crate::UsageReader;
+use crate::reader_query::query_error;
+use crate::report_facets::OperationFacets;
+use crate::report_metrics::context_metrics;
+use crate::report_query::ReportQuery;
+use crate::report_retries::RetryEvidence;
+use crate::review_storage::query_rows;
+
+impl UsageReader {
+    /// Build a completed all-history report only on the publisher's private,
+    /// disk-backed connection. Foreground callers read the published envelope.
+    pub(crate) fn background_performance_review(
+        &self,
+        connection: duckdb::Connection,
+        cancellation: &std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>,
+        sources: crate::report_sources::Sources,
+    ) -> Result<Value> {
+        cancellation.check()?;
+        let range = TimeRange::all();
+        let filter = UsageFilter::default();
+        let profile = ReportProfile {
+            enabled: std::env::var_os("CODEX_USAGE_PROFILE_REPORT").is_some(),
+            cancellation: Some(cancellation.as_ref()),
+        };
+        let query = profile.stage("materialize", || {
+            ReportQuery::from_sources(
+                self,
+                range,
+                &filter,
+                connection,
+                crate::report_query::Materialization::Background,
+                Some(std::sync::Arc::clone(cancellation)),
+                sources,
+            )
+        })?;
+        cancellation.check()?;
+        let report = self.review_from_query(range, &filter, &query)?;
+        cancellation.check()?;
+        Ok(report)
+    }
+
+    /// Query one exact interval from its indexed operation partitions and token
+    /// observation fragments. Timing sums describe overlap, never active time.
+    pub fn performance_review(&self, range: TimeRange, filter: &UsageFilter) -> Result<Value> {
+        let query = ReportQuery::new(self, range, filter)?;
+        self.review_from_query(range, filter, &query)
+    }
+
+    pub(crate) fn review_from_query(
+        &self,
+        range: TimeRange,
+        filter: &UsageFilter,
+        query: &ReportQuery,
+    ) -> Result<Value> {
+        let start = range.start_ms();
+        let end = range.end_ms();
+        let profile = ReportProfile {
+            enabled: std::env::var_os("CODEX_USAGE_PROFILE_REPORT").is_some(),
+            cancellation: query.background_cancellation.as_deref(),
+        };
+        let outcome_timings = profile.stage("outcome_timing", || {
+            crate::outcome_timing::from_query(
+                query,
+                range,
+                &Default::default(),
+                /*workstream*/ None,
+            )
+        })?;
+        let intervals = outcome_timings.total();
+        let context_size = profile.stage("context_size", || context_metrics(query))?;
+        let cost = outcome_timings
+            .total_cost()
+            .cloned()
+            .unwrap_or_else(crate::report_metrics::empty_cost);
+        let exact_token_window = self.exact_token_window(range);
+        let OperationFacets {
+            operation_counts,
+            operations,
+            by_operation_activity,
+            tools,
+            retries,
+            rework_operations,
+        } = if let Some(chat) = query.chat_facets() {
+            profile.stage("packed_operation_facets", || chat.operation_facets())?
+        } else {
+            OperationFacets::from_sql(&query.connection, &query.operation_statistics, &profile)?
+        };
+        // All categories use the same measured observations. Keep the
+        // coverage counters and the signed sums in a single aggregate.
+        let (token_counts, tokens) = profile.stage("token_counts", || {
+            crate::report_metrics::token_counts(query, exact_token_window)
+        })?;
+        let (by_activity, provider_token_hours) = profile.stage("token_activity", || {
+            crate::report_facets::token_activity(
+                query,
+                range,
+                &token_counts,
+                self.manifest.retired_review_contributions != 0,
+            )
+        })?;
+        let gaps = profile.stage("coverage", || {
+            if let Some(facets)=query.chat_facets() {return Ok(facets.gaps.clone());}
+            query_rows::<Value>(
+            &query.connection,
+            &format!(
+                "SELECT COALESCE(coverage,'unknown') state, \
+             COALESCE(sum(COALESCE(observation_count,1)),0)::UBIGINT count, \
+             COALESCE(sum(COALESCE(missing_observations_sum, missing_observations, 0)),0)::UBIGINT \"missingObservations\" \
+             FROM ({}) WHERE event = 'coverage_gap' OR missing_observations IS NOT NULL OR missing_observations_sum IS NOT NULL GROUP BY state ORDER BY state",
+                query.contributions
+            ),
+            32,
+        )})?;
+        let links = profile.stage("retry_links", || RetryEvidence::links(query))?;
+        let model_without_total: u64 = profile.stage("model_total_coverage", || {
+            if let Some(timeline) = &query.timeline {
+                return Ok(timeline.model_without_total);
+            }
+            query
+                .connection
+                .query_row(
+                    &model_total_coverage_query(&query.operations, query.model_total_inputs()),
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(query_error)
+        })?;
+        let total_operations = operation_counts["operations"].as_u64().unwrap_or_default();
+        let detail_operations: u64 = profile.stage("detail_counts", || {
+            if let Some(timeline) = &query.timeline {
+                return Ok(timeline.detail_count);
+            }
+            query
+                .connection
+                .query_row(
+                    &format!(
+                        "SELECT count(*)::UBIGINT FROM ({}) WHERE kind <> 'wait'",
+                        query.operations
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(query_error)
+        })?;
+        let retained_operations = total_operations.saturating_sub(detail_operations);
+        let omitted_link_operations = retries
+            .linked_operations
+            .saturating_sub(links.len().min(16) as u64);
+        let unknown_intervals = operation_counts["unknown_intervals"]
+            .as_u64()
+            .unwrap_or_default();
+        let observed_tokens = token_counts["observations"].as_u64().unwrap_or_default();
+        let complete_projection = query.complete_from_sequence == 1;
+        let completeness = if !complete_projection
+            || self.pending_entries() != 0
+            || !gaps.is_empty()
+            || self.manifest.retired_observations != 0
+            || self.manifest.retired_review_operations != 0
+            || self.manifest.retired_review_contributions != 0
+            || self.manifest.unapplied_retention_corrections != 0
+            || self.manifest.unapplied_retention_records != 0
+        {
+            "partial"
+        } else if total_operations == 0 && observed_tokens == 0 && retries.waits.is_empty() {
+            "unobserved"
+        } else {
+            "recorded"
+        };
+        let measurement = json!({"measured": token_counts["provider_total"],
+            "exact": if exact_token_window && observed_tokens > 0 && token_counts["unknown_totals"] == 0 { token_counts["provider_total"].clone() } else { Value::Null },
+            "unknown": token_counts["unknown_totals"]});
+        let retry_operations =
+            (retries.attempts > 0 || retries.retries > 0).then_some(retries.retries);
+        let unknown_attempt_operations = operation_counts["model_requests"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_sub(retries.attempts);
+        let retry_coverage = if retry_operations.is_some() {
+            "partial"
+        } else {
+            "unobserved"
+        };
+        let timing = intervals.value();
+        let effort = json!({"operations": total_operations, "retryOperations": retry_operations, "reworkOperations": rework_operations,
+            "providerTotalTokens": measurement, "activeAgentMs": timing["activeMs"],
+            "elapsedExecutionMs": timing["elapsedMs"], "recordedWaitMs": timing["waitMs"]});
+        let (phase_times, activity_times) = profile.stage("activity_intervals", || {
+            crate::report_facets::timing_facets(&outcome_timings)
+        })?;
+        let mut report = json!({
+            "schemaVersion":1,"kind":"performanceReview", "window":{"fromAtMs":(start != i64::MIN).then_some(start),"toAtMs":(end != i64::MAX).then_some(end)},
+            "tokens":tokens,"tokensByActivity":by_activity,"operations":operations,
+            "operationsByActivity":by_operation_activity,"timingByPhase":phase_times,"timingByActivity":activity_times,"costsByActivity":outcome_timings.activity_costs(),"tools":tools,"counts":operation_counts,"waits":retries.waits,
+            "links":{"retryOperations":retry_operations,"observedAttempts":retries.attempts,"unknownAttemptOperations":unknown_attempt_operations,"reworkOperations":rework_operations,"sample":links.iter().take(16).collect::<Vec<_>>(),"omittedOperations":omitted_link_operations,"retryCoverage":retry_coverage,"observedBoundaries":["responses_http_request","responses_websocket_request","http_retry_wait","stream_retry_wait","compaction_retry_wait"],"unobservedBoundaries":["websocket_connection","auth_refresh","non_responses_endpoints"]},
+            "candidates":[],"diagnostics":{"longLivedDeclarations":{"thresholdMs":3600000,"count":Value::Null,"coverage":"unobserved"}},
+            "coverage":{"rawOperations":detail_operations,"deduplicatedOperations":total_operations,"unknownOperationIntervals":unknown_intervals,
+                "retainedAggregateOperations":retained_operations,
+                "operationStatistics":if self.manifest.unapplied_retention_records != 0 || range != TimeRange::all() && self.manifest.retired_review_operations != 0 {"partial_retention"} else {"recorded"},
+                "reviewDetail":if self.manifest.review_retention_cutoff_at_ms.is_some() {"partial_retention"} else {"recorded"},
+                "tokenTotals":if exact_token_window {"recorded"} else {"partial_retention"},
+                "unclassifiedOperations":operation_counts["unclassified"],"operationsWithoutRepository":operation_counts["without_repository"],
+                "unlinkedToolOperations":Value::Null,"modelRequestsWithoutProviderTotal":if retained_operations == 0 {Some(model_without_total)} else {None},
+                "rawTokenObservations":observed_tokens,"deduplicatedTokenObservations":observed_tokens,
+                "unknownTokenObservations":token_counts["unknown_totals"],"incompleteTokenObservations":token_counts["incomplete"],
+                "conflictingTokenObservations":Value::Null,"coverageEvents":gaps,"collectionCompleteness":completeness,
+                "projectionCompleteFromSequence":query.complete_from_sequence,
+                "unappliedCorrectionsAfterRetention":self.manifest.unapplied_retention_corrections,
+                "unappliedObservationsAfterRetention":self.manifest.unapplied_retention_records,
+                "criticalPath":"unobserved","repeatedInputComparison":"unobserved","waits":"partial"},
+            "timing":intervals.value(),"lifecycle":intervals.lifecycle_value(),
+            "contextSize":context_size,"cost":cost,
+            "workBindings":{"references":[],"boundOperations":0,"unknownOperations":total_operations,"basis":"unobserved"},
+            "outcomes":{"schemaVersion":1,"coverage":"unobserved","totals":effort,"attributed":Value::Null,"unattributed":effort,
+                "unattributedReasons":{"work_binding_unobserved":total_operations},"rows":[],"totalRows":0,"nextCursor":Value::Null,
+                "basis":"No outcome binding was captured; operation completion is not proof of a delivered outcome."},
+            "evidence":{"action":"details","details":["operations","tokens","coverage","classifications"],"repository":filter.repository_id,
+                "thread_id":filter.thread_id,"from_at_ms":(start != i64::MIN).then_some(start),"to_at_ms":(end != i64::MAX).then_some(end),"limit":20},
+            "interpretation":"Retained statistics preserve all-time counts and interval sums; finite windows can be partial after timing detail is retired. Retained hourly operations use their completion hour; inactive chats retain lifetime totals. Available execution intervals are clipped to the requested UTC window and summed; overlapping work is not elapsed or active time. Retry waits are measured separately and excluded from execution counts and sums. Token observations use their observation time. Input includes cache reads and writes. Uncached input excludes both. Reasoning is included in output. Only a verified completion record can establish time from request to outcome. Unknown coverage is never a zero measurement."
+        });
+        let sparse = profile.stage("work_attribution", || {
+            crate::work_binding_report::bound_work_effort_from_query(
+                query,
+                range,
+                &Default::default(),
+            )
+        })?;
+        if !sparse.is_empty() {
+            crate::work_binding_report::apply_sparse_report(&mut report, &sparse)?;
+        } else if query.work_assignment_coverage == crate::WorkAssignmentCoverage::Unavailable
+            || self.work_binding_coverage() == "unavailable"
+        {
+            report["workBindings"]["coverage"] = json!("unavailable");
+            report["workBindings"]["basis"] = json!("binding_metadata_unavailable");
+            report["outcomes"]["coverage"] = json!("unattributed");
+            report["outcomes"]["basis"] = json!(
+                "Binding metadata is unavailable; token and operation measurements remain available without inferred assignments."
+            );
+        } else if self.work_binding_coverage() == "recorded" {
+            crate::work_binding_report::apply_sparse_report(&mut report, &sparse)?;
+        }
+        if query.work_assignment_coverage == crate::WorkAssignmentCoverage::Unavailable {
+            report["workBindings"]["metadataCoverage"] = json!("unavailable");
+        }
+        outcome_timings.apply(&mut report["outcomes"]);
+        report["outcomes"]["timing"] = report["timing"].clone();
+        report["outcomes"]["lifecycle"] = report["lifecycle"].clone();
+        report["outcomes"]["contextSize"] = report["contextSize"].clone();
+        report["outcomes"]["cost"] = report["cost"].clone();
+        if let Some(hours) = provider_token_hours {
+            report["providerTokenHours"] = Value::Array(hours);
+        }
+        Ok(report)
+    }
+}
+
+/// Optional content-free diagnostics for the unchanged report query groups.
+pub(crate) struct ReportProfile<'a> {
+    enabled: bool,
+    cancellation: Option<&'a crate::global_review_cancel::GlobalReviewCancellation>,
+}
+
+impl ReportProfile<'_> {
+    pub(crate) fn preparation() -> Self {
+        Self {
+            enabled: std::env::var_os("CODEX_USAGE_PROFILE_REPORT")
+                .is_some_and(|value| value == "1"),
+            cancellation: None,
+        }
+    }
+
+    pub(crate) fn stage<T>(
+        &self,
+        stage: &'static str,
+        build: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let started = std::time::Instant::now();
+        if self.enabled {
+            eprintln!(
+                "usage-report-stage {}",
+                json!({"stage":stage,"state":"started"})
+            );
+        }
+        crate::read_cancel::check()?;
+        let result = match self.cancellation {
+            Some(cancellation) => cancellation.run_stage(build),
+            None => build(),
+        };
+        if self.enabled {
+            eprintln!(
+                "usage-report-stage {}",
+                json!({"stage":stage,
+                "state":if result.is_ok() {"completed"} else {"failed"},
+                "elapsedMs":started.elapsed().as_secs_f64()*1_000.0})
+            );
+        }
+        result.map_err(|error| match error {
+            crate::StorageError::Columnar(message) => crate::StorageError::Columnar(format!(
+                "performance report stage {stage}: {message}"
+            )),
+            crate::StorageError::InvalidData(message) => crate::StorageError::InvalidData(format!(
+                "performance report stage {stage}: {message}"
+            )),
+            error => error,
+        })
+    }
+}
+
+/// A total may match either explicit identity. Separate equality anti-joins
+/// avoid comparing every model request with every token observation.
+pub(crate) fn model_total_coverage_query(operations: &str, contributions: &str) -> String {
+    format!(
+        "SELECT count(*)::UBIGINT FROM ({operations}) o \
+         ANTI JOIN (SELECT DISTINCT operation_id FROM ({contributions}) \
+             WHERE provider_total_tokens IS NOT NULL AND operation_id IS NOT NULL) direct \
+             ON o.operation_id=direct.operation_id \
+         ANTI JOIN (SELECT DISTINCT response_id FROM ({contributions}) \
+             WHERE provider_total_tokens IS NOT NULL AND response_id IS NOT NULL) response \
+             ON o.response_id=response.response_id \
+         WHERE o.kind='model_request'"
+    )
+}

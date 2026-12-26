@@ -47,6 +47,9 @@ use ignore::overrides::OverrideBuilder;
 use indexmap::IndexMap;
 use indexmap::IndexSet;
 
+#[path = "scoped_read_parents.rs"]
+mod scoped_read_parents;
+
 /// Linux "platform defaults" that keep common system binaries and dynamic
 /// libraries readable when a split filesystem policy requests `:minimal`.
 ///
@@ -647,6 +650,13 @@ pub(crate) fn create_filesystem_plan(
             restricted_reads = true;
             proc_self_fd_access = ProcAccess::Hidden;
             synthetic_roots.extend([Path::new("/dev"), Path::new("/")]);
+            scoped_read_parents::prepare_traversal(
+                &mut args,
+                file_system_sandbox_policy,
+                &readable_roots,
+                &writable_roots,
+                &mut unreadable_roots,
+            );
             for &root in &readable_roots {
                 if !root.exists() {
                     continue;

@@ -1,16 +1,13 @@
 use crate::TransportError;
 use crate::error::ApiError;
+use crate::error::SERVER_OVERLOADED_CODE;
 use crate::error::STRONG_SESSION_GUIDANCE;
 use crate::error::STRONG_SESSION_REQUIRED;
 use crate::error::parse_terminal_provider_error;
-use crate::rate_limits::parse_promo_message;
 use crate::rate_limits::parse_rate_limit_for_limit;
 use crate::rate_limits::parse_rate_limit_reached_type;
 use base64::Engine;
-use chrono::DateTime;
-use chrono::Utc;
 use codex_http_client::CodexHeaderMap;
-use codex_protocol::auth::PlanType;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::CodexErrorSubreason;
@@ -18,9 +15,7 @@ use codex_protocol::error::ConnectionFailedError;
 use codex_protocol::error::ProviderRejection;
 use codex_protocol::error::RetryLimitReachedError;
 use codex_protocol::error::UnexpectedResponseError;
-use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::protocol::MisalignmentErrorDetails;
-use serde::Deserialize;
 use serde_json::Value;
 
 pub fn map_api_error(err: ApiError) -> CodexErr {
@@ -39,6 +34,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         | ApiError::ContextWindowExceeded
         | ApiError::SpendLimitExceeded(_)
         | ApiError::QuotaExceeded
+        | ApiError::UsageLimitReached(_)
         | ApiError::UsageNotIncluded
         | ApiError::SessionBudgetExceeded
         | ApiError::FlexUnavailable
@@ -69,6 +65,7 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
             CodexErrorDetails::APISpendLimitExceeded(scope).into()
         }
         ApiError::QuotaExceeded => CodexErr::QuotaExceeded,
+        ApiError::UsageLimitReached(error) => CodexErr::UsageLimitReached(*error),
         ApiError::UsageNotIncluded => CodexErr::UsageNotIncluded,
         ApiError::SessionBudgetExceeded => CodexErr::SessionBudgetExceeded,
         ApiError::Retryable { message, .. } => CodexErr::Stream(message),
@@ -149,7 +146,9 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                 let body_text = body.unwrap_or_default();
                 let parsed_body = serde_json::from_str::<Value>(&body_text).ok();
                 let provider_error = parsed_body.as_ref().and_then(|body| body.get("error"));
-                if let Some(error) = parse_terminal_provider_error(provider_error, Some(status)) {
+                if let Some(error) =
+                    parse_terminal_provider_error(provider_error, Some(status), headers.as_ref())
+                {
                     return map_api_error_details(error);
                 }
 
@@ -160,7 +159,7 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                         Some("policy_capacity_unavailable") => {
                             return CodexErr::new(CodexErrorDetails::PolicyCapacityUnavailable);
                         }
-                        Some("server_is_overloaded") => return CodexErr::ServerOverloaded,
+                        Some(SERVER_OVERLOADED_CODE) => return CodexErr::ServerOverloaded,
                         Some("slow_down") => {
                             return CodexErr::new(CodexErrorDetails::RateLimitExceeded(
                                 error
@@ -242,7 +241,9 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                     let code = provider_error.and_then(|error| error.get("code")?.as_str());
                     if let Some(error) = provider_error {
                         let error_type = error.get("type").and_then(Value::as_str);
-                        if error_type == Some("usage_limit_reached") {
+                        if error_type == Some("usage_limit_reached")
+                            && code == Some("spend_limit_reached")
+                        {
                             let limit_id = response_headers.and_then(CodexHeaderMap::active_limit);
                             let rate_limit_reached_type =
                                 headers.as_ref().and_then(parse_rate_limit_reached_type);
@@ -253,43 +254,25 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                                     snapshot.rate_limit_reached_type = rate_limit_reached_type;
                                     Box::new(snapshot)
                                 });
-                            if code == Some("spend_limit_reached") {
-                                let message = error
+                            let message = error
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .filter(|message| !message.trim().is_empty())
                                     .unwrap_or("You've reached your spend limit. Contact your administrator for more access.")
                                     .to_owned();
-                                let rate_limits = rate_limits.filter(|snapshot| {
-                                    crate::rate_limits::has_rate_limit_data(snapshot)
-                                        || snapshot.rate_limit_reached_type.is_some()
-                                });
-                                return CodexErrorDetails::GatewaySpendLimitExceeded {
-                                    message,
-                                    rate_limits,
-                                }
-                                .into();
+                            let rate_limits = rate_limits.filter(|snapshot| {
+                                crate::rate_limits::has_rate_limit_data(snapshot)
+                                    || snapshot.rate_limit_reached_type.is_some()
+                            });
+                            return CodexErrorDetails::GatewaySpendLimitExceeded {
+                                message,
+                                rate_limits,
                             }
-                            if let Ok(usage) = UsageLimitMetadata::deserialize(error) {
-                                let resets_at = usage.resets_at.and_then(|seconds| {
-                                    DateTime::<Utc>::from_timestamp(seconds, 0)
-                                });
-                                return CodexErr::UsageLimitReached(UsageLimitReachedError {
-                                    plan_type: usage.plan_type,
-                                    resets_at,
-                                    limit_window_minutes: usage
-                                        .limit_window_minutes
-                                        .as_ref()
-                                        .and_then(Value::as_u64)
-                                        .and_then(|minutes| u16::try_from(minutes).ok()),
-                                    rate_limits,
-                                    promo_message: headers.as_ref().and_then(parse_promo_message),
-                                    rate_limit_reached_type,
-                                });
-                            }
+                            .into();
                         } else if error_type == Some("usage_not_included") {
                             return CodexErr::UsageNotIncluded;
-                        } else if error_type == Some("insufficient_quota")
+                        }
+                        if error_type == Some("insufficient_quota")
                             || matches!(
                                 code,
                                 Some(
@@ -427,11 +410,4 @@ fn extract_x_error_json_code(headers: &CodexHeaderMap) -> Option<String> {
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
         .map(str::to_string)
-}
-
-#[derive(Debug, Deserialize)]
-struct UsageLimitMetadata {
-    plan_type: Option<PlanType>,
-    resets_at: Option<i64>,
-    limit_window_minutes: Option<Value>,
 }

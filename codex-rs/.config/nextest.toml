@@ -6,6 +6,36 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 retries = 1
 
 [[profile.default.overrides]]
+# This integration test starts three app-server threads and observes six recipient turns.
+filter = 'package(codex-tui) & test(=dynamic_tools::account_routing_tests::three_accounts_exchange_messages_in_both_directions)'
+slow-timeout = { period = "1m", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The opt-in installed-daemon check waits for nine real model responses and archives the test chats.
+filter = 'package(codex-tui) & test(=dynamic_tools::account_routing_tests::installed_daemon_exchanges_account_messages)'
+slow-timeout = { period = "1m", terminate-after = 9 }
+
+[[profile.default.overrides]]
+# These fixtures share OAuth callback ports 1455/1457. nextest runs each case
+# in a separate process, so #[serial(login_port)] cannot serialize them.
+# Keep this exact family before broader app-server group overrides.
+filter = '''
+    (package(codex-app-server) & binary(=all) & (
+        test(=suite::v2::account::login_account_chatgpt_start_can_be_cancelled) |
+        test(=suite::v2::account::login_account_chatgpt_uses_oauth_overrides) |
+        test(=suite::v2::account::login_account_chatgpt_redirects_to_hosted_success_page) |
+        test(=suite::v2::account::set_auth_token_cancels_active_chatgpt_login) |
+        test(=suite::v2::account::login_account_chatgpt_includes_forced_workspace_query_param) |
+        test(=suite::v2::account::login_account_chatgpt_includes_forced_workspace_allowlist_query_param) |
+        test(=suite::v2::account_profiles::account_profile_chatgpt_login_can_be_cancelled) |
+        test(=suite::v2::account_system_proxy::browser_login_bootstraps_through_system_proxy)
+    )) |
+    (package(codex-login) & binary(=all) &
+        test(=suite::login_server_e2e::falls_back_to_registered_fallback_port_when_default_port_is_in_use))
+'''
+test-group = 'browser_login_callback_ports'
+
+[[profile.default.overrides]]
 # These cases cold-start a daemon before confirming a second launch with new settings.
 filter = 'package(codex-cli) & binary(daemon_startup) & test(requires_confirmation_to_disable_)'
 slow-timeout = { period = "1m", terminate-after = 2 }
@@ -33,6 +63,63 @@ path = "junit.xml"
 
 [profile.local]
 inherits = "default"
+
+[[profile.local.overrides]]
+# These event and latency checks share the local runner. Preserve their existing deadlines.
+filter = '''
+    (package(codex-core) & binary(=all) & (
+        test(suite::skills_extension::discovery_grants_tests::executor_discovery_uses_current_environment_grants::) |
+        test(=suite::skills_extension::repository_skill_discovery_uses_session_grants) |
+        test(=suite::skills_extension::repository_skill_grant_excludes_a_parent_after_a_nested_repository_is_created)
+    )) |
+    (package(codex-app-server) & binary(=all) & (
+        test(=suite::v2::local_usage::local_usage_summary_joins_only_explicit_sidecar_bindings) |
+        test(=suite::v2::local_usage::local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ipc)
+    )) |
+    (package(codex-voice-host) & test(=transport::tests::negotiates_after_early_packet_loss_and_slow_tcp_connect))
+'''
+threads-required = "num-test-threads"
+
+[[profile.local.overrides]]
+# These fixtures share OAuth callback ports 1455/1457. nextest runs each case
+# in a separate process, so #[serial(login_port)] cannot serialize them.
+# Keep this exact family before broader app-server group overrides.
+filter = '''
+    (package(codex-app-server) & binary(=all) & (
+        test(=suite::v2::account::login_account_chatgpt_start_can_be_cancelled) |
+        test(=suite::v2::account::login_account_chatgpt_uses_oauth_overrides) |
+        test(=suite::v2::account::login_account_chatgpt_redirects_to_hosted_success_page) |
+        test(=suite::v2::account::set_auth_token_cancels_active_chatgpt_login) |
+        test(=suite::v2::account::login_account_chatgpt_includes_forced_workspace_query_param) |
+        test(=suite::v2::account::login_account_chatgpt_includes_forced_workspace_allowlist_query_param) |
+        test(=suite::v2::account_profiles::account_profile_chatgpt_login_can_be_cancelled) |
+        test(=suite::v2::account_system_proxy::browser_login_bootstraps_through_system_proxy)
+    )) |
+    (package(codex-login) & binary(=all) &
+        test(=suite::login_server_e2e::falls_back_to_registered_fallback_port_when_default_port_is_in_use))
+'''
+test-group = 'browser_login_callback_ports'
+
+[[profile.local.overrides]]
+# Large local payload/image cases and MCP matrices compete in full-workspace runs.
+# The parallel-tool case measures a 300ms handler pair within a 1600ms turn.
+# Reserve this runner before launch; retain fixture sizes, assertions and deadlines.
+filter = '''
+    package(codex-core) & (
+        test(=client::tool_metadata::tests::message_budget_removes_residual_values_and_markers_when_ordinary_input_fits) |
+        test(=compact::tests::local_compaction_retries_preserve_instructions_and_tool_metadata::metadata_enabled) |
+        test(=image_preparation::tests::detail_policies_apply_the_expected_budgets) |
+        test(=suite::code_mode::code_mode_excludes_mcp_servers_using_their_configured_identity) |
+        test(=suite::code_mode::mcp_code_mode_exclusion_does_not_change_direct_mode_tool_exposure) |
+        test(=suite::compact_remote::remote_compact_v2_charges_retained_images_to_token_budget::default_trims_images) |
+        test(=suite::compact_remote::remote_compact_v2_charges_retained_images_to_token_budget::disabled_preserves_images) |
+        test(=suite::code_mode::code_mode_nested_tool_calls_can_run_in_parallel)
+    )
+'''
+threads-required = "num-test-threads"
+
+[test-groups.browser_login_callback_ports]
+max-threads = 1
 
 [test-groups.app_server_protocol_codegen]
 max-threads = 1
@@ -130,3 +217,119 @@ platform = 'cfg(windows)'
 filter = 'test(suite::resume::) | test(suite::cli_stream::) | test(suite::auth_env::) | test(start_thread_uses_all_default_environments_from_codex_home) | test(connect_stdio_command_initializes_json_rpc_client_on_windows)'
 test-group = 'windows_process_heavy'
 slow-timeout = { period = "45s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The release acceptance fixture writes 15M append-only facts and publishes a
+# fresh process recovery receipt; it needs the release-level wall-clock budget.
+filter = 'package(codex-usage) & test(synthetic_scale_acceptance)'
+slow-timeout = { period = "8h", terminate-after = 1 }
+retries = 0
+
+[[profile.local.overrides]]
+# This critical-path assertion requires cancellation to settle within the
+# runtime's 100 ms grace period; keep competing tests outside that interval.
+filter = 'package(codex-core) & binary(=all) & test(=suite::turn_phase_trace::steer_joins_existing_turn_without_extending_sampling::interrupt_enabled)'
+threads-required = "num-test-threads"
+
+[[profile.local.overrides]]
+# This 3000x2000 MCP image crosses synchronous decode/resize work before the
+# next turn completes; competing tests can exhaust its unchanged event wait.
+filter = 'package(codex-core) & binary(=all) & test(=suite::rmcp_client::stdio_image_responses_resize_large_image)'
+threads-required = "num-test-threads"
+
+[[profile.local.overrides]]
+# This sandbox case uses the five-second remote process-event wait. Reserve
+# local runner slots while its child and both output streams close.
+filter = 'package(codex-exec-server) & binary(=exec_process) & test(=remote_process_preserves_empty_workspace_roots)'
+threads-required = "num-test-threads"
+
+[[profile.local.overrides]]
+# This case launches six CLI processes in sequence and approaches its 60s
+# deadline when their startup, resume/fork and shutdown work competes locally.
+filter = 'package(codex-exec) & binary(=all) & test(=suite::daybreak::exec_resumes_and_forks_the_saved_daybreak_choice)'
+threads-required = "num-test-threads"
+
+[[profile.local.overrides]]
+# Keep the PTY startup probes inside their real reply window.
+filter = '''
+    package(codex-tui) & binary(=all) & (
+        test(=suite::focus_palette::startup_color_replay::startup_color_reply_consumed_inside_paste_does_not_delay_escape) |
+        test(=suite::focus_palette::startup_idle_escape::startup_color_reply_idle_escape_preserves_x_typing) |
+        test(=suite::focus_palette::startup_idle_escape::startup_color_reply_idle_escape_preserves_open_typing) |
+        test(=suite::focus_palette::quit_drains_mouse_reports_when_startup_da1_is_late)
+    )
+'''
+threads-required = "num-test-threads"
+
+[[profile.local.overrides]]
+# Each backend launches several real CLI sessions, including an intentional
+# 15-second wait. Preserve each session's deadline and allow for their sum.
+filter = 'package(codex-cli) & binary(=worktree) & test(worktree_start_and_fork_bind_owner_before_turn)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.local.overrides]]
+# These fixtures publish independent databases or compare multiple reviews.
+# Both prepared-window cases compare 20 windows across five scopes before
+# checking operation pages. Keep all scope and boundary assertions enabled.
+# The fixture budget is separate from the per-request deadline.
+filter = '''
+    package(codex-usage) & (
+        test(=review_accelerator::tests::append_only_page_proof_rejects_replacements_and_damaged_outputs) |
+        test(=review_accelerator::tests::clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse) |
+        test(=review_accelerator::tests::clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild) |
+        test(=review_accelerator::tests::typed_measurements_match_canonical_rates_context_and_late_deltas) |
+        test(=review_compaction::tests::compacted_runs_preserve_public_reports_pinned_prefixes_and_retired_source_selection) |
+        test(=review_projection::tests::finite_review_after_raw_retirement_bounds_contribution_selection) |
+        test(=review_projection::tests::finite_review_deduplicates_reused_ids_before_selecting_token_and_gap_evidence) |
+        test(=review_projection::tests::provider_total_coverage_uses_either_identity_and_preserves_scoped_unknowns) |
+        test(=review_retention::tests::raw_index_origins_survive_mixed_retirement_and_cumulative_republication) |
+        test(=review_retention::tests::signed_tokens_and_inherited_activity_survive_retirement_restart_and_chat_resume) |
+        test(=prepared_window_matches_raw_summary_across_corrections_and_scopes) |
+        test(=prepared_window_matches_raw_summary_after_publication) |
+        test(=report_preserves_context_cost_provenance_and_union_intervals)
+    )'''
+slow-timeout = { period = "1m", terminate-after = 3 }
+
+[[profile.local.overrides]]
+# Each fixture sends many requests across scopes and publication boundaries.
+# Per-report deadlines and individual latency assertions still apply.
+filter = '''
+    (package(codex-app-server) & binary(=all) & test(=suite::v2::local_usage::local_usage_request_bindings_pin_tail_across_scopes_and_measure_real_ipc)) |
+    (package(codex-core) & test(=tools::handlers::usage_stats::snapshots::tests::global_review::large_global_and_chat_reviews_page_all_sections_across_new_publication))
+'''
+slow-timeout = { period = "1m", terminate-after = 3 }
+
+[[profile.local.overrides]]
+# This fixture verifies hourly retirement, lifetime rollups, restart and resume
+# across repeated publications. Its functional checks exceed the generic 60s
+# ceiling on the shared build volume; query latency has separate scale assertions.
+filter = 'package(codex-usage) & test(=review_retention::tests::work_tests::job_totals_survive_hourly_lifetime_restart_and_resumed_work)'
+slow-timeout = { period = "1m", terminate-after = 3 }
+
+[[profile.local.overrides]]
+# This opt-in fixture prepares the index in resumable passes, then checks
+# multiple independent reviews. Each pass and review asserts its own limit.
+filter = 'package(codex-usage) & test(=review_worker::child::tests::private_replay_large_chat_reviews)'
+slow-timeout = { period = "1m", terminate-after = 20 }
+retries = 0
+
+[[profile.local.overrides]]
+# Private all-history checks read hundreds of thousands of files.
+filter = 'package(codex-usage) & test(=projection_storage::tests::private_replay_bounds_raw_pages)'
+slow-timeout = { period = "1m", terminate-after = 150 }
+retries = 0
+
+[[profile.local.overrides]]
+# Only the explicitly selected, ignored replays read a private production
+# snapshot and drain an entire backlog or compute the all-history review.
+filter = 'package(codex-usage) & test(projection_storage::tests::private_replay_)'
+slow-timeout = { period = "1m", terminate-after = 60 }
+retries = 0
+
+[[profile.local.overrides]]
+# This opt-in scale test seeds ten million records before importing a full
+# batch and reopening the writer. Keep ordinary usage test limits unchanged.
+filter = 'package(codex-usage) & test(=headline::tests::large_headline_index_reuses_files_and_replaces_only_changed_observations)'
+slow-timeout = { period = "1m", terminate-after = 60 }
+retries = 0

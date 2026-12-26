@@ -10,6 +10,7 @@ blake3 = { workspace = true }
 chrono = { workspace = true }
 codex-file-system = { workspace = true }
 codex-history = { workspace = true }
+codex-event-subscriptions = { workspace = true }
 codex-protocol = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-model-facing-id = { workspace = true }

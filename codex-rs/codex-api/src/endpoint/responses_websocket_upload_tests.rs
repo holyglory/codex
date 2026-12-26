@@ -121,6 +121,8 @@ async fn upload_with_interrupt(
         },
         TIMEOUT,
         telemetry,
+        /*request_telemetry*/ None,
+        /*outcome_observer*/ None,
         /*turn_state*/ None,
         &ResponsesWebsocketTimingLogContext::default(),
         interrupt,

@@ -14,12 +14,16 @@ pub(super) fn check(
     client_name: Option<&str>,
     auth_manager: &AuthManager,
     thread: &StoredThread,
+    allow_cross_account: bool,
 ) -> Result<(), JSONRPCErrorError> {
     if !features.enabled(Feature::CliResumeAccountCheck)
         || !matches!(client_name, Some("codex-tui" | "codex_exec"))
         || thread.rollout_path.is_none()
         || (thread.creator_user_id.is_none() && thread.creator_account_id.is_none())
     {
+        return Ok(());
+    }
+    if allow_cross_account && client_name == Some("codex-tui") {
         return Ok(());
     }
     let Some(auth) = auth_manager

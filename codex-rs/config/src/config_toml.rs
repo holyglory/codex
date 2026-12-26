@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use crate::HooksToml;
+use crate::UsageConfigToml;
 use crate::browser_use::BrowserUseConfigToml;
 use crate::computer_use::ComputerUseConfigToml;
 use crate::permissions_toml::PermissionsToml;
@@ -171,6 +172,24 @@ pub struct RolloutTraceToml {
     pub max_bytes: Option<u64>,
 }
 
+/// Controls how automatic account selection shares new chats across profiles.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AccountRoutingToml {
+    /// Check managed Astra accounts with an independent empty-WAV request. Defaults to true.
+    pub wav_diagnostic: Option<bool>,
+    /// Penalize one overloaded request when the suggested retry delay exceeds this many seconds.
+    /// Defaults to 100. A missing retry delay never triggers this penalty.
+    pub overload_retry_threshold_seconds: Option<u64>,
+    /// How long to exclude a profile after a qualifying overload. Defaults to one hour.
+    #[schemars(range(min = 1))]
+    pub overload_penalty_seconds: Option<NonZeroU64>,
+    /// Ignored. All eligible managed profiles participate in selection.
+    pub max_accounts: Option<NonZeroUsize>,
+    /// Ignored. A chat may use its account until actual quota exhaustion.
+    pub usage_threshold_percent: Option<u8>,
+}
+
 /// Base config deserialized from ~/.codex/config.toml.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -184,6 +203,10 @@ pub struct ConfigToml {
 
     /// Provider to use from the model_providers map.
     pub model_provider: Option<String>,
+
+    /// Account pool and concurrency settings for automatic profile selection.
+    #[serde(default)]
+    pub account_routing: Option<AccountRoutingToml>,
 
     /// Size of the context window for the model, in tokens.
     pub model_context_window: Option<i64>,
@@ -515,6 +538,9 @@ pub struct ConfigToml {
 
     /// Memories subsystem settings.
     pub memories: Option<MemoriesToml>,
+
+    /// Local usage-retention settings. Both thresholds default independently to 7 days.
+    pub usage: Option<UsageConfigToml>,
 
     /// User-level skill config entries keyed by SKILL.md path.
     pub skills: Option<SkillsConfig>,

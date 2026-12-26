@@ -34,6 +34,10 @@ struct AppServerArgs {
     #[command(flatten)]
     server_startup: codex_utils_cli::ServerStartupOptions,
 
+    /// Pin this app-server process to a local account alias or ID.
+    #[arg(long, value_name = "ALIAS_OR_ID")]
+    account: Option<String>,
+
     /// Load frozen cloud skills from a JSON snapshot instead of a live skill service.
     #[arg(long, value_name = "PATH")]
     cloud_skills_snapshot: Option<PathBuf>,
@@ -87,10 +91,12 @@ struct AppServerArgs {
 }
 
 fn main() -> anyhow::Result<()> {
+    codex_app_server::dispatch_usage_worker();
     let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
     arg0_dispatch_or_else(move |arg0_paths: Arg0DispatchPaths| async move {
         let AppServerArgs {
             server_startup,
+            account,
             cloud_skills_snapshot,
             mut config_overrides,
             code_mode_host,
@@ -119,6 +125,7 @@ fn main() -> anyhow::Result<()> {
         let mut runtime_options = AppServerRuntimeOptions {
             log_dir_requested,
             legacy_option_warnings,
+            process_account: account,
             cloud_skills_snapshot,
             code_mode_host_transport: code_mode_host.into(),
             managed_daemon,

@@ -18,7 +18,9 @@ use codex_client::HttpTransport;
 use codex_client::RequestBody;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
+use codex_login::AuthManagerLease;
 use codex_login::default_client::create_transport_for_routes_async;
+use codex_model_provider::ProviderAuthContext;
 use codex_model_provider::SharedModelProvider;
 use codex_utils_output_truncation::TruncationPolicy;
 use http::HeaderValue;
@@ -93,6 +95,13 @@ impl HttpBackend {
 
     pub(crate) fn for_step(&self, step: &ExtensionData) -> Self {
         let mut backend = self.clone();
+        if let Some(lease) = step.get::<AuthManagerLease>() {
+            backend.provider = ProviderAuthContext {
+                credentials: Arc::clone(lease.auth_manager()),
+                runtime_auth: self.provider.runtime_auth().cloned(),
+            }
+            .model_provider(self.provider.info().clone());
+        }
         if let Some(model) = step.get::<ModelInfo>()
             && let Some(messages) = &model.model_messages
             && let Some(budget) = &messages.token_budget

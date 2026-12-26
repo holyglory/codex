@@ -51,11 +51,19 @@ pub(super) struct Gate {
     pub(super) release: Notify,
 }
 
+/// Holds every overlapping lookup until the fixture's state change is complete.
+#[derive(Debug)]
+pub(super) struct ModelLookupBarrier {
+    pub(super) entered: Notify,
+    pub(super) blocked: tokio::sync::watch::Sender<bool>,
+}
+
 #[derive(Debug)]
 pub(super) struct GatedModelsManager {
     inner: StaticModelsManager,
     gate_next_lookup: AtomicBool,
     context_build: Gate,
+    pub(super) lookup_barrier: ModelLookupBarrier,
 }
 
 impl GatedModelsManager {
@@ -72,6 +80,10 @@ impl GatedModelsManager {
             ),
             gate_next_lookup: AtomicBool::new(false),
             context_build: Gate::default(),
+            lookup_barrier: ModelLookupBarrier {
+                entered: Notify::new(),
+                blocked: tokio::sync::watch::channel(false).0,
+            },
         }
     }
 
@@ -124,6 +136,12 @@ impl ModelsManager for GatedModelsManager {
         config: &'a ModelsManagerConfig,
     ) -> ModelsManagerFuture<'a, codex_models_manager::CatalogModel> {
         Box::pin(async move {
+            let mut blocked = self.lookup_barrier.blocked.subscribe();
+            let is_blocked = *blocked.borrow_and_update();
+            if is_blocked {
+                self.lookup_barrier.entered.notify_one();
+                let _ = blocked.wait_for(|is_blocked| !*is_blocked).await;
+            }
             if self.gate_next_lookup.swap(/*val*/ false, Ordering::SeqCst) {
                 self.context_build.entered.notify_one();
                 self.context_build.release.notified().await;

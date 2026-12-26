@@ -839,17 +839,26 @@ impl ThreadStateManager {
             .insert(thread_id, tx);
     }
 
-    pub(crate) fn unregister_listener_command_tx(&self, thread_id: ThreadId) {
-        self.listener_commands
+    pub(crate) fn unregister_listener_command_tx(
+        &self,
+        thread_id: ThreadId,
+        expected: Option<&mpsc::UnboundedSender<ThreadListenerCommand>>,
+    ) {
+        let mut commands = self
+            .listener_commands
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&thread_id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::hash_map::Entry::Occupied(entry) = commands.entry(thread_id)
+            && expected.is_none_or(|tx| entry.get().same_channel(tx))
+        {
+            entry.remove();
+        }
     }
 
     pub(crate) async fn remove_thread_state(&self, thread_id: ThreadId) {
         let thread_state = {
             let mut state = self.state.lock().await;
-            self.unregister_listener_command_tx(thread_id);
+            self.unregister_listener_command_tx(thread_id, /*expected*/ None);
             state.remove_thread(thread_id).map(|entry| entry.state)
         };
 
@@ -889,7 +898,7 @@ impl ThreadStateManager {
             return false;
         }
         state.remove_thread(thread_id);
-        self.unregister_listener_command_tx(thread_id);
+        self.unregister_listener_command_tx(thread_id, /*expected*/ None);
         thread_state.clear_listener();
         true
     }
@@ -906,7 +915,7 @@ impl ThreadStateManager {
 
         let mut registrations = Vec::with_capacity(thread_states.len());
         for (thread_id, thread_state) in thread_states {
-            self.unregister_listener_command_tx(thread_id);
+            self.unregister_listener_command_tx(thread_id, /*expected*/ None);
             let mut thread_state = thread_state.lock().await;
             tracing::debug!(
                 thread_id = %thread_id,

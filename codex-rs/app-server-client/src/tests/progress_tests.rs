@@ -34,6 +34,7 @@ async fn mcp_tool_call_progress_coalesces_while_next_event_is_paused() {
     let (command_tx, _) = mpsc::channel(1);
     let (tx, event_rx) = event_queue::channel(/*progress_capacity*/ 4);
     let mut client = InProcessAppServerClient {
+        multi_account: None,
         command_tx,
         thread_permissions_reader: ThreadPermissionsReader::default(),
         event_rx,

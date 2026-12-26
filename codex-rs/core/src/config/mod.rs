@@ -665,9 +665,31 @@ pub struct GuardianInferenceProvider {
     pub info: ModelProviderInfo,
 }
 
+/// Resolved automatic account-routing settings used at turn boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountRoutingConfig {
+    pub wav_diagnostic: bool,
+    pub overload_retry_threshold_seconds: u64,
+    pub overload_penalty_seconds: u64,
+}
+
+impl Default for AccountRoutingConfig {
+    fn default() -> Self {
+        Self {
+            wav_diagnostic: true,
+            overload_retry_threshold_seconds: 100,
+            overload_penalty_seconds: 3600,
+        }
+    }
+}
+
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// Invocation-only profile pin; never loaded from or persisted to config.toml.
+    pub process_account: Option<String>,
+    /// Automatic account-routing settings for new chats and turns.
+    pub account_routing: AccountRoutingConfig,
     /// App-server-owned destination policy; other runtimes remain unmanaged.
     pub application_network_policy: codex_http_client::NetworkPolicy,
     /// Auth bootstrap routing installed by the app-server configuration owner.
@@ -1064,6 +1086,9 @@ pub struct Config {
 
     /// Memories subsystem settings.
     pub memories: MemoriesConfig,
+
+    /// Retention thresholds for the local usage collector.
+    pub usage: codex_usage::RetentionPolicy,
 
     /// Directory containing all Codex state (defaults to `~/.codex` but can be
     /// overridden by the `CODEX_HOME` environment variable).
@@ -2901,6 +2926,7 @@ impl EffectivePermissionSelection<'_> {
 /// Optional overrides for user configuration (e.g., from CLI flags).
 #[derive(Default, Debug, Clone)]
 pub struct ConfigOverrides {
+    pub process_account: Option<String>,
     pub model: Option<String>,
     pub review_model: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -3630,6 +3656,11 @@ impl Config {
 
         validate_model_providers(&cfg.model_providers)
             .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+        if let Some(usage) = cfg.usage.as_ref() {
+            usage.validate().map_err(|message| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+            })?;
+        }
         for (slot, dial) in cfg.tui.iter().flat_map(|tui| &tui.quick_dials) {
             if !matches!(slot.as_bytes(), [b'0'..=b'9']) {
                 return Err(std::io::Error::new(
@@ -3743,6 +3774,7 @@ impl Config {
 
         // Destructure ConfigOverrides fully to ensure all overrides are applied.
         let ConfigOverrides {
+            process_account,
             model,
             review_model: override_review_model,
             cwd,
@@ -3996,6 +4028,17 @@ impl Config {
                 "config defines `[permissions]` profiles but does not set `default_permissions`",
             ));
         }
+
+        let usage_toml = cfg.usage.clone().unwrap_or_default();
+        let usage_defaults = codex_usage::RetentionPolicy::default();
+        let usage = codex_usage::RetentionPolicy {
+            raw_retention_days: usage_toml
+                .raw_retention_days
+                .unwrap_or(usage_defaults.raw_retention_days),
+            inactive_chat_days: usage_toml
+                .inactive_chat_days
+                .unwrap_or(usage_defaults.inactive_chat_days),
+        };
 
         let mut memories = cfg.memories.clone().unwrap_or_default();
         // Fresh profiles have no V1 context to preserve or warm up before using V2.
@@ -4944,6 +4987,17 @@ impl Config {
             permission_profile_was_constrained,
         )
         .map_err(std::io::Error::from)?;
+        let routing = cfg.account_routing.unwrap_or_default();
+        let defaults = AccountRoutingConfig::default();
+        let account_routing = AccountRoutingConfig {
+            wav_diagnostic: routing.wav_diagnostic.unwrap_or(defaults.wav_diagnostic),
+            overload_retry_threshold_seconds: routing
+                .overload_retry_threshold_seconds
+                .unwrap_or(defaults.overload_retry_threshold_seconds),
+            overload_penalty_seconds: routing
+                .overload_penalty_seconds
+                .map_or(defaults.overload_penalty_seconds, std::num::NonZeroU64::get),
+        };
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
         let mut config = Self {
             plugins: cfg.plugins,
@@ -4966,6 +5020,8 @@ impl Config {
             model_provider_id,
             model_provider,
             guardian_model_provider: None,
+            process_account,
+            account_routing,
             cwd: resolved_cwd,
             workspace_roots: workspace_roots.clone(),
             workspace_roots_explicit,
@@ -5063,6 +5119,7 @@ impl Config {
                 })
                 .transpose()?,
             memories: memories_config,
+            usage,
             agent_interrupt_message_enabled,
             codex_home,
             sqlite,

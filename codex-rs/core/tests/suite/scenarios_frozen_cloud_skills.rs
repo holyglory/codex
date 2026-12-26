@@ -32,9 +32,7 @@ fn frozen_cloud_test(discovery_v2: bool) -> Result<TestCodexBuilder> {
         SkillProviders::new()
             .with_cloud_provider(Arc::new(provider))
             .with_executor_provider(Arc::new(
-                ExecutorSkillProvider::new_with_restriction_product(
-                    /*restriction_product*/ None,
-                ),
+                executor_skill_fixture::FixtureExecutorSkills::new(&[]),
             )),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: true,

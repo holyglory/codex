@@ -65,7 +65,7 @@ async fn fixture(
     let mut app = make_test_app().await;
     app.config.chatgpt_base_url = http.uri();
     seed_dot_login(&app);
-    let server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let server = super::tests::start_dot_fixture_server(&app.config).await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .expect("connect with fixture login");

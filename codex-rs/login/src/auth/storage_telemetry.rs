@@ -3,6 +3,8 @@
 use super::AuthDocument;
 use super::AuthDotJson;
 use super::AuthStorageBackend;
+use super::MigrationSource;
+use super::PersistentAuthBackendKind;
 use super::storage_error;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_config::types::AuthKeyringBackendKind;
@@ -151,6 +153,10 @@ impl AuthStorageBackend for ObservedStorage {
         self.inner.load_document()
     }
 
+    fn load_for_migration(&self) -> std::io::Result<Option<MigrationSource>> {
+        self.inner.load_for_migration()
+    }
+
     fn load_document_for_sign_in(&self) -> std::io::Result<Option<AuthDocument>> {
         if self.mode == AuthCredentialsStoreMode::Keyring {
             load_for_sign_in(self.inner.as_ref(), self.mode, self.kind)
@@ -199,5 +205,17 @@ impl AuthStorageBackend for ObservedStorage {
         let result = self.inner.delete_for_logout(grants);
         telemetry.record_delete_attempt(store, &result);
         result
+    }
+
+    fn repair_durability(&self) -> std::io::Result<()> {
+        self.inner.repair_durability()
+    }
+
+    fn backend_kind(&self) -> PersistentAuthBackendKind {
+        self.inner.backend_kind()
+    }
+
+    fn resolved_backend_kind(&self) -> std::io::Result<Option<PersistentAuthBackendKind>> {
+        self.inner.resolved_backend_kind()
     }
 }

@@ -66,6 +66,7 @@ pub(crate) struct BuiltinCommandFlags {
     pub(crate) connectors_enabled: bool,
     pub(crate) plugins_command_enabled: bool,
     pub(crate) token_activity_command_enabled: bool,
+    pub(crate) account_command_enabled: bool,
     pub(crate) service_tier_commands_enabled: bool,
     pub(crate) daybreak_command_description: Option<&'static str>,
     pub(crate) goal_command_enabled: bool,
@@ -87,6 +88,7 @@ pub(crate) fn builtins_for_input(flags: BuiltinCommandFlags) -> Vec<(&'static st
         .filter(|(_, cmd)| flags.connectors_enabled || *cmd != SlashCommand::Apps)
         .filter(|(_, cmd)| flags.plugins_command_enabled || *cmd != SlashCommand::Plugins)
         .filter(|(_, cmd)| flags.token_activity_command_enabled || *cmd != SlashCommand::Usage)
+        .filter(|(_, cmd)| flags.account_command_enabled || *cmd != SlashCommand::Account)
         .filter(|(_, cmd)| {
             flags.goal_command_enabled
                 || flags.persistent_command_description.is_some()
@@ -173,6 +175,10 @@ pub(crate) fn builtin_command_name(name: &str) -> Option<SlashCommand> {
 /// still hides it.
 pub(crate) fn find_builtin_command(name: &str, flags: BuiltinCommandFlags) -> Option<SlashCommand> {
     let cmd = builtin_command_name(name)?;
+    let cmd = match cmd {
+        SlashCommand::Dot if !flags.dots_enabled => SlashCommand::SendToDot,
+        command => command,
+    };
     builtins_for_input(BuiltinCommandFlags {
         token_activity_command_enabled: true,
         daybreak_command_description: Some(""),
@@ -244,6 +250,7 @@ mod tests {
             connectors_enabled: true,
             plugins_command_enabled: true,
             token_activity_command_enabled: true,
+            account_command_enabled: true,
             service_tier_commands_enabled: true,
             daybreak_command_description: Some(""),
             goal_command_enabled: true,
@@ -362,11 +369,31 @@ mod tests {
     }
 
     #[test]
-    fn dot_command_requires_opt_in() {
+    fn dot_opens_the_native_conversation_only_when_enabled() {
+        let dot_labels = |flags| {
+            builtins_for_input(flags)
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| matches!(*name, "dot" | "send-to-dot"))
+                .collect::<Vec<_>>()
+        };
         let mut flags = BuiltinCommandFlags::default();
-        assert_eq!(find_builtin_command("dot", flags), None);
+        assert_eq!(dot_labels(flags), vec!["send-to-dot"]);
+        assert_eq!(
+            find_builtin_command("dot", flags),
+            Some(SlashCommand::SendToDot)
+        );
+        assert_eq!(
+            find_builtin_command("send-to-dot", flags),
+            Some(SlashCommand::SendToDot)
+        );
         flags.dots_enabled = true;
+        assert_eq!(dot_labels(flags), vec!["send-to-dot", "dot"]);
         assert_eq!(find_builtin_command("dot", flags), Some(SlashCommand::Dot));
+        assert_eq!(
+            find_builtin_command("send-to-dot", flags),
+            Some(SlashCommand::SendToDot)
+        );
     }
 
     #[test]

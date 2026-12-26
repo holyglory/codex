@@ -15,8 +15,9 @@ Scenario: Three scheduled runs share one instruction body, a human overrides its
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     <heartbeat>
       <automation_id>monitor</automation_id>
@@ -185,8 +186,9 @@ Scenario: Three scheduled runs share one instruction body, a human overrides its
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     <heartbeat>
       <automation_id>monitor</automation_id>

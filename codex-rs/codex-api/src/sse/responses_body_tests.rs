@@ -43,6 +43,7 @@ async fn complete_before_final_chunk(
         Duration::from_secs(60),
         /*telemetry*/ None,
         /*turn_state*/ None,
+        /*outcome_observer*/ None,
     )
     .try_collect()
     .await

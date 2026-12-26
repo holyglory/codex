@@ -9,6 +9,7 @@ use anyhow::Result;
 use app_test_support::ChatGptAuthFixture;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
+use app_test_support::without_durable_alarm_tools;
 use app_test_support::write_chatgpt_auth;
 use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::ItemCompletedNotification;
@@ -170,12 +171,18 @@ async fn prediction_forks_do_not_auto_compact(
         assert_eq!(mock.requests().len(), expected_requests);
     }
     let requests = mock.requests();
+    // Durable alarms belong only to persistent chats; all shared tools and
+    // prompt inputs must otherwise remain identical across the prediction fork.
+    for request in &requests[1..=3] {
+        without_durable_alarm_tools(&request.body_json()["tools"], false);
+    }
     let comparable = |index: usize| {
         let body = requests[index].body_json();
+        let tools = without_durable_alarm_tools(&body["tools"], index == 4);
         responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(json!({
             "input": body["input"],
             "instructions": body["instructions"],
-            "tools": body["tools"],
+            "tools": tools,
         })))
     };
     assert_eq!(comparable(1), comparable(4));

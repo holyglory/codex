@@ -3396,7 +3396,10 @@ async fn permission_request_hook_allows_exec_command_without_user_approval() -> 
 
     let server = start_mock_server().await;
     let call_id = "permissionrequest-exec-command";
-    let marker = std::env::temp_dir().join("permissionrequest-exec-command-marker");
+    let marker_dir = TempDir::new()?;
+    let marker = marker_dir
+        .path()
+        .join("permissionrequest-exec-command-marker");
     let command = format!("rm -f {}", marker.display());
     let args = serde_json::json!({ "cmd": command });
     let responses = mount_sse_sequence(
@@ -3689,7 +3692,10 @@ async fn permission_request_hook_sees_raw_exec_command_input() -> Result<()> {
 
     let server = start_mock_server().await;
     let call_id = "permissionrequest-exec-command";
-    let marker = std::env::temp_dir().join("permissionrequest-exec-command-marker");
+    let marker_dir = TempDir::new()?;
+    let marker = marker_dir
+        .path()
+        .join("permissionrequest-exec-command-marker");
     let command = format!("rm -f {}", marker.display());
     let justification = "remove the temporary marker";
     let args = serde_json::json!({
@@ -4818,6 +4824,10 @@ text(output.output);
     let hook_inputs = read_pre_tool_use_hook_inputs(test.codex_home_path())?;
     assert_eq!(hook_inputs.len(), 1);
     assert_eq!(hook_inputs[0]["tool_input"]["command"], original_command);
+    let transcript = hook_inputs[0]["transcript_path"]
+        .as_str()
+        .context("nested PreToolUse transcript")?;
+    assert!(Path::new(transcript).is_file());
 
     Ok(())
 }
@@ -4977,6 +4987,10 @@ try {{
     let hook_inputs = read_post_tool_use_hook_inputs(test.codex_home_path())?;
     assert_eq!(hook_inputs.len(), 1);
     assert_eq!(hook_inputs[0]["tool_input"]["command"], command);
+    let transcript = hook_inputs[0]["transcript_path"]
+        .as_str()
+        .context("nested PostToolUse transcript")?;
+    assert!(Path::new(transcript).is_file());
     assert_eq!(
         hook_inputs[0]["tool_response"],
         Value::String("original-post-tool-result".to_string())

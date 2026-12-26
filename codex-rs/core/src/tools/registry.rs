@@ -856,7 +856,7 @@ impl ToolRegistry {
             }
         }
 
-        let dispatch_trace = ToolDispatchTrace::start(&invocation);
+        let mut dispatch_trace = ToolDispatchTrace::start(&invocation);
         let registered_tool = match self.registered_tool(&tool_name) {
             Some(tool) => tool,
             None => {
@@ -947,6 +947,9 @@ impl ToolRegistry {
             Ok(environments) => environments,
             Err(err) => return Err(fail_before_execution(dispatch_trace, &invocation, err).await),
         };
+        // Account for dispatch, including hook time. The pre-tool hook can rewrite
+        // command text, but cannot change exec_command's workdir or executor.
+        dispatch_trace.bind_usage_target(&invocation);
         match apply_pre_tool_use(
             tool.as_ref(),
             &mut invocation,
@@ -1156,6 +1159,11 @@ impl ToolRegistry {
             outcome
         };
 
+        let status = if success {
+            ExecutionStatus::Completed
+        } else {
+            ExecutionStatus::Failed
+        };
         match result {
             Ok(result) if result.result.was_aborted() => {
                 dispatch_trace.record_result(&invocation, &result, ExecutionStatus::Aborted);
@@ -1168,7 +1176,10 @@ impl ToolRegistry {
                             "PostToolUse hook blocked the tool result".to_string()
                         });
                         let err = FunctionCallError::RespondToModel(message);
-                        dispatch_trace.record_failed(&err);
+                        // The hook rejects delivery of the result after the
+                        // tool has already completed; preserve that observed
+                        // execution outcome in usage capture.
+                        dispatch_trace.record_result(&invocation, &result, status);
                         return Err(err);
                     }
                     if let Some(feedback_message) = outcome.feedback_message {
@@ -1182,11 +1193,6 @@ impl ToolRegistry {
                     }
                 }
                 tool.on_tool_result_accepted(&invocation, result.result.as_ref());
-                let status = if success {
-                    ExecutionStatus::Completed
-                } else {
-                    ExecutionStatus::Failed
-                };
                 dispatch_trace.record_result(&invocation, &result, status);
                 Ok(result)
             }

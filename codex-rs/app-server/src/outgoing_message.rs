@@ -71,6 +71,7 @@ pub(crate) struct ConnectionRequestId {
 #[derive(Clone)]
 pub(crate) struct RequestContext {
     request_id: ConnectionRequestId,
+    pub(crate) received_at: std::time::Instant,
     pub(crate) cancellation: tokio_util::sync::CancellationToken,
     cancellation_scope: RequestCancellationScope,
     is_process_request: bool,
@@ -82,6 +83,7 @@ pub(crate) struct RequestContext {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestCancellationScope {
     Unavailable,
+    UsageRead,
     UserVerification,
     ThreadSample,
     ThreadSearch,
@@ -97,12 +99,14 @@ impl RequestContext {
     ) -> Self {
         Self {
             request_id,
+            received_at: std::time::Instant::now(),
             cancellation: tokio_util::sync::CancellationToken::new(),
             is_process_request: matches!(
                 method,
                 "process/spawn" | "process/writeStdin" | "process/resizePty" | "process/kill"
             ),
             cancellation_scope: match method {
+                "localUsage/summary" => RequestCancellationScope::UsageRead,
                 "userVerification/status"
                 | "userVerification/enroll"
                 | "userVerification/delete"
@@ -446,7 +450,8 @@ impl OutgoingMessageSender {
             }
             if matches!(
                 context.cancellation_scope,
-                RequestCancellationScope::ThreadSearch
+                RequestCancellationScope::UsageRead
+                    | RequestCancellationScope::ThreadSearch
                     | RequestCancellationScope::ThreadSearchStream
             ) {
                 context.cancellation.cancel();

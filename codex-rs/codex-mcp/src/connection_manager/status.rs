@@ -6,7 +6,18 @@ use codex_config::types::OAuthCredentialsStoreMode;
 use codex_protocol::mcp::McpServerConnectionStatus;
 
 use super::McpConnectionSet;
+use super::McpServerConnection;
 use crate::McpServerKey;
+
+impl McpServerConnection {
+    async fn connection_status(&self) -> McpServerConnectionStatus {
+        if self.startup_is_dormant() && !self.client.cancel_token.is_cancelled() {
+            McpServerConnectionStatus::NotStarted
+        } else {
+            self.client.connection_status().await
+        }
+    }
+}
 
 impl McpConnectionSet {
     pub(crate) fn has_failed_startup_for_retry(&self) -> bool {
@@ -40,6 +51,19 @@ impl McpConnectionSet {
             && connection.client.connection_status().await == McpServerConnectionStatus::Connected
     }
 
+    pub(crate) async fn connection_status(
+        &self,
+        key: &McpServerKey,
+    ) -> Option<McpServerConnectionStatus> {
+        if let Some(view) = self.servers.get(key) {
+            Some(view.connection.connection_status().await)
+        } else {
+            self.disabled_servers
+                .contains(key)
+                .then_some(McpServerConnectionStatus::Disabled)
+        }
+    }
+
     pub(crate) async fn connection_statuses(
         &self,
     ) -> HashMap<McpServerKey, McpServerConnectionStatus> {
@@ -51,14 +75,7 @@ impl McpConnectionSet {
             .map(|name| (name.clone(), Status::Disabled))
             .collect::<HashMap<_, _>>();
         for (name, view) in &self.servers {
-            let connection = &view.connection;
-            let client = &connection.client;
-            let status = if connection.startup_is_dormant() && !client.cancel_token.is_cancelled() {
-                Status::NotStarted
-            } else {
-                client.connection_status().await
-            };
-            statuses.insert(name.to_owned(), status);
+            statuses.insert(name.to_owned(), view.connection.connection_status().await);
         }
         statuses
     }

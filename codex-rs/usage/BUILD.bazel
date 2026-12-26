@@ -1,0 +1,16 @@
+load("//:defs.bzl", "codex_rust_crate")
+
+codex_rust_crate(
+    name = "usage",
+    compile_data = [
+        "src/pricing/openai-2026-11-18.json",
+        "src/pricing/openai-2026-12-11.json",
+    ],
+    crate_name = "codex_usage",
+    test_shard_counts = {
+        # The retention and restart tests exercise real DuckDB databases.
+        "usage-unit-tests": 4,
+    },
+    # A shard runs multiple publications and restarts against independent stores.
+    unit_test_timeout = "long",
+)

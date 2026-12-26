@@ -307,9 +307,16 @@ impl Session {
         if !self.services.model_client.responses_websocket_enabled() {
             // Without websocket prewarm, resolve auth once so Agent Identity bootstrap can
             // register or engage this session's bearer fallback before the first user request.
-            let model_client = self.services.model_client.clone();
+            let session = Arc::clone(self);
             tokio::spawn(async move {
-                if let Err(err) = model_client.prewarm_auth().await {
+                let turn = session
+                    .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
+                    .await;
+                let result = match turn.model_client(&session) {
+                    Ok(client) => client.prewarm_auth().await,
+                    Err(error) => Err(error),
+                };
+                if let Err(err) = result {
                     warn!("startup auth prewarm failed: {err:#}");
                 }
             });
@@ -339,7 +346,8 @@ impl Session {
                     input,
                     &worker_claim,
                 )
-                .await;
+                .await
+                .map(ModelClientSession::park_startup_prewarm);
                 let status = if result.is_ok() { "ready" } else { "failed" };
                 session_telemetry.record_startup_phase(
                     "startup_prewarm_total",
@@ -383,11 +391,25 @@ impl Session {
 
 async fn schedule_startup_prewarm_inner(
     session: Arc<Session>,
-    mut client_session: ModelClientSession,
+    client_session: ModelClientSession,
     mut input: PrewarmInput,
     warmup_claimed: &AtomicBool,
 ) -> CodexResult<ModelClientSession> {
     let prewarm_started_at = Instant::now();
+    let startup_turn_context = session
+        .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
+        .await;
+    let client = startup_turn_context.model_client(&session)?;
+    // Preserve the generation captured at scheduling for the same owner.
+    // A managed profile has a separate connection cache and routing state.
+    let mut client_session = client_session
+        .resume_startup_prewarm(&client)
+        .unwrap_or_else(|| client.new_session());
+    // Even generate=false can send restored history. Leave an unchecked profile
+    // cold. The real turn owns the first-use check and any resulting failover.
+    if !startup_turn_context.permits_account_prewarm() {
+        return Ok(client_session);
+    }
     let websocket_ready = client_session.is_websocket_prewarmed().await;
     // Count the decision before preparation can fail; fresh clients also need prewarm.
     session.services.session_telemetry.counter(
@@ -408,9 +430,6 @@ async fn schedule_startup_prewarm_inner(
     if websocket_ready {
         return Ok(client_session);
     }
-    let startup_turn_context = session
-        .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
-        .await;
     startup_turn_context.session_telemetry.record_startup_phase(
         "startup_prewarm_create_turn_context",
         prewarm_started_at.elapsed(),

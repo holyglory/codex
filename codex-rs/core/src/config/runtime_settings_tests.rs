@@ -44,6 +44,51 @@ use tempfile::tempdir;
 use toml::Value as TomlValue;
 
 #[tokio::test]
+async fn load_config_resolves_account_routing_defaults_and_overrides() -> std::io::Result<()> {
+    let codex_home = tempdir()?;
+    let defaults = Config::load_from_base_config_with_overrides(
+        ConfigToml::default(),
+        ConfigOverrides::default(),
+        codex_home.abs(),
+    )
+    .await?;
+    assert_eq!(
+        defaults.account_routing,
+        AccountRoutingConfig {
+            wav_diagnostic: true,
+            overload_retry_threshold_seconds: 100,
+            overload_penalty_seconds: 3600,
+        }
+    );
+
+    let configured: ConfigToml = toml::from_str(
+        r#"[account_routing]
+        max_accounts = 3
+        usage_threshold_percent = 75
+        wav_diagnostic = false
+        overload_retry_threshold_seconds = 42
+        overload_penalty_seconds = 600
+        "#,
+    )
+    .expect("routing settings should parse alongside legacy keys");
+    let config = Config::load_from_base_config_with_overrides(
+        configured,
+        ConfigOverrides::default(),
+        codex_home.abs(),
+    )
+    .await?;
+    assert_eq!(
+        config.account_routing,
+        AccountRoutingConfig {
+            wav_diagnostic: false,
+            overload_retry_threshold_seconds: 42,
+            overload_penalty_seconds: 600,
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_thread_unload_delay() -> anyhow::Result<()> {
     let codex_home = tempdir()?;
     for (toml, seconds) in [

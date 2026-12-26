@@ -645,91 +645,100 @@ impl McpRuntime {
         required_plugins: &HashSet<String>,
     ) -> Option<Arc<McpBinding>> {
         let config = Arc::clone(current.config.as_ref()?);
-        let stable_catalog_revisions = current
+        let mut stable_catalog_revisions = current
             .connections
             .stable_catalog_revisions(required_servers, required_plugins)
             .await;
-        let mut catalog = None;
-        if let Some(catalog_revisions) = &stable_catalog_revisions {
-            let cached = tracing::info_span!("mcp.binding.cache_lock_wait").in_scope(|| {
-                current
-                    .cached_binding
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
-            if let Some(cached) = cached.as_ref()
-                && &cached.catalog_revisions == catalog_revisions
-                && cached.model.as_deref() == model
-            {
-                if let Some(binding) = cached.binding.upgrade() {
-                    tracing::Span::current().record("cache_hit", true);
-                    return Some(binding);
+        loop {
+            let mut catalog = None;
+            if let Some(catalog_revisions) = &stable_catalog_revisions {
+                let cached = tracing::info_span!("mcp.binding.cache_lock_wait").in_scope(|| {
+                    current
+                        .cached_binding
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+                if let Some(cached) = cached.as_ref()
+                    && &cached.catalog_revisions == catalog_revisions
+                    && cached.model.as_deref() == model
+                {
+                    if let Some(binding) = cached.binding.upgrade() {
+                        tracing::Span::current().record("cache_hit", true);
+                        return Some(binding);
+                    }
+                    catalog = Some(Arc::clone(&cached.catalog));
                 }
-                catalog = Some(Arc::clone(&cached.catalog));
             }
-        }
 
-        let binding = if let (Some(catalog), Some(revisions)) = (catalog, &stable_catalog_revisions)
-            && let Some(binding) = current
-                .connections
-                .rebind_catalog(
-                    catalog,
-                    revisions,
-                    &config,
+            let binding = if let (Some(catalog), Some(revisions)) =
+                (catalog, &stable_catalog_revisions)
+                && let Some(binding) = current
+                    .connections
+                    .rebind_catalog(
+                        catalog,
+                        revisions,
+                        &config,
+                        current.plugins_available,
+                        required_servers,
+                        required_plugins,
+                    )
+                    .await
+            {
+                tracing::Span::current().record("cache_hit", true);
+                tracing::Span::current().record("catalog_reused", true);
+                binding
+            } else {
+                tracing::Span::current().record("cache_hit", false);
+                // Keep the instrumented catalog fan-out out of callers' future layouts.
+                let (binding, cacheable) = Box::pin(current.connections.capture_binding_for_model(
+                    model,
+                    Arc::clone(&config),
                     current.plugins_available,
                     required_servers,
                     required_plugins,
-                )
-                .await
-        {
-            tracing::Span::current().record("cache_hit", true);
-            tracing::Span::current().record("catalog_reused", true);
-            binding
-        } else {
-            tracing::Span::current().record("cache_hit", false);
-            // Keep the instrumented catalog fan-out out of callers' future layouts.
-            let (binding, cacheable) = Box::pin(current.connections.capture_binding_for_model(
-                model,
-                config,
-                current.plugins_available,
-                required_servers,
-                required_plugins,
-            ))
-            .await;
-            // A fresh capture can serve this step even if it cannot be cached.
-            if !cacheable
-                || stable_catalog_revisions.is_none()
-                || current
+                ))
+                .await;
+                // A transient discovery failure must not be cached for this model.
+                if !cacheable {
+                    return Some(Arc::new(binding));
+                }
+                let latest_catalog_revisions = current
                     .connections
                     .stable_catalog_revisions(required_servers, required_plugins)
-                    .await
-                    != stable_catalog_revisions
-            {
-                return Some(Arc::new(binding));
+                    .await;
+                if stable_catalog_revisions.is_none() && latest_catalog_revisions.is_some() {
+                    // A required server finished startup during capture. Retry once
+                    // with stable revisions so subsequent steps reuse the binding.
+                    stable_catalog_revisions = latest_catalog_revisions;
+                    continue;
+                }
+                if stable_catalog_revisions != latest_catalog_revisions {
+                    return Some(Arc::new(binding));
+                }
+                binding
+            };
+            let binding = Arc::new(binding);
+            if let Some(catalog_revisions) = stable_catalog_revisions {
+                let mut cached = current
+                    .cached_binding
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(cached) = cached.as_ref()
+                    && cached.catalog_revisions == catalog_revisions
+                    && cached.model.as_deref() == model
+                    && let Some(binding) = cached.binding.upgrade()
+                {
+                    return Some(binding);
+                }
+                *cached = Some(CachedMcpBinding {
+                    model: model.map(str::to_owned),
+                    catalog_revisions,
+                    catalog: Arc::clone(&binding.catalog),
+                    binding: Arc::downgrade(&binding),
+                });
             }
-            binding
-        };
-        let binding = Arc::new(binding);
-        if let Some(catalog_revisions) = stable_catalog_revisions {
-            let mut cached = current
-                .cached_binding
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = cached.as_ref()
-                && cached.catalog_revisions == catalog_revisions
-                && cached.model.as_deref() == model
-                && let Some(binding) = cached.binding.upgrade()
-            {
-                return Some(binding);
-            }
-            *cached = Some(CachedMcpBinding {
-                model: model.map(str::to_owned),
-                catalog_revisions,
-                catalog: Arc::clone(&binding.catalog),
-                binding: Arc::downgrade(&binding),
-            });
+            return Some(binding);
         }
-        Some(binding)
     }
 
     /// Returns whether the published snapshot still belongs to the current credentials.
@@ -1530,6 +1539,80 @@ mod tests {
         let (publish, gate) = McpPublicationGate::pending();
         drop(publish);
         assert!(!gate.wait().await);
+    }
+
+    #[tokio::test]
+    async fn first_binding_capture_is_reused_after_apps_startup() -> anyhow::Result<()> {
+        let codex_home = tempfile::tempdir()?;
+        let cache_context = crate::connection_manager::tests::shared_apps_context(
+            &ConnectorRuntimeManager::default(),
+            codex_home.path().to_path_buf(),
+            ConnectorRuntimeContextKey::personal(
+                /*account_id*/ None, /*chatgpt_user_id*/ None,
+            ),
+        );
+        let connections =
+            crate::connection_manager::tests::create_test_manager_with_ready_apps_client(
+                cache_context,
+                "search",
+                /*list_started*/ None,
+                /*release_list*/ None,
+            )
+            .await?;
+        let required = [McpServerKey::unscoped(CODEX_APPS_MCP_SERVER_NAME)];
+        let plugins = HashSet::new();
+        // The shared startup future is ready but has not been polled. First capture must
+        // complete it before a stable live catalog revision can be observed.
+        assert!(
+            connections
+                .stable_catalog_revisions(&required, &plugins)
+                .await
+                .is_none()
+        );
+        let mut config = crate::mcp::tests::test_mcp_config(codex_home.path().to_path_buf());
+        config
+            .server_permissions
+            .insert(required[0].clone(), McpServerPermissions::Thread);
+        let published = Arc::new(PublishedMcpRuntime {
+            startup_input: None,
+            connections: Arc::clone(&connections),
+            config: Some(Arc::new(config)),
+            auth: None,
+            auth_token: None,
+            auth_manager: None,
+            auth_owner: None,
+            auth_generation: Arc::new(()),
+            plugins_available: false,
+            ready_selected_capability_roots: Vec::new(),
+            environment_selections: Arc::default(),
+            ready_environments: HashMap::new(),
+            cached_binding: Mutex::new(None),
+        });
+        let first = McpRuntime::binding_from_published_runtime(
+            Arc::clone(&published),
+            /*model*/ None,
+            &required,
+            &plugins,
+        )
+        .await
+        .expect("first required capture");
+        assert!(first.prepare_call(&required[0], "search").is_some());
+        assert!(
+            connections
+                .stable_catalog_revisions(&required, &plugins)
+                .await
+                .is_some()
+        );
+        let second = McpRuntime::binding_from_published_runtime(
+            published, /*model*/ None, &required, &plugins,
+        )
+        .await
+        .expect("second required capture");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged startup must not invalidate turn-scoped discovery"
+        );
+        Ok(())
     }
 
     #[tokio::test]

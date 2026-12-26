@@ -1,8 +1,10 @@
+use super::ResponseProgress;
 use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
 use super::handle_response_stream_error;
 use super::log_retry;
 use super::should_report_first_websocket_retry;
+use crate::client_common::ResponseEvent;
 use crate::realtime_history::RealtimeHistoryState;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
@@ -11,7 +13,9 @@ use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::RetryLimitReachedError;
 use codex_protocol::error::UnexpectedResponseError;
+use codex_protocol::protocol::TurnModerationMetadataEvent;
 use http::StatusCode;
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -182,4 +186,104 @@ async fn stream_retry_preserves_deadline_across_delayed_notification() {
         (advice.deadline()..=advice.deadline() + Duration::from_millis(1)).contains(&resumed_at),
         "retry resumed at {resumed_at:?}, expected {advice:?}"
     );
+}
+
+#[test]
+fn capacity_failover_uses_one_wait_strictly_over_the_configured_threshold() {
+    use crate::client::CapacityFailover;
+    let signal = CapacityFailover::default();
+    let threshold = Duration::from_secs(100);
+    for delay in [Some(101), Some(100), Some(0), None, Some(99), Some(301)] {
+        signal.observe(delay.map(Duration::from_secs), threshold);
+        assert_eq!(
+            signal.reached_threshold(),
+            delay.is_some_and(|seconds| seconds > 100)
+        );
+    }
+}
+
+#[test]
+fn account_switch_resets_retry_counters_without_losing_usage_lineage() {
+    use crate::client::CapacityFailover;
+    let mut state = ResponsesStreamRetryState {
+        retries: 5,
+        connection_retries: 6,
+        connection_retry_delay: Duration::from_secs(60),
+        ..Default::default()
+    };
+    state
+        .request_store
+        .insert(String::from("prior-usage-operation"));
+    let store = Arc::clone(&state.request_store);
+    let signal = store.get_or_init(CapacityFailover::default);
+    signal.observe(Some(Duration::from_secs(101)), Duration::from_secs(100));
+    assert!(state.capacity_failover_requested(&CodexErr::ServerOverloaded));
+    state.reset_for_account_switch();
+    assert!(Arc::ptr_eq(&store, &state.request_store));
+    assert_eq!(&*store.get::<String>().unwrap(), "prior-usage-operation");
+    assert!(!signal.reached_threshold());
+    assert_eq!(state.retries, 0);
+    assert_eq!(state.connection_retries, 0);
+    assert_eq!(state.connection_retry_delay, Duration::from_secs(5));
+}
+
+#[test]
+fn created_acknowledgement_allows_capacity_failover_without_relaxing_output_guard() {
+    let mut progress = ResponseProgress::default();
+    for event in [
+        ResponseEvent::ServerModel("model".into()),
+        ResponseEvent::ServerReasoningIncluded(true),
+    ] {
+        progress.observe(&event);
+    }
+    assert!(!progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+    assert!(!progress.blocks_account_switch(&CodexErr::InternalServerError));
+
+    let created = ResponseEvent::Created {
+        response_id: Some("acknowledged".into()),
+    };
+    progress.observe(&created);
+    assert!(!progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+    // Quota and other policies must continue treating acknowledgement as progress.
+    assert!(progress.blocks_account_switch(&CodexErr::InternalServerError));
+
+    progress.observe(&ResponseEvent::OutputTextDelta("partial output".into()));
+    assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+    // A later acknowledgement cannot erase output observed earlier in the chain.
+    progress.observe(&created);
+    assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+}
+
+#[test_case::test_case(json!({}); "absent_answer_moderation")]
+#[test_case::test_case(json!({"final_answer_moderation": null}); "null_answer_moderation")]
+fn observational_moderation_metadata_allows_only_pre_output_capacity_failover(
+    metadata: serde_json::Value,
+) {
+    let event = ResponseEvent::TurnModerationMetadata(TurnModerationMetadataEvent { metadata });
+    let mut progress = ResponseProgress::default();
+    progress.observe(&event);
+    assert!(!progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+    assert!(progress.blocks_account_switch(&CodexErr::InternalServerError));
+
+    progress.observe(&ResponseEvent::OutputTextDelta("partial output".into()));
+    progress.observe(&event);
+    assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
+}
+
+#[test_case::test_case(json!({"item_id": "answer", "moderated": true}); "moderated_answer")]
+#[test_case::test_case(json!({"item_id": "answer", "moderated": false}); "unmoderated_answer")]
+#[test_case::test_case(json!("unknown result shape"); "unrecognized_answer_moderation")]
+fn answer_moderation_result_remains_protected_progress(result: serde_json::Value) {
+    let mut progress = ResponseProgress::default();
+    progress.observe(&ResponseEvent::TurnModerationMetadata(
+        TurnModerationMetadataEvent {
+            metadata: json!({"final_answer_moderation": result}),
+        },
+    ));
+    progress.observe(&ResponseEvent::TurnModerationMetadata(
+        TurnModerationMetadataEvent {
+            metadata: json!({}),
+        },
+    ));
+    assert!(progress.blocks_account_switch(&CodexErr::ServerOverloaded));
 }

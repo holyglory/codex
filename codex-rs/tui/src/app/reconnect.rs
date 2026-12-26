@@ -471,6 +471,8 @@ impl App {
         search_dir: PathBuf,
     ) {
         self.bind_cloud_account_skills(app_server.backend_id());
+        self.chat_widget
+            .set_account_profiles_capability(app_server.multi_account_capability());
         self.chat_widget.snapshot_local_images = self.app_server_target.uses_remote_workspace();
         self.chat_widget.thread_params_mode = app_server.thread_params_mode();
         self.chat_widget.app_server_path_convention = app_server.path_convention();

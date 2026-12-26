@@ -1,6 +1,12 @@
 mod account;
+#[path = "account_admission_tests.rs"]
+mod account_admission;
+#[path = "account_failover_tests.rs"]
+mod account_failover;
+mod account_profiles;
 #[path = "account_system_proxy_tests.rs"]
 mod account_system_proxy;
+mod automatic_reminders;
 
 mod account_gcp;
 mod account_thread_usage;
@@ -87,6 +93,8 @@ mod host_skills;
 mod https_mock;
 mod imagegen_extension;
 mod initialize;
+mod local_usage;
+mod local_usage_sparse;
 mod luna_reserve;
 mod marketplace_add;
 mod marketplace_remove;
@@ -147,6 +155,7 @@ mod safety_check_downgrade;
 #[cfg(not(target_os = "windows"))]
 mod selected_capability_stack;
 mod selected_environment;
+mod send_to_dot;
 mod server_diagnostics;
 #[cfg(not(target_os = "windows"))]
 mod session_end;
@@ -171,6 +180,8 @@ mod thread_name_websocket;
 mod thread_queue;
 mod thread_read;
 mod thread_read_state;
+#[path = "thread_reconnect_tests.rs"]
+mod thread_reconnect;
 mod thread_resume;
 mod thread_revert;
 mod thread_sample;

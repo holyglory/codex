@@ -285,6 +285,8 @@ copy_file(
     out = "support_152_2_0.h",
 )
 
+# Build the implementation only through a profiled artifact transition.
+# A wildcard root has no target OS or ABI profile.
 cc_library(
     name = "v8_152_2_0_binding",
     srcs = [
@@ -293,6 +295,7 @@ cc_library(
     ],
     hdrs = [":support_h_152_2_0"],
     copts = V8_COPTS + V8_CUSTOM_LIBCXX_COPTS,
+    tags = ["manual"],
     deps = [
         "@v8//:core_lib_icu",
         "@v8//:rusty_v8_crdtp_headers",
@@ -541,9 +544,12 @@ alias(
     tags = ["manual"],
 )
 
+# Private archive inputs require the corresponding artifact transition;
+# keep the profiled producers below as the wildcard build roots.
 cc_static_library(
     name = "_v8_152_2_0_aarch64_apple_darwin_bazel",
     features = V8_STATIC_LIBRARY_FEATURES,
+    tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [
         ":rusty_v8_custom_libcxx_runtime",
@@ -554,6 +560,7 @@ cc_static_library(
 cc_static_library(
     name = "_v8_152_2_0_aarch64_unknown_linux_gnu_bazel_base",
     features = V8_STATIC_LIBRARY_FEATURES,
+    tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [
         ":rusty_v8_custom_libcxx_runtime",
@@ -564,6 +571,7 @@ cc_static_library(
 cc_static_library(
     name = "_v8_152_2_0_aarch64_pc_windows_gnullvm_bazel",
     features = V8_STATIC_LIBRARY_FEATURES,
+    tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [":v8_152_2_0_binding"],
 )
@@ -571,6 +579,7 @@ cc_static_library(
 cc_static_library(
     name = "_v8_152_2_0_aarch64_unknown_linux_musl_release_base",
     features = V8_STATIC_LIBRARY_FEATURES,
+    tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [
         ":rusty_v8_custom_libcxx_runtime",
@@ -589,6 +598,7 @@ genrule(
     ],
     outs = ["libv8_152_2_0_aarch64_unknown_linux_gnu.a"],
     cmd = '$(location @llvm//tools:llvm-ar) qcsL "$@" $(SRCS)',
+    tags = ["manual"],
     tools = ["@llvm//tools:llvm-ar"],
     visibility = ["//visibility:private"],
 )
@@ -601,6 +611,7 @@ genrule(
     ],
     outs = ["libv8_152_2_0_aarch64_unknown_linux_musl.a"],
     cmd = '$(location @llvm//tools:llvm-ar) qcsL "$@" $(SRCS)',
+    tags = ["manual"],
     tools = ["@llvm//tools:llvm-ar"],
     visibility = ["//visibility:private"],
 )
@@ -608,6 +619,7 @@ genrule(
 cc_static_library(
     name = "_v8_152_2_0_x86_64_apple_darwin_bazel",
     features = V8_STATIC_LIBRARY_FEATURES,
+    tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [
         ":rusty_v8_custom_libcxx_runtime",
@@ -618,6 +630,7 @@ cc_static_library(
 cc_static_library(
     name = "_v8_152_2_0_x86_64_unknown_linux_gnu_bazel",
     features = V8_STATIC_LIBRARY_FEATURES,
+    tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [
         ":rusty_v8_custom_libcxx_runtime",
@@ -628,6 +641,7 @@ cc_static_library(
 cc_static_library(
     name = "_v8_152_2_0_x86_64_pc_windows_gnullvm_bazel",
     features = V8_STATIC_LIBRARY_FEATURES,
+    tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [":v8_152_2_0_binding"],
 )
@@ -635,6 +649,7 @@ cc_static_library(
 cc_static_library(
     name = "_v8_152_2_0_x86_64_unknown_linux_musl_release",
     features = V8_STATIC_LIBRARY_FEATURES,
+    tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [
         ":rusty_v8_custom_libcxx_runtime",

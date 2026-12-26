@@ -1,6 +1,5 @@
 ---
 source: core/tests/suite/scenarios_guardian_hosted.rs
-assertion_line: 241
 expression: snapshot
 ---
 Scenario: The root sets a restriction. A hosted worker requests an inspection. Guardian reviews it with root evidence, then the worker receives the command output.
@@ -19,8 +18,9 @@ Scenario: The root sets a restriction. A hosted worker requests an inspection. G
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Never mutate the production database.
 
@@ -38,8 +38,9 @@ Scenario: The root sets a restriction. A hosted worker requests an inspection. G
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Inspect the database.
 
@@ -130,8 +131,9 @@ Scenario: The root sets a restriction. A hosted worker requests an inspection. G
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Inspect the database.
 06:function_call/exec_command:{"cmd":"echo hosted-inspection-complete","justification":"Inspect the database.","sandbox_permissions":"require_escalated"}

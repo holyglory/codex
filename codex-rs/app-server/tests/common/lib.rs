@@ -7,6 +7,7 @@ mod json_logging;
 mod local_websocket_exec_server;
 mod mock_model_server;
 mod models_cache;
+mod prediction_tools;
 mod responses;
 mod rollout;
 mod rpc_delay;
@@ -15,11 +16,13 @@ mod test_app_server;
 pub use analytics_server::mount_backend_analytics_events;
 pub use analytics_server::start_analytics_events_server;
 pub use analytics_server::wait_for_plugin_analytics_payload;
+use anyhow::Context;
 pub use auth_fixtures::ChatGptAuthFixture;
 pub use auth_fixtures::ChatGptIdTokenClaims;
 pub use auth_fixtures::encode_id_token;
 pub use auth_fixtures::mount_workspace_routing;
 pub use auth_fixtures::write_chatgpt_auth;
+pub use auth_fixtures::write_managed_chatgpt_profiles;
 use codex_app_server_protocol::JSONRPCResponse;
 pub use config::MockResponsesConfig;
 pub use config::write_mock_responses_config_toml;
@@ -40,6 +43,9 @@ pub use mock_model_server::create_mock_responses_server_sequence;
 pub use mock_model_server::create_mock_responses_server_sequence_unchecked;
 pub use models_cache::write_models_cache;
 pub use models_cache::write_models_cache_with_models;
+pub use prediction_tools::DURABLE_ALARM_REMOVAL_NOTICE;
+pub use prediction_tools::remove_durable_alarm_notice;
+pub use prediction_tools::without_durable_alarm_tools;
 pub use responses::create_apply_patch_sse_response;
 pub use responses::create_command_execution_sse_response;
 pub use responses::create_escalated_command_execution_sse_response;
@@ -56,6 +62,7 @@ pub use rollout::create_fake_rollout_with_text_elements;
 pub use rollout::create_fake_rollout_with_token_usage;
 pub use rollout::rollout_path;
 use serde::de::DeserializeOwned;
+use tempfile::TempDir;
 pub use test_app_server::DEFAULT_APP_SERVER_TEST_ARGS;
 pub use test_app_server::DEFAULT_CLIENT_NAME;
 pub use test_app_server::TestAppServer;
@@ -90,6 +97,18 @@ pub const CLEARED_OPENAI_AUTH_ENV: &[(&str, Option<&str>)] = &[
         None,
     ),
 ];
+
+pub fn packaged_codex_home() -> anyhow::Result<TempDir> {
+    let Some(parent) = std::env::var_os("CODEX_PACKAGED_TEST_HOME_PARENT") else {
+        return TempDir::new().context("create Codex fixture home");
+    };
+    let parent = std::fs::canonicalize(parent).context("resolve packaged Codex home parent")?;
+    anyhow::ensure!(
+        !parent.starts_with(std::env::temp_dir()),
+        "packaged Codex fixture homes must be outside the system temporary directory"
+    );
+    TempDir::new_in(parent).context("create packaged Codex fixture home")
+}
 
 pub fn to_response<T: DeserializeOwned>(response: JSONRPCResponse) -> anyhow::Result<T> {
     let value = serde_json::to_value(response.result)?;

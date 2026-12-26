@@ -335,7 +335,13 @@ fn quit_drains_mouse_reports_when_startup_da1_is_late() -> Result<()> {
     let repo_root = codex_utils_cargo_bin::repo_root()?;
     let codex_home = tempfile::tempdir()?;
     write_test_config(codex_home.path(), &repo_root)?;
-    let mut terminal = PtyCodex::start(&repo_root, codex_home, &[])?;
+    // Send /quit as a command even when the PTY delivers it and Enter
+    // inside the same paste window. This case checks exit probe ownership.
+    let mut terminal = PtyCodex::start(
+        &repo_root,
+        codex_home,
+        &["-c", "tui.disable_paste_burst=true"],
+    )?;
     // Withhold the startup DA1 until the TUI has entered the alternate screen.
     terminal.keyboard_answered = true;
     terminal.wait_for_screen("GPT-5.6 Terra")?;
@@ -755,6 +761,30 @@ impl Drop for PtyCodex {
 
 fn contains_bytes(buffer: &[u8], needle: &[u8]) -> bool {
     buffer.windows(needle.len()).any(|window| window == needle)
+}
+
+// Keep both the process cwd and the selected project inside the fixture. The
+// startup probe runs before the embedded server finishes discovering its cwd.
+async fn start_escape_test(home: TempDir, editor: Option<&Path>) -> Result<PtyCodex> {
+    let workspace = home.path().join("workspace");
+    std::fs::create_dir(&workspace)?;
+    let cwd = workspace.canonicalize()?;
+    prepare_timed_startup(home.path(), &cwd).await?;
+    let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
+        .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
+    let mut command = Command::new(codex);
+    command
+        .current_dir(&cwd)
+        .env("TERM_PROGRAM", "kitty")
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("CODEX_SQLITE_HOME", home.path());
+    PtyCodex::start_command(
+        command,
+        &cwd,
+        home,
+        &["--no-daemon", "-c", "check_for_update_on_startup=false"],
+        editor,
+    )
 }
 
 // Keep first-run database migrations outside the terminal's response window.

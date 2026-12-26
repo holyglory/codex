@@ -1,6 +1,6 @@
 ---
 source: core/tests/suite/scenarios_audio_recovery_tests.rs
-assertion_line: 96
+assertion_line: 119
 expression: "context_snapshot::format_request_history_snapshot(\"Each combined rejection permanently evicts one historical occurrence. Follow-up and restart keep the same surviving clips.\",\n&requests, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: Each combined rejection permanently evicts one historical occurrence. Follow-up and restart keep the same surviving clips.
@@ -16,8 +16,9 @@ Scenario: Each combined rejection permanently evicts one historical occurrence. 
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user[4]:
     [01] Preserve this transcript.
     [02] <input_audio:file_id>
@@ -42,8 +43,9 @@ Scenario: Each combined rejection permanently evicts one historical occurrence. 
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user[3]:
     [01] Preserve this transcript.
     [02] <input_audio:file_id>
@@ -65,8 +67,9 @@ Scenario: Each combined rejection permanently evicts one historical occurrence. 
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user[2]:
     [01] Preserve this transcript.
     [02] <input_audio:file_id>

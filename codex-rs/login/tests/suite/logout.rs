@@ -221,10 +221,21 @@ async fn auth_manager_logout_with_revoke_revokes_cached_and_stored_auth() -> Res
     // A disabled gate hides the inactive login but full logout must still revoke it.
     let mut stored = serde_json::to_value(chatgpt_auth_with_refresh_token(stored_token))?;
     stored["other_sessions"] = json!([chatgpt_auth_with_refresh_token(hidden_token)]);
-    std::fs::write(
-        codex_home.path().join("auth.json"),
-        serde_json::to_vec(&stored)?,
-    )?;
+    let path = codex_home.path().join("auth.json");
+    let bytes = serde_json::to_vec(&stored)?;
+    std::fs::write(&path, &bytes)?;
+
+    // A single-profile import cannot consume the inactive grant, even when
+    // switching is disabled. Explicit logout must still revoke all three.
+    assert!(
+        codex_login::migrate_legacy_auth_if_needed(
+            codex_home.path(),
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(path)?, bytes);
 
     let removed = manager.logout_with_revoke().await?;
 

@@ -1,6 +1,7 @@
 use crate::auth::SharedAuthProvider;
 use crate::error::ApiError;
 use crate::provider::Provider;
+use crate::telemetry::RequestAttemptGuard;
 use crate::telemetry::run_with_request_telemetry;
 use codex_client::EncodedJsonBody;
 use codex_client::HttpTransport;
@@ -21,6 +22,7 @@ pub(crate) struct EndpointSession<T: HttpTransport> {
     provider: Provider,
     auth: SharedAuthProvider,
     request_telemetry: Option<Arc<dyn RequestTelemetry>>,
+    retry_filter: Option<codex_client::RetryFilter>,
 }
 
 impl<T: HttpTransport> EndpointSession<T> {
@@ -30,6 +32,7 @@ impl<T: HttpTransport> EndpointSession<T> {
             provider,
             auth,
             request_telemetry: None,
+            retry_filter: None,
         }
     }
 
@@ -38,6 +41,11 @@ impl<T: HttpTransport> EndpointSession<T> {
         request: Option<Arc<dyn RequestTelemetry>>,
     ) -> Self {
         self.request_telemetry = request;
+        self
+    }
+
+    pub(crate) fn with_retry_filter(mut self, filter: Option<codex_client::RetryFilter>) -> Self {
+        self.retry_filter = filter;
         self
     }
 
@@ -99,17 +107,22 @@ impl<T: HttpTransport> EndpointSession<T> {
             self.provider.retry.to_policy(),
             self.request_telemetry.clone(),
             make_request,
-            |req| {
+            |req, attempt| {
                 let auth = self.auth.clone();
+                let telemetry = self.request_telemetry.clone();
                 let transport = &self.transport;
                 async move {
                     let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
-                    if let Some(telemetry) = &self.request_telemetry {
+                    if let Some(telemetry) = &telemetry {
                         telemetry.on_dispatch();
                     }
-                    transport.execute(req).await
+                    let guard = RequestAttemptGuard::start(telemetry, attempt);
+                    let result = transport.execute(req).await;
+                    guard.finish();
+                    result
                 }
             },
+            self.retry_filter.clone(),
         )
         .await?;
 
@@ -143,17 +156,22 @@ impl<T: HttpTransport> EndpointSession<T> {
             self.provider.retry.to_policy(),
             self.request_telemetry.clone(),
             make_request,
-            |req| {
+            |req, attempt| {
                 let auth = self.auth.clone();
+                let telemetry = self.request_telemetry.clone();
                 let transport = &self.transport;
                 async move {
                     let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
-                    if let Some(telemetry) = &self.request_telemetry {
+                    if let Some(telemetry) = &telemetry {
                         telemetry.on_dispatch();
                     }
-                    transport.stream(req).await
+                    let guard = RequestAttemptGuard::start(telemetry, attempt);
+                    let result = transport.stream(req).await;
+                    guard.finish();
+                    result
                 }
             },
+            self.retry_filter.clone(),
         )
         .await?;
 

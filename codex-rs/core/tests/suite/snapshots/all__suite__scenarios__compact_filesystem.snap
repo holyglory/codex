@@ -15,20 +15,21 @@ Scenario: The workspace and cache share read-only children. Unchanged permission
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <environment_context>
-      <cwd><CWD></cwd>
-      <shell><HOST_SHELL></shell>
-      <current_date><CURRENT_DATE></current_date>
-      <timezone><HOST_TIMEZONE></timezone>
-      <filesystem>
-    Managed, restricted. Read access to :root.
-    Writable workspace roots: ["<CWD>"]
-    Other writable paths: ["<CWD>/cache"]
-    Directly under each listed path, .git, .agents, .codex and .aws have read-only entries.
-    Separate write grants: :tmpdir
-    </filesystem>
-    </environment_context>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <environment_context>
+          <cwd><CWD></cwd>
+          <shell><HOST_SHELL></shell>
+          <current_date><CURRENT_DATE></current_date>
+          <timezone><HOST_TIMEZONE></timezone>
+          <filesystem>
+        Managed, restricted. Read access to :root.
+        Writable workspace roots: ["<CWD>"]
+        Other writable paths: ["<CWD>/cache"]
+        Directly under each listed path, .git, .agents, .codex and .aws have read-only entries.
+        Separate write grants: :tmpdir
+        </filesystem>
+        </environment_context>
 03:message/user:
     Where can I write?
 -- request 2 (request) --

@@ -897,11 +897,12 @@ mod tests {
 
     #[tokio::test]
     async fn upload_openai_file_reports_blob_transport_diagnostics_without_sas() {
-        let upload_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
+        // Keep the address reserved while a connection to it is refused.
+        let upload_socket = tokio::net::TcpSocket::new_v4().expect("create upload socket");
+        upload_socket
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
             .expect("bind upload address");
-        let upload_address = upload_listener.local_addr().expect("upload address");
-        drop(upload_listener);
+        let upload_address = upload_socket.local_addr().expect("upload address");
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/backend-api/files"))

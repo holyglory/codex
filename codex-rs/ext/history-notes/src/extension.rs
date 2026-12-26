@@ -14,10 +14,13 @@ use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::PromptFragment;
 use codex_extension_api::PromptSlot;
+use codex_extension_api::StepPreparationInput;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::ToolContributor;
 use codex_login::AuthManager;
+use codex_login::AuthManagerLease;
+use codex_model_provider::ProviderAuthContext;
 use codex_protocol::AgentPath;
 use codex_utils_output_truncation::TruncationPolicy;
 use serde_json::json;
@@ -39,9 +42,9 @@ struct HistoryNotesExtension {
 impl HistoryNotesExtension {
     fn update_config(&self, thread_store: &ExtensionData, config: &Config) {
         let auth = thread_store
-            .get::<codex_model_provider::ProviderAuthContext>()
+            .get::<ProviderAuthContext>()
             .unwrap_or_else(|| {
-                Arc::new(codex_model_provider::ProviderAuthContext {
+                Arc::new(ProviderAuthContext {
                     credentials: Arc::clone(&self.auth_manager),
                     runtime_auth: None,
                 })
@@ -160,6 +163,14 @@ impl ContextContributor for HistoryNotesExtension {
 }
 
 impl ToolContributor for HistoryNotesExtension {
+    /// Carries the selected turn account into history and notes tool execution.
+    fn prepare_for_step<'a>(&'a self, input: StepPreparationInput<'a>) -> ExtensionFuture<'a, ()> {
+        if let Some(lease) = input.turn_store.get::<AuthManagerLease>() {
+            input.step_store.insert_arc(lease);
+        }
+        Box::pin(async {})
+    }
+
     fn tools_for_step(
         &self,
         _session: &ExtensionData,

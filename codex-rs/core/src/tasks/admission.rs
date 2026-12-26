@@ -21,6 +21,25 @@ use codex_protocol::protocol::TurnAbortReason;
 use codex_thread_store::PersistContext;
 use tokio::sync::Mutex;
 
+/// Keep the submission queue available to Stop while every usable account is
+/// penalized or the selected account's independent diagnostic is running.
+pub(super) async fn admit_account(
+    session: &Arc<Session>,
+    context: &Arc<TurnContext>,
+    input: Vec<TurnInput>,
+    cancellation: &CancellationToken,
+) -> Result<(Arc<TurnContext>, Vec<TurnInput>)> {
+    context.park_initial_input(input);
+    let next = Box::pin(session.finish_account_admission(context))
+        .or_cancel(cancellation)
+        .await
+        .map_err(|_| CodexErr::TurnAborted)??;
+    let input = next
+        .take_initial_input()
+        .ok_or_else(|| CodexErr::Fatal("initial input missing after account selection".into()))?;
+    Ok((next, input))
+}
+
 pub(super) async fn admit(
     session: &Arc<Session>,
     context: &Arc<TurnContext>,

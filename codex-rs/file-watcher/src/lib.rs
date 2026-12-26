@@ -414,6 +414,11 @@ impl FileWatcher {
         }
     }
 
+    /// Returns whether filesystem changes reach subscribers from an operating-system watcher.
+    pub fn is_live(&self) -> bool {
+        self.inner.is_some()
+    }
+
     /// Adds a new subscriber and returns both its registration handle and its
     /// dedicated event receiver.
     pub fn add_subscriber(self: &Arc<Self>) -> (FileWatcherSubscriber, Receiver) {
