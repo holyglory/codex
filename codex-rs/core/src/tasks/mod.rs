@@ -433,7 +433,7 @@ impl Session {
         let span_link = codex_otel::SpanLink::capture(&task_span);
         let task_future = async move {
             session
-                .run_task(ctx, task, task_input, task_cancellation_token)
+                .run_task(ctx, task, task_input, task_cancellation_token, &done_clone)
                 .await;
             done_clone.notify_waiters();
         }
@@ -730,6 +730,7 @@ impl Session {
     pub(crate) async fn on_task_finished(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
+        task_done: &Arc<Notify>,
         task_result: SessionTaskResult,
     ) -> Option<McpStartupRequirements> {
         let (regular_output, abort, task_error) = match task_result {
@@ -748,7 +749,10 @@ impl Session {
             regular_output.is_some() && self.may_continue_sampling(&turn_context).await;
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
+        let completion_slot_released = CancellationToken::new();
+        let release_completion_slot = completion_slot_released.clone().drop_guard();
         let (
+            turn_context,
             turn_state,
             unadmitted_review,
             initial_input,
@@ -758,7 +762,11 @@ impl Session {
         ) = {
             let mut active = self.active_turn.lock().await;
             let active_turn = active.as_mut()?;
-            if !Arc::ptr_eq(&active_turn.task.as_ref()?.turn_context, &turn_context) {
+            let task = active_turn.task.as_ref()?;
+            // Account failover replaces the context, while `done` identifies this admission.
+            if !Arc::ptr_eq(&task.done, task_done)
+                || task.turn_context.sub_id != turn_context.sub_id
+            {
                 return None;
             }
             let sampling_interrupted = active_turn
@@ -776,8 +784,10 @@ impl Session {
             let task = active_turn.task.take()?;
             task.handle.detach();
             active_turn.finishing = Some(finishing);
-            let initial_input = turn_context.take_initial_input();
+            active_turn.completion_slot_released = Some(completion_slot_released);
+            let initial_input = task.turn_context.take_initial_input();
             (
+                Arc::clone(&task.turn_context),
                 Arc::clone(&active_turn.turn_state),
                 !active_turn.admitted && task.kind == TaskKind::Review,
                 initial_input,
@@ -786,6 +796,7 @@ impl Session {
                 sampling_interrupted,
             )
         };
+        turn_context.release_account_turn();
         turn_context
             .turn_metadata_state
             .cancel_git_enrichment_task();
@@ -1042,6 +1053,10 @@ impl Session {
                 time_to_first_token_ms,
             })
         };
+        if !sampling_interrupted && let EventMsg::TurnComplete(completed) = &event {
+            self.record_completed_account_turn(&turn_context, completed.error.as_ref())
+                .await;
+        }
         let private_guardian_completion =
             matches!(event, EventMsg::TurnComplete(_)) && self.is_private_guardian_reviewer().await;
         self.finish_turn_diff(&turn_context, &event).await;
@@ -1051,6 +1066,7 @@ impl Session {
 
         let cleared_active_turn = self.clear_taskless_turn(&turn_state).await;
         drop(slot_released);
+        drop(release_completion_slot);
         if private_guardian_completion {
             // The parent can request another review as soon as it receives this event.
             self.send_event(turn_context.as_ref(), event).await;
@@ -1260,6 +1276,8 @@ impl Session {
                 .turn_timing_state
                 .invalidate_critical_path(&[reason]);
         }
+
+        task.turn_context.release_account_turn();
 
         if let Err(error) = self
             .record_pending_initial_input(&task.turn_context, turn_state, Some(&reason))

@@ -41,6 +41,7 @@ use std::time::Instant;
 use tracing::warn;
 
 mod backfill;
+mod event_subscriptions;
 mod external_agent_config_imports;
 mod goals;
 mod guardian_feedback;
@@ -64,6 +65,7 @@ mod thread_section_order;
 mod thread_sections;
 mod threads;
 
+pub use event_subscriptions::SqliteEventSubscriptionStore;
 pub use external_agent_config_imports::ExternalAgentConfigImportDetailsRecord;
 pub use external_agent_config_imports::ExternalAgentConfigImportFailureRecord;
 pub use external_agent_config_imports::ExternalAgentConfigImportHistoryRecord;
@@ -109,6 +111,7 @@ pub struct StateRuntime {
     memories: MemoryStore,
     memories_v2: Arc<tokio::sync::OnceCell<MemoryStore>>,
     thread_queue: SqliteQueueStore,
+    event_subscriptions: SqliteEventSubscriptionStore,
     thread_updated_at_millis: Arc<AtomicI64>,
     thread_recency_at_millis: Arc<AtomicI64>,
     reclamation: Arc<reclamation::SqliteReclamationWorker>,
@@ -282,7 +285,8 @@ impl StateRuntime {
             thread_goals: GoalStore::new(Arc::clone(&goals_pool)),
             memories: MemoryStore::new(Arc::clone(&memories_pool), Arc::clone(&pool)),
             memories_v2: Arc::new(tokio::sync::OnceCell::new()),
-            thread_queue: SqliteQueueStore::new(queue_pool),
+            thread_queue: SqliteQueueStore::new(Arc::clone(&queue_pool)),
+            event_subscriptions: SqliteEventSubscriptionStore::new(queue_pool),
             pool,
             logs_pool,
             diagnostic_logs_error,
@@ -319,6 +323,10 @@ impl StateRuntime {
     }
 
     /// Return the durable, SQLite-backed user-message queue.
+    pub fn event_subscriptions(&self) -> &SqliteEventSubscriptionStore {
+        &self.event_subscriptions
+    }
+
     pub fn thread_queue(&self) -> &SqliteQueueStore {
         &self.thread_queue
     }

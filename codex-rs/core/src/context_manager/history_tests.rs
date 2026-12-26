@@ -3061,7 +3061,7 @@ fn format_exec_output_prefers_line_marker_when_both_limits_exceeded() {
     assert_truncated_message_matches(&truncated, "line-0-", /*expected_removed*/ 17_423);
 }
 
-#[cfg_attr(not(debug_assertions), test_case::test_case(false; "local"))]
+#[test_case::test_case(false; "local")]
 #[test_case::test_case(true; "inherited")]
 fn normalize_adds_missing_output_for_custom_tool_call(inherited: bool) {
     let items = vec![ResponseItem::CustomToolCall {
@@ -3378,6 +3378,66 @@ async fn normalize_preserves_named_function_call_output_without_call_id() {
 }
 
 #[tokio::test]
+async fn normalize_bounds_delayed_exec_notifications_without_rewriting_history() {
+    let mut history = ContextManager::default();
+    let mut notices = ["ctco_first", "ctco_second"].map(|id| ResponseItemEnvelope {
+        item: ResponseItem::CustomToolCallOutput {
+            id: Some(ResponseItemId::from_server(id.to_owned())),
+            call_id: "call\n".repeat(1_000),
+            name: Some("exec".to_owned()),
+            output: FunctionCallOutputPayload::from_text(format!("{id}{}end", "🦀".repeat(2_000))),
+            internal_chat_message_metadata_passthrough: None,
+        },
+        metadata: Some(CodexHarnessMetadata {
+            history_truncation_token_limit: Some(3_000),
+            ..Default::default()
+        }),
+    });
+    history.record_annotated_items(&mut notices, TruncationPolicy::Tokens(100));
+    let prompt = history
+        .clone()
+        .for_prompt(&default_input_modalities(), &InlineAttachmentStore)
+        .await;
+    assert_eq!(history.annotated_items(), notices.as_slice());
+    assert_eq!(prompt.len(), 2);
+    assert_ne!(prompt[0].id(), prompt[1].id());
+    for (item, notice) in prompt.iter().zip(notices) {
+        let ResponseItem::FunctionCallOutput {
+            call_id: None,
+            output,
+            ..
+        } = item
+        else {
+            panic!("expected a standalone tool output");
+        };
+        let text = output.text_content().expect("standalone text");
+        assert!(text.len() <= 960);
+        let (header, body) = text.split_once('\n').expect("header and notice");
+        assert!(header.contains(r"call\n"));
+        assert!(body.starts_with(notice.item.id().expect("source item ID").as_str()));
+        assert!(body.ends_with("end"));
+        assert!(body.contains("… truncated …"));
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "Orphan custom tool call output")
+)]
+fn normalize_rejects_named_exec_output_without_producer_budget() {
+    let mut history = create_history_with_items(vec![ResponseItem::CustomToolCallOutput {
+        id: None,
+        call_id: "missing-call".to_owned(),
+        name: Some("exec".to_owned()),
+        output: FunctionCallOutputPayload::from_text("ordinary output".to_owned()),
+        internal_chat_message_metadata_passthrough: None,
+    }]);
+    history.normalize_history(&default_input_modalities());
+    assert!(history.annotated_items().is_empty());
+}
+
+#[tokio::test]
 async fn for_prompt_assigns_stable_id_to_synthetic_output_without_reordering_history() {
     let items = vec![
         ResponseItem::FunctionCall {
@@ -3466,24 +3526,6 @@ fn normalize_adds_missing_output_for_tool_search_call() {
             },
         ]
     );
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic]
-fn normalize_adds_missing_output_for_custom_tool_call_panics_in_debug() {
-    let items = vec![ResponseItem::CustomToolCall {
-        encrypted_content: None,
-        id: None,
-        status: None,
-        call_id: "tool-x".to_string(),
-        name: "custom".to_string(),
-        namespace: None,
-        input: "{}".to_string(),
-        internal_chat_message_metadata_passthrough: None,
-    }];
-    let mut h = create_history_with_items(items);
-    h.normalize_history(&default_input_modalities());
 }
 
 #[cfg(debug_assertions)]

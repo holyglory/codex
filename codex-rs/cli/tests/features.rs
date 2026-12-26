@@ -58,6 +58,8 @@ fn config_overrides_reject_new_fields_even_without_strict_config() -> Result<()>
         ("foo=bar", "foo"),
         ("tui.bogus_key_xyz=1", "tui.bogus_key_xyz"),
         ("tui={bogus_key_xyz=1}", "tui.bogus_key_xyz"),
+        ("account_routing.unknown=42", "account_routing.unknown"),
+        ("usage={unknown=1}", "usage.unknown"),
         (
             "skills.config=[{future_key=true}]",
             "skills.config.future_key",
@@ -79,6 +81,36 @@ fn config_overrides_reject_new_fields_even_without_strict_config() -> Result<()>
         )));
     }
 
+    Ok(())
+}
+
+#[test]
+fn features_list_applies_existing_codexmulti_overrides() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let output = codex_command(codex_home.path())?
+        .args([
+            "-c",
+            "account_routing={wav_diagnostic=false,overload_retry_threshold_seconds=100,overload_penalty_seconds=3600}",
+            "-c",
+            "usage.raw_retention_days=14",
+            "-c",
+            "usage.inactive_chat_days=7",
+            "-c",
+            "features.local_account_and_usage_tools=false",
+            "features",
+            "list",
+        ])
+        .assert()
+        .success();
+    let stdout = std::str::from_utf8(&output.get_output().stdout)?;
+    let row = stdout
+        .lines()
+        .find(|line| line.starts_with("local_account_and_usage_tools "))
+        .context("missing local account and usage feature")?;
+    assert_eq!(
+        row.split_whitespace().collect::<Vec<_>>(),
+        ["local_account_and_usage_tools", "stable", "false"]
+    );
     Ok(())
 }
 

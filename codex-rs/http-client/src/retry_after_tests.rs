@@ -15,6 +15,7 @@ async fn delta_seconds_count_down_to_zero() {
     assert_eq!(advice.remaining_delay(), Duration::from_secs(6));
     tokio::time::advance(Duration::from_secs(7)).await;
     assert_eq!(advice.remaining_delay(), Duration::ZERO);
+    assert_eq!(advice.original_delay(), Duration::from_secs(10));
 }
 
 /// HTTP dates share the monotonic clock; expired dates and explicit zero are still advice.
@@ -32,6 +33,7 @@ async fn http_dates_and_invalid_advice() {
     );
     tokio::time::advance(Duration::from_secs(3)).await;
     assert_eq!(advice.remaining_delay(), remaining - Duration::from_secs(3));
+    assert_eq!(advice.original_delay(), remaining);
 
     for value in ["0", "Thu, 01 Jan 1970 00:00:00 GMT"] {
         assert_eq!(

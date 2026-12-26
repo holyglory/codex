@@ -4,6 +4,7 @@ use super::MessageProcessorArgs;
 use crate::analytics_utils::analytics_events_client_from_config;
 use crate::config_manager::ConfigManager;
 use crate::outgoing_message::ConnectionId;
+use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
 use crate::plugin_config_reload::PluginStartupConfig;
 use crate::transport::AppServerTransport;
@@ -161,6 +162,11 @@ impl TracingHarness {
             )
             .await;
         assert!(harness.session.initialized());
+        // Complete the connection registration normally performed by the transport.
+        harness
+            .processor
+            .connection_initialized(TEST_CONNECTION_ID, harness.session.request_attestation())
+            .await;
 
         Ok(harness)
     }
@@ -472,16 +478,24 @@ pub(super) async fn read_response_from<T: serde::de::DeserializeOwned>(
         if connection_id != expected_connection_id {
             continue;
         }
-        let crate::outgoing_message::OutgoingMessage::Response(response) = message else {
-            continue;
-        };
-        if response.id != RequestId::Integer(request_id) {
-            continue;
+        match message {
+            OutgoingMessage::Response(response)
+                if response.id == RequestId::Integer(request_id) =>
+            {
+                return serde_json::from_value(
+                    serde_json::to_value(response.result)
+                        .expect("response payload should serialize"),
+                )
+                .expect("response payload should deserialize");
+            }
+            OutgoingMessage::Error(error) if error.id == RequestId::Integer(request_id) => {
+                panic!(
+                    "request {request_id} failed with JSON-RPC error {}: {}",
+                    error.error.code, error.error.message
+                );
+            }
+            _ => {}
         }
-        return serde_json::from_value(
-            serde_json::to_value(response.result).expect("response payload should serialize"),
-        )
-        .expect("response payload should deserialize");
     }
 }
 
@@ -748,4 +762,57 @@ async fn turn_start_jsonrpc_span_parents_core_turn_spans() -> Result<()> {
     harness.shutdown().await;
 
     Ok(())
+}
+
+#[test]
+#[serial(app_server_tracing)]
+fn local_usage_dispatch_observes_dropped_callers_and_disconnected_sessions() -> Result<()> {
+    run_current_thread_test_with_stack(
+        "local_usage_dispatch_observes_dropped_callers_and_disconnected_sessions",
+        async {
+            let mut harness = TracingHarness::new().await?;
+            for id in [2, 3] {
+                let cancellation = tokio_util::sync::CancellationToken::new();
+                if id == 2 {
+                    cancellation.cancel();
+                } else {
+                    harness.session.disconnect.cancel();
+                }
+                // Invalid input would fail validation if a queued request
+                // reached storage after its owner had already gone away.
+                harness
+                    .processor
+                    .process_client_request(
+                        TEST_CONNECTION_ID,
+                        ClientRequest::LocalUsageSummary {
+                            request_id: RequestId::Integer(id),
+                            params: codex_app_server_protocol::LocalUsageSummaryParams {
+                                record_limit: 51,
+                                ..Default::default()
+                            },
+                        },
+                        Arc::clone(&harness.session),
+                        cancellation,
+                    )
+                    .await;
+                let message = tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(envelope) = harness.outgoing_rx.recv().await {
+                        if let crate::outgoing_message::OutgoingEnvelope::ToConnection {
+                            message: OutgoingMessage::Error(error),
+                            ..
+                        } = envelope
+                            && error.id == RequestId::Integer(id)
+                        {
+                            return error.error.message;
+                        }
+                    }
+                    panic!("response channel closed")
+                })
+                .await?;
+                assert_eq!(message, "usage read cancelled");
+            }
+            harness.shutdown().await;
+            Ok(())
+        },
+    )
 }

@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (5; hash=9fc0630b25da3aed):
-        - namespace/functions: Use these tools to exercise the rmcp test server.; hash=b47bc1b43da77fb4
+00:additional_tools/developer (5; hash=80c3dcd1096e1d9b):
+        - namespace/functions: Use these tools to exercise the rmcp test server.; hash=8beefd67337c9716
           - custom/exec
           - function/wait
           - function/exec_command
@@ -25,6 +25,11 @@ Settings:
           - function/list_mcp_resources
           - function/list_mcp_resource_templates
           - function/read_mcp_resource
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/echo
@@ -45,20 +50,26 @@ Settings:
         Deferred tool namespaces:
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Check the available tools.
 -- request 2 (turn) --
 05:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-06:additional_tools/developer (2; hash=bc883cbf7286cee2):
-        - namespace/functions; hash=2fcf8452da655456
+06:additional_tools/developer (2; hash=9b659ca49d4ef850):
+        - namespace/functions; hash=824e22f7b4f1a0a6
           - function/exec_command
           - function/write_stdin
           - function/list_mcp_resources
           - function/list_mcp_resource_templates
           - function/read_mcp_resource
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
         - namespace/builds: Manage builds.; hash=0f1ea23c792a5d4f
@@ -95,13 +106,18 @@ Settings:
 -- request 5 (turn) --
 13:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-14:additional_tools/developer (4; hash=0b55eb102927f47b):
-        - namespace/functions: Use these tools to exercise the rmcp test server.; hash=279e972d12913424
+14:additional_tools/developer (4; hash=eabc973feeaf2ec5):
+        - namespace/functions: Use these tools to exercise the rmcp test server.; hash=c08ca5c33c5356c6
           - function/exec_command
           - function/write_stdin
           - function/list_mcp_resources
           - function/list_mcp_resource_templates
           - function/read_mcp_resource
+          - function/usage_stats
+          - function/usage_activity
+          - function/usage_work
+          - function/usage_work_boundary
+          - function/account_management
           - custom/apply_patch
           - function/view_image
           - function/echo

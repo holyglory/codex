@@ -5,12 +5,14 @@ use codex_protocol::models::ResponseItem;
 
 use super::AgentMessageBoardNotification;
 use super::ContextualUserFragment;
+use super::DurableAlarmContext;
 use super::GuardianRetainedInstructions;
 use super::InternalModelContextFragment;
 use super::RecommendedPluginsInstructions;
 use super::SubagentNotification;
 use super::TurnAborted;
 use super::UnsupportedMedia;
+use super::UsageWorkBoundaryPrompt;
 use super::UserGoalUpdate;
 use super::UserInstructions;
 use super::UserShellCommand;
@@ -31,6 +33,8 @@ const CONTEXTUAL_USER_FRAGMENT_MATCHERS: &[fn(&str) -> bool] = &[
     // compatibility for user-role recommendation messages in existing rollouts
     RecommendedPluginsInstructions::matches_text,
     is_legacy_warning,
+    UsageWorkBoundaryPrompt::matches_text,
+    DurableAlarmContext::matches_text,
 ];
 
 // Older rollouts stored these harness warnings as user messages.

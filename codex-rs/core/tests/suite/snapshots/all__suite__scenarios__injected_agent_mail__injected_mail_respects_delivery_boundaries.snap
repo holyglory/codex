@@ -12,8 +12,9 @@ Scenario: Injected agent messages enter idle history, interrupt active sampling,
     <PERMISSIONS_INSTRUCTIONS>
 02:message/developer:
     <MULTI_AGENT_MODE>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:agent_message
 05:message/user:
     Plan the next action.

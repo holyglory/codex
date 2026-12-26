@@ -11,10 +11,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::context::CodeModeNotification;
 use crate::context::ContextualUserFragment;
 use crate::context::UnsupportedMedia;
 use crate::util::error_or_panic;
 use tracing::info;
+use tracing::warn;
 
 // Changing this value would change model-visible IDs and invalidate prompt caches.
 const SYNTHETIC_OUTPUT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x90d38d3e_6a5b_4d52_bfe2_2f1e634bfac4);
@@ -139,9 +141,7 @@ pub(crate) fn ensure_call_outputs_present(
             }
             PairKey::Custom(call_id) => {
                 if !may_be_unfinished(envelope) {
-                    error_or_panic(format!(
-                        "Custom tool call output is missing for call id: {call_id}"
-                    ));
+                    warn!("Custom tool call output is missing for call id: {call_id}");
                 }
                 ResponseItem::CustomToolCallOutput {
                     id: synthetic_output_id("ctco", id),
@@ -207,7 +207,45 @@ pub(super) fn orphan_outputs(
 
 pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
     let mut orphan_positions = Vec::new();
+    let mut standalone_notifications = Vec::new();
     for (position, key) in orphan_outputs(items) {
+        // CoreTurnHost::notify can outlive the window containing its exec call.
+        // Ordinary custom tool results are unnamed. Project only the named text
+        // notice with its saved producer budget, leaving the rollout untouched.
+        let envelope = &items[position];
+        if let ResponseItem::CustomToolCallOutput {
+            id,
+            call_id,
+            name,
+            output,
+            internal_chat_message_metadata_passthrough,
+        } = &envelope.item
+            && name.as_deref() == Some(codex_code_mode::PUBLIC_TOOL_NAME)
+            && !call_id.is_empty()
+            && output.success.is_none()
+            && let Some(text) = output.text_content()
+            && envelope
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.history_truncation_token_limit.is_some())
+        {
+            let notice = CodeModeNotification { call_id, text };
+            standalone_notifications.push((
+                position,
+                ResponseItem::FunctionCallOutput {
+                    id: synthetic_output_id("fco", id.as_deref()),
+                    call_id: None,
+                    name: name.clone(),
+                    namespace: None,
+                    output: FunctionCallOutputPayload::from_text(
+                        notice.render().into_text().unwrap_or_default(),
+                    ),
+                    internal_chat_message_metadata_passthrough:
+                        internal_chat_message_metadata_passthrough.clone(),
+                },
+            ));
+            continue;
+        }
         let (kind, call_id) = match key {
             PairKey::Function(id) => ("function call", id),
             PairKey::Custom(id) => ("custom tool call", id),
@@ -217,6 +255,9 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
         orphan_positions.push(position);
     }
 
+    for (position, notification) in standalone_notifications {
+        items[position].item = notification;
+    }
     if !orphan_positions.is_empty() {
         let mut orphan_positions = orphan_positions.into_iter().peekable();
         let mut position = 0;

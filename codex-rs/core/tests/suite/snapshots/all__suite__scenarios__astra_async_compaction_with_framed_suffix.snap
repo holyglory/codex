@@ -6,8 +6,8 @@ Scenario: Catalog instructions bracket the newer user message and completed tool
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=711b009654e21f2f):
+        - namespace/functions; hash=2dde16ac73c7fdd2
           - custom/exec
           - function/wait
           - function/request_user_input_async

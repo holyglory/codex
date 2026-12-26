@@ -6,8 +6,8 @@ Scenario: Astra receives new user input after its unfinished response is interru
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=711b009654e21f2f):
+        - namespace/functions; hash=2dde16ac73c7fdd2
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -33,8 +33,9 @@ Scenario: Astra receives new user input after its unfinished response is interru
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Draft a launch update.
 -- request 2 (request) --

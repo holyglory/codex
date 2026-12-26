@@ -1,0 +1,80 @@
+{
+  "version": "openai-api-2026-12-11-v1",
+  "sourceUrl": "https://developers.openai.com/api/docs/pricing.md",
+  "sourceSha256": "a8d6b654e36f1ef0d56afee52e32c0805fecd9fb09ea1a45834b6fb830bfb262",
+  "contextThresholdTokens": 272000,
+  "rows": [
+    {
+      "model": "gpt-6.3-astra",
+      "tier": "standard",
+      "context": "short",
+      "input": 8000000,
+      "output": 40000000,
+      "cached": 400000,
+      "write30m": 10000000,
+      "write12h": 20000000,
+      "validFromMs": 1796947200000,
+      "validUntilMs": null
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "tier": "standard",
+      "context": "long",
+      "input": 16000000,
+      "output": 60000000,
+      "cached": 800000,
+      "write30m": 20000000,
+      "write12h": 40000000,
+      "validFromMs": 1796947200000,
+      "validUntilMs": null
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "tier": "fast",
+      "context": "short",
+      "input": 16000000,
+      "output": 80000000,
+      "cached": 800000,
+      "write30m": 20000000,
+      "write12h": 40000000,
+      "validFromMs": 1796947200000,
+      "validUntilMs": null
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "tier": "fast",
+      "context": "long",
+      "input": 32000000,
+      "output": 120000000,
+      "cached": 1600000,
+      "write30m": 40000000,
+      "write12h": 80000000,
+      "validFromMs": 1796947200000,
+      "validUntilMs": null
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "tier": "batch",
+      "context": "short",
+      "input": 4000000,
+      "output": 20000000,
+      "cached": 200000,
+      "write30m": 5000000,
+      "write12h": 10000000,
+      "validFromMs": 1796947200000,
+      "validUntilMs": null
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "tier": "batch",
+      "context": "long",
+      "input": 8000000,
+      "output": 30000000,
+      "cached": 400000,
+      "write30m": 10000000,
+      "write12h": 20000000,
+      "validFromMs": 1796947200000,
+      "validUntilMs": null
+    }
+  ]
+}

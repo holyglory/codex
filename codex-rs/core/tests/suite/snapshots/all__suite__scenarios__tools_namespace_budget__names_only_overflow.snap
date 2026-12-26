@@ -32,8 +32,9 @@ Scenario: Tool search finds a namespace omitted from the names-only hint, and th
         - service_17_workspace_records_and_document_search
         ... 2 additional namespaces omitted.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Find the record search tool for Zulu Travel.
 -- request 2 (turn) --

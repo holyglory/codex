@@ -43,6 +43,7 @@ use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::tools::handlers::unified_exec::preparation::PreparedExecCommand;
 use crate::tools::network_approval::DeferredNetworkApproval;
+use crate::usage_capture::UsageCheckout;
 use codex_core_plugins::PluginMetricsSidecar;
 
 mod async_watcher;
@@ -90,6 +91,7 @@ pub(crate) struct UnifiedExecContext {
     pub step_context: Arc<StepContext>,
     pub cancellation_token: CancellationToken,
     pub call_id: String,
+    usage_checkout: UsageCheckout,
 }
 
 impl UnifiedExecContext {
@@ -101,6 +103,7 @@ impl UnifiedExecContext {
     ) -> Self {
         Self {
             session,
+            usage_checkout: step_context.turn.usage_tool_checkout(&call_id),
             step_context,
             cancellation_token,
             call_id,
@@ -121,6 +124,7 @@ pub(crate) struct TerminalSession {
     process: Arc<UnifiedExecProcess>,
     call_id: String,
     pub(crate) environment_id: String,
+    pub(crate) usage_checkout: UsageCheckout,
 }
 
 #[derive(Debug)]
@@ -225,6 +229,7 @@ struct ProcessEntry {
     hook_command: String,
     tty: bool,
     environment_id: String,
+    usage_checkout: UsageCheckout,
     permissions: TerminalPermissions,
     network_approval: Option<DeferredNetworkApproval>,
     session: Weak<Session>,

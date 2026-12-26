@@ -37,6 +37,7 @@ use crate::mentions::collect_tool_mentions_from_messages;
 use crate::plugins::build_plugin_injections;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
+use crate::responses_retry::ResponseProgress;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
@@ -47,6 +48,7 @@ use crate::rollout_budget::TurnWork;
 use crate::session::PreviousTurnSettings;
 use crate::session::SubmittedAdditionalContext;
 use crate::session::TurnInput;
+use crate::session::account_turn_outcomes::AccountTurnSampling;
 use crate::session::daemon_recovery::RecordedTurnInput;
 use crate::session::input_queue::PendingInputInFlight;
 use crate::session::sampling_interrupt::SamplingInterrupt;
@@ -80,6 +82,7 @@ use crate::tools::spec_plan::build_tool_router;
 use crate::turn_diff_tracker::TurnDiffTracker;
 use crate::turn_metadata::SampleResult;
 use crate::util::error_or_panic;
+use codex_account_registry::AccountTurnOutcome;
 use codex_analytics::AppInvocation;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
@@ -107,7 +110,6 @@ use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::items::PlanItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::build_hook_prompt_message;
@@ -200,19 +202,24 @@ async fn preserve_initial_input_during<T>(
     turn_context.park_initial_input(std::mem::take(input));
     let lock_active_turn = async || {
         let active = sess.active_turn.lock().await;
-        active
+        let current = active
             .as_ref()
             .and_then(|turn| turn.task.as_ref())
-            .filter(|task| Arc::ptr_eq(&task.turn_context, turn_context))
+            .map(|task| &task.turn_context)
+            // Compaction can switch the account without replacing this submission.
+            .filter(|current| {
+                Arc::ptr_eq(&current.turn_timing_state, &turn_context.turn_timing_state)
+            })
+            .cloned()
             .ok_or_else(|| CodexErr::new(CodexErrorDetails::TurnAborted))?;
-        Ok::<_, CodexErr>(active)
+        Ok::<_, CodexErr>((active, current))
     };
 
     drop(lock_active_turn().await?);
     let result = prepare.await;
     // Reclaim under the same lock as suspension. Only the winner records the input.
-    let _active = lock_active_turn().await?;
-    *input = turn_context
+    let (_active, current) = lock_active_turn().await?;
+    *input = current
         .take_initial_input()
         .ok_or_else(|| CodexErr::Fatal("initial input missing after turn preparation".into()))?;
     Ok(result)
@@ -234,7 +241,7 @@ async fn preserve_initial_input_during<T>(
 ///
 pub(crate) async fn run_turn(
     sess: Arc<Session>,
-    turn_context: Arc<TurnContext>,
+    mut turn_context: Arc<TurnContext>,
     mut input: Vec<TurnInput>,
     mcp_startup_requirements: &mut McpStartupRequirements,
     prewarmed_client_session: Option<ModelClientSession>,
@@ -267,8 +274,10 @@ pub(crate) async fn run_turn(
     // Record results from hooks that finished after the previous turn before this turn's user prompt.
     drain_async_hook_results(&sess, &turn_context, /*before_user_prompt*/ true).await;
 
-    let mut client_session =
-        prewarmed_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
+    let turn_model_client = turn_context.model_client(&sess)?;
+    let mut client_session = prewarmed_client_session
+        .and_then(|client| client.resume_startup_prewarm(&turn_model_client))
+        .unwrap_or_else(|| turn_model_client.new_session());
     let reads_host_roster = sess.host_roster_reader(&turn_context).is_some();
     // Reserve room for user text without preparing attachments or adding the input
     // to the history being summarized.
@@ -283,8 +292,8 @@ pub(crate) async fn run_turn(
         // Token-budget resets discard history, so keep using recorded usage alone.
         0
     };
-    if auto_compaction_enabled
-        && let Err(err) = preserve_initial_input_during(
+    let pre_sampling_compact_result = if auto_compaction_enabled {
+        preserve_initial_input_during(
             &sess,
             &turn_context,
             &mut input,
@@ -298,7 +307,18 @@ pub(crate) async fn run_turn(
             ),
         )
         .await?
+    } else {
+        Ok(())
+    };
+    turn_context = sess.reconcile_turn_auth(&turn_context).await;
+    if let Some(lease) = turn_context
+        .extension_data
+        .get::<codex_login::AuthManagerLease>()
+        && !client_session.auth_manager_matches(lease.auth_manager())
     {
+        client_session = turn_context.model_client(&sess)?.new_session();
+    }
+    if let Err(err) = pre_sampling_compact_result {
         // Compaction runs before the new input is recorded, so preserve it on every failure.
         let _ = run_hooks_and_record_input_entries(
             &sess,
@@ -315,6 +335,7 @@ pub(crate) async fn run_turn(
         if matches!(err.details(), CodexErrorDetails::ToolCollision(_)) {
             return Err(err);
         }
+        AccountTurnSampling::failed_required_compaction(&turn_context, &err);
         let error = err.to_codex_protocol_error();
         sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone(), err.details())
             .await;
@@ -368,7 +389,7 @@ pub(crate) async fn run_turn(
     required_servers.dedup();
 
     // run_turn owns the step used to seed context and make the first sampling request.
-    let first_step_context = match sess
+    let mut first_step_context = match sess
         .capture_step_context_with_required_mcp_servers(
             Arc::clone(&turn_context),
             &cancellation_token,
@@ -448,6 +469,18 @@ pub(crate) async fn run_turn(
             CompactionFallback::Foreground,
         )
         .await?;
+        let current = sess.reconcile_turn_auth(&turn_context).await;
+        if !Arc::ptr_eq(&current, &turn_context) {
+            turn_context = current;
+            first_step_context = sess
+                .capture_step_context_with_required_mcp_servers(
+                    Arc::clone(&turn_context),
+                    &cancellation_token,
+                    required_servers,
+                    required_plugins,
+                )
+                .await?;
+        }
         world_state = sess
             .record_step_context(first_step_context.as_ref(), /*with_input*/ false)
             .await?;
@@ -589,7 +622,21 @@ pub(crate) async fn run_turn(
     let mut next_step_context = Some(first_step_context);
     let mut guardian_budget_compacted = false;
     let mut unfinished_plan_id = None;
+    let mut sampling_retry_state = ResponsesStreamRetryState::default();
     loop {
+        let current = sess.reconcile_turn_auth(&turn_context).await;
+        if !Arc::ptr_eq(&current, &turn_context) {
+            turn_context = current;
+            next_step_context = None;
+        }
+        if let Some(lease) = turn_context
+            .extension_data
+            .get::<codex_login::AuthManagerLease>()
+            && !client_session.auth_manager_matches(lease.auth_manager())
+        {
+            client_session = turn_context.model_client(&sess)?.new_session();
+            sampling_retry_state.reset_for_account_switch();
+        }
         // Note that pending_input would be something like a message the user
         // submitted through the UI while the model was running. Though the UI
         // may support this, the model might not.
@@ -685,6 +732,7 @@ pub(crate) async fn run_turn(
             .retained_prompts
             .get()
             .is_some_and(|hold| *hold.subscribe().borrow());
+        let mut response_progress = ResponseProgress::default();
         let sampling_request_result: CodexResult<_> = async {
             super::time_reminder::maybe_record_current_time_reminder(
                 sess.as_ref(),
@@ -724,6 +772,8 @@ pub(crate) async fn run_turn(
                 sampling_request_input,
                 &mut unfinished_plan_id,
                 cancellation_token.child_token(),
+                &mut sampling_retry_state,
+                &mut response_progress,
             )
             .await?
             else {
@@ -743,9 +793,63 @@ pub(crate) async fn run_turn(
             Ok(Some((output, notifications, next)))
         }
         .await;
+        let model = &step_context.settings.model_info.slug;
+        let switch_account = if let Err(error) = &sampling_request_result {
+            if let Some(rejection) = sampling_retry_state.astra_rejection(error, model) {
+                sess.record_astra_rejection(
+                    &turn_context,
+                    client_session.local_profile_id(),
+                    rejection,
+                )
+                .await
+                    && !response_progress.output_started()
+            } else if let CodexErrorDetails::UsageLimitReached(limit) = error.details() {
+                let can_switch = !response_progress.blocks_account_switch(error);
+                Box::pin(sess.record_usage_limit_rejection(
+                    &turn_context,
+                    limit,
+                    client_session.local_profile_id().filter(|_| can_switch),
+                ))
+                .or_cancel(&cancellation_token)
+                .await?
+                    && can_switch
+            } else {
+                !response_progress.blocks_account_switch(error)
+                    && sess.record_model_access_rejection(
+                        &turn_context,
+                        client_session.local_profile_id(),
+                        model,
+                        error,
+                    )
+            }
+        } else {
+            false
+        };
+        // Keep profile probing out of the common turn future's inline storage.
+        let replacement = if switch_account {
+            Box::pin(sess.failover_turn_auth(&turn_context, model))
+                .or_cancel(&cancellation_token)
+                .await?
+                .map(Arc::new)
+        } else {
+            sampling_retry_state.replacement.take()
+        };
+        if let Some(next_turn) = replacement {
+            let next_client_session = next_turn.model_client(&sess)?.new_session();
+            sess.publish_failover_turn_auth(&turn_context, &next_turn)
+                .or_cancel(&cancellation_token)
+                .await??;
+            turn_context = next_turn;
+            client_session = next_client_session;
+            sampling_retry_state.reset_for_account_switch();
+            turn_context.turn_timing_state.record_sampling_retry();
+            can_drain_pending_input = false;
+            continue;
+        }
         match sampling_request_result {
             Ok(None) => return Ok(None),
             Ok(Some((sampling_request_output, notify_messages, next))) => {
+                sampling_retry_state = ResponsesStreamRetryState::default();
                 guardian_budget_compacted = false;
 
                 let SamplingRequestResult {
@@ -904,6 +1008,7 @@ pub(crate) async fn run_turn(
                         },
                     )
                     .await;
+                    turn_context = sess.reconcile_turn_auth(&turn_context).await;
                     match compacted {
                         Ok(true) if needs_follow_up => {
                             if run_pending_session_start_hooks(
@@ -939,6 +1044,7 @@ pub(crate) async fn run_turn(
                             if crate::tasks::ends_turn_as_interrupted(&err) {
                                 return Err(err);
                             }
+                            AccountTurnSampling::failed_required_compaction(&turn_context, &err);
                             let error = err.to_codex_protocol_error();
                             sess.emit_turn_error_lifecycle(
                                 turn_context.as_ref(),
@@ -1143,6 +1249,7 @@ pub(crate) async fn run_turn(
                     }
                     ControlFlow::Continue(e) => e,
                 };
+                AccountTurnSampling::failed(&turn_context, client_session.local_profile_id(), &e);
                 info!("Turn error: {e:#}");
                 if matches!(
                     e.details(),
@@ -1727,17 +1834,18 @@ async fn run_pre_sampling_compact(
         cancellation_token,
     )
     .await?;
+    let turn_context = sess.reconcile_turn_auth(turn_context).await;
     let token_status =
         super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
             .await;
-    let candidate = super::async_compaction::take_ready(sess, turn_context).await;
+    let candidate = super::async_compaction::take_ready(sess, &turn_context).await;
     // A synchronous submit hook can still reject the input. Keep the recorded
     // usage decision in that case, including after a background summary.
     let fallback = if pending_tokens > 0
         && token_status.input_reaches_limit(pending_tokens, compacted)
         && with_environment_hooks(
             sess,
-            turn_context,
+            &turn_context,
             &turn_context.initial_environments.refresh_readiness(),
         )
         .execution_mode_for_event(HookEventName::UserPromptSubmit)
@@ -1752,7 +1860,7 @@ async fn run_pre_sampling_compact(
     if fallback != CompactionFallback::Skip || candidate.is_some() {
         // Pre-turn compaction runs before run_turn creates the normal sampling step.
         let step_context = sess
-            .capture_step_context(Arc::clone(turn_context), cancellation_token)
+            .capture_step_context(Arc::clone(&turn_context), cancellation_token)
             .await?;
         run_auto_compact(
             sess,
@@ -2093,6 +2201,8 @@ async fn run_sampling_request(
     input: SamplingInput,
     unfinished_plan_id: &mut Option<String>,
     cancellation_token: CancellationToken,
+    retry_state: &mut ResponsesStreamRetryState,
+    response_progress: &mut ResponseProgress,
 ) -> CodexResult<Option<(SamplingRequestResult, Vec<String>)>> {
     let turn_context = Arc::clone(&step_context.turn);
     let preempt = step_context.preempt.clone().unwrap_or_default();
@@ -2120,7 +2230,6 @@ async fn run_sampling_request(
         &step_context.session_telemetry,
         top_level_instructions.is_none(),
     );
-    let mut retry_state = ResponsesStreamRetryState::default();
     let mut initial_input = Some(input);
     let mut audio_recovery = crate::compact_audio::Recovery::default();
     let mut notify_messages = Vec::new();
@@ -2129,6 +2238,21 @@ async fn run_sampling_request(
     let lineage = &turn_context.turn_metadata_state.sampling;
     let mut previous = None;
     loop {
+        let model = &step_context.settings.model_info.slug;
+        // A separate diagnostic or another concurrent turn may have excluded
+        // this account since the last tool result or retry timer.
+        if !response_progress.output_started()
+            && sess.turn_account_penalized(&turn_context, model)?
+        {
+            let next = Box::pin(sess.failover_turn_auth(&turn_context, model))
+                .or_cancel(&cancellation_token)
+                .await?
+                .ok_or_else(|| {
+                    CodexErr::Fatal("No eligible account is available for this request.".to_owned())
+                })?;
+            retry_state.replacement = Some(Arc::new(next));
+            return Ok(None);
+        }
         // Running code-mode cells can request review while this response is in flight.
         // Keep the latest received ID until response.created replaces it.
         let first_attempt = initial_input.is_some();
@@ -2218,6 +2342,13 @@ async fn run_sampling_request(
             step_context.as_ref(),
             top_level_instructions.clone(),
         );
+        Box::pin(sess.prepare_astra_buffering(
+            &turn_context,
+            &step_context.settings.model_info.slug,
+            &retry_state.request_store,
+        ))
+        .await?;
+        responses_metadata.request_store = Some(Arc::clone(&retry_state.request_store));
         if guardian {
             crate::guardian::prepare_guardian_prompt(
                 &sess,
@@ -2275,6 +2406,7 @@ async fn run_sampling_request(
             &mut draining_for_mailbox,
             &tool_cancellation,
             &mut saw_output,
+            response_progress,
         )
         .await;
         // Output can enter history before the stream completes. A retry or
@@ -2295,19 +2427,27 @@ async fn run_sampling_request(
                     sess.set_total_tokens_full(&turn_context).await;
                     return Err(err);
                 }
-                CodexErrorDetails::UsageLimitReached(UsageLimitReachedError {
-                    rate_limits,
-                    ..
-                })
-                | CodexErrorDetails::GatewaySpendLimitExceeded { rate_limits, .. } => {
+                CodexErrorDetails::GatewaySpendLimitExceeded { rate_limits, .. } => {
                     if let Some(snapshot) = rate_limits.as_deref() {
                         sess.update_rate_limits(&turn_context, snapshot.clone())
                             .await;
                     }
                     return Err(err);
                 }
-                CodexErrorDetails::Fatal(_) => return Err(err),
-                _ if is_terminal_sampling_outcome(&err) => return Err(err),
+                CodexErrorDetails::UsageLimitReached(_) | CodexErrorDetails::Fatal(_) => {
+                    return Err(err);
+                }
+                _ if retry_state
+                    .astra_rejection(&err, &step_context.settings.model_info.slug)
+                    .is_some()
+                    || is_terminal_sampling_outcome(&err)
+                    || super::account_routing::is_model_access_rejection(
+                        &err,
+                        &step_context.settings.model_info.slug,
+                    ) =>
+                {
+                    return Err(err);
+                }
                 _ => err,
             },
         };
@@ -2351,8 +2491,33 @@ async fn run_sampling_request(
                 .insert(rejected_audio::RejectedAudioFileIds(ids));
             return Err(err);
         }
+        if retry_state.capacity_failover_requested(&err) {
+            if response_progress.blocks_account_switch(&err) {
+                return Err(err);
+            }
+            if turn_context
+                .extension_data
+                .get::<codex_login::AuthManagerLease>()
+                .is_some_and(|lease| lease.automatically_selected())
+            {
+                let Some(next_turn) = Box::pin(sess.failover_turn_auth(&turn_context, model))
+                    .or_cancel(&cancellation_token)
+                    .await?
+                else {
+                    return Err(err);
+                };
+                sess.record_account_turn_outcome(
+                    &turn_context,
+                    client_session.local_profile_id(),
+                    AccountTurnOutcome::ServerOverloaded,
+                )
+                .await;
+                retry_state.replacement = Some(Arc::new(next_turn));
+                return Ok(None);
+            }
+        }
         let retry = handle_response_stream_error(
-            &mut retry_state,
+            retry_state,
             err,
             client_session,
             &sess,
@@ -3220,6 +3385,7 @@ async fn try_run_sampling_request(
     draining_for_mailbox: &mut bool,
     tool_cancellation: &CancellationToken,
     saw_output: &mut bool,
+    response_progress: &mut ResponseProgress,
 ) -> CodexResult<SamplingRequestResult> {
     let turn_context = Arc::clone(&step_context.turn);
     #[expect(deprecated, reason = "Classify feedback using the initial turn cwd.")]
@@ -3530,6 +3696,7 @@ async fn try_run_sampling_request(
         step_context
             .session_telemetry
             .record_responses(&handle_responses, &event);
+        response_progress.observe(&event);
 
         match event {
             ResponseEvent::Created { response_id } => {
@@ -3877,7 +4044,8 @@ async fn try_run_sampling_request(
             ResponseEvent::RateLimits(snapshot) => {
                 // Update internal state with latest rate limits, but defer sending until
                 // token usage is available to avoid duplicate TokenCount events.
-                sess.record_rate_limits_info(snapshot).await;
+                sess.record_rate_limits_for_turn(&turn_context, snapshot)
+                    .await;
                 should_emit_token_count = true;
             }
             ResponseEvent::ModelsEtag(etag) => {
@@ -3976,6 +4144,13 @@ async fn try_run_sampling_request(
                         last_agent_message,
                     });
                 }
+                Box::pin(
+                    sess.remember_astra_buffering(
+                        &turn_context,
+                        &responses_metadata.request_store(),
+                    ),
+                )
+                .await;
                 if let Some(prompt) = retry_prompt {
                     sampling_timing_guard.mark_resampled();
                     requested_drain = false;
@@ -4194,6 +4369,13 @@ async fn try_run_sampling_request(
 
     response_work.finish(&sess.services.budget_policy)?;
     let mut output = outcome?;
+    if response_completed && !wait_for_bill_only {
+        AccountTurnSampling::observe(
+            &turn_context,
+            client_session.local_profile_id(),
+            AccountTurnOutcome::Success,
+        );
+    }
     if let Some(stop) = &step_context.worker_self_stop {
         output.worker_self_stop =
             stop.requested.get().is_some() && stop.send_failed.get().is_none();

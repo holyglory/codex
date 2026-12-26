@@ -445,6 +445,16 @@ async fn interrupt_during_completion_preserves_running_status(
         |event| matches!(event, EventMsg::TurnComplete(done) if done.turn_id == turn_id),
     )
     .await;
+    assert_eq!(
+        test.codex.agent_status().await,
+        AgentStatus::Completed(Some("Finished.".to_owned()))
+    );
+    // An idle Stop must still suspend alarm work after the finishing turn ends.
+    test.codex.submit(Op::Interrupt).await?;
+    test.codex
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await?;
+    assert_eq!(test.codex.agent_status().await, AgentStatus::Interrupted);
     let rollout_path = test.codex.rollout_path().expect("rollout path");
     test.codex.shutdown_and_wait().await?;
 

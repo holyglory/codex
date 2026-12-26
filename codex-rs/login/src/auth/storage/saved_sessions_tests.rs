@@ -157,6 +157,19 @@ fn reauth_aborts_on_keyring_read_failure_and_preserves_both_logins_on_retry() ->
         store.edit_sessions(&mut |doc| doc.as_mut().unwrap().add(other.clone(), vec![]))?;
         keyring.set_error(&key, keyring::Error::Invalid("error".into(), "load".into()));
         assert!(!store.safe_to_auto_logout()?);
+        // A second login after the migration's last read must still prevent deletion.
+        assert_eq!(
+            store.delete_migrated(Some(&first)).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        if mode == AuthCredentialsStoreMode::Auto {
+            let path = home.path().join("auth.json");
+            let fallback = credential("lee", "team-fallback")?;
+            std::fs::write(&path, serde_json::to_vec(&fallback)?)?;
+            keyring.set_error(&key, keyring::Error::Invalid("error".into(), "load".into()));
+            assert!(store.delete_migrated(Some(&fallback))?);
+            assert!(!path.try_exists()?);
+        }
         keyring.set_error(&key, keyring::Error::Invalid("error".into(), "load".into()));
         let updated = credential("ada", "team-c")?;
         assert!(store.save(&updated).is_err());

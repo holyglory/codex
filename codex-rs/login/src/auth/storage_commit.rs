@@ -281,6 +281,45 @@ impl CommittedStorage {
         let _guard = self.lock()?;
         self.inner.delete()
     }
+
+    pub(super) fn load_for_migration(&self) -> std::io::Result<Option<AuthDotJson>> {
+        Ok(self.inner.load_for_migration()?.map(|source| source.auth))
+    }
+
+    pub(super) fn delete_migrated(&self, expected: Option<&AuthDotJson>) -> std::io::Result<bool> {
+        let Some(expected) = expected else {
+            return Ok(false);
+        };
+        // The profile lock alone does not exclude a concurrent browser sign-in.
+        let _guard = self.lock()?;
+        let source = self
+            .inner
+            .load_for_migration()?
+            .filter(|source| &source.auth == expected)
+            .ok_or_else(|| std::io::Error::other("Credentials changed during import"))?;
+        if self.mode == AuthCredentialsStoreMode::Auto
+            && source.backend == PersistentAuthBackendKind::File
+        {
+            // A file import must not remove an inaccessible keyring record.
+            return FileAuthStorage::new(self.home.clone()).delete();
+        }
+        self.inner.delete()
+    }
+
+    pub(super) fn repair_durability(&self) -> std::io::Result<()> {
+        self.inner.repair_durability()
+    }
+
+    #[cfg(test)]
+    pub(super) fn backend_kind(&self) -> PersistentAuthBackendKind {
+        self.inner.backend_kind()
+    }
+
+    pub(super) fn resolved_backend_kind(
+        &self,
+    ) -> std::io::Result<Option<PersistentAuthBackendKind>> {
+        self.inner.resolved_backend_kind()
+    }
 }
 
 #[cfg(test)]

@@ -2314,28 +2314,12 @@ async fn includes_user_instructions_message_in_request() {
         "expected permissions message to mention sandbox_mode, got {developer_texts:?}"
     );
 
-    assert_message_role(&request_body["input"][2], "user");
-    let user_context_texts = message_input_texts(&request_body["input"][2]);
-    assert!(
-        user_context_texts
-            .iter()
-            .any(|text| text.starts_with("# AGENTS.md instructions")),
-        "expected AGENTS text in contextual user message, got {user_context_texts:?}"
-    );
-    let ui_text = user_context_texts
-        .iter()
-        .copied()
-        .find(|text| text.contains("<INSTRUCTIONS>"))
-        .expect("invalid message content");
-    assert!(ui_text.contains("<INSTRUCTIONS>"));
-    assert!(ui_text.contains("be nice"));
-    assert!(
-        user_context_texts
-            .iter()
-            .any(|text| text.starts_with("<environment_context>")
-                && text.ends_with("</environment_context>")),
-        "expected environment context in contextual user message, got {user_context_texts:?}"
-    );
+    let input = request_body["input"].as_array().expect("input array");
+    let (_, instructions, environment) = super::prompt_caching::cached_context_parts(input);
+    assert!(instructions.contains("<INSTRUCTIONS>"));
+    assert!(instructions.contains("be nice"));
+    assert!(environment.starts_with("<environment_context>"));
+    assert!(environment.ends_with("</environment_context>"));
 }
 
 const CATALOG_APPS_GUIDANCE: &str = "Distinctive catalog Apps guidance.";
@@ -3545,28 +3529,12 @@ async fn includes_developer_instructions_message_in_request() {
         "expected developer instructions in a developer message, got {developer_texts:?}"
     );
 
-    assert_message_role(&request_body["input"][2], "user");
-    let user_context_texts = message_input_texts(&request_body["input"][2]);
-    assert!(
-        user_context_texts
-            .iter()
-            .any(|text| text.starts_with("# AGENTS.md instructions")),
-        "expected AGENTS text in contextual user message, got {user_context_texts:?}"
-    );
-    let ui_text = user_context_texts
-        .iter()
-        .copied()
-        .find(|text| text.contains("<INSTRUCTIONS>"))
-        .expect("invalid message content");
-    assert!(ui_text.contains("<INSTRUCTIONS>"));
-    assert!(ui_text.contains("be nice"));
-    assert!(
-        user_context_texts
-            .iter()
-            .any(|text| text.starts_with("<environment_context>")
-                && text.ends_with("</environment_context>")),
-        "expected environment context in contextual user message, got {user_context_texts:?}"
-    );
+    let input = request_body["input"].as_array().expect("input array");
+    let (_, instructions, environment) = super::prompt_caching::cached_context_parts(input);
+    assert!(instructions.contains("<INSTRUCTIONS>"));
+    assert!(instructions.contains("be nice"));
+    assert!(environment.starts_with("<environment_context>"));
+    assert!(environment.ends_with("</environment_context>"));
 }
 
 #[tokio::test]

@@ -6,8 +6,8 @@ Scenario: Astra uses the catalog question schema to ask who a launch update is f
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (4; hash=050816e3fb73b1a7):
-        - namespace/functions; hash=fabea3a73fba1913
+00:additional_tools/developer (4; hash=74b908d251661bb7):
+        - namespace/functions; hash=f1159c8919a139d5
           - custom/exec
           - function/wait
           - function/list_agent_models
@@ -33,8 +33,9 @@ Scenario: Astra uses the catalog question schema to ask who a launch update is f
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Draft a short launch update. Ask me who it is for and keep working while I answer.
 -- request 2 (request) --

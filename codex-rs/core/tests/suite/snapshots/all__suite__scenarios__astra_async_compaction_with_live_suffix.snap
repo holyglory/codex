@@ -6,8 +6,8 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=711b009654e21f2f):
+        - namespace/functions; hash=2dde16ac73c7fdd2
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -34,8 +34,9 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Draft the launch notes.
 07:message/developer:
@@ -47,8 +48,8 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
 
 ## Window 2 (after request 2: input diverged at item 09)
 -- request 3 (request) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=711b009654e21f2f):
+        - namespace/functions; hash=2dde16ac73c7fdd2
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -75,8 +76,9 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Draft the launch notes.
 07:message/developer:
@@ -92,8 +94,8 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
 
 ## Window 3 (after request 3: input diverged at item 02)
 -- request 4 (request) --
-00:additional_tools/developer (3; hash=201f29b5f1f92e3f):
-        - namespace/functions; hash=7611e06869d676cc
+00:additional_tools/developer (3; hash=711b009654e21f2f):
+        - namespace/functions; hash=2dde16ac73c7fdd2
           - custom/exec
           - function/wait
           - function/request_user_input_async

@@ -2,9 +2,11 @@
 //! Only rate-limit codes derive retry delays from plaintext messages.
 
 use crate::error::ApiError;
+use crate::error::SERVER_OVERLOADED_CODE;
 use crate::error::parse_terminal_provider_error;
 use crate::responses_headers::json_headers_to_http_headers;
 use codex_http_client::RetryAfter;
+use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -33,7 +35,14 @@ pub(super) fn parse_error_event(
     error: Option<&Value>,
     headers: Option<&Value>,
 ) -> Option<ApiError> {
-    if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
+    if let Some(error) = parse_terminal_provider_error(
+        error,
+        /*status*/ None,
+        headers
+            .and_then(Value::as_object)
+            .map(json_headers_to_http_headers)
+            .as_ref(),
+    ) {
         return Some(error);
     }
     let error = error?;
@@ -52,10 +61,16 @@ pub(super) fn parse_error_event(
     }
 }
 
-pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
+pub(super) fn parse_failed_response(
+    response: Option<Value>,
+    headers: Option<&HeaderMap>,
+) -> ApiError {
     let error = response.as_ref().and_then(|response| response.get("error"));
-    let retry_after_header = retry_after_header(error.and_then(|error| error.get("headers")));
-    if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
+    let retry_after_header = error
+        .and_then(|error| error.get("headers"))
+        .and_then(Value::as_object)
+        .and_then(|headers| RetryAfter::from_headers(&json_headers_to_http_headers(headers)));
+    if let Some(error) = parse_terminal_provider_error(error, /*status*/ None, headers) {
         return error;
     }
     let Some(error) = error.and_then(|error| serde_json::from_value::<Error>(error.clone()).ok())
@@ -74,7 +89,7 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
         Some("policy_capacity_unavailable") => ApiError::PolicyCapacityUnavailable {
             retry_after: retry_after_header,
         },
-        Some("server_is_overloaded") => ApiError::ServerOverloaded {
+        Some(SERVER_OVERLOADED_CODE) => ApiError::ServerOverloaded {
             retry_after: retry_after_header,
         },
         Some("rate_limit_exceeded" | "slow_down") => {

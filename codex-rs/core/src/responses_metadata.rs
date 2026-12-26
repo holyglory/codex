@@ -1,4 +1,7 @@
 use codex_protocol::RequestCountry;
+#[path = "responses_metadata_debug.rs"]
+mod debug;
+
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
@@ -242,10 +245,12 @@ pub(crate) enum TurnToolSource {
 /// `client_metadata["x-codex-turn-metadata"]`. Flat `client_metadata` keys and direct HTTP/ws
 /// headers are generated compatibility projections of this snapshot, not separate sources of
 /// truth.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CodexResponsesMetadata {
     /// Trusted country captured for this request.
     pub(crate) request_country: RequestCountry,
+    /// Host-local retry identity; excluded from every header and body projection.
+    pub(crate) request_store: Option<std::sync::Arc<codex_extension_api::ExtensionData>>,
     /// The private reviewer forwards recorded items through its parent's raw-event subscription.
     pub(crate) guardian_recorded_items: bool,
     /// Guardian parent reference; projected only onto a Guardian request.
@@ -333,6 +338,7 @@ impl CodexResponsesMetadata {
     ) -> Self {
         Self {
             request_country: RequestCountry::default(),
+            request_store: None,
             parent_response_id: None,
             sampling_request_id: None,
             predecessor_response_ids: None,
@@ -424,6 +430,12 @@ impl CodexResponsesMetadata {
             }
         }
         Ok(json)
+    }
+
+    pub(crate) fn request_store(&self) -> std::sync::Arc<codex_extension_api::ExtensionData> {
+        self.request_store.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(codex_extension_api::ExtensionData::new("model_request"))
+        })
     }
 
     pub(crate) fn turn_metadata_json(&self) -> Option<String> {

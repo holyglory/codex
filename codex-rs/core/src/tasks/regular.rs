@@ -10,7 +10,9 @@ use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::ModelClientSession;
+use crate::session::SubmittedAdditionalContext;
 use crate::session::TurnInput;
+use crate::session::account_turn_outcomes::AccountTurnSampling;
 use crate::session::session::Session;
 use crate::session::startup_prewarm::SessionStartupPrewarmResolution;
 use crate::session::turn::McpStartupRequirements;
@@ -73,6 +75,18 @@ impl SessionTask for RegularTask {
         cancellation_token: CancellationToken,
     ) -> SessionTaskResult {
         let prewarmed_client_session = async {
+            if ctx
+                .extension_data
+                .get::<crate::DurableAlarmTurn>()
+                .is_none()
+                && sess
+                    .queue_due_alarm_at_turn_start(&ctx.sub_id)
+                    .or_cancel(&cancellation_token)
+                    .await
+                    .is_err()
+            {
+                return SessionStartupPrewarmResolution::Cancelled;
+            }
             sess.start_deferred_mcp_reprojection();
             // Regular-start contributors run once, after the task is visible and interruptible.
             let preparation = sess
@@ -146,14 +160,43 @@ impl RegularTask {
         cancellation_token: CancellationToken,
     ) -> BoxFuture<'static, SessionTaskResult> {
         Box::pin(async move {
+            if !ctx.session_source.is_internal()
+                && !crate::guardian::is_basic_session_source(&ctx.session_source)
+                && !matches!(
+                    ctx.session_source,
+                    SessionSource::SubAgent(SubAgentSource::MemoryConsolidation)
+                )
+            {
+                ctx.extension_data.get_or_init(AccountTurnSampling::default);
+            }
             let run_turn_span = trace_span!(
                 "run_turn",
                 conversation.id = %sess.thread_id,
                 turn.id = %ctx.sub_id,
             );
+            let Some(current_context) =
+                sess.turn_context_for_sub_id(&ctx.sub_id)
+                    .await
+                    .filter(|context| {
+                        Arc::ptr_eq(&context.turn_timing_state, &ctx.turn_timing_state)
+                            && !cancellation_token.is_cancelled()
+                    })
+            else {
+                // Suspension can detach the task before startup parks its input.
+                // Cleanup joins the task before reading the parked submission.
+                if !input.is_empty()
+                    || ctx
+                        .extension_data
+                        .get::<SubmittedAdditionalContext>()
+                        .is_some()
+                {
+                    ctx.park_initial_input(input);
+                }
+                return Err(codex_protocol::error::CodexErr::TurnAborted);
+            };
             let last_agent_message = Box::pin(run_turn(
                 sess,
-                ctx,
+                current_context,
                 input,
                 &mut mcp_startup_requirements,
                 prewarmed_client_session,

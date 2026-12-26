@@ -160,11 +160,13 @@ impl ConfigContributor<Config> for PauseAfterCommit {
         let Some((entered, release)) = self.gate.lock().expect("commit gate lock").take() else {
             return;
         };
-        entered.send(()).expect("test is waiting for the commit");
-        // The callback is synchronous, so this test uses a second runtime worker.
-        release
-            .recv_timeout(TIMEOUT)
-            .expect("test releases the committed update");
+        // Let the runtime hand off this worker while the synchronous callback waits.
+        tokio::task::block_in_place(|| {
+            entered.send(()).expect("test is waiting for the commit");
+            release
+                .recv_timeout(TIMEOUT)
+                .expect("test releases the committed update");
+        });
     }
 }
 

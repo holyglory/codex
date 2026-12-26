@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "contractVersion": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "formatVersion": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "repositoryId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source": {
+      "type": "string"
+    },
+    "worktreeAttributionVersion": {
+      "default": 0,
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "worktreeKey": {
+      "description": "Identifies a verified local checkout independently of branch or HEAD.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "contractVersion",
+    "formatVersion",
+    "source"
+  ],
+  "title": "LocalUsageRepositoryIdentityResponse",
+  "type": "object"
+}

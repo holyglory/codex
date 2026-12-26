@@ -206,7 +206,7 @@ async fn visible_directory_refreshes_after_account_switch_in_either_event_order(
     let mut old = crate::app::test_support::make_test_app().await;
     old.config.chatgpt_base_url = http.uri();
     super::tests::seed_dot_login_with_account(&old, "old-account");
-    let old_server = crate::start_embedded_app_server_for_picker(&old.config).await?;
+    let old_server = super::tests::start_dot_fixture_server(&old.config).await?;
     let old_client = Client::connect(&old.config, &old_server.request_handle())
         .await
         .expect("connect with old fixture login");
@@ -217,7 +217,7 @@ async fn visible_directory_refreshes_after_account_switch_in_either_event_order(
         app.config.chatgpt_base_url = http.uri();
         app.config.features.enable(Feature::TuiDots)?;
         super::tests::seed_dot_login_with_account(&app, "new-account");
-        let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+        let mut server = super::tests::start_dot_fixture_server(&app.config).await?;
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         app.app_event_tx = AppEventSender::new(tx);
         super::tests::install_fixture_dot(&mut old, &mut tui, old_client.clone());
@@ -315,7 +315,7 @@ async fn park_shared_dot(
 ) -> Result<AppServerSession> {
     app.config.chatgpt_base_url = http.uri();
     super::tests::seed_dot_login(app);
-    let server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let server = super::tests::start_dot_fixture_server(&app.config).await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .expect("connect with fixture login");
@@ -489,6 +489,15 @@ async fn parked_dot_requires_fresh_access_after_opt_in() -> Result<()> {
     app.app_event_tx = AppEventSender::new(tx);
     let mut server = park_shared_dot(&mut app, &mut tui, &http, &key).await?;
 
+    // Exercise the reopen after startup account discovery has settled.
+    let account = server.read_account().await?;
+    assert_eq!(
+        account
+            .workspace_routing
+            .map(|routing| routing.chatgpt_account_id),
+        Some("account".to_string())
+    );
+
     // Hold the cached open across the settings change and the second Ctrl+/.
     assert!(app.cycle_dot(&mut tui, &mut server).await?);
     let loaded = |e: &Event| matches!(e, Event::Loaded(..));
@@ -511,6 +520,9 @@ async fn parked_dot_requires_fresh_access_after_opt_in() -> Result<()> {
         .await;
     assert!(app.cycle_dot(&mut tui, &mut server).await?);
     let fresh = next_directory_event(&mut events, loaded).await;
+    if let Event::Loaded(_, Err(error)) = &fresh {
+        color_eyre::eyre::bail!("Failed to reopen the shared Dot after granting access: {error:#}");
+    }
     Box::pin(app.handle_dot(&mut tui, &mut server, fresh)).await?;
     let presented =
         next_directory_event(&mut events, |e| matches!(e, Event::PresentHistory(..))).await;
@@ -711,7 +723,7 @@ async fn paged_discovery_lists_shared_dots_without_opening_their_rooms() -> Resu
     let mut app = crate::app::test_support::make_test_app().await;
     app.config.chatgpt_base_url = http.uri();
     super::tests::seed_dot_login(&app);
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut server = super::tests::start_dot_fixture_server(&app.config).await?;
     app.app_server_target = AppServerTarget::LocalDaemon {
         allow_embedded_fallback: true,
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,

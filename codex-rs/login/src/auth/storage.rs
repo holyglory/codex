@@ -43,6 +43,9 @@ mod storage_telemetry;
 
 use super::BedrockAccessKeysAuth;
 use super::BedrockApiKeyAuth;
+use super::atomic_file::repair_parent_directory_durability;
+use super::credential_lock::CredentialLock;
+use super::credential_lock::CredentialLockGuard;
 use crate::token_data::TokenData;
 use codex_agent_identity::AgentIdentityJwtClaims;
 use codex_agent_identity::decode_agent_identity_jwt;
@@ -188,6 +191,18 @@ pub(super) fn delete_file_if_exists(codex_home: &Path) -> std::io::Result<bool> 
     }
 }
 
+fn verify_file_absent(codex_home: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(get_auth_file(codex_home)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(std::io::Error::other(
+            "credential fallback deletion verification failed",
+        )),
+        Err(_) => Err(std::io::Error::other(
+            "credential fallback deletion could not be verified",
+        )),
+    }
+}
+
 // Protect in-process read-modify-write commits, never network requests.
 static AUTH_STORAGE_COMMIT: Mutex<()> = Mutex::new(());
 
@@ -238,6 +253,10 @@ pub(super) trait AuthStorageBackend: Debug + Send + Sync {
     fn save(&self, auth: &AuthDotJson) -> std::io::Result<()>;
     fn load_document(&self) -> std::io::Result<Option<AuthDocument>> {
         Ok(self.load()?.map(AuthDocument::single))
+    }
+    /// Inspect every document that deleting this store would remove.
+    fn load_for_migration(&self) -> std::io::Result<Option<MigrationSource>> {
+        single_login(self.load_document()?, self.backend_kind())
     }
     /// An explicit sign-in can replace malformed credentials. Other read failures abort the save.
     fn load_document_for_sign_in(&self) -> std::io::Result<Option<AuthDocument>> {
@@ -290,6 +309,163 @@ pub(super) trait AuthStorageBackend: Debug + Send + Sync {
     fn delete(&self) -> std::io::Result<bool> {
         self.delete_for_logout(/*grants*/ None)
     }
+
+    fn repair_durability(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn backend_kind(&self) -> PersistentAuthBackendKind {
+        PersistentAuthBackendKind::File
+    }
+
+    fn resolved_backend_kind(&self) -> std::io::Result<Option<PersistentAuthBackendKind>> {
+        Ok(self.load()?.map(|_| self.backend_kind()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PersistentAuthBackendKind {
+    File,
+    DirectKeyring,
+    Secrets,
+    Ephemeral,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AuthStorageNamespace {
+    LegacyV0,
+    ProfileV1,
+}
+
+#[derive(Clone)]
+pub(super) struct AuthStorage {
+    backend: Arc<CommittedStorage>,
+    lock: CredentialLock,
+    namespace: AuthStorageNamespace,
+}
+
+impl Debug for AuthStorage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuthStorage")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthStorage {
+    fn new(
+        storage_home: PathBuf,
+        backend: Arc<CommittedStorage>,
+        namespace: AuthStorageNamespace,
+    ) -> Self {
+        Self {
+            backend,
+            lock: CredentialLock::new(storage_home),
+            namespace,
+        }
+    }
+
+    pub(super) fn backend(&self) -> Arc<CommittedStorage> {
+        Arc::clone(&self.backend)
+    }
+
+    pub(super) fn acquire_lock(&self) -> std::io::Result<CredentialLockGuard> {
+        self.lock.acquire()
+    }
+
+    pub(super) fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+        self.backend.load()
+    }
+
+    #[cfg(test)]
+    pub(super) fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+        let guard = self.acquire_lock()?;
+        self.save_with_guard(&guard, auth)
+    }
+
+    pub(super) fn load_with_guard(
+        &self,
+        guard: &CredentialLockGuard,
+    ) -> std::io::Result<Option<AuthDotJson>> {
+        self.lock.verify(guard)?;
+        match self.namespace {
+            AuthStorageNamespace::LegacyV0 => self.backend.load_for_migration(),
+            AuthStorageNamespace::ProfileV1 => self.backend.load(),
+        }
+    }
+
+    pub(super) fn delete_migrated_with_guard(
+        &self,
+        guard: &CredentialLockGuard,
+        expected: Option<&AuthDotJson>,
+    ) -> std::io::Result<bool> {
+        self.lock.verify(guard)?;
+        self.backend.delete_migrated(expected)
+    }
+
+    pub(super) fn save_with_guard(
+        &self,
+        guard: &CredentialLockGuard,
+        auth: &AuthDotJson,
+    ) -> std::io::Result<()> {
+        self.lock.verify(guard)?;
+        self.backend.save(auth)
+    }
+
+    pub(super) fn delete_with_guard(&self, guard: &CredentialLockGuard) -> std::io::Result<bool> {
+        self.lock.verify(guard)?;
+        self.backend.delete()
+    }
+
+    pub(super) fn delete(&self) -> std::io::Result<bool> {
+        let guard = self.acquire_lock()?;
+        self.delete_with_guard(&guard)
+    }
+
+    pub(super) fn repair_durability_with_guard(
+        &self,
+        guard: &CredentialLockGuard,
+    ) -> std::io::Result<()> {
+        self.lock.verify(guard)?;
+        self.backend.repair_durability()
+    }
+
+    pub(super) fn resolved_backend_kind_with_guard(
+        &self,
+        guard: &CredentialLockGuard,
+    ) -> std::io::Result<Option<PersistentAuthBackendKind>> {
+        self.lock.verify(guard)?;
+        self.backend.resolved_backend_kind()
+    }
+}
+
+pub(super) struct MigrationSource {
+    auth: AuthDotJson,
+    backend: PersistentAuthBackendKind,
+}
+
+// A managed profile represents one login. Even when Desktop switching is
+// disabled, an import must leave the entire record intact if it holds more.
+fn single_login(
+    document: Option<AuthDocument>,
+    backend: PersistentAuthBackendKind,
+) -> std::io::Result<Option<MigrationSource>> {
+    let Some(document) = document else {
+        return Ok(None);
+    };
+    if !document.other_sessions.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Cannot import multiple saved logins into one managed profile",
+        ));
+    }
+    Ok(Some(MigrationSource {
+        auth: document.active.auth,
+        backend,
+    }))
 }
 
 // Each physical store contributes grants only after its own deletion succeeds.
@@ -420,6 +596,14 @@ impl AuthStorageBackend for FileAuthStorage {
             || delete_file_if_exists(&self.codex_home),
         )
     }
+
+    fn backend_kind(&self) -> PersistentAuthBackendKind {
+        PersistentAuthBackendKind::File
+    }
+
+    fn repair_durability(&self) -> std::io::Result<()> {
+        repair_parent_directory_durability(&get_auth_file(&self.codex_home))
+    }
 }
 
 static CODEX_AUTH_SECRET_NAME: Lazy<SecretName> =
@@ -431,6 +615,13 @@ const KEYRING_SERVICE: &str = "Codex Auth";
 
 // turns codex_home path into a stable, short key string
 fn compute_store_key(codex_home: &Path) -> std::io::Result<String> {
+    compute_store_key_with_namespace(codex_home, AuthStorageNamespace::LegacyV0)
+}
+
+fn compute_store_key_with_namespace(
+    codex_home: &Path,
+    namespace: AuthStorageNamespace,
+) -> std::io::Result<String> {
     let canonical = codex_home
         .canonicalize()
         .unwrap_or_else(|_| codex_home.to_path_buf());
@@ -440,7 +631,10 @@ fn compute_store_key(codex_home: &Path) -> std::io::Result<String> {
     let digest = hasher.finalize();
     let hex = format!("{digest:x}");
     let truncated = hex.get(..16).unwrap_or(&hex);
-    Ok(format!("cli|{truncated}"))
+    Ok(match namespace {
+        AuthStorageNamespace::LegacyV0 => format!("cli|{truncated}"),
+        AuthStorageNamespace::ProfileV1 => format!("cli|profile-v1|{truncated}"),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -448,6 +642,7 @@ struct DirectKeyringAuthStorage {
     codex_home: PathBuf,
     mode: AuthCredentialsStoreMode,
     keyring_store: Arc<dyn KeyringStore>,
+    namespace: AuthStorageNamespace,
 }
 
 impl DirectKeyringAuthStorage {
@@ -455,11 +650,13 @@ impl DirectKeyringAuthStorage {
         codex_home: PathBuf,
         keyring_store: Arc<dyn KeyringStore>,
         mode: AuthCredentialsStoreMode,
+        namespace: AuthStorageNamespace,
     ) -> Self {
         Self {
             codex_home,
             keyring_store,
             mode,
+            namespace,
         }
     }
 
@@ -498,12 +695,12 @@ impl DirectKeyringAuthStorage {
 
 impl DirectKeyringAuthStorage {
     fn read<T: serde::de::DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
-        let key = compute_store_key(&self.codex_home)?;
+        let key = compute_store_key_with_namespace(&self.codex_home, self.namespace)?;
         self.load_from_keyring(&key)
     }
 
     fn write(&self, auth: &impl Serialize) -> std::io::Result<()> {
-        let key = compute_store_key(&self.codex_home)?;
+        let key = compute_store_key_with_namespace(&self.codex_home, self.namespace)?;
         // Simpler error mapping per style: prefer method reference over closure
         let serialized = serde_json::to_string(auth).map_err(std::io::Error::other)?;
         self.save_to_keyring(&key, &serialized)?;
@@ -518,6 +715,8 @@ impl DirectKeyringAuthStorage {
             warn!("failed to remove CLI auth fallback file: {err}");
         }
         drop(telemetry);
+        verify_file_absent(&self.codex_home)?;
+        self.repair_durability()?;
         Ok(())
     }
 }
@@ -535,6 +734,14 @@ impl AuthStorageBackend for DirectKeyringAuthStorage {
         self.read()
     }
 
+    fn load_for_migration(&self) -> std::io::Result<Option<MigrationSource>> {
+        let auth = single_login(self.load_document()?, self.backend_kind())?;
+        if auth.is_some() {
+            let _ = FileAuthStorage::new(self.codex_home.clone()).load_for_migration()?;
+        }
+        Ok(auth)
+    }
+
     fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
         self.write(auth)
     }
@@ -547,7 +754,7 @@ impl AuthStorageBackend for DirectKeyringAuthStorage {
         &self,
         mut grants: Option<&mut Vec<AuthDotJson>>,
     ) -> std::io::Result<bool> {
-        let key = compute_store_key(&self.codex_home)?;
+        let key = compute_store_key_with_namespace(&self.codex_home, self.namespace)?;
         let keyring_removed = remove_record(
             grants.as_deref_mut(),
             || self.read(),
@@ -562,7 +769,17 @@ impl AuthStorageBackend for DirectKeyringAuthStorage {
         )?;
         let file_removed =
             FileAuthStorage::new(self.codex_home.clone()).delete_for_logout(grants)?;
+        verify_file_absent(&self.codex_home)?;
+        self.repair_durability()?;
         Ok(keyring_removed || file_removed)
+    }
+
+    fn backend_kind(&self) -> PersistentAuthBackendKind {
+        PersistentAuthBackendKind::DirectKeyring
+    }
+
+    fn repair_durability(&self) -> std::io::Result<()> {
+        repair_parent_directory_durability(&get_auth_file(&self.codex_home))
     }
 }
 
@@ -587,14 +804,23 @@ impl SecretsKeyringAuthStorage {
         codex_home: PathBuf,
         keyring_store: Arc<dyn KeyringStore>,
         mode: AuthCredentialsStoreMode,
+        namespace: AuthStorageNamespace,
     ) -> Self {
-        let direct_storage =
-            DirectKeyringAuthStorage::new(codex_home.clone(), Arc::clone(&keyring_store), mode);
+        let direct_storage = DirectKeyringAuthStorage::new(
+            codex_home.clone(),
+            Arc::clone(&keyring_store),
+            mode,
+            namespace,
+        );
+        let secrets_namespace = match namespace {
+            AuthStorageNamespace::LegacyV0 => LocalSecretsNamespace::CodexAuth,
+            AuthStorageNamespace::ProfileV1 => LocalSecretsNamespace::CodexProfileAuthV1,
+        };
         let secrets_manager = SecretsManager::new_with_keyring_store_and_namespace(
             codex_home.clone(),
             SecretsBackendKind::Local,
             keyring_store,
-            LocalSecretsNamespace::CodexAuth,
+            secrets_namespace,
         );
         Self {
             codex_home,
@@ -651,6 +877,8 @@ impl SecretsKeyringAuthStorage {
             warn!("failed to remove CLI auth fallback file: {err}");
         }
         drop(telemetry);
+        verify_file_absent(&self.codex_home)?;
+        self.repair_durability()?;
         Ok(())
     }
 }
@@ -666,6 +894,18 @@ impl AuthStorageBackend for SecretsKeyringAuthStorage {
 
     fn load_document(&self) -> std::io::Result<Option<AuthDocument>> {
         self.read()
+    }
+
+    fn load_for_migration(&self) -> std::io::Result<Option<MigrationSource>> {
+        let auth = single_login(self.load_document()?, self.backend_kind())?;
+        if auth.is_some() {
+            let _ = single_login(
+                self.direct_storage.read()?,
+                self.direct_storage.backend_kind(),
+            )?;
+            let _ = FileAuthStorage::new(self.codex_home.clone()).load_for_migration()?;
+        }
+        Ok(auth)
     }
 
     fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
@@ -695,7 +935,25 @@ impl AuthStorageBackend for SecretsKeyringAuthStorage {
             },
         )?;
         let direct_removed = self.direct_storage.delete_for_logout(grants)?;
+        verify_file_absent(&self.codex_home)?;
+        self.repair_durability()?;
         Ok(keyring_removed || direct_removed)
+    }
+
+    fn backend_kind(&self) -> PersistentAuthBackendKind {
+        PersistentAuthBackendKind::Secrets
+    }
+
+    fn repair_durability(&self) -> std::io::Result<()> {
+        repair_parent_directory_durability(&get_auth_file(&self.codex_home))?;
+        let secrets_home = self.codex_home.join("secrets");
+        match std::fs::symlink_metadata(&secrets_home) {
+            Ok(_) => repair_parent_directory_durability(&secrets_home.join("codex_auth.age")),
+            // A fresh store has no vault directory. Syncing codex_home above
+            // already makes that absence durable without creating a vault.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -711,6 +969,7 @@ impl AutoAuthStorage {
         codex_home: PathBuf,
         keyring_store: Arc<dyn KeyringStore>,
         keyring_backend_kind: AuthKeyringBackendKind,
+        namespace: AuthStorageNamespace,
     ) -> Self {
         Self {
             keyring_storage: create_keyring_auth_storage(
@@ -718,6 +977,7 @@ impl AutoAuthStorage {
                 keyring_store,
                 keyring_backend_kind,
                 AuthCredentialsStoreMode::Auto,
+                namespace,
             ),
             file_storage: Arc::new(FileAuthStorage::new(codex_home)),
             keyring_backend_kind,
@@ -792,6 +1052,19 @@ impl AuthStorageBackend for AutoAuthStorage {
         match self.keyring_storage.load_document()? {
             Some(auth) => Ok(Some(auth)),
             None => self.file_storage.load_document(),
+        }
+    }
+
+    fn load_for_migration(&self) -> std::io::Result<Option<MigrationSource>> {
+        match self.keyring_storage.load_for_migration() {
+            Ok(Some(auth)) => Ok(Some(auth)),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Unsupported
+                    || storage_error::is_invalid_json(&error) =>
+            {
+                Err(error)
+            }
+            Ok(None) | Err(_) => self.file_storage.load_for_migration(),
         }
     }
 
@@ -929,6 +1202,25 @@ impl AuthStorageBackend for AutoAuthStorage {
         telemetry.record_delete_attempt(Store::Multiple, &result);
         result
     }
+
+    fn backend_kind(&self) -> PersistentAuthBackendKind {
+        self.keyring_storage.backend_kind()
+    }
+
+    fn resolved_backend_kind(&self) -> std::io::Result<Option<PersistentAuthBackendKind>> {
+        match self.keyring_storage.load() {
+            Ok(Some(_)) => Ok(Some(self.keyring_storage.backend_kind())),
+            Ok(None) | Err(_) => Ok(self
+                .file_storage
+                .load()?
+                .map(|_| PersistentAuthBackendKind::File)),
+        }
+    }
+
+    fn repair_durability(&self) -> std::io::Result<()> {
+        self.keyring_storage.repair_durability()?;
+        self.file_storage.repair_durability()
+    }
 }
 
 // A global in-memory store for mapping codex_home -> AuthDotJson.
@@ -980,6 +1272,10 @@ impl AuthStorageBackend for EphemeralAuthStorage {
             Ok(true)
         })
     }
+
+    fn backend_kind(&self) -> PersistentAuthBackendKind {
+        PersistentAuthBackendKind::Ephemeral
+    }
 }
 
 pub(super) fn create_auth_storage(
@@ -991,22 +1287,43 @@ pub(super) fn create_auth_storage(
     create_auth_storage_with_store(codex_home, mode, keyring_store, keyring_backend_kind)
 }
 
-fn create_auth_storage_with_store(
+pub(super) fn create_auth_storage_with_store(
     codex_home: PathBuf,
     mode: AuthCredentialsStoreMode,
     keyring_store: Arc<dyn KeyringStore>,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> Arc<CommittedStorage> {
+    create_auth_storage_backend(
+        codex_home,
+        mode,
+        keyring_store,
+        keyring_backend_kind,
+        AuthStorageNamespace::LegacyV0,
+    )
+}
+
+fn create_auth_storage_backend(
+    codex_home: PathBuf,
+    mode: AuthCredentialsStoreMode,
+    keyring_store: Arc<dyn KeyringStore>,
+    keyring_backend_kind: AuthKeyringBackendKind,
+    namespace: AuthStorageNamespace,
+) -> Arc<CommittedStorage> {
     let commit_home = codex_home.clone();
     let storage: Arc<dyn AuthStorageBackend> = match mode {
         AuthCredentialsStoreMode::File => Arc::new(FileAuthStorage::new(codex_home)),
-        AuthCredentialsStoreMode::Keyring => {
-            create_keyring_auth_storage(codex_home, keyring_store, keyring_backend_kind, mode)
-        }
+        AuthCredentialsStoreMode::Keyring => create_keyring_auth_storage(
+            codex_home,
+            keyring_store,
+            keyring_backend_kind,
+            mode,
+            namespace,
+        ),
         AuthCredentialsStoreMode::Auto => Arc::new(AutoAuthStorage::new(
             codex_home,
             keyring_store,
             keyring_backend_kind,
+            namespace,
         )),
         AuthCredentialsStoreMode::Ephemeral => Arc::new(EphemeralAuthStorage::new(codex_home)),
     };
@@ -1017,22 +1334,73 @@ fn create_auth_storage_with_store(
     )
 }
 
+pub(super) fn create_auth_storage_with_store_and_namespace(
+    codex_home: PathBuf,
+    mode: AuthCredentialsStoreMode,
+    keyring_store: Arc<dyn KeyringStore>,
+    keyring_backend_kind: AuthKeyringBackendKind,
+    namespace: AuthStorageNamespace,
+) -> Arc<AuthStorage> {
+    Arc::new(AuthStorage::new(
+        codex_home.clone(),
+        create_auth_storage_backend(
+            codex_home,
+            mode,
+            keyring_store,
+            keyring_backend_kind,
+            namespace,
+        ),
+        namespace,
+    ))
+}
+
+pub(super) fn create_auth_storage_for_backend(
+    codex_home: PathBuf,
+    backend_kind: PersistentAuthBackendKind,
+    keyring_store: Arc<dyn KeyringStore>,
+    namespace: AuthStorageNamespace,
+) -> Arc<AuthStorage> {
+    let mode = match backend_kind {
+        PersistentAuthBackendKind::File => AuthCredentialsStoreMode::File,
+        PersistentAuthBackendKind::DirectKeyring | PersistentAuthBackendKind::Secrets => {
+            AuthCredentialsStoreMode::Keyring
+        }
+        PersistentAuthBackendKind::Ephemeral => AuthCredentialsStoreMode::Ephemeral,
+    };
+    create_auth_storage_with_store_and_namespace(
+        codex_home,
+        mode,
+        keyring_store,
+        match backend_kind {
+            PersistentAuthBackendKind::DirectKeyring => AuthKeyringBackendKind::Direct,
+            PersistentAuthBackendKind::Secrets => AuthKeyringBackendKind::Secrets,
+            PersistentAuthBackendKind::File | PersistentAuthBackendKind::Ephemeral => {
+                AuthKeyringBackendKind::default()
+            }
+        },
+        namespace,
+    )
+}
+
 fn create_keyring_auth_storage(
     codex_home: PathBuf,
     keyring_store: Arc<dyn KeyringStore>,
     keyring_backend_kind: AuthKeyringBackendKind,
     mode: AuthCredentialsStoreMode,
+    namespace: AuthStorageNamespace,
 ) -> Arc<dyn AuthStorageBackend> {
     match keyring_backend_kind {
         AuthKeyringBackendKind::Direct => Arc::new(DirectKeyringAuthStorage::new(
             codex_home,
             keyring_store,
             mode,
+            namespace,
         )),
         AuthKeyringBackendKind::Secrets => Arc::new(SecretsKeyringAuthStorage::new(
             codex_home,
             keyring_store,
             mode,
+            namespace,
         )),
     }
 }

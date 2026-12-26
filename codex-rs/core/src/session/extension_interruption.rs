@@ -98,6 +98,7 @@ impl Session {
                 sampling_interrupt: None,
                 turn_state: Arc::clone(&turn.turn_state),
                 finishing: turn.finishing.clone(),
+                completion_slot_released: None,
             };
             active.replace(finishing_turn)
         };

@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (1; hash=abb51642eca51c44):
-        - namespace/functions; hash=771a7388cab96ae8
+00:additional_tools/developer (1; hash=c4ffd9849672c57c):
+        - namespace/functions; hash=fadd5fd47d62fdba
           - custom/exec
           - function/wait
 01:message/developer:
@@ -30,8 +30,9 @@ Settings:
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Start with the echo service.
 -- request 2 (turn) --
@@ -45,8 +46,8 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 05)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (1; hash=abb51642eca51c44):
-        - namespace/functions; hash=771a7388cab96ae8
+00:additional_tools/developer (1; hash=c4ffd9849672c57c):
+        - namespace/functions; hash=fadd5fd47d62fdba
           - custom/exec
           - function/wait
 01:message/developer:
@@ -59,8 +60,9 @@ Settings: same as window 1
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-03:message/user:
-    <ENVIRONMENT_CONTEXT>
+03:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 04:message/user:
     Start with the echo service.
 05:message/user:

@@ -12,6 +12,9 @@ pub struct SharedCliOptions {
     #[arg(skip)]
     pub override_usage: crate::OverrideUsage,
 
+    /// Pin this invocation to one local account alias or ID.
+    #[arg(long, value_name = "ALIAS_OR_ID")]
+    pub account: Option<String>,
     /// Optional image(s) to attach to the initial prompt.
     #[arg(
         long = "image",
@@ -103,6 +106,7 @@ impl SharedCliOptions {
             || self.dangerously_bypass_approvals_and_sandbox;
         let Self {
             override_usage: _,
+            account,
             images,
             model,
             oss,
@@ -118,6 +122,7 @@ impl SharedCliOptions {
         } = self;
         let Self {
             override_usage: _,
+            account: root_account,
             images: root_images,
             model: root_model,
             oss: root_oss,
@@ -131,6 +136,10 @@ impl SharedCliOptions {
             worktree: root_worktree,
             add_dir: root_add_dir,
         } = root;
+
+        if account.is_none() {
+            account.clone_from(root_account);
+        }
 
         if model.is_none() {
             model.clone_from(root_model);
@@ -175,6 +184,7 @@ impl SharedCliOptions {
             || subcommand.dangerously_bypass_approvals_and_sandbox;
         let Self {
             override_usage: _,
+            account,
             images,
             model,
             oss,
@@ -188,6 +198,10 @@ impl SharedCliOptions {
             worktree,
             add_dir,
         } = subcommand;
+
+        if account.is_some() {
+            self.account = account;
+        }
 
         if let Some(model) = model {
             self.model = Some(model);

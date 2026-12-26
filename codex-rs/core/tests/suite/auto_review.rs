@@ -162,10 +162,24 @@ async fn approval_review_contributor_skips_existing_guardian_model_call() -> Res
     let observe = codex_core::test_support::observe_turn_timing(&test.codex)
         .await
         .expect("active turn");
-    let review_start = std::time::Instant::now();
-    tokio::task::yield_now().await;
-    let review_end = std::time::Instant::now();
-    assert!(review_end > review_start);
+    // The reviewer can enter while the model is still streaming. Hold its gate until
+    // the unresolved tool blocks the turn for the entire interval we will measure.
+    let (review_start, review_end) =
+        tokio::time::timeout(Duration::from_secs(/*secs*/ 20), async {
+            loop {
+                let start = std::time::Instant::now();
+                tokio::task::yield_now().await;
+                let end = std::time::Instant::now();
+                if end > start
+                    && observe(start, end)
+                        .is_some_and(|[_, _, _, _, unknown]| unknown == end.duration_since(start))
+                {
+                    break (start, end);
+                }
+            }
+        })
+        .await
+        .expect("turn should block on the gated approval review");
     reviewer.release.add_permits(/* n */ 1);
 
     loop {

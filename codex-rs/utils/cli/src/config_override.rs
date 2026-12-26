@@ -273,6 +273,8 @@ mod tests {
                 "skills.config = [{path='example', enabled=true}]",
                 "features = {'guardianv3.shadow_enabled'=true, 'guardianv2.thread_context'=false}",
                 "profiles.dev.features = {'guardianv3.shadow_enabled'=true}",
+                "profiles.dev.features.local_account_and_usage_tools=false",
+                "account_routing = { max_accounts = 2, usage_threshold_percent = 90 }",
             ]
             .map(String::from)
             .into(),
@@ -280,6 +282,8 @@ mod tests {
         pretty_assertions::assert_eq!(
             overrides.legacy_keys().expect("legacy keys"),
             BTreeSet::from([
+                "account_routing.max_accounts".to_string(),
+                "account_routing.usage_threshold_percent".to_string(),
                 "features.guardianv2.thread_context".to_string(),
                 "features.guardianv3.shadow_enabled".to_string(),
                 "features.use_legacy_landlock".to_string(),
@@ -288,6 +292,7 @@ mod tests {
                 "mcp_servers.*.http_headers_helper_env_vars".to_string(),
                 "permissions.*.filesystem.*".to_string(),
                 "profiles.*.features.guardianv3.shadow_enabled".to_string(),
+                "profiles.*.features.local_account_and_usage_tools".to_string(),
                 "skills.config.enabled".to_string(),
                 "skills.config.path".to_string(),
                 "tui.effects.starfield".to_string(),

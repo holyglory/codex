@@ -1,3 +1,6 @@
+#[path = "client_account_routing_tests.rs"]
+mod account_routing;
+
 #[path = "client_runtime_auth_tests.rs"]
 mod runtime_auth_tests;
 

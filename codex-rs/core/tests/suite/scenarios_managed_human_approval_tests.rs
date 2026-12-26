@@ -10,8 +10,15 @@ use super::guardian_direct_review::assess_with_transcript_reviewer;
 use super::*;
 use anyhow::Context;
 use codex_config::test_support::CloudConfigBundleFixture;
+use codex_core::config::Config;
 use codex_core::config::Constrained;
+use codex_core::guardian_review::RecordedReviewMode;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::TurnLifecycleContributor;
+use codex_extension_api::TurnStopInput;
 use codex_protocol::config_types::ApprovalsReviewer;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
@@ -21,13 +28,40 @@ use core_test_support::responses::ev_function_call;
 use core_test_support::responses::mount_sse_once;
 #[cfg(not(target_os = "windows"))]
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct TurnFinalizationBarrier {
+    pause_next_turn: AtomicBool,
+    reached: Notify,
+    release: CancellationToken,
+}
+
+impl TurnLifecycleContributor for TurnFinalizationBarrier {
+    fn on_turn_stop<'a>(&'a self, _input: TurnStopInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            if self.pause_next_turn.swap(/*val*/ false, Ordering::Relaxed) {
+                self.reached.notify_one();
+                self.release.cancelled().await;
+            }
+        })
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_checkpoint_requires_fresh_human_decisions() -> Result<()> {
     skip_if_no_network!(Ok(()));
     skip_if_wine_exec!(Ok(()), "command approval requires host-native paths");
     let server = start_mock_server().await;
-    let builder = test_codex();
+    let finalization = Arc::new(TurnFinalizationBarrier::default());
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.turn_lifecycle_contributor(finalization.clone());
+    let builder = test_codex().with_extensions(Arc::new(extensions.build()));
     #[cfg(not(target_os = "windows"))]
     let builder = builder.with_pre_build_hook(|home| {
         install_allow_permission_request_hook(home).expect("allow permission request hook");
@@ -67,6 +101,10 @@ justification = "A person must approve this command."
         })
         .build_with_auto_env(&server)
         .await?;
+    let tool_call: codex_protocol::models::ResponseItem = serde_json::from_value(json!({
+        "type": "function_call", "name": "exec_command", "call_id": "direct-review",
+        "arguments": r#"{"cmd":"echo checkpoint-ok","login":false}"#,
+    }))?;
     let mut requests = Vec::new();
     let mut approval_ids = HashSet::<String>::new();
     for (index, decision) in [
@@ -108,6 +146,19 @@ justification = "A person must approve this command."
             _ => None,
         })
         .await;
+        if index == 0 {
+            let error = assess_with_transcript_reviewer(&test.codex, &tool_call)
+                .await
+                .expect_err("a turn awaiting approval is still active");
+            assert!(
+                matches!(
+                    error.details(),
+                    CodexErrorDetails::InvalidRequest(message)
+                        if message == "thread has an active turn"
+                ),
+                "unexpected live-turn review error: {error:?}"
+            );
+        }
         #[cfg(not(target_os = "windows"))]
         assert_eq!(
             read_permission_request_hook_inputs(test.codex_home_path())?.len(),
@@ -117,6 +168,10 @@ justification = "A person must approve this command."
             .approval_id
             .context("human approval has a unique id")?;
         assert!(approval_ids.insert(id.clone()));
+        let check_finalization = index == 2;
+        finalization
+            .pause_next_turn
+            .store(check_finalization, Ordering::Relaxed);
         test.codex
             .submit(Op::ExecApproval {
                 id,
@@ -125,6 +180,40 @@ justification = "A person must approve this command."
             })
             .await?;
         requests.push(command.single_request());
+        if check_finalization {
+            // The final history batch has been recorded, but TurnComplete and slot release
+            // still depend on the stop hook returning.
+            let _release_turn = finalization.release.clone().drop_guard();
+            tokio::time::timeout(
+                Duration::from_secs(/*secs*/ 10),
+                finalization.reached.notified(),
+            )
+            .await
+            .context("turn should reach its stop hook")?;
+            let cancellation = CancellationToken::new();
+            let review = test.codex.review_recorded_call(
+                &tool_call,
+                RecordedReviewMode::Transcript {
+                    root_evidence: None,
+                },
+                &cancellation,
+            );
+            tokio::pin!(review);
+            let outcome = futures::poll!(review.as_mut());
+            assert!(
+                outcome.is_pending(),
+                "recorded review completed before turn slot release: {outcome:?}"
+            );
+            cancellation.cancel();
+            let error = tokio::time::timeout(Duration::from_secs(/*secs*/ 10), review)
+                .await
+                .context("recorded review should honor cancellation")?
+                .expect_err("recorded review was cancelled while waiting for the turn");
+            assert!(
+                matches!(error.details(), CodexErrorDetails::TurnAborted),
+                "unexpected error while cancelling recorded review: {error:?}"
+            );
+        }
         wait_for_event(&test.codex, |event| {
             matches!(event, EventMsg::TurnComplete(_))
         })
@@ -141,18 +230,17 @@ justification = "A person must approve this command."
         requests.push(result);
     }
     // Direct Guardian review cannot substitute for the managed human checkpoint either.
-    let tool_call: codex_protocol::models::ResponseItem = serde_json::from_value(json!({
-        "type": "function_call", "name": "exec_command", "call_id": "direct-review",
-        "arguments": r#"{"cmd":"echo checkpoint-ok","login":false}"#,
-    }))?;
     let error = assess_with_transcript_reviewer(&test.codex, &tool_call)
         .await
         .expect_err("managed checkpoint requires a human");
-    assert!(matches!(
-        error.details(),
-        codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
-            if message == "Managed command policy requires human approval."
-    ));
+    assert!(
+        matches!(
+            error.details(),
+            CodexErrorDetails::InvalidRequest(message)
+                if message == "Managed command policy requires human approval."
+        ),
+        "unexpected recorded review error: {error:?}"
+    );
     let mut snapshot = context_snapshot::format_request_history_snapshot(
         "Managed command checkpoints override saved allow rules and automatic review. Reusable decisions are rejected, and each successful execution requires a fresh human decision.",
         &requests,

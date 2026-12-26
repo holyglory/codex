@@ -26,46 +26,52 @@ impl Session {
 
     pub(super) async fn run_task<T: SessionTask>(
         self: &Arc<Self>,
-        ctx: Arc<TurnContext>,
+        mut ctx: Arc<TurnContext>,
         task: T,
         task_input: Vec<TurnInput>,
         task_cancellation_token: CancellationToken,
+        task_done: &Arc<tokio::sync::Notify>,
     ) {
         let task_kind = task.kind();
         let mut _tool_result_capture = None;
         let mut task_result = async {
-            let mut on_admitted = || {
+            let mut on_admitted = |ctx: &TurnContext| {
                 if task_kind == TaskKind::Regular
                     && self.services.executed_tool_calls.captures_result_bodies()
                     && self.services.analytics_events_client.is_enabled()
                 {
-                    _tool_result_capture = self.services.executed_tool_calls.begin_turn(&ctx);
+                    _tool_result_capture = self.services.executed_tool_calls.begin_turn(ctx);
                 }
                 ctx.turn_metadata_state.admit_git_enrichment();
-                task.on_admitted(&ctx);
+                task.on_admitted(ctx);
             };
-            let announce = async {
-                // Reviews forward the start of their delegate.
-                if task_kind != TaskKind::Review {
-                    self.emit_turn_started(&ctx, task_kind).await;
-                }
-            };
-            // A hosted turn must be interruptible while it waits for capacity.
-            // Native turns already have capacity when their start becomes visible.
-            let input = match self.host_turn_admission() {
+            // Both the host capacity wait and the account health check must
+            // remain interruptible. Announce this logical turn exactly once.
+            let host = self.host_turn_admission();
+            let awaiting_admission = host.is_some() || ctx.awaiting_account_admission();
+            if !awaiting_admission {
+                on_admitted(&ctx);
+            }
+            if task_kind != TaskKind::Review {
+                self.emit_turn_started(&ctx, task_kind).await;
+            }
+            let input = match host {
                 Some(provider) => {
-                    announce.await;
-                    let input =
-                        admission::admit(self, &ctx, provider, &task_cancellation_token).await?;
-                    on_admitted();
-                    input
+                    admission::admit(self, &ctx, provider, &task_cancellation_token).await?
                 }
-                None => {
-                    on_admitted();
-                    announce.await;
-                    task_input
-                }
+                None => task_input,
             };
+            let input = if ctx.awaiting_account_admission() {
+                let (admitted, input) =
+                    admission::admit_account(self, &ctx, input, &task_cancellation_token).await?;
+                ctx = admitted;
+                input
+            } else {
+                input
+            };
+            if awaiting_admission {
+                on_admitted(&ctx);
+            }
             let run: BoxFuture<'static, SessionTaskResult> = Box::pin(task.run(
                 Arc::clone(self),
                 Arc::clone(&ctx),
@@ -106,7 +112,9 @@ impl Session {
                     if task_cancellation_token.is_cancelled() {
                         break;
                     }
-                    let Some(requirements) = self.on_task_finished(Arc::clone(&ctx), result).await
+                    let Some(requirements) = self
+                        .on_task_finished(Arc::clone(&ctx), task_done, result)
+                        .await
                     else {
                         break;
                     };

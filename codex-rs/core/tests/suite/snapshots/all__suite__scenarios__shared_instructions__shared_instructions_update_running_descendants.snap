@@ -212,7 +212,12 @@ Scenario: A host updates and clears shared instructions for surviving descendant
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user[2]:
+02:message/user:
+    <usage_work_boundary>
+    A usage-work attribution boundary is missing. Resolve this boundary once before continuing. If authorita...changes, never per operation, retry, or context step. [hash=aa003ca356869e81]
+    Options: continue, select, new, clear, unknown.
+    </usage_work_boundary>
+03:message/user[2]:
     [01] # AGENTS.md instructions
 
         <INSTRUCTIONS>
@@ -225,14 +230,14 @@ Scenario: A host updates and clears shared instructions for surviving descendant
           <timezone><HOST_TIMEZONE></timezone>
           <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type="managed"><f...ntry></file_system></permission_profile></filesystem> [hash=e8c1de60307d0a3d]
         </environment_context>
-03:message/user:
+04:message/user:
     use the inherited instructions
 -- request 10 (turn) --
-04:message/user:
+05:message/user:
     # AGENTS.md instructions
 
     <INSTRUCTIONS>
     The previously provided AGENTS.md instructions no longer apply.
     </INSTRUCTIONS>
-05:message/user:
+06:message/user:
     use the inherited instructions

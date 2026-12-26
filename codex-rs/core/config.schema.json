@@ -6,6 +6,41 @@
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
       "type": "string"
     },
+    "AccountRoutingToml": {
+      "additionalProperties": false,
+      "description": "Controls how automatic account selection shares new chats across profiles.",
+      "properties": {
+        "max_accounts": {
+          "description": "Ignored. All eligible managed profiles participate in selection.",
+          "format": "uint",
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "overload_penalty_seconds": {
+          "description": "How long to exclude a profile after a qualifying overload. Defaults to one hour.",
+          "format": "uint64",
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "overload_retry_threshold_seconds": {
+          "description": "Penalize one overloaded request when the suggested retry delay exceeds this many seconds. Defaults to 100. A missing retry delay never triggers this penalty.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "usage_threshold_percent": {
+          "description": "Ignored. A chat may use its account until actual quota exhaustion.",
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "wav_diagnostic": {
+          "description": "Check managed Astra accounts with an independent empty-WAV request. Defaults to true.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "AgentRoleToml": {
       "additionalProperties": false,
       "properties": {
@@ -1229,6 +1264,9 @@
               "type": "boolean"
             },
             "js_repl_tools_only": {
+              "type": "boolean"
+            },
+            "local_account_and_usage_tools": {
               "type": "boolean"
             },
             "local_thread_store_compression": {
@@ -8354,6 +8392,29 @@
         }
       ]
     },
+    "UsageConfigToml": {
+      "additionalProperties": false,
+      "description": "Independently configurable retention thresholds for local usage observations.",
+      "properties": {
+        "inactive_chat_days": {
+          "default": null,
+          "description": "Days of chat inactivity before retaining summary-only usage. Defaults to 7.",
+          "format": "uint32",
+          "maximum": 36500.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "raw_retention_days": {
+          "default": null,
+          "description": "Days before raw usage observations are rolled up. Defaults to 7.",
+          "format": "uint32",
+          "maximum": 36500.0,
+          "minimum": 1.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "Verbosity": {
       "description": "Controls output length/detail on GPT-5 models via the Responses API. Serialized with lowercase values to match the OpenAI API.",
       "enum": [
@@ -8455,6 +8516,15 @@
   },
   "description": "Base config deserialized from ~/.codex/config.toml.",
   "properties": {
+    "account_routing": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AccountRoutingToml"
+        }
+      ],
+      "default": null,
+      "description": "Account pool and concurrency settings for automatic profile selection."
+    },
     "agents": {
       "allOf": [
         {
@@ -9045,6 +9115,9 @@
           "type": "boolean"
         },
         "js_repl_tools_only": {
+          "type": "boolean"
+        },
+        "local_account_and_usage_tools": {
           "type": "boolean"
         },
         "local_thread_store_compression": {
@@ -9927,6 +10000,14 @@
         }
       ],
       "description": "Collection of settings that are specific to the TUI."
+    },
+    "usage": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/UsageConfigToml"
+        }
+      ],
+      "description": "Local usage-retention settings. Both thresholds default independently to 7 days."
     },
     "web_search": {
       "allOf": [

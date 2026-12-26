@@ -49,6 +49,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use codex_app_server::app_server_control_socket_path;
+#[doc(hidden)]
+pub use codex_app_server::dispatch_usage_worker;
 pub use codex_app_server::in_process::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 pub use codex_app_server::in_process::EmbeddedNetworkPolicy;
 pub use codex_app_server::in_process::EmbeddedStorage;
@@ -67,6 +69,7 @@ use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::InitializeCapabilities;
 use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::JSONRPCErrorError;
+use codex_app_server_protocol::MultiAccountCapability;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::Result as JsonRpcResult;
 use codex_app_server_protocol::ServerRequest;
@@ -259,6 +262,7 @@ enum ClientCommand {
 /// callers aligned with app-server behavior while still avoiding a process
 /// boundary.
 pub struct InProcessAppServerClient {
+    multi_account: Option<MultiAccountCapability>,
     command_tx: mpsc::Sender<ClientCommand>,
     thread_permissions_reader: ThreadPermissionsReader,
     event_rx: event_queue::Receiver<InProcessServerEvent>,
@@ -327,6 +331,9 @@ impl InProcessAppServerClient {
             Some(storage) => Box::pin(storage.start(args)).await?,
             None => codex_app_server::in_process::start(args).await?,
         };
+        let multi_account = handle
+            .initialize_response()
+            .and_then(|response| response.multi_account.clone());
         let request_sender = handle.sender();
         let thread_permissions_reader = handle.thread_permissions_reader();
         let (command_tx, mut command_rx) = mpsc::channel::<ClientCommand>(channel_capacity);
@@ -435,6 +442,7 @@ impl InProcessAppServerClient {
         });
 
         Ok(Self {
+            multi_account,
             command_tx,
             thread_permissions_reader,
             event_rx,
@@ -555,6 +563,7 @@ impl InProcessAppServerClient {
     /// avoid leaking background tasks in embedding callers.
     pub async fn shutdown(self) -> IoResult<()> {
         let Self {
+            multi_account: _,
             command_tx,
             thread_permissions_reader: _,
             event_rx,
@@ -800,6 +809,17 @@ impl AppServerClient {
         }
     }
 
+    /// Version-two profile features advertised by this connection's app server.
+    /// Missing, malformed and unsupported capability versions remain unavailable.
+    pub fn multi_account_capability(&self) -> Option<&MultiAccountCapability> {
+        let capability = match self {
+            Self::InProcess(client) => client.multi_account.as_ref(),
+            Self::Remote(client) => client.multi_account_capability(),
+            Self::Cloud(_) => None,
+        };
+        capability.filter(|capability| capability.version == 2)
+    }
+
     pub fn codex_home(&self, local_codex_home: &AbsolutePathBuf) -> Option<AppServerPath> {
         match self {
             Self::InProcess(_) => Some(AppServerPath::from_app_server(
@@ -976,11 +996,22 @@ mod tests {
         channel_capacity: usize,
         enabled_features: &[Feature],
     ) -> TestClient {
+        start_test_client_with_config(session_source, channel_capacity, |config| {
+            for &feature in enabled_features {
+                config.features.enable(feature).unwrap();
+            }
+        })
+        .await
+    }
+
+    async fn start_test_client_with_config(
+        session_source: SessionSource,
+        channel_capacity: usize,
+        configure: impl FnOnce(&mut Config),
+    ) -> TestClient {
         let codex_home = TempDir::new().expect("temp dir");
         let mut config = build_test_config_for_codex_home(codex_home.path()).await;
-        for &feature in enabled_features {
-            config.features.enable(feature).unwrap();
-        }
+        configure(&mut config);
         let config = Arc::new(config);
         let state_db = init_state_db(config.as_ref())
             .await
@@ -1285,6 +1316,15 @@ mod tests {
         } = start_test_client(SessionSource::Exec).await;
         let client = AppServerClient::InProcess(client);
         assert_eq!(
+            client.multi_account_capability(),
+            Some(&MultiAccountCapability {
+                version: 2,
+                supports_managed_login: true,
+                supports_auto_selection: true,
+                supports_credit_usage: true,
+            })
+        );
+        assert_eq!(
             (client.platform_family(), client.platform_os()),
             (Some(std::env::consts::FAMILY), Some(std::env::consts::OS))
         );
@@ -1494,6 +1534,115 @@ mod tests {
                 (client.platform_family(), client.platform_os()),
                 (family, os)
             );
+            client.shutdown().await.expect("shutdown should complete");
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_account_capability_comes_from_initialize() {
+        for mode in [
+            codex_config::types::AuthCredentialsStoreMode::File,
+            codex_config::types::AuthCredentialsStoreMode::Ephemeral,
+        ] {
+            let TestClient {
+                _codex_home,
+                client,
+            } = start_test_client_with_config(
+                SessionSource::Exec,
+                DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
+                move |config| config.cli_auth_credentials_store_mode = mode,
+            )
+            .await;
+            let client = AppServerClient::InProcess(client);
+            assert_eq!(
+                client.multi_account_capability().cloned(),
+                (mode != codex_config::types::AuthCredentialsStoreMode::Ephemeral).then_some(
+                    MultiAccountCapability {
+                        version: 2,
+                        supports_managed_login: true,
+                        supports_auto_selection: true,
+                        supports_credit_usage: true,
+                    }
+                )
+            );
+            client.shutdown().await.expect("shutdown should complete");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_account_capability_requires_a_valid_supported_advertisement() {
+        let full = MultiAccountCapability {
+            version: 2,
+            supports_managed_login: true,
+            supports_auto_selection: true,
+            supports_credit_usage: true,
+        };
+        let limited = MultiAccountCapability {
+            version: 2,
+            supports_managed_login: false,
+            supports_auto_selection: false,
+            supports_credit_usage: false,
+        };
+        for (advertised, expected) in [
+            (None, None),
+            (Some(serde_json::Value::Null), None),
+            (
+                Some(
+                    serde_json::json!({"version": 1, "supportsManagedLogin": true, "supportsAutoSelection": true}),
+                ),
+                None,
+            ),
+            (
+                Some(
+                    serde_json::json!({"version": 3, "supportsManagedLogin": true, "supportsAutoSelection": true}),
+                ),
+                None,
+            ),
+            (
+                Some(
+                    serde_json::json!({"version": 2, "supportsManagedLogin": "true", "supportsAutoSelection": true}),
+                ),
+                None,
+            ),
+            (
+                Some(
+                    serde_json::json!({"version": 2, "supportsManagedLogin": true, "supportsAutoSelection": true, "supportsCreditUsage": "true"}),
+                ),
+                None,
+            ),
+            (
+                Some(
+                    serde_json::json!({"version": 2, "supportsManagedLogin": true, "supportsAutoSelection": true}),
+                ),
+                Some(MultiAccountCapability {
+                    supports_credit_usage: false,
+                    ..full.clone()
+                }),
+            ),
+            (
+                Some(serde_json::to_value(&full).expect("capability")),
+                Some(full),
+            ),
+            (
+                Some(serde_json::to_value(&limited).expect("capability")),
+                Some(limited),
+            ),
+        ] {
+            let websocket_url = start_test_remote_server(move |mut websocket| async move {
+                let mut metadata = serde_json::json!({});
+                if let Some(capability) = advertised {
+                    metadata["multiAccount"] = capability;
+                }
+                expect_remote_initialize_with_metadata(&mut websocket, metadata).await;
+                websocket.close(None).await.expect("close should succeed");
+            })
+            .await;
+            let client = AppServerClient::Remote(
+                RemoteAppServerClient::connect(test_remote_connect_args(websocket_url))
+                    .await
+                    .expect("remote connection"),
+            );
+            assert_eq!(client.multi_account_capability().cloned(), expected);
             client.shutdown().await.expect("shutdown should complete");
         }
     }
@@ -2196,6 +2345,7 @@ mod tests {
         drop(event_tx);
 
         let mut client = InProcessAppServerClient {
+            multi_account: None,
             command_tx,
             thread_permissions_reader: ThreadPermissionsReader::default(),
             event_rx,
@@ -2305,6 +2455,7 @@ mod tests {
             let _ = response_tx.send(Ok(()));
         });
         let client = InProcessAppServerClient {
+            multi_account: None,
             command_tx,
             thread_permissions_reader: ThreadPermissionsReader::default(),
             event_rx,

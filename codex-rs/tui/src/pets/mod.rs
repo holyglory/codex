@@ -418,7 +418,8 @@ mod tests {
     #[test]
     fn kitty_local_file_pet_image_uses_file_reference_without_inline_payload() {
         let dir = tempfile::tempdir().unwrap();
-        let frame = dir.path().join("frame.png");
+        // Cover every base64 alignment of "png" within the file name.
+        let frame = dir.path().join("pngxpngxpng.png");
         std::fs::write(&frame, b"png").unwrap();
         let path = frame.canonicalize().unwrap();
         let request = AmbientPetDraw {

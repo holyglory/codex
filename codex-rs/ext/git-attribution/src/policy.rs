@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -10,8 +11,9 @@ use codex_login::AuthManager;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use tokio::time::timeout;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) struct GitAttributionPolicy {
+    pub(super) auth_manager: Weak<AuthManager>,
     pub(super) auth_generation: u64,
     pub(super) enabled: bool,
     /// A timed-out fetch supplies a disabled policy until this deadline.
@@ -28,13 +30,15 @@ impl GitAttributionPolicy {
 pub(super) fn cached_attribution_policy(
     thread_store: &ExtensionData,
     turn_store: &ExtensionData,
+    auth_manager: &Arc<AuthManager>,
     auth_generation: u64,
-) -> Option<GitAttributionPolicy> {
+) -> Option<Arc<GitAttributionPolicy>> {
     [thread_store, turn_store].into_iter().find_map(|store| {
-        store
-            .get::<GitAttributionPolicy>()
-            .filter(|policy| policy.auth_generation == auth_generation && policy.is_fresh())
-            .map(|policy| *policy)
+        store.get::<GitAttributionPolicy>().filter(|policy| {
+            same_auth_manager(&policy.auth_manager, auth_manager)
+                && policy.auth_generation == auth_generation
+                && policy.is_fresh()
+        })
     })
 }
 
@@ -103,6 +107,7 @@ pub(super) async fn resolve_attribution_policy(
                 continue;
             }
             return enabled.map(|enabled| GitAttributionPolicy {
+                auth_manager: Arc::downgrade(auth_manager),
                 auth_generation: auth_generation_at_start,
                 enabled,
                 retry_at: None,
@@ -112,6 +117,7 @@ pub(super) async fn resolve_attribution_policy(
     .await
     .unwrap_or_else(|_| {
         Some(GitAttributionPolicy {
+            auth_manager: Arc::downgrade(auth_manager),
             auth_generation: initial_auth_generation,
             enabled: false,
             retry_at: Some(Instant::now() + POLICY_RETRY_DELAY),
@@ -121,4 +127,8 @@ pub(super) async fn resolve_attribution_policy(
 
 pub(super) fn auth_generation(auth_manager: &AuthManager) -> u64 {
     *auth_manager.auth_change_receiver().borrow()
+}
+
+pub(super) fn same_auth_manager(cached: &Weak<AuthManager>, current: &Arc<AuthManager>) -> bool {
+    Weak::ptr_eq(cached, &Arc::downgrade(current))
 }

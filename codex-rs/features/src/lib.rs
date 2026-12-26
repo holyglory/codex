@@ -127,6 +127,8 @@ pub enum Feature {
     ShellTool,
     /// Enable the built-in local image viewer.
     ViewImage,
+    /// Enable the local account-management and usage tools.
+    LocalAccountAndUsageTools,
     /// Allow registration of the built-in sleep tool.
     SleepTool,
     /// Enable Claude-style lifecycle hooks loaded from hooks.json files.
@@ -1354,6 +1356,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::ViewImage,
         audience: Audience::General,
         key: "view_image",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::LocalAccountAndUsageTools,
+        audience: Audience::General,
+        key: "local_account_and_usage_tools",
         stage: Stage::Stable,
         default_enabled: true,
     },

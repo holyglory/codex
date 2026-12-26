@@ -63,6 +63,58 @@ fn text_user_input_parts(texts: Vec<String>) -> serde_json::Value {
     })
 }
 
+pub(super) fn cached_context_parts(input: &[serde_json::Value]) -> (String, String, String) {
+    // The attribution prompt stays in the prefix. AGENTS.md and environment
+    // context now follow any additional context attached to the submission.
+    let prompt = &input[2];
+    assert_eq!(prompt["role"], "user");
+    assert_eq!(
+        prompt["internal_chat_message_metadata_passthrough"]["content_item_kinds"],
+        serde_json::json!(["usage_work.boundary_prompt"])
+    );
+    let boundary = prompt["content"][0]["text"]
+        .as_str()
+        .expect("boundary text");
+    assert!(
+        boundary.starts_with("<usage_work_boundary>")
+            && boundary.ends_with("</usage_work_boundary>")
+    );
+    assert_eq!(boundary.matches("<usage_work_boundary>").count(), 1);
+    assert_eq!(prompt["content"].as_array().expect("boundary").len(), 1);
+    let message = &input[3];
+    assert_eq!(message["role"], "user");
+    assert_eq!(
+        message["internal_chat_message_metadata_passthrough"]["content_item_kinds"],
+        serde_json::json!(["agents_md.instructions", "environments.environment_context"])
+    );
+    let parts = message["content"]
+        .as_array()
+        .expect("cached user context parts");
+    assert_eq!(parts.len(), 2);
+    let text = |index: usize| {
+        parts[index]["text"]
+            .as_str()
+            .expect("input text")
+            .to_string()
+    };
+    let instructions = text(0);
+    assert!(instructions.starts_with("# AGENTS.md instructions"));
+    (boundary.to_owned(), instructions, text(1))
+}
+
+fn environment_part(message: &serde_json::Value) -> &str {
+    assert_eq!(message["role"], "user");
+    let contexts = message["content"]
+        .as_array()
+        .expect("context message")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .filter(|text| text.starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG))
+        .collect::<Vec<_>>();
+    assert_eq!(contexts.len(), 1);
+    contexts[0]
+}
+
 fn assert_eq_without_metadata_or_item_ids(left: serde_json::Value, right: serde_json::Value) {
     assert_eq!(
         strip_response_item_ids_from_json(strip_metadata_from_json(left)),
@@ -272,6 +324,11 @@ async fn prompt_tools_are_consistent_across_requests(
         expected_tools_names.push("update_plan");
     }
     expected_tools_names.extend([
+        "usage_stats",
+        "usage_activity",
+        "usage_work",
+        "usage_work_boundary",
+        "account_management",
         "apply_patch",
         "view_image",
         "list_agent_models",
@@ -429,34 +486,37 @@ async fn prefixes_context_and_instructions_once_and_consistently_across_requests
     let input1 = body1["input"].as_array().expect("input array");
     assert_eq!(
         input1.len(),
-        4,
-        "expected base instructions + permissions + cached contextual user prefix + user msg"
+        5,
+        "expected base instructions, permissions, boundary, contextual input and user message"
     );
 
-    let ui_text = input1[2]["content"][0]["text"]
-        .as_str()
-        .expect("ui message text");
+    let (boundary, ui_text, env_text) = cached_context_parts(input1);
     assert!(
         ui_text.contains("be consistent and helpful"),
         "expected user instructions in UI message: {ui_text}"
     );
 
     let cwd_str = config.cwd.to_string_lossy();
-    let env_text = input1[2]["content"][1]["text"]
-        .as_str()
-        .expect("environment context text");
-    assert_default_env_context(env_text, &cwd_str);
+    assert_default_env_context(&env_text, &cwd_str);
     assert_eq!(
-        input1[2]["content"][1]["type"].as_str(),
+        input1[3]["content"][1]["type"].as_str(),
         Some("input_text"),
         "expected environment context bundled after UI message in cached contextual message"
     );
     assert_eq_without_metadata_or_item_ids(
-        input1[3].clone(),
+        input1[4].clone(),
         text_user_input("hello 1".to_string()),
     );
 
     let body2 = req2.single_request().body_json();
+    assert_eq!(
+        req2.single_request()
+            .message_input_texts("user")
+            .iter()
+            .filter(|text| text.as_str() == boundary.as_str())
+            .count(),
+        1
+    );
     let input2 = body2["input"].as_array().expect("input array");
     assert_eq_without_metadata_or_item_ids(
         serde_json::Value::Array(input2[..input1.len()].to_vec()),
@@ -571,9 +631,7 @@ async fn overrides_turn_context_but_keeps_cached_prefix_and_key_constant() -> an
     );
     let expected_env_msg_2 = body2["input"][body1_input.len() + 1].clone();
     assert_eq!(expected_env_msg_2["role"].as_str(), Some("user"));
-    let env_text = expected_env_msg_2["content"][0]["text"]
-        .as_str()
-        .expect("environment context text");
+    let env_text = environment_part(&expected_env_msg_2);
     assert_env_context_fragment(env_text);
     assert!(
         env_text.contains("<permission_profile type=\"managed\">")
@@ -855,9 +913,7 @@ async fn per_turn_overrides_keep_cached_prefix_and_key_constant() -> anyhow::Res
     );
     let expected_env_msg_2 = body2["input"][body1_input.len() + 2].clone();
     assert_eq!(expected_env_msg_2["role"].as_str(), Some("user"));
-    let env_text = expected_env_msg_2["content"][0]["text"]
-        .as_str()
-        .expect("environment context text");
+    let env_text = environment_part(&expected_env_msg_2);
     let expected_cwd = new_cwd.path().display().to_string();
     assert_default_env_context(env_text, &expected_cwd);
     let mut expected_body2 = body1_input.to_vec();
@@ -978,27 +1034,20 @@ async fn send_user_turn_with_no_changes_does_not_send_environment_context() -> a
 
     let expected_base_instructions = body1["input"][0].clone();
     let expected_permissions_msg = body1["input"][1].clone();
-    let expected_ui_msg = body1["input"][2].clone();
+    let input = body1["input"].as_array().expect("input array");
 
     let default_cwd_lossy = default_cwd.to_string_lossy();
-    let expected_env_text_1 = expected_ui_msg["content"][1]["text"]
-        .as_str()
-        .expect("cached environment context text")
-        .to_string();
+    let (boundary, instructions, expected_env_text_1) = cached_context_parts(input);
     assert_default_env_context(&expected_env_text_1, &default_cwd_lossy);
 
-    let expected_contextual_user_msg_1 = text_user_input_parts(vec![
-        expected_ui_msg["content"][0]["text"]
-            .as_str()
-            .expect("cached user instructions text")
-            .to_string(),
-        expected_env_text_1,
-    ]);
+    let expected_contextual_user_msg_1 =
+        text_user_input_parts(vec![instructions, expected_env_text_1]);
     let expected_user_message_1 = text_user_input("hello 1".to_string());
 
     let expected_input_1 = serde_json::Value::Array(vec![
         expected_base_instructions.clone(),
         expected_permissions_msg.clone(),
+        text_user_input(boundary.clone()),
         expected_contextual_user_msg_1.clone(),
         expected_user_message_1.clone(),
     ]);
@@ -1008,6 +1057,7 @@ async fn send_user_turn_with_no_changes_does_not_send_environment_context() -> a
     let expected_input_2 = serde_json::Value::Array(vec![
         expected_base_instructions,
         expected_permissions_msg,
+        text_user_input(boundary),
         expected_contextual_user_msg_1,
         expected_user_message_1,
         expected_user_message_2,
@@ -1118,24 +1168,17 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
 
     let expected_base_instructions = body1["input"][0].clone();
     let expected_permissions_msg = body1["input"][1].clone();
-    let expected_ui_msg = body1["input"][2].clone();
+    let input = body1["input"].as_array().expect("input array");
 
-    let expected_env_text_1 = expected_ui_msg["content"][1]["text"]
-        .as_str()
-        .expect("cached environment context text")
-        .to_string();
+    let (boundary, instructions, expected_env_text_1) = cached_context_parts(input);
     assert_default_env_context(&expected_env_text_1, &default_cwd.to_string_lossy());
-    let expected_contextual_user_msg_1 = text_user_input_parts(vec![
-        expected_ui_msg["content"][0]["text"]
-            .as_str()
-            .expect("cached user instructions text")
-            .to_string(),
-        expected_env_text_1,
-    ]);
+    let expected_contextual_user_msg_1 =
+        text_user_input_parts(vec![instructions, expected_env_text_1]);
     let expected_user_message_1 = text_user_input("hello 1".to_string());
     let expected_input_1 = serde_json::Value::Array(vec![
         expected_base_instructions.clone(),
         expected_permissions_msg.clone(),
+        text_user_input(boundary.clone()),
         expected_contextual_user_msg_1.clone(),
         expected_user_message_1.clone(),
     ]);
@@ -1164,9 +1207,7 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
     );
     let expected_env_update_msg = body2["input"][body1_input.len() + 2].clone();
     assert_eq!(expected_env_update_msg["role"].as_str(), Some("user"));
-    let expected_env_update_text = expected_env_update_msg["content"][0]["text"]
-        .as_str()
-        .expect("environment context text");
+    let expected_env_update_text = environment_part(&expected_env_update_msg);
     assert_env_context_fragment(expected_env_update_text);
     assert!(
         expected_env_update_text.contains(
@@ -1178,6 +1219,7 @@ async fn send_user_turn_with_changes_sends_environment_context() -> anyhow::Resu
     let expected_input_2 = serde_json::Value::Array(vec![
         expected_base_instructions,
         expected_permissions_msg,
+        text_user_input(boundary),
         expected_contextual_user_msg_1,
         expected_user_message_1,
         expected_settings_update_msg,

@@ -6,8 +6,8 @@ Scenario: Astra loads the explicitly selected env-04 skill, reads Cloud instruct
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=22a0621da36424a2):
-        - namespace/functions; hash=eb71596a5e9af5a3
+00:additional_tools/developer (3; hash=2dcca62fba2b54b2):
+        - namespace/functions; hash=9b4e2d9ece91ac15
           - custom/exec
           - function/wait
           - function/request_user_input_async
@@ -34,8 +34,9 @@ Scenario: Astra loads the explicitly selected env-04 skill, reads Cloud instruct
     <MULTI_AGENT_ROLE>
 04:message/developer:
     <MULTI_AGENT_MODE>
-05:message/user:
-    <ENVIRONMENT_CONTEXT>
+05:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 06:message/user:
     Follow [$deploy](skill://executor-04/deploy/SKILL.md). Read the review and deployment instructions, find...nstallations, then read the instructions from env-04. [hash=4a1e6a02ee134811]
 07:message/user:

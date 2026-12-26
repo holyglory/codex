@@ -16,6 +16,11 @@ fn background_continue_leaves_terminal_untouched_until_foregrounded() -> Result<
     background_continue("fg")
 }
 
+#[test]
+fn suspended_tui_allows_usage_publisher_to_finish_and_release_snapshot_lock() -> Result<()> {
+    background_continue("publish")
+}
+
 // On Linux, TIOCNOTTY lets the session leader detach the job while the PTY stays open.
 #[cfg(target_os = "linux")]
 #[test]
@@ -26,11 +31,18 @@ fn background_continue_exits_quietly_when_the_terminal_is_detached() -> Result<(
 fn background_continue(handoff: &str) -> Result<()> {
     // Act as the shell to control when the job gets the terminal back.
     let shell = r#"
-import fcntl, os, signal, sys, termios
+import fcntl, json, os, signal, sys, termios, time
+from pathlib import Path
 
 os.setsid()
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+publishing = sys.argv[1] == "publish"
+if publishing:
+    usage = Path(os.environ["CODEX_HOME"]) / "usage-v2"
+    usage.mkdir(mode=0o700)
+    snapshot = (usage / ".snapshot.lock").open("xb")
+    fcntl.flock(snapshot, fcntl.LOCK_EX)
 job = os.fork()
 if job == 0:
     os.setpgid(0, 0)
@@ -43,12 +55,58 @@ if job == 0:
 
 try:
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+    if publishing:
+        # Wait for the embedded server to capture startup events. Block the
+        # first publisher in its journal read, already holding the snapshot lock.
+        signal.sigwait({signal.SIGUSR1})
+        signal.signal(signal.SIGALRM, lambda *_: sys.exit("usage publisher stalled"))
+        signal.alarm(15)
+        writer = (usage / "events.lock").open("r+b")
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        journal = (usage / "events.jsonl").open("r+b")
+        fcntl.flock(journal, fcntl.LOCK_EX)
+        fcntl.flock(snapshot, fcntl.LOCK_UN)
+        while True:
+            time.sleep(0.01)
+            try:
+                fcntl.flock(snapshot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                break
+            fcntl.flock(snapshot, fcntl.LOCK_UN)
+        os.write(1, b"<publishing>")
     _, status = os.waitpid(job, os.WUNTRACED)
     assert os.WIFSTOPPED(status), status
     os.tcsetpgrp(0, os.getpgrp())
+    publisher = None
+    if publishing:
+        assert os.WSTOPSIG(status) == signal.SIGTSTP, status
+        if sys.platform == "linux":
+            # The publisher can be a child of any thread in the embedded server.
+            for children in Path(f"/proc/{job}/task").glob("*/children"):
+                for pid in children.read_text().split():
+                    proc = Path(f"/proc/{pid}")
+                    try:
+                        args = (proc / "cmdline").read_bytes().split(b"\0")
+                    except FileNotFoundError:
+                        continue
+                    if args[1:3] == [b"--codex-internal-usage-worker", b"publisher"]:
+                        publisher = proc
+            assert publisher is not None, "missing publisher for the suspended job"
+        # No SIGCONT until the worker has published real events and another
+        # writer can acquire the same lock. An abandoned lock alone fails.
+        journal.close()
+        fcntl.flock(snapshot, fcntl.LOCK_EX)
+        assert json.loads((usage / "manifest.json").read_bytes())["watermark"] > 0
+        snapshot.close()
+        writer.close()
     shell_modes = termios.tcgetattr(0)
     os.write(1, b"<bg>")
     os.killpg(job, signal.SIGCONT)
+    if publishing:
+        # The resumed owner must reap the original worker, including its zombie.
+        while publisher is not None and publisher.exists():
+            time.sleep(0.01)
+        signal.alarm(0)
     signal.sigwait({signal.SIGUSR1})
     assert os.waitpid(job, os.WUNTRACED | os.WNOHANG) == (0, 0), "job stopped or exited"
     assert termios.tcgetattr(0) == shell_modes, "bg changed the shell's terminal modes"
@@ -104,13 +162,18 @@ finally:
     terminal.wait_for_screen(" · Ready")?;
     terminal.write_input(b"/status")?;
     terminal.wait_for_screen("show current session configuration")?;
+    let shell_pid = terminal.child.id().try_into()?;
+    if handoff == "publish" {
+        // SAFETY: the shell is our own unreaped child.
+        ensure!(unsafe { libc::kill(shell_pid, libc::SIGUSR1) } == 0);
+        terminal.wait_for_screen("<publishing>")?;
+    }
     let before_suspend = terminal.output.len();
     // Use the Ctrl-Z encoding of the keyboard protocol negotiated by this PTY.
     terminal.write_input(b"\x1b[122;5u")?;
     terminal.wait_for_screen("<bg>")?;
     // Observe the background interval before allowing the shell to hand off the terminal.
     terminal.read_output(Duration::from_millis(/*millis*/ 200))?;
-    let shell_pid = terminal.child.id().try_into()?;
     // SAFETY: the shell is our own unreaped child.
     ensure!(unsafe { libc::kill(shell_pid, libc::SIGUSR1) } == 0);
     let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -139,8 +202,9 @@ finally:
             "job control stalled, output since Ctrl-Z: {output:?}"
         );
     }
+    let resumed = if handoff == "detach" { "detach" } else { "fg" };
     ensure!(
-        contains_bytes(&terminal.output, format!("<bg><{handoff}>").as_bytes()),
+        contains_bytes(&terminal.output, format!("<bg><{resumed}>").as_bytes()),
         "TUI wrote to the background terminal"
     );
     Ok(())

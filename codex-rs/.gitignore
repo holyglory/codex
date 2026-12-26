@@ -1,2 +1,3 @@
-/target/
+# Build output can be a symlink to the bulk build volume.
+/target
 /target-*/

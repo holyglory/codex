@@ -308,6 +308,8 @@ mod tools_namespace_budget;
 #[path = "scenarios_skill_catalog_dedup.rs"]
 mod skill_catalog_dedup;
 
+#[path = "scenarios_executor_skill_fixture.rs"]
+mod executor_skill_fixture;
 #[path = "scenarios_frozen_cloud_skills.rs"]
 mod frozen_cloud_skills;
 
@@ -711,6 +713,23 @@ async fn additional_context_tool_outputs(tool_outputs: bool) -> Result<()> {
     }
     let requests = mock.requests();
     assert_eq!(requests.len(), 4);
+    for request in &requests {
+        let users = request.message_input_texts("user");
+        let boundary = users
+            .first()
+            .expect("runtime boundary precedes context entries");
+        assert!(
+            boundary.starts_with("<usage_work_boundary>")
+                && boundary.ends_with("</usage_work_boundary>")
+        );
+        assert_eq!(
+            users
+                .iter()
+                .filter(|text| text.starts_with("<usage_work_boundary>"))
+                .count(),
+            1
+        );
+    }
     if tool_outputs {
         assert_eq!(
             requests
@@ -719,7 +738,7 @@ async fn additional_context_tool_outputs(tool_outputs: bool) -> Result<()> {
                 .collect::<Vec<_>>(),
             vec![1, 2, 2, 3]
         );
-        assert_eq!(requests[3].message_input_texts("user").len(), 4);
+        assert_eq!(requests[3].message_input_texts("user").len(), 5);
         let input = requests[0].input();
         let context_index = input
             .iter()
@@ -727,7 +746,7 @@ async fn additional_context_tool_outputs(tool_outputs: bool) -> Result<()> {
             .expect("context output");
         let user_index = input
             .iter()
-            .position(|item| item["role"] == "user")
+            .rposition(|item| item["role"] == "user")
             .expect("user message");
         assert!(context_index < user_index);
     } else {
@@ -741,7 +760,7 @@ async fn additional_context_tool_outputs(tool_outputs: bool) -> Result<()> {
                 .iter()
                 .map(|request| request.message_input_texts("user").len())
                 .collect::<Vec<_>>(),
-            vec![2, 3, 4, 6]
+            vec![3, 4, 5, 7]
         );
     }
     insta::assert_snapshot!(
@@ -1056,31 +1075,33 @@ async fn persistent_cost_budget_includes_native_workers_and_renews() -> Result<(
     03:message/developer:
         <MULTI_AGENT_MODE>
     04:message/user:
+        <USAGE_WORK_BOUNDARY>
+    05:message/user:
         Wait a minute, delegate the report check, then wait until twelve hours have elapsed.
-    05:message/developer[2]:
+    06:message/developer[2]:
         [01] <current_time_reminder>It is 2026-06-17 17:34:15 UTC.</current_time_reminder>
         [02] <budget_reminder>100000.000 cost units remaining in budget.</budget_reminder>
     -- request 2 (turn) --
-    06:function_call/clock.sleep:{"duration_ms":60000}
-    07:function_call_output:Wall time: <DURATION> seconds
+    07:function_call/clock.sleep:{"duration_ms":60000}
+    08:function_call_output:Wall time: <DURATION> seconds
         Sleep completed.
-    08:message/developer[2]:
+    09:message/developer[2]:
         [01] <current_time_reminder>It is 2026-06-17 17:35:15 UTC.</current_time_reminder>
         [02] <budget_reminder>99968.000 cost units remaining in budget.</budget_reminder>
     -- request 3 (turn) --
-    09:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check the report.","task_name":"worker"}
-    10:function_call/collaboration.wait_agent:{}
-    11:function_call_output:{"task_name":"/root/worker"}
-    12:function_call_output:{"message":"Wait completed.","timed_out":false}
-    13:agent_message
-    14:message/developer[2]:
+    10:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check the report.","task_name":"worker"}
+    11:function_call/collaboration.wait_agent:{}
+    12:function_call_output:{"task_name":"/root/worker"}
+    13:function_call_output:{"message":"Wait completed.","timed_out":false}
+    14:agent_message
+    15:message/developer[2]:
         [01] <current_time_reminder>It is 2026-06-17 17:36:15 UTC.</current_time_reminder>
         [02] <budget_reminder>99920.500 cost units remaining in budget.</budget_reminder>
     -- request 4 (turn) --
-    15:function_call/clock.sleep:{"duration_ms":43080000}
-    16:function_call_output:Wall time: <DURATION> seconds
+    16:function_call/clock.sleep:{"duration_ms":43080000}
+    17:function_call_output:Wall time: <DURATION> seconds
         Sleep completed.
-    17:message/developer[2]:
+    18:message/developer[2]:
         [01] <current_time_reminder>It is 2026-06-18 05:34:15 UTC.</current_time_reminder>
         [02] <budget_reminder>100000.000 cost units remaining in budget.</budget_reminder>
 
@@ -2764,9 +2785,7 @@ async fn skill_read_recovers_omitted_installation_and_reads_selected_environment
         SkillProviders::new()
             .with_cloud_provider(Arc::new(InstallationSkills(catalog)))
             .with_executor_provider(Arc::new(
-                ExecutorSkillProvider::new_with_restriction_product(
-                    /*restriction_product*/ None,
-                ),
+                executor_skill_fixture::FixtureExecutorSkills::new(&["skill://executor-04/deploy"]),
             )),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
@@ -5193,10 +5212,11 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     let over_budget = matches!(suffix, LiveSuffix::OverBudgetRetainedTool);
     let framed = matches!(suffix, LiveSuffix::FramedUser);
     let user_input = matches!(suffix, LiveSuffix::User | LiveSuffix::FramedUser);
+    let tool_output_marker = "ASYNC_LIVE_SUFFIX_TOOL_OUTPUT";
     let retained_output = if over_budget {
-        format!("delegated work {}", "x ".repeat(12_000))
+        format!("{tool_output_marker} {}", "x ".repeat(12_000))
     } else {
-        "delegated work".to_string()
+        tool_output_marker.to_string()
     };
     let (release_background, background_gate) = oneshot::channel();
     let (release_foreground, foreground_gate) = oneshot::channel();
@@ -5516,7 +5536,7 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
             )
         );
     } else {
-        let tool = position("delegated work");
+        let tool = position(tool_output_marker);
         if matches!(
             suffix,
             LiveSuffix::RetainedTool | LiveSuffix::OverBudgetRetainedTool
@@ -5910,10 +5930,7 @@ async fn async_compaction_reuses_pending_work(
     const BACKGROUND_TOKENS: i64 = 3_001;
 
     skip_if_no_network!(Ok(()));
-    let over_budget = match outcome {
-        PendingCompactionOutcome::SuccessOverBudget => true,
-        _ => false,
-    };
+    let over_budget = matches!(outcome, PendingCompactionOutcome::SuccessOverBudget);
     let retained_output = format!("LATE_OUTPUT {}", "x ".repeat(12_000));
     let manual = matches!(trigger, CompactionTrigger::Manual);
     let before_input = outcome == PendingCompactionOutcome::InterruptedBeforeInput;

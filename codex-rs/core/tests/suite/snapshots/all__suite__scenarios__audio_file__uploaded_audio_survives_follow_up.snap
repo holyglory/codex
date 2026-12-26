@@ -1,6 +1,6 @@
 ---
 source: core/tests/suite/scenarios_audio_file_tests.rs
-assertion_line: 402
+assertion_line: 425
 expression: "context_snapshot::format_request_history_snapshot(\"The combined audio limit starts a new window. The newest recording survives follow-up and resume.\",\n&requests, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
 ---
 Scenario: The combined audio limit starts a new window. The newest recording survives follow-up and resume.
@@ -16,8 +16,9 @@ Scenario: The combined audio limit starts a new window. The newest recording sur
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user[2]:
     [01] Listen to the earlier recording.
     [02] <input_audio:file_id>
@@ -33,8 +34,9 @@ Scenario: The combined audio limit starts a new window. The newest recording sur
         - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Listen to the earlier recording.
 04:message/assistant:

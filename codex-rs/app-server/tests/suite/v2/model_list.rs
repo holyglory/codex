@@ -300,12 +300,13 @@ async fn https_gateway_picker_ids(response: ResponseTemplate) -> Result<Vec<Stri
     let home = TempDir::new()?;
     let gateway = MockServer::start().await;
     let (origin, ca, _tls) = https_mock_server(home.path(), &gateway).await?;
+    let expected_client_version = env!("CARGO_PKG_VERSION")
+        .split(['-', '+'])
+        .next()
+        .expect("package version has a numeric core");
     Mock::given(method("GET"))
         .and(path("/v1/models"))
-        .and(query_param(
-            "client_version",
-            codex_models_manager::client_version_to_whole(),
-        ))
+        .and(query_param("client_version", expected_client_version))
         .and(header("authorization", "Bearer gateway-test-key"))
         .respond_with(response)
         .expect(1..)

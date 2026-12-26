@@ -56,11 +56,21 @@ type Reply = oneshot::Sender<Option<Snapshot>>;
 
 type Write = (AppsDiscoveryRevision, Arc<Snapshot>);
 
+struct PendingCatalogRead {
+    result: oneshot::Receiver<Option<Snapshot>>,
+    started: oneshot::Sender<()>,
+}
+
+struct PrefetchedCatalog {
+    reply: Reply,
+    started: oneshot::Receiver<()>,
+}
+
 struct Host {
     // The fixture starts one connection at a time.
-    pending: Mutex<Option<oneshot::Receiver<Option<Snapshot>>>>,
+    pending: Mutex<Option<PendingCatalogRead>>,
     revision: Arc<AtomicU8>,
-    reads: mpsc::UnboundedSender<Reply>,
+    reads: mpsc::UnboundedSender<PrefetchedCatalog>,
     writes: mpsc::UnboundedSender<Write>,
 }
 
@@ -73,8 +83,14 @@ impl AppsCatalogPersistence<ToolInfo> for Host {
     ) {
         assert!(mcp.is_some());
         let (reply, result) = oneshot::channel();
-        *self.pending.lock().expect("prefetch lock") = Some(result);
-        self.reads.send(reply).expect("fixture receives prefetch");
+        let (read_started, started) = oneshot::channel();
+        *self.pending.lock().expect("prefetch lock") = Some(PendingCatalogRead {
+            result,
+            started: read_started,
+        });
+        self.reads
+            .send(PrefetchedCatalog { reply, started })
+            .expect("fixture receives prefetch");
     }
 
     fn load<'a>(
@@ -83,8 +99,12 @@ impl AppsCatalogPersistence<ToolInfo> for Host {
         _: Option<&'a AppsMcpConfig>,
         _: AppsDiscoveryRevision,
     ) -> AppsCatalogLoad<'a, ToolInfo> {
-        let result = self.pending.lock().expect("prefetch lock").take();
-        Box::pin(async move { result?.await.ok()? })
+        let pending = self.pending.lock().expect("prefetch lock").take();
+        Box::pin(async move {
+            let PendingCatalogRead { result, started } = pending?;
+            let _ = started.send(());
+            result.await.ok()?
+        })
     }
 
     fn discovery_revision(
@@ -119,7 +139,7 @@ struct Fixture {
     mcp: MockServer,
     startup: AppsTestServerStartupControl,
     revision: Arc<AtomicU8>,
-    reads: mpsc::UnboundedReceiver<Reply>,
+    reads: mpsc::UnboundedReceiver<PrefetchedCatalog>,
     writes: mpsc::UnboundedReceiver<Write>,
 }
 
@@ -152,7 +172,7 @@ impl Fixture {
             .with_apps_tools_cache(CodexAppsToolsCache::with_persistence(host))
             .build_with_auto_env(&responses)
             .await?;
-        let reply = timeout(TIMEOUT, reads.recv())
+        let PrefetchedCatalog { reply, .. } = timeout(TIMEOUT, reads.recv())
             .await?
             .context("seed prefetch")?;
         reply.send(None).expect("seed cache miss");
@@ -178,17 +198,17 @@ impl Fixture {
         Ok(())
     }
 
-    async fn peer(&mut self) -> Result<(Arc<CodexThread>, Reply)> {
+    async fn peer(&mut self) -> Result<(Arc<CodexThread>, PrefetchedCatalog)> {
         let thread = self
             .seed
             .thread_manager
             .start_thread(self.seed.start_thread_options().await)
             .await?
             .thread;
-        let reply = timeout(TIMEOUT, self.reads.recv())
+        let prefetch = timeout(TIMEOUT, self.reads.recv())
             .await?
             .context("peer prefetch")?;
-        Ok((thread, reply))
+        Ok((thread, prefetch))
     }
 }
 
@@ -215,7 +235,7 @@ async fn cache_first_advertises_tools_while_execution_waits_for_live_startup() -
     skip_if_no_network!(Ok(()));
     let mut fixture = Fixture::new().await?;
     let release = fixture.startup.hold_next_successful_initialize();
-    let (peer, reply) = fixture.peer().await?;
+    let (peer, PrefetchedCatalog { reply, .. }) = fixture.peer().await?;
     reply
         .send(Some(fixture.saved.as_ref().clone()))
         .expect("pending cache read");
@@ -282,7 +302,7 @@ async fn failed_startup_waits_for_the_connections_cache_read(cached: Cached) -> 
     skip_if_no_network!(Ok(()));
     let mut fixture = Fixture::new().await?;
     fixture.startup.fail_next_initialize_attempts(usize::MAX);
-    let (peer, reply) = fixture.peer().await?;
+    let (peer, PrefetchedCatalog { reply, .. }) = fixture.peer().await?;
     assert!(
         wait_for_mcp_server(&peer, CODEX_APPS_MCP_SERVER_NAME)
             .await
@@ -330,7 +350,7 @@ async fn live_first_releases_pending_read_and_stores_each_listing_with_its_captu
             .fail_next_initialize_attempts(/*attempts*/ 1);
     }
     let release = fixture.startup.hold_next_successful_initialize();
-    let (peer, mut reply) = fixture.peer().await?;
+    let (peer, PrefetchedCatalog { mut reply, started }) = fixture.peer().await?;
     if reconnect {
         assert!(
             wait_for_mcp_server(&peer, CODEX_APPS_MCP_SERVER_NAME)
@@ -340,6 +360,13 @@ async fn live_first_releases_pending_read_and_stores_each_listing_with_its_captu
     }
     let response = mount_sse_once(&fixture.responses, responses::sse_completed("done")).await;
     start_turn(&peer).await?;
+    // Wait until the turn joins the pending read at revision 1. Advancing the
+    // revision before that point would discard the old read without awaiting it.
+    timeout(TIMEOUT, started)
+        .await
+        .context("turn should reach the pending catalog read")?
+        .context("catalog read should start before live publication")?;
+    assert!(response.requests().is_empty());
     // The startup listing sees revision 2 even though the prefetch began at 1.
     fixture.revision.store(2, Ordering::SeqCst);
     release.send(())?;

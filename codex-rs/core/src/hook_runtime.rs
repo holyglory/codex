@@ -240,14 +240,14 @@ pub(crate) async fn run_pre_tool_use_hooks(
     );
     let tool_target_is_remote =
         tool_target_is_remote(&step_context.environments, target_environments, is_patch);
-    let request = PreToolUseRequest {
+    let mut request = PreToolUseRequest {
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
         subagent: thread_spawn_subagent_hook_context(sess, turn_context),
         cwd: tool_hook_cwd(&step_context.environments, turn_context),
         tool_cwd: tool_cwd.filter(|_| tool_target_is_remote != Some(true)),
         tool_target_is_remote,
-        transcript_path: sess.hook_transcript_path().await,
+        transcript_path: None,
         model: step_context.settings.model_info.slug.clone(),
         permission_mode: hook_permission_mode(step_context.settings.approval_policy()),
         tool_name: tool_name.name().to_string(),
@@ -258,6 +258,12 @@ pub(crate) async fn run_pre_tool_use_hooks(
         review_only: context_policy == PreToolUseContextPolicy::RecordedReview,
     };
     let preview_runs = hooks.preview_pre_tool_use(&request);
+    // Preview and execution select from the same handlers by name and review
+    // policy. Preparing a transcript takes the live writer lock and can wait
+    // for SQLite, even for a read of an already frozen usage report page.
+    if !preview_runs.is_empty() {
+        request.transcript_path = sess.hook_transcript_path().await;
+    }
     emit_hook_started_events(sess, turn_context, preview_runs).await;
 
     let PreToolUseOutcome {
@@ -388,7 +394,7 @@ pub(crate) async fn run_post_tool_use_hooks(
     );
     let tool_target_is_remote =
         tool_target_is_remote(&step_context.environments, target_environments, is_patch);
-    let request = PostToolUseRequest {
+    let mut request = PostToolUseRequest {
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
         subagent: thread_spawn_subagent_hook_context(sess, turn_context),
@@ -397,7 +403,7 @@ pub(crate) async fn run_post_tool_use_hooks(
             .tool_cwd
             .filter(|_| tool_target_is_remote != Some(true)),
         tool_target_is_remote,
-        transcript_path: sess.hook_transcript_path().await,
+        transcript_path: None,
         model: step_context.settings.model_info.slug.clone(),
         permission_mode: hook_permission_mode(step_context.settings.approval_policy()),
         tool_name: payload.tool_name.name().to_string(),
@@ -408,6 +414,9 @@ pub(crate) async fn run_post_tool_use_hooks(
         tool_response: payload.tool_response,
     };
     let preview_runs = hooks.preview_post_tool_use(&request);
+    if !preview_runs.is_empty() {
+        request.transcript_path = sess.hook_transcript_path().await;
+    }
     emit_hook_started_events(sess, turn_context, preview_runs).await;
 
     let outcome = hooks.run_post_tool_use(request).await;

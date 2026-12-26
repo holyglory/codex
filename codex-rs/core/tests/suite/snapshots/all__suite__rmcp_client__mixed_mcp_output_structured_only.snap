@@ -19,8 +19,9 @@ Scenario: Direct MCP page comparison with JSON, before and after images, text, a
     <MULTI_AGENT_ROLE>
 03:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
+04:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 05:message/user:
     Compare the two versions of the page.
 -- request 2 (turn; Tool result) --

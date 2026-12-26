@@ -32,6 +32,12 @@ fn canonicalize_native(path: impl AsRef<Path>) -> Option<PathBuf> {
 
 /// Identifies a checkout without executing Git or trusting unchecked administrative links.
 pub fn repository_identity(cwd: &Path) -> Option<RepositoryIdentity> {
+    repository_and_checkout(cwd).map(|(repo, _)| repo)
+}
+
+/// Return the shared repository identity and the validated Git directory
+/// specific to this checkout. Linked worktrees keep that directory across moves.
+pub fn repository_and_checkout(cwd: &Path) -> Option<(RepositoryIdentity, AbsolutePathBuf)> {
     let canonical_cwd = canonicalize_native(cwd)?;
     if !canonical_cwd.is_dir() {
         return None;
@@ -48,8 +54,9 @@ pub fn repository_identity(cwd: &Path) -> Option<RepositoryIdentity> {
         return None;
     }
 
-    let common_dir = if entry_type.is_dir() {
-        canonicalize_native(&git_entry)?
+    let (common_dir, checkout_dir) = if entry_type.is_dir() {
+        let git_dir = canonicalize_native(&git_entry)?;
+        (git_dir.clone(), git_dir)
     } else if entry_type.is_file() {
         let git_dir = read_git_path(&git_entry, &checkout_root, "gitdir:")?;
         if !git_dir.is_dir() {
@@ -67,7 +74,7 @@ pub fn repository_identity(cwd: &Path) -> Option<RepositoryIdentity> {
         if backlink != canonicalize_native(&git_entry)? {
             return None;
         }
-        common_dir
+        (common_dir, git_dir)
     } else {
         return None;
     };
@@ -82,11 +89,15 @@ pub fn repository_identity(cwd: &Path) -> Option<RepositoryIdentity> {
         return None;
     }
 
-    Some(RepositoryIdentity {
+    let repository = RepositoryIdentity {
         common_dir: AbsolutePathBuf::from_absolute_path_checked(common_dir).ok()?,
         relative_cwd,
         primary_root: AbsolutePathBuf::from_absolute_path_checked(primary_root).ok()?,
-    })
+    };
+    Some((
+        repository,
+        AbsolutePathBuf::from_absolute_path_checked(checkout_dir).ok()?,
+    ))
 }
 
 /// Returns corresponding existing directories in the current, primary, and linked checkouts.

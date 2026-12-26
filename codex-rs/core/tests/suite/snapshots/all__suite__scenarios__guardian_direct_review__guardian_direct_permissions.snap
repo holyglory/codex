@@ -16,8 +16,9 @@ Scenario: Live and direct Guardian review receive the same permission request.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         - permissions: Request additional filesystem or network permissions.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Request access to edit files in this directory.
 
@@ -101,8 +102,9 @@ Scenario: Live and direct Guardian review receive the same permission request.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         - permissions: Request additional filesystem or network permissions.
         </tools>
-02:message/user:
-    <ENVIRONMENT_CONTEXT>
+02:message/user[2]:
+    [01] <USAGE_WORK_BOUNDARY>
+    [02] <ENVIRONMENT_CONTEXT>
 03:message/user:
     Request access to edit files in this directory.
 04:function_call/request_permissions:{"permissions":{"file_system":{"write":["."]}},"reason":"Edit the requested file."}

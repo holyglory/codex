@@ -486,7 +486,13 @@ impl ToolOrchestrator {
                     && network_approval_context.is_none()
                     && matches!(
                         initial_approval_source,
-                        Some(ApprovalResolutionSource::User | ApprovalResolutionSource::Hook)
+                        Some(
+                            ApprovalResolutionSource::User
+                                | ApprovalResolutionSource::Hook
+                                | ApprovalResolutionSource::SessionCache
+                                | ApprovalResolutionSource::Preapproved
+                                | ApprovalResolutionSource::Policy
+                        )
                     );
                 if !reuse_approval {
                     let approval_ctx = ApprovalContext {
