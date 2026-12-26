@@ -484,7 +484,10 @@ name = "linux-bazel-acceptance"
 tier = "release"
 timeout_seconds = 27600
 command = [
-    "bash", "scripts/run_isolated_workspace_tests.sh", "--private-tmp-root", "/mnt/build-storage/codex/rebase173-tmp",
+    # Bind only the workspace and system inputs. Copying every host container
+    # mount into each nested sandbox stalls short shell interactions.
+    "bash", "scripts/run_isolated_workspace_tests.sh", "--workspace-mounts", "--private-tmp-root",
+    "/mnt/build-storage/codex/rebase173-tmp",
     "bash", "-ec", '''
 CODEX_COMPAT_RELEASES="$(python3 .github/scripts/resolve_exec_server_releases.py)"
 export CODEX_COMPAT_RELEASES
@@ -501,8 +504,8 @@ CARGO_BUILD_JOBS = "8"
 PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
 PYTHONDONTWRITEBYTECODE = "1"
 TARGET = "x86_64-unknown-linux-musl"
-CODEX_NATIVE_RELEASE_DIR = "codex-rs/target/stable177-3-m16-native"
-CODEX_RELEASE_REMINDER_PROOF = "codex-rs/target/stable177-3-m16-native/verified/reminder-restart.json"
+CODEX_NATIVE_RELEASE_DIR = "codex-rs/target/stable177-3-m16b-native"
+CODEX_RELEASE_REMINDER_PROOF = "codex-rs/target/stable177-3-m16b-native/verified/reminder-restart.json"
 CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-x64-musl"
 CODEX_MUSL_CACHE = "/mnt/build-storage/codex/rebase177-musl-cache"
 CODEX_MUSL_ZIG = "/mnt/build-storage/codex/state/codex-musl-tools-zig-0.14.0/zig-linux-x86_64-0.14.0/zig"
@@ -515,7 +518,7 @@ name = "compile-native-package"
 tier = "release"
 timeout_seconds = 13200
 resources = [
-    {kind = "directory", id = "codex-rs/target/stable177-3-m16-native", access = "exclusive"},
+    {kind = "directory", id = "codex-rs/target/stable177-3-m16b-native", access = "exclusive"},
 ]
 command = ["bash", "scripts/run_isolated_workspace_tests.sh", "/mnt/build-storage/codex/rebase173-tmp", "bash", "scripts/run_local_musl_release_stage.sh", "compile"]
 
@@ -540,7 +543,7 @@ tier = "release"
 requires = ["verify-native-package", "build-packaged-test-harness"]
 timeout_seconds = 1800
 env = {CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/stable177-3-multi9-packaged-tests", RUSTUP_TOOLCHAIN = "1.99.1", RUSTY_V8_ARCHIVE = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi16-v8-c99d0c0af2-gnu/pair/librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a.gz", RUSTY_V8_SRC_BINDING_PATH = "/mnt/build-storage/projects/codexmulti/artifacts/stable177-3-multi16-v8-c99d0c0af2-gnu/pair/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"}
-command = ["python3", "scripts/local_musl_activation.py", "reminders", "--executable", "codex-rs/target/stable177-3-m16-native/verified/package/bin/codex", "--output", "codex-rs/target/stable177-3-m16-native/verified/reminder-restart.json"]
+command = ["python3", "scripts/local_musl_activation.py", "reminders", "--executable", "codex-rs/target/stable177-3-m16b-native/verified/package/bin/codex", "--output", "codex-rs/target/stable177-3-m16b-native/verified/reminder-restart.json"]
 
 [[test.stable177-3-native-x64.check]]
 name = "seal-native-package"
@@ -548,7 +551,7 @@ tier = "release"
 requires = ["verify-packaged-reminder-restart"]
 timeout_seconds = 180
 command = ["bash", "scripts/run_local_musl_release_stage.sh", "seal"]
-retained_artifacts = [{name = "linux-x64-musl", path = "codex-rs/target/stable177-3-m16-native/sealed", max_bytes = 1073741824}]
+retained_artifacts = [{name = "linux-x64-musl", path = "codex-rs/target/stable177-3-m16b-native/sealed", max_bytes = 1073741824}]
 
 [test.stable177-3-v8-arm]
 timeout_seconds = 14600
@@ -605,7 +608,7 @@ timeout_seconds = 7200
 timeout_seconds = 150
 name = "prepare-owner-handover"
 tier = "release"
-command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/stable177-3-m16-native/sealed", "--plan", "codex-rs/target/stable177-3-m16-local-plan.json"]
+command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/stable177-3-m16b-native/sealed", "--plan", "codex-rs/target/stable177-3-m16-local-plan.json"]
 
 [test.stable177-3-desktop-plan]
 timeout_seconds = 7200
@@ -613,7 +616,7 @@ timeout_seconds = 7200
 timeout_seconds = 150
 name = "prepare-pinned-desktop-recovery"
 tier = "release"
-command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/stable177-3-m16-native/sealed", "--plan", "codex-rs/target/stable177-3-m16-desktop-plan.json", "--repair-desktop"]
+command = ["python3", "scripts/local_musl_activation.py", "prepare", "--sealed", "codex-rs/target/stable177-3-m16b-native/sealed", "--plan", "codex-rs/target/stable177-3-m16-desktop-plan.json", "--repair-desktop"]
 
 [deployment.stable177-3-multi16-local]
 source = ["worktree"]
