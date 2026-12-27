@@ -1,6 +1,5 @@
 //! Share only the lifetime of a verified marker lock. No caller reads a
 //! shared file offset, and the registry itself keeps no descriptor open.
-#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::fs::File;
 #[cfg(unix)]
@@ -15,6 +14,9 @@ use std::sync::Weak;
 use super::Index;
 use super::MAX_PINS;
 use super::PinnedIndex;
+use super::Run;
+use super::blocks::read_markers;
+use crate::review_state::invalid;
 
 const MAX_SHARED_PINS: usize = 2_048;
 pub(super) type Pin = Arc<Marker>;
@@ -46,6 +48,36 @@ impl Drop for Marker {
 // query becomes a lease, count *all* live locks against the tighter limit.
 pub(super) fn share(file: File) -> Option<Pin> {
     admit(file, MAX_SHARED_PINS)
+}
+
+// Use the same bounded readers for the primary runs, the lifetime of a
+// lease, and its lazy supplements. Only verified pins can enter a batch.
+// Losing even the last marker releases the entire batch before fallback.
+pub(super) fn collect<T: Sync>(
+    runs: &[T],
+    pin: impl Fn(&T) -> Option<Pin> + Sync,
+) -> Option<Vec<Pin>> {
+    let mut pins = Vec::with_capacity(runs.len());
+    read_markers(
+        runs,
+        |run| pin(run).ok_or_else(|| invalid("unavailable review marker")),
+        |pin| {
+            pins.push(pin);
+            Ok(())
+        },
+    )
+    .ok()?;
+    Some(pins)
+}
+
+pub(super) fn supplement(root: &Path, source: &str, run: &Run) -> Option<Pin> {
+    let (pin, sources) = run.pin_sources(root)?;
+    (sources == [source]).then_some(pin)
+}
+
+pub(super) fn supplements(root: &Path, runs: &BTreeMap<String, Run>) -> Option<Vec<Pin>> {
+    let inputs = runs.iter().collect::<Vec<_>>();
+    collect(&inputs, |(source, run)| supplement(root, source, run))
 }
 
 #[cfg(unix)]
@@ -114,11 +146,9 @@ impl PinnedIndex {
         if count > MAX_PINS.min(budget) {
             return None;
         }
-        let mut pins = Vec::with_capacity(count);
-        for run in index.runs() {
-            crate::read_cancel::check().ok()?;
-            pins.push(admit(run.pin(root)?, budget)?);
-        }
+        let pins = collect(&index.runs().collect::<Vec<_>>(), |run| {
+            admit(run.pin(root)?, budget)
+        })?;
         Some(Self { index, pins })
     }
 }

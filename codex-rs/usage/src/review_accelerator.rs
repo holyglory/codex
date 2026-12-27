@@ -220,9 +220,9 @@ impl Index {
         pins: &mut Vec<Pin>,
     ) -> Option<Vec<Fragment>> {
         let tail = self.prefix.as_ref()?.remaining(root, pages)?;
-        for run in &self.contributions {
-            pins.push(pins::share(run.pin(root)?)?);
-        }
+        pins.extend(pins::collect(&self.contributions, |run| {
+            pins::share(run.pin(root)?)
+        })?);
         Some(tail)
     }
 

@@ -1953,6 +1953,8 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         "alias".into(),
     ];
     let mut ids = requested.clone();
+    assert!(filter.excludes_all(vec![crate::id_hash("alias")]));
+    assert!(!filter.excludes_all(requested.iter().map(|id| crate::id_hash(id)).collect()));
     filter.retain_candidates(&mut ids);
     assert_eq!(ids, ["operation-0", "operation-7"]);
 
@@ -1967,10 +1969,11 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         crate::review_storage::OPERATION_INDEX_COLUMNS,
     )?;
     let mut ids = vec![String::from("operation-7"), "alias".into(), "other".into()];
-    narrow
-        .operation_filter(&root, &appended)
-        .unwrap()
-        .retain_candidates(&mut ids);
+    let updated = narrow.operation_filter(&root, &appended).unwrap();
+    assert!(!updated.excludes_all(vec![crate::id_hash("alias")]));
+    assert!(filter.excludes_all(vec![crate::id_hash("alias")]));
+    updated.retain_candidates(&mut ids);
+    drop(updated);
     assert_eq!(ids, ["operation-7", "alias"]);
 
     // Keep the original selection pinned across an address replacement

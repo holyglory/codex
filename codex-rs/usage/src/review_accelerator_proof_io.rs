@@ -102,8 +102,18 @@ impl super::Selection {
                 .get(thread)
                 .is_none_or(|row| row.records < 200_000)
             || check().is_err()
-            || !CACHE.try_lock().is_ok_and(|mut cache| cache.claim_hints())
         {
+            return Ok(());
+        }
+        // Filters are shared across chats, checkpoint payloads are not.
+        // Start this chat's read-ahead during the record proof and SQL setup
+        // even when an unrelated first request already warmed the filters.
+        let prefix = self
+            .chat_prefixes
+            .get(&crate::review_accelerator::prefix::key(thread))
+            .map(|entry| &entry.run);
+        let cold = CACHE.try_lock().is_ok_and(|mut cache| cache.claim_hints());
+        if !cold && prefix.is_none() {
             return Ok(());
         }
         let record = self.contribution_tail.as_ref().and_then(|tail| {
@@ -125,14 +135,15 @@ impl super::Selection {
                 && proof.covers(cutoff))
             .then_some(proof.parts.as_slice())
         });
-        if record.is_none() && self.operation_proofs.is_empty() {
+        if prefix.is_none() && record.is_none() && self.operation_proofs.is_empty() {
             return Ok(());
         }
         profile.stage("chat_proof_hints", || {
             super::super::warm::hint_chat_proofs(
                 &reader.root,
-                record.unwrap_or_default(),
-                &self.operation_proofs,
+                prefix,
+                record.filter(|_| cold).unwrap_or_default(),
+                if cold { &self.operation_proofs } else { &[] },
             );
             Ok(())
         })

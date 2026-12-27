@@ -13,6 +13,7 @@ use super::Index;
 use super::Pin;
 use super::Run;
 use super::Selection;
+use super::pins;
 use super::storage;
 use super::storage::Writer;
 use crate::Result;
@@ -61,11 +62,6 @@ fn matches(source: &Run, run: &Run) -> bool {
     source.rows == run.rows && source.first == run.first && source.last == run.last
 }
 
-fn pin(root: &Path, source: &str, run: &Run) -> Option<Pin> {
-    let (pin, sources) = run.pin_sources(root)?;
-    (sources == [source]).then_some(pin)
-}
-
 #[derive(Default)]
 pub(super) struct Inputs {
     root: PathBuf,
@@ -100,13 +96,7 @@ impl Selection {
         }
         inputs
             .pins
-            .get_or_init(|| {
-                inputs
-                    .runs
-                    .iter()
-                    .map(|(source, run)| pin(&inputs.root, source, run))
-                    .collect()
-            })
+            .get_or_init(|| pins::supplements(&inputs.root, &inputs.runs))
             .as_ref()?;
         files
             .iter()
@@ -128,7 +118,7 @@ impl Index {
             let id = key(source)?;
             if let Some(run) = old.remove(&id)
                 && matches(source, &run)
-                && pin(writer.root, &source.file, &run).is_some()
+                && pins::supplement(writer.root, &source.file, &run).is_some()
             {
                 self.timelines.insert(id, run);
             } else {

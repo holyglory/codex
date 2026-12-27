@@ -255,7 +255,12 @@ impl Timeline<'_> {
             retry_links,
             detail_count,
         } = scan;
-        let (totals, intervals) = crate::read_cancel::parallel(
+        // The restored operation IDs are immutable. Probe their unresolved
+        // aliases while reading fresh measurements, instead of waiting for
+        // their final row to start the first cold filter read.
+        let missing: Vec<_> = operations.missing.iter().map(|id| crate::id_hash(id)).collect();
+        let checked = missing.len();
+        let (totals, (intervals, excluded)) = crate::read_cancel::parallel(
             db,
             || {
                 profile.stage("packed_measurements", || {
@@ -277,10 +282,26 @@ impl Timeline<'_> {
                 })?;
                 Ok(totals)
             },
-            |_| intervals.finish(),
+            |_| {
+                let excluded = missing.is_empty()
+                    || selected.operation_filter(root, descriptor)
+                        .is_some_and(|filter| filter.excludes_all(missing));
+                Ok((intervals.finish()?, excluded))
+            },
         )?;
+        if !excluded {
+            return Ok(None);
+        }
         let Some((model_without_total, groups)) = profile.stage("packed_statistics", || {
-            operations.finish_tokens(|ids| needs_lookup(root, selected, descriptor, ids))
+            operations.finish_tokens(|ids| {
+                // No removals or replacements are possible. If the suffix
+                // added an alias, recheck all IDs against this same snapshot.
+                if ids.len() == checked {
+                    Ok(false)
+                } else {
+                    needs_lookup(root, selected, descriptor, ids)
+                }
+            })
         })?
         else {
             return Ok(None);

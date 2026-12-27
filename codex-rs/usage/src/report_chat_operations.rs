@@ -146,7 +146,9 @@ pub(super) struct Operations {
     observed: usize,
     response_ids: Ids,
     responses: Vec<Response>,
-    missing: HashSet<String>,
+    // Append-only until model_coverage drains it. The timeline can prove
+    // absence for the initial set while the measurement suffix is read.
+    pub(super) missing: HashSet<String>,
     metrics: usize,
     bytes: usize,
     fallback: bool,

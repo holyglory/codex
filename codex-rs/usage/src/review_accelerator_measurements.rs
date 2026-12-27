@@ -12,6 +12,7 @@ use super::Pin;
 use super::Run;
 use super::Selection;
 use super::maintenance::rows;
+use super::pins;
 use super::storage;
 use super::storage::Writer;
 use crate::Result;
@@ -32,11 +33,6 @@ const COLUMNS: &str = "record_id, observed_at_ms, operation_id, response_id, thr
 // digest) and the projection. A schema change can reuse the original runs.
 fn key(source: &Run) -> Result<String> {
     storage::digest(&(COLUMNS, source))
-}
-
-fn pin(root: &Path, source: &str, run: &Run) -> Option<Pin> {
-    let (pin, sources) = run.pin_sources(root)?;
-    (sources == [source]).then_some(pin)
 }
 
 #[derive(Default)]
@@ -73,13 +69,7 @@ impl Selection {
         }
         inputs
             .pins
-            .get_or_init(|| {
-                inputs
-                    .runs
-                    .iter()
-                    .map(|(source, run)| pin(&inputs.root, source, run))
-                    .collect()
-            })
+            .get_or_init(|| pins::supplements(&inputs.root, &inputs.runs))
             .as_ref()?;
         files
             .iter()
@@ -111,7 +101,7 @@ impl Index {
                 && run.rows <= source.rows
                 && run.first == source.first
                 && run.last == source.last
-                && pin(writer.root, &source.file, &run).is_some()
+                && pins::supplement(writer.root, &source.file, &run).is_some()
             {
                 self.measurements.insert(id, run);
             } else {

@@ -24,6 +24,7 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
     };
     let run = filter("source.parquet", CHAT_OPERATION_BUDGET + CHUNK_BYTES)?;
     let records = filter("records.parquet", CHUNK_BYTES)?;
+    let prefix = filter("prefix.parquet", CHUNK_BYTES + 1)?;
     drop(writer);
 
     // Record requested ranges without making any assumptions about how
@@ -55,8 +56,8 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
             (2 * CHUNK_BYTES, 7),
         ]
     );
-    // Both families share one foreground allowance. The oversized operation
-    // filter must leave space for the record probe, charging both markers.
+    // The operation filter, requested chat payload and record probe share
+    // one foreground allowance, including all three markers.
     let chat = |remaining, after_marker: &mut dyn FnMut()| {
         let mut requested = Vec::new();
         let mut hints = Hints {
@@ -70,16 +71,19 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
                 Ok(())
             },
         };
-        hints.chat_filters(root, Some(&records), std::iter::once(&run));
+        hints.chat_filters(root, Some(&prefix), Some(&records), std::iter::once(&run));
         requested
     };
     let mut expected = vec![(0, MARKER_BYTES)];
     expected.extend(
         (0..CHAT_OPERATION_BUDGET / CHUNK_BYTES).map(|index| (index * CHUNK_BYTES, CHUNK_BYTES)),
     );
-    expected.extend([(0, MARKER_BYTES), (0, 7)]);
+    expected.extend([
+        (0, MARKER_BYTES), (0, CHUNK_BYTES), (CHUNK_BYTES, 1),
+        (0, MARKER_BYTES), (0, 7),
+    ]);
     assert_eq!(
-        chat(CHAT_OPERATION_BUDGET + 2 * MARKER_BYTES + 7, &mut || {}),
+        chat(CHAT_OPERATION_BUDGET + CHUNK_BYTES + 1 + 3 * MARKER_BYTES + 7, &mut || {}),
         expected
     );
     let (started, ready) = std::sync::mpsc::sync_channel(/*bound*/ 0);
@@ -101,7 +105,7 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
     assert!(hints(deadline).is_empty());
     assert_eq!(
         chat(FILTER_BUDGET, &mut || {}),
-        [(0, MARKER_BYTES), (0, CHUNK_BYTES)]
+        [(0, MARKER_BYTES), (0, CHUNK_BYTES), (CHUNK_BYTES, 1), (0, MARKER_BYTES), (0, CHUNK_BYTES)]
     );
     Ok(())
 }

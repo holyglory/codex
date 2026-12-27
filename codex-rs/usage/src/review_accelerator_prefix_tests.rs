@@ -198,7 +198,13 @@ pub(in crate::review_accelerator) fn check_storage(
     extended.partitions.push(fresh);
     assert!(Inputs::prepare(root, &original, &extended, pages).is_none());
     let mut candidate = original.clone();
-    let payload = b"serialized chat reduction";
+    // More than one stripe of immutable ranges, including a short tail.
+    // Distinct contents detect an out-of-order assembly or repeated chunk.
+    let mut payload = vec![0u8; (9 << 20) + 71];
+    for (index, chunk) in payload.chunks_mut(1 << 20).enumerate() {
+        chunk.fill(index as u8);
+    }
+    let payload = payload.as_slice();
     let mut files = [timelines.as_slice(), metrics.as_slice()].concat();
     let run = writer.write_chat_prefix(&mut files, payload)?.unwrap();
     let path = root.join("segments").join(&run.file);

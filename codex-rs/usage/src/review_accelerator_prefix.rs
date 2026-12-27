@@ -5,6 +5,8 @@ use std::collections::BinaryHeap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::path::Path;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -57,7 +59,7 @@ struct Retry {
     backoff_ms: u64,
 }
 
-fn key(thread: &str) -> String {
+pub(super) fn key(thread: &str) -> String {
     blake3::hash(thread.as_bytes()).to_hex().to_string()
 }
 
@@ -152,18 +154,33 @@ impl Selection {
         if sources != files || entry.run.data_bytes() > MAX_BYTES {
             return None;
         }
-        let mut file = File::open(root.join("segments").join(&entry.run.file)).ok()?;
+        // A cold payload can span tens of MiB. Keep several independent
+        // ranges in flight while hashing in file order. Reuse the same
+        // bounded readers and cancellation checks as the block scan.
+        const CHUNK: usize = 1 << 20;
+        let path = root.join("segments").join(&entry.run.file);
         let len = usize::try_from(entry.run.data_bytes()).ok()?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).ok()?;
-        bytes.resize(len, /*value*/ 0);
         let mut checksum = blake3::Hasher::new();
-        for chunk in bytes.chunks_mut(1 << 20) {
-            crate::read_cancel::check().ok()?;
-            file.read_exact(chunk).ok()?;
-            checksum.update(chunk);
-        }
-        if checksum.finalize().to_hex().as_str() != entry.checksum {
+        let offsets = (0..len).step_by(CHUNK).collect::<Vec<_>>();
+        super::read_ordered(
+            &offsets,
+            |&offset, emit| {
+                let mut file = File::open(&path)?;
+                file.seek(SeekFrom::Start(offset as u64))?;
+                let mut chunk = vec![0; CHUNK.min(len - offset)];
+                file.read_exact(&mut chunk)?;
+                emit(chunk)
+            },
+            |chunk| {
+                checksum.update(&chunk);
+                bytes.extend_from_slice(&chunk);
+                Ok(())
+            },
+        )
+        .ok()?;
+        if bytes.len() != len || checksum.finalize().to_hex().as_str() != entry.checksum {
             return None;
         }
         #[cfg(all(test, target_os = "linux"))]

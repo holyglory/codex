@@ -28,7 +28,7 @@ const MAX_CHATS: usize = 16;
 const HINT_BUDGET: u64 = 256 << 20;
 const FILTER_BUDGET: u64 = 128 << 20;
 const CHAT_HINT_TIME: Duration = Duration::from_millis(/*millis*/ 8);
-const CHAT_OPERATION_BUDGET: u64 = 32 << 20;
+const CHAT_OPERATION_BUDGET: u64 = 48 << 20;
 const MAX_CHAT_OPERATION_FILES: usize = 16;
 const SUFFIX_BUDGET: u64 = 32 << 20;
 const MAX_SUFFIX_PARTITIONS: usize = 6;
@@ -59,7 +59,12 @@ pub(crate) fn prefetch_existing(root: &Path, totals: &BTreeMap<String, UsageTota
 
 /// Queue reads in the kernel only. A foreground request cannot spend the
 /// maintenance time budget, wait for a worker or depend on hint success.
-pub(super) fn hint_chat_proofs(root: &Path, records: &[Proof], operations: &[Proof]) {
+pub(super) fn hint_chat_proofs(
+    root: &Path,
+    prefix: Option<&Run>,
+    records: &[Proof],
+    operations: &[Proof],
+) {
     let mut hints = Hints {
         deadline: Instant::now() + CHAT_HINT_TIME,
         remaining: FILTER_BUDGET,
@@ -67,6 +72,7 @@ pub(super) fn hint_chat_proofs(root: &Path, records: &[Proof], operations: &[Pro
     };
     hints.chat_filters(
         root,
+        prefix,
         records.iter().map(|proof| &proof.filter),
         operations.iter().map(|proof| &proof.filter),
     );
@@ -150,15 +156,23 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
     fn chat_filters<'a>(
         &mut self,
         root: &Path,
+        prefix: Option<&Run>,
         records: impl IntoIterator<Item = &'a Run>,
         operations: impl Iterator<Item = &'a Run>,
     ) {
-        // The record probe will start its own reads next. Give the smaller
-        // operation filters an early start without crowding out that probe.
+        // A single foreground deadline and byte budget cover all three
+        // families. The record probe starts its own reads immediately next.
         let operations = operations
             .take(MAX_CHAT_OPERATION_FILES)
             .map(|run| (run, 0..run.data_bytes()));
         self.advise(root, operations, CHAT_OPERATION_BUDGET);
+        if let Some(run) = prefix {
+            self.advise(
+                root,
+                std::iter::once((run, 0..run.data_bytes())),
+                super::prefix::MAX_BYTES,
+            );
+        }
         let records = records.into_iter().map(|run| (run, 0..run.data_bytes()));
         self.advise(root, records, self.remaining);
     }

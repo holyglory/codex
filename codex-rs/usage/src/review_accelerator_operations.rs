@@ -287,6 +287,21 @@ impl Selection {
 }
 
 impl OperationFilter<'_> {
+    /// False positives and incomplete reads both require exact resolution.
+    /// Stop on the first candidate when only a proof of absence is needed.
+    pub(crate) fn excludes_all(&self, mut hashes: Vec<u64>) -> bool {
+        if hashes.iter().any(|hash| self.tail.contains(hash)) {
+            return false;
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        let proofs = self.groups.iter().map(|(proof, _pin)| *proof);
+        let result = ReportProfile::preparation().stage("operation_id_proof", || {
+            Ok(Proof::probe(self.root, proofs, &hashes, |_| None))
+        });
+        matches!(result, Ok(Some(())))
+    }
+
     pub(crate) fn retain_candidates(&self, ids: &mut Vec<String>) {
         let mut hashes = ids.iter().map(|id| id_hash(id)).collect::<Vec<_>>();
         hashes.sort_unstable();
