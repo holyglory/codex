@@ -188,8 +188,17 @@ impl ProjectionSlot {
     pub(crate) fn write(
         self,
         root: &Path,
-        descriptor: ReviewProjectionDescriptor,
+        mut descriptor: ReviewProjectionDescriptor,
     ) -> Result<String> {
+        // All three writers can carry unchanged partitions from a previous
+        // snapshot. Only the Parquet fallback uses partition Bloom words.
+        // Drop them on this publication's owned copy, preserving the exact
+        // live sequence bitmaps used by the global operation index.
+        if descriptor.operation_id_index_file.is_some() {
+            for partition in &mut descriptor.partitions {
+                partition.operation_id_bloom = Vec::new();
+            }
+        }
         let mut encoded = metadata_pages::encode_review(root, descriptor)?;
         encoded.push(b'\n');
         self.check_space(available_space(root)?, encoded.len() as u64)?;

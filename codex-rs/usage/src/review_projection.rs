@@ -56,9 +56,8 @@ pub struct ReviewPartition {
     pub operation_count: u32,
     pub open_operations: u32,
     pub bounds: ReviewIntervalBounds,
-    /// A conservative Bloom filter for operation ids in this partition. An
-    /// empty filter identifies descriptors written before the filter was
-    /// introduced and therefore keeps the lookup conservative.
+    /// Optional pruning hint for the Parquet address lookup. Indexed
+    /// projections leave it empty. An empty filter never excludes a file.
     #[serde(default)]
     pub operation_id_bloom: Vec<u64>,
     /// Exact live first-sequence membership after any row retires. None means
@@ -488,7 +487,11 @@ pub(crate) fn publish_review_projection(
                 operation_count: rows.len() as u32,
                 open_operations: rows.iter().filter(|row| !row.terminal_observed).count() as u32,
                 bounds,
-                operation_id_bloom: operation_bloom(&rows),
+                operation_id_bloom: if operation_index.is_some() {
+                    Vec::new()
+                } else {
+                    operation_bloom(&rows)
+                },
                 // A removed partition may reappear before the journal leaves
                 // its sequence range. Older run addresses must stay retired.
                 operation_sequences: partitions

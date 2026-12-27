@@ -310,6 +310,12 @@ fn mixed_detail_retires_without_losing_live_membership_or_resumed_chat_totals() 
         &connection,
     )
     .expect("rewritten operation lookup");
+    assert!(retained.operation_id_index_file.is_some());
+    assert!(retained.partitions[0].operation_id_bloom.is_empty());
+    assert_eq!(
+        retained.partitions[0].operation_sequences,
+        Some(crate::operation_id_index::live_sequences(&operations))
+    );
     assert_eq!(
         operations
             .iter()

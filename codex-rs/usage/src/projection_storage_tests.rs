@@ -309,8 +309,10 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     for i in 0..16_384 {
         extend(&mut manifest, &mut review, i);
     }
-    // Span multiple reader rotations even at the writer's largest page size.
-    // Distinct Bloom words expose any mix-up between pages and their keys.
+    // The seed's empty exact index does not describe these synthetic rows.
+    // Exercise the non-indexed lookup's distinct Bloom words across multiple
+    // reader rotations even at the writer's largest page size.
+    review.operation_id_index_file = None;
     review.partitions = (0..161)
         .map(|partition| crate::review_projection::ReviewPartition {
             partition,

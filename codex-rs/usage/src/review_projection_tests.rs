@@ -849,13 +849,26 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
         .append_batch(records)
         .expect("real sequence boundary");
     let mut publisher = UsagePublisher::open_at(root).expect("publisher");
-    let first = publisher
+    let mut manifest = publisher
         .publish_batch(JournalReadLimits {
             max_entries: REVIEW_PARTITION_SIZE as usize + 1,
             ..limits()
         })
         .expect("first bounded partition");
-    let first = descriptor(root, &first);
+    let first = descriptor(root, &manifest);
+    assert!(first.operation_id_index_file.is_some());
+    assert!(first.partitions[0].operation_id_bloom.is_empty());
+    // Start the next publication from an older indexed snapshot carrying
+    // both representations. Pin it while appending to a different partition.
+    let mut prior = first.clone();
+    prior.partitions[0].operation_id_bloom = operation_bloom(&all_operations(root, &first));
+    let fixture = "review-projection-with-hints.json";
+    crate::review_storage::write_json(root, fixture, &prior).expect("prior indexed projection");
+    manifest.review_projection_file = Some(fixture.into());
+    ManifestStore::new(root.join("manifest.json"))
+        .save(&manifest)
+        .expect("select prior indexed projection");
+    let pinned = crate::UsageReader::open_at(root).expect("pin prior projection");
     // Subsequent publication must reuse the consolidated index for unchanged
     // partitions, rather than reopening their individual membership fragments.
     let first_membership = root
@@ -896,6 +909,9 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
     let second = descriptor(root, &second);
     assert_eq!(second.partitions.len(), 2);
     assert_eq!(second.partitions[0], first.partitions[0]);
+    assert!(second.partitions[1].operation_id_bloom.is_empty());
+    assert_eq!(descriptor(root, pinned.manifest()), prior);
+    drop(pinned);
     // An unrelated operation body is deliberately unavailable. Membership and
     // id indexes must still make the selected repository usable after restart.
     fs::remove_file(root.join("segments").join(&second.partitions[1].file))
@@ -926,12 +942,24 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
         "not-yet-captured".to_string(),
     ]);
     let connection = crate::duckdb_connection::open_in_memory().expect("connection");
+    // Even valid Bloom words cannot rescue an advertised but broken index.
+    // Omitting the pointer explicitly selects the Parquet fallback instead.
+    prior.operation_id_index_file = Some("missing-index.json".into());
+    assert!(load_review_operations(root, &prior, &requested, &connection).is_err());
+    prior.operation_id_index_file = None;
+    let expected = all_operations(root, &first);
+    assert_eq!(
+        load_review_operations(root, &prior, &requested, &connection)
+            .expect("hinted Parquet lookup"),
+        expected
+    );
     let mut legacy = second.clone();
     legacy.operation_id_index_file = None;
+    // A missing hint must scan the exact Parquet addresses conservatively.
     assert_eq!(
         load_review_operations(root, &legacy, &requested, &connection)
             .expect("optional legacy fallback"),
-        all_operations(root, &first)
+        expected
     );
     for partition in &second.partitions {
         fs::remove_file(root.join("segments").join(&partition.operation_index_file))
@@ -947,7 +975,7 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
         &crate::duckdb_connection::open_in_memory().expect("connection"),
     )
     .expect("indexed canonical operation lookup");
-    assert_eq!(rows, all_operations(root, &first));
+    assert_eq!(rows, expected);
     assert_eq!(
         select_review_files(
             root,
@@ -1008,6 +1036,7 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
     .expect("rebuild every membership");
     previous.review_projection_file = Some(rebuilt.file);
     let renewed = descriptor(root, &previous);
+    check_indexed_routing_pages(root, &previous, &renewed).expect("indexed routing pages");
     // The rebuilt combined file must answer the lookup independently.
     for partition in renewed.partitions.iter().skip(2) {
         fs::remove_file(root.join("segments").join(&partition.membership_file))
@@ -1018,6 +1047,66 @@ fn finite_dimension_selection_and_id_lookup_do_not_open_unrelated_operation_data
         select_review_files(root, &renewed, range, &filter).expect("all membership batches"),
         expected
     );
+}
+
+fn check_indexed_routing_pages(
+    root: &Path,
+    manifest: &UsageManifest,
+    review: &ReviewProjectionDescriptor,
+) -> Result<()> {
+    use crate::metadata_pages;
+
+    let names = |file: &str| -> Result<Vec<String>> {
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&fs::read(segment_path(root, file)?)?)?;
+        Ok(serde_json::from_value(header["metadataPages"][1].take())?)
+    };
+    let file = manifest.review_projection_file.as_deref().unwrap();
+    let before = names(file)?;
+    let mut large = None;
+    for name in &before {
+        let path = root.join(metadata_pages::REVIEW_PAGES).join(name);
+        let page: Vec<ReviewPartition> = serde_json::from_slice(&fs::read(&path)?)?;
+        assert!((1..=64).contains(&page.len()));
+        if page.len() > 16 {
+            large = Some(path);
+        }
+    }
+    let path = large.expect("indexed pages can exceed the Parquet routing limit");
+    assert_eq!(
+        metadata_pages::review_header(root, file)?.0.partitions,
+        review.partitions
+    );
+    // A cached larger page must still reject valid JSON with a changed digest.
+    let bytes = fs::read(&path)?;
+    fs::write(&path, [bytes.as_slice(), b" "].concat())?;
+    assert!(matches!(
+        metadata_pages::review_header(root, file),
+        Err(StorageError::InvalidData(message)) if message == "usage page checksum mismatch"
+    ));
+    fs::write(path, bytes)?;
+
+    // Replacing only the final routing row must preserve earlier page names
+    // and leave both versions readable, including the restored large page.
+    let mut update = review.clone();
+    update.partitions.last_mut().unwrap().open_operations = 0;
+    let replacement = ProjectionSlot::reserve(root, manifest)?.write(root, update.clone())?;
+    let after = names(&replacement)?;
+    let (old_tail, old_prefix) = before.split_last().unwrap();
+    let (new_tail, new_prefix) = after.split_last().unwrap();
+    assert_eq!(new_prefix, old_prefix);
+    assert_ne!(new_tail, old_tail);
+    assert_eq!(
+        metadata_pages::review_header(root, &replacement)?
+            .0
+            .partitions,
+        update.partitions
+    );
+    assert_eq!(
+        metadata_pages::review_header(root, file)?.0.partitions,
+        review.partitions
+    );
+    Ok(())
 }
 
 #[test]

@@ -33,6 +33,7 @@ const PAGED_MANIFEST: u32 = 4;
 const PAGED_REVIEW: u32 = 2;
 const ROWS: usize = 2048;
 const PARTITIONS: usize = 8;
+const INDEXED_PARTITIONS: usize = 32;
 pub(crate) const MANIFEST_PAGES: &str = "manifest-pages";
 pub(crate) const REVIEW_PAGES: &str = "review-pages";
 
@@ -246,7 +247,15 @@ pub(crate) fn encode_review(
     }
     let mut writer = Writer::new(root.join(REVIEW_PAGES));
     writer.push(&review.contribution_fragments, ROWS, |f| &f.file)?;
-    writer.push(&review.partitions, PARTITIONS, |p| &p.file)?;
+    // Indexed snapshots omit partition Bloom words. Group their smaller
+    // rows into fewer reads while retaining the same paging threshold.
+    // The writer still cuts a page at twice its target.
+    let target = if review.operation_id_index_file.is_some() {
+        INDEXED_PARTITIONS
+    } else {
+        PARTITIONS
+    };
+    writer.push(&review.partitions, target, |p| &p.file)?;
     review.partitions.clear();
     review.contribution_fragments.clear();
     review.version = PAGED_REVIEW;
