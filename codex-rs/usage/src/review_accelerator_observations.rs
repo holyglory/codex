@@ -25,8 +25,11 @@ use super::storage::Writer;
 use crate::Result;
 use crate::TimeRange;
 use crate::read_cancel::check;
+use crate::review_state::REVIEW_PARTITION_SIZE;
 use crate::review_state::invalid;
+use crate::review_storage::FOOTER_BUDGET;
 use crate::review_storage::MAX_PARQUET_FILES;
+use crate::review_storage::segment_path;
 
 // A clipped query can use at most one bounded set of primary runs. Charge
 // actual timestamp blocks and their markers, including previously built runs.
@@ -120,11 +123,27 @@ impl Index {
     }
 }
 
-fn pack(path: &Path, source: &Run, sink: &mut ThreadWriter, deadline: Instant) -> Result<()> {
+enum Rows {
+    Indexed(u64),
+    Append { remaining: u64 },
+}
+
+/// Read the same two typed columns for an indexed run and for the bounded
+/// append. Validate every group and the entire row count before accepting it.
+fn visit_times(
+    input: File,
+    expected: Rows,
+    mut visit: impl FnMut(&StringArray, &Int64Array) -> Result<()>,
+) -> Result<u64> {
     let bad_input = || invalid("invalid clustered observation columns");
-    let builder =
-        ParquetRecordBatchReaderBuilder::try_new(File::open(path)?).map_err(|_| bad_input())?;
-    if builder.metadata().file_metadata().num_rows() != source.rows as i64 {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(input).map_err(|_| bad_input())?;
+    let rows =
+        u64::try_from(builder.metadata().file_metadata().num_rows()).map_err(|_| bad_input())?;
+    let valid = match expected {
+        Rows::Indexed(count) => rows == count,
+        Rows::Append { remaining } => (1..=remaining).contains(&rows),
+    };
+    if !valid {
         return Err(bad_input());
     }
     let schema = builder.parquet_schema();
@@ -140,8 +159,10 @@ fn pack(path: &Path, source: &Run, sink: &mut ThreadWriter, deadline: Instant) -
     if columns.len() != 2 {
         return Err(bad_input());
     }
-    let mut declared = source.rows;
+    let mut declared = rows;
+    let mut batch_rows = BATCH_ROWS;
     for group in builder.metadata().row_groups() {
+        check()?;
         declared = declared
             .checked_sub(u64::try_from(group.num_rows()).map_err(|_| bad_input())?)
             .ok_or_else(bad_input)?;
@@ -153,6 +174,14 @@ fn pack(path: &Path, source: &Run, sink: &mut ThreadWriter, deadline: Instant) -
             {
                 return Err(bad_input());
             }
+            if matches!(expected, Rows::Append { .. })
+                && schema.column(index).path().parts() == ["thread_id"]
+            {
+                // A tiny dictionary can repeat its longest label for every
+                // row. Bound the expanded string batch before decoding.
+                let bytes = column.uncompressed_size().max(1);
+                batch_rows = batch_rows.min((MAX_COLUMN_BYTES / bytes) as usize);
+            }
         }
     }
     if declared != 0 {
@@ -161,17 +190,12 @@ fn pack(path: &Path, source: &Run, sink: &mut ThreadWriter, deadline: Instant) -
     let mask = ProjectionMask::leaves(schema, columns);
     let batches = builder
         .with_projection(mask)
-        .with_batch_size(BATCH_ROWS)
+        .with_batch_size(batch_rows)
         .build()
         .map_err(|_| bad_input())?;
-    let mut remaining = source.rows;
-    let mut thread = String::new();
-    let mut times = Vec::new();
+    let mut remaining = rows;
     for batch in batches {
         check()?;
-        if Instant::now() >= deadline {
-            return Err(invalid("observation block maintenance deferred"));
-        }
         let batch = batch.map_err(|_| bad_input())?;
         remaining = remaining
             .checked_sub(batch.num_rows() as u64)
@@ -184,27 +208,43 @@ fn pack(path: &Path, source: &Run, sink: &mut ThreadWriter, deadline: Instant) -
             .column_by_name("observed_at_ms")
             .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
             .ok_or_else(bad_input)?;
-        // A thread can have separate measurement and lifecycle groups.
-        // Preserve duplicates and let the existing directory find every group.
-        for (id, timestamp) in threads.iter().zip(observed.iter()) {
-            let timestamp = timestamp.ok_or_else(bad_input)?;
-            if !(source.first..=source.last).contains(&timestamp) {
-                return Err(bad_input());
-            }
-            let Some(id) = id else { continue };
-            if thread != id {
-                if !times.is_empty() {
-                    sink.append(&thread, &times)?;
-                    times.clear();
-                }
-                id.clone_into(&mut thread);
-            }
-            times.extend_from_slice(&timestamp.to_le_bytes());
-        }
+        visit(threads, observed)?;
     }
     if remaining != 0 {
         return Err(bad_input());
     }
+    Ok(rows)
+}
+
+fn pack(path: &Path, source: &Run, sink: &mut ThreadWriter, deadline: Instant) -> Result<()> {
+    let mut thread = String::new();
+    let mut times = Vec::new();
+    visit_times(
+        File::open(path)?,
+        Rows::Indexed(source.rows),
+        |threads, observed| {
+            if Instant::now() >= deadline {
+                return Err(invalid("observation block maintenance deferred"));
+            }
+            // A thread can have separate measurement and lifecycle groups.
+            // Preserve duplicates and let the existing directory find every group.
+            for (id, timestamp) in threads.iter().zip(observed.iter()) {
+                let timestamp = timestamp
+                    .filter(|at| (source.first..=source.last).contains(at))
+                    .ok_or_else(|| invalid("invalid clustered observation columns"))?;
+                let Some(id) = id else { continue };
+                if thread != id {
+                    if !times.is_empty() {
+                        sink.append(&thread, &times)?;
+                        times.clear();
+                    }
+                    id.clone_into(&mut thread);
+                }
+                times.extend_from_slice(&timestamp.to_le_bytes());
+            }
+            Ok(())
+        },
+    )?;
     if !times.is_empty() {
         sink.append(&thread, &times)?;
     }
@@ -233,6 +273,40 @@ pub(super) fn select(
 }
 
 impl Selection {
+    /// Validate the complete unpruned append, even if a historical window
+    /// selects none of it. Only explicit chat sets have this exact predicate.
+    pub(crate) fn count_tree_append(
+        &self,
+        root: &Path,
+        range: TimeRange,
+        members: &BTreeSet<String>,
+    ) -> Option<u64> {
+        let tail = &self.contribution_tail.as_ref()?.fragments;
+        let mut bytes = FOOTER_BUDGET;
+        let mut remaining = REVIEW_PARTITION_SIZE;
+        let mut matched = 0;
+        for fragment in tail {
+            check().ok()?;
+            let input = File::open(segment_path(root, &fragment.file).ok()?).ok()?;
+            bytes = bytes.checked_sub(input.metadata().ok()?.len())?;
+            let bounds = fragment.min_observed_at_ms..=fragment.max_observed_at_ms;
+            let rows = visit_times(input, Rows::Append { remaining }, |threads, observed| {
+                for (id, time) in threads.iter().zip(observed.iter()) {
+                    let at = time
+                        .filter(|time| bounds.contains(time))
+                        .ok_or_else(|| invalid("invalid append observation time"))?;
+                    if range.contains_millis(at) && id.is_some_and(|id| members.contains(id)) {
+                        matched += 1;
+                    }
+                }
+                Ok(())
+            })
+            .ok()?;
+            remaining -= rows;
+        }
+        Some(matched)
+    }
+
     pub(crate) fn count_observations(
         &self,
         root: &Path,
@@ -244,24 +318,31 @@ impl Selection {
         if runs.len() != self.observation_times.len() {
             return None;
         }
-        let blocks = Blocks::open(root, thread, runs, &self.observation_times)?;
+        let profile = crate::report::ReportProfile::preparation();
+        let blocks = profile
+            .stage("timestamp_pins", || {
+                Ok(Blocks::open(root, thread, runs, &self.observation_times))
+            })
+            .ok()??;
         // Every selected thread needs every intersecting run, even if a
         // separate operation/measurement checkpoint covers part of it.
         let mut total = 0;
-        blocks
-            .visit_scope(members, /*covered*/ 0, |_, block| {
-                let (times, remainder) = block.as_chunks::<8>();
-                if !remainder.is_empty() {
-                    return Err(invalid("invalid observation block"));
-                }
-                for batch in times.chunks(BATCH_ROWS) {
-                    check()?;
-                    total += batch
-                        .iter()
-                        .filter(|time| range.contains_millis(i64::from_le_bytes(**time)))
-                        .count() as u64;
-                }
-                Ok(())
+        profile
+            .stage("timestamp_blocks", || {
+                blocks.visit_scope(members, /*covered*/ 0, |_, block| {
+                    let (times, remainder) = block.as_chunks::<8>();
+                    if !remainder.is_empty() {
+                        return Err(invalid("invalid observation block"));
+                    }
+                    for batch in times.chunks(BATCH_ROWS) {
+                        check()?;
+                        total += batch
+                            .iter()
+                            .filter(|time| range.contains_millis(i64::from_le_bytes(**time)))
+                            .count() as u64;
+                    }
+                    Ok(())
+                })
             })
             .ok()?;
         #[cfg(test)]

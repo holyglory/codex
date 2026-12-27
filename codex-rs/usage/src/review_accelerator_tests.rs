@@ -1864,6 +1864,10 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         PageProofCases::ChatTrees => vec![
             (&live, &recent, &subset, crossing, 1, 4),
             (&live, &recent, &tree, crossing, 1, 8),
+            // A rolling cut selects a published append with no journal.
+            // At a historical cut both append files and journal are pruned.
+            (&published, &recent, &tree, active, 1, 6),
+            (&live, &recent, &tree, clipped, 1, 6),
             (&original, &scoped, &subset, clipped, 1, 3),
             (&original, &scoped, &tree, clipped, 1, 6),
             (&original, &scoped, &tree, hourly, 1, 8),
@@ -1949,6 +1953,25 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             review,
             original.review_from_query(range, filter, &canonical)?
         );
+        if range == active && filter == &tree && original.records.is_empty() {
+            // A bad timestamp bound in the final append must invalidate
+            // the entire count, including earlier already counted files.
+            let mut invalid = selection(&root, scoped, range, filter).unwrap();
+            let tail = &mut invalid.contribution_tail.as_mut().unwrap().fragments;
+            assert!(tail.len() > 1);
+            let last = tail.last_mut().unwrap();
+            last.min_observed_at_ms = last.max_observed_at_ms;
+            let fallback = prepare(Some(invalid))?;
+            assert!(fallback.chat_facets().is_none());
+            assert_eq!(
+                fallback.selected_record_count,
+                canonical.selected_record_count
+            );
+            assert_eq!(
+                original.review_from_query(range, filter, &fallback)?,
+                review
+            );
+        }
         if range == all && filter == &tree {
             // The input binding is still correct, so the speculative read
             // skips thread-1 in both families. Losing just the checkpoint

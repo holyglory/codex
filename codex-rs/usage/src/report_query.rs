@@ -514,7 +514,36 @@ impl ReportQuery {
                 "CREATE {table} selected_classifications AS {classifications}"
             ))
         })?;
-        let predicate = dimension_predicate(filter);
+        // A clipped tree has only one dimension. Keep its exact, bounded
+        // membership in this private database so the sibling can bind the
+        // fresh rows without expanding hundreds of literals per predicate.
+        let clipped_tree = filter.thread_ids.as_ref().filter(|_| {
+            index_candidate
+                && chat_scope.is_some()
+                && clustered.as_ref().is_some_and(|selected| {
+                    selected
+                        .clipped_contribution_sources(&contribution_files)
+                        .is_some()
+                })
+        });
+        let predicate = if let Some(members) = clipped_tree.filter(|ids| ids.len() > 64) {
+            profile.stage("scoped_threads", || {
+                execute("CREATE TABLE selected_chat_threads (thread_id VARCHAR NOT NULL)")?;
+                let mut writer = connection
+                    .appender("selected_chat_threads")
+                    .map_err(query_error)?;
+                for id in members {
+                    check()?;
+                    writer
+                        .append_row(duckdb::params![id])
+                        .map_err(query_error)?;
+                }
+                writer.flush().map_err(query_error)?;
+                Ok("r.thread_id IN (SELECT thread_id FROM selected_chat_threads)".to_owned())
+            })?
+        } else {
+            dimension_predicate(filter)
+        };
         // Identity fields are first-write immutable after a lifecycle accepts
         // them. Push only those fields before latest-state selection; interval
         // predicates stay after latest so an older open state cannot reappear.
@@ -736,12 +765,26 @@ impl ReportQuery {
                         };
                         let attempt =
                             timeline.reduce(reader, worker, selected, descriptor, &files, |tail| {
-                                if tail.is_empty() && contributions.is_empty() {
+                                // The measurement SQL filters by the observed
+                                // thread and time before linking any operations.
+                                // Keep every candidate regardless of work IDs.
+                                if tail.is_empty()
+                                    && (contributions.is_empty()
+                                        || clipped_tree.is_some_and(|members| {
+                                            !contributions.iter().any(|row| {
+                                                range.contains_millis(row.observed_at_ms)
+                                                    && row
+                                                        .thread_id
+                                                        .as_ref()
+                                                        .is_some_and(|id| members.contains(id))
+                                            })
+                                        }))
+                                {
                                     return Ok(None);
                                 }
                                 // Raw append files must pass the count and
                                 // ID budgets before binding the wider rows.
-                                admission.wait()?;
+                                profile.stage("measurement_admission", || admission.wait())?;
                                 let source = clustered_batch(
                                     tail,
                                     /*first_batch*/ true,

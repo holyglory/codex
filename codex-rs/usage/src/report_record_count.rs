@@ -113,14 +113,28 @@ fn projected_count(
     tail: &[ReviewContributionFragment],
 ) -> Option<u64> {
     let scope = super::timeline::Scope::select(reader, filter)?;
-    let fresh = append_count(db, reader, range, filter, tail, WindowPart::Inside)?;
-    if let Some(rows) = selected.count_observations(
-        &reader.root,
-        range,
-        scope.thread,
-        filter.thread_ids.as_ref(),
-        runs,
-    ) {
+    let profile = crate::report::ReportProfile::preparation();
+    let fresh = profile
+        .stage("scoped_append_count", || {
+            Ok(if let Some(members) = &filter.thread_ids {
+                selected.count_tree_append(&reader.root, range, members)
+            } else {
+                append_count(db, reader, range, filter, tail, WindowPart::Inside)
+            })
+        })
+        .ok()??;
+    let indexed = profile
+        .stage("scoped_timestamp_count", || {
+            Ok(selected.count_observations(
+                &reader.root,
+                range,
+                scope.thread,
+                filter.thread_ids.as_ref(),
+                runs,
+            ))
+        })
+        .ok()?;
+    if let Some(rows) = indexed {
         return rows.checked_add(fresh);
     }
     if !selected.can_project_count {
@@ -137,15 +151,18 @@ fn projected_count(
     .ok()?;
     check().ok()?;
     let predicate = super::dimension_predicate(filter);
-    let rows: u64 = db
-        .query_row(
-            &format!(
-                "SELECT count(*) FROM ({source}) AS r
+    let rows: u64 = profile
+        .stage("scoped_parquet_count", || {
+            db.query_row(
+                &format!(
+                    "SELECT count(*) FROM ({source}) AS r
                  WHERE ({predicate}) AND observed_at_ms >= ? AND observed_at_ms < ?"
-            ),
-            duckdb::params![range.start_ms(), range.end_ms()],
-            |row| row.get(0),
-        )
+                ),
+                duckdb::params![range.start_ms(), range.end_ms()],
+                |row| row.get(0),
+            )
+            .map_err(crate::review_storage::query_error)
+        })
         .ok()?;
     rows.checked_add(fresh)
 }
