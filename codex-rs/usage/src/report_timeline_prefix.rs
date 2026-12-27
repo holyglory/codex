@@ -16,10 +16,13 @@ use super::BorrowedOperation;
 use super::GroupCache;
 use super::IntervalAccumulator;
 use super::Operations;
+use super::Prepared;
+use super::READ_AHEAD_BYTES;
 use super::Scan;
 use super::Selection;
 use super::Timeline;
 use super::Totals;
+use super::TreeReads;
 use super::packed_metrics;
 use super::packed_operations;
 use crate::Result;
@@ -60,12 +63,19 @@ impl Reduction {
         timeline: &Timeline<'_>,
         root: &Path,
         selected: &Selection,
+        prepared: Option<Prepared<'_>>,
     ) -> Result<Option<(Scan, Totals, usize)>> {
         // Add all newer operations before resolving any newer metrics.
         // Old measurements may refer to a now changed/missing operation or
         // an ambiguous response. In that case redo both scans in full.
         ReportProfile::preparation().stage("prefix_extend", || {
-            timeline.extend(root, Some(selected), self.timelines, &mut self.rollup)
+            timeline.extend(
+                root,
+                Some(selected),
+                self.timelines,
+                &mut self.rollup,
+                prepared,
+            )
         })?;
         if self.rollup.operations.prefix_invalid() {
             return Ok(None);
@@ -241,7 +251,67 @@ pub(crate) fn build_chat_prefix(
 }
 
 impl Timeline<'_> {
-    pub(super) fn restore(
+    /// Fetch both tree suffixes while checking the saved thread. Until
+    /// restore succeeds the skip counts authorize no omissions.
+    pub(super) fn restore_with_reads<'a>(
+        &'a self,
+        root: &'a Path,
+        selected: &'a Selection,
+        db: &Connection,
+        measurements: &[String],
+    ) -> Result<(Option<Reduction>, Option<TreeReads<'a>>)> {
+        check()?;
+        let restore = || {
+            ReportProfile::preparation().stage("chat_prefix", || {
+                self.restore(root, selected, db, measurements)
+            })
+        };
+        let Some(members) = self.filter.thread_ids.as_ref().filter(|ids| ids.len() > 1) else {
+            return Ok((restore()?, None));
+        };
+        let Some((ops, metrics)) = selected.prefix_hint(self.thread, &self.timelines, measurements)
+        else {
+            return Ok((None, None));
+        };
+        let read = |files: &[String], skip, stage| -> Result<Option<Prepared<'a>>> {
+            let Some(blocks) = selected.blocks(root, self.thread, files) else {
+                return Ok(None);
+            };
+            let rows = ReportProfile::preparation().stage(stage, || {
+                blocks.read_ahead(
+                    Some(members),
+                    skip,
+                    READ_AHEAD_BYTES,
+                    crate::read_cancel::scoped_check(),
+                )
+            })?;
+            Ok(Some(Prepared { blocks, rows }))
+        };
+        let (checkpoint, (operations, measurements)) =
+            crate::read_cancel::parallel(db, restore, |worker| {
+                crate::read_cancel::parallel(
+                    worker,
+                    || read(&self.timelines, ops, "tree_operation_read"),
+                    |_| read(measurements, metrics, "tree_measurement_read"),
+                )
+            })?;
+        let prepared = if checkpoint
+            .as_ref()
+            .is_some_and(|saved| saved.timelines == ops && saved.covered == metrics)
+        {
+            operations
+                .zip(measurements)
+                .map(|(operations, measurements)| TreeReads {
+                    operations,
+                    measurements,
+                })
+        } else {
+            None
+        };
+        Ok((checkpoint, prepared))
+    }
+
+    fn restore(
         &self,
         root: &Path,
         selected: &Selection,

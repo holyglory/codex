@@ -19,6 +19,7 @@ use crate::review_storage::MAX_PARQUET_FILES;
 
 #[path = "review_accelerator_blocks.rs"]
 mod blocks;
+pub(crate) use blocks::Blocks;
 pub(crate) use blocks::MAX_BLOCK_BYTES;
 pub(crate) use blocks::ThreadWriter;
 pub(crate) use blocks::read_ordered;

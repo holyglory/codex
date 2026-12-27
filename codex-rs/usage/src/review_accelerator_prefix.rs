@@ -125,6 +125,20 @@ impl ChatPrefix {
 }
 
 impl Selection {
+    /// Only a hint for bounded speculative reads. The payload, pins,
+    /// classifications and time bounds must still pass the full restore.
+    pub(crate) fn prefix_hint(
+        &self,
+        thread: &str,
+        timelines: &[String],
+        measurements: &[String],
+    ) -> Option<(usize, usize)> {
+        let entry = self.chat_prefixes.get(&key(thread))?;
+        entry
+            .matches(self, thread, timelines, measurements)
+            .then_some((entry.timelines, entry.measurements))
+    }
+
     /// The caller obtained the two typed lists from this selection. Renew
     /// all packed-file pins before accepting a reduction in their place.
     pub(crate) fn chat_prefix(

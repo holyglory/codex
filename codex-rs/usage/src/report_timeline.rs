@@ -22,6 +22,7 @@ use crate::UsageFilter;
 use crate::report_metrics::IntervalAccumulator;
 use crate::report_metrics::IntervalObservation;
 use crate::report_metrics::IntervalReport;
+use crate::review_accelerator::Blocks;
 use crate::review_accelerator::Selection;
 use crate::review_accelerator::is_clustered_file;
 use crate::review_projection::ReviewProjectionDescriptor;
@@ -36,6 +37,16 @@ pub(crate) use prefix::build_chat_prefix;
 // Two independent lanes can retain at most 128 MiB of block payloads in
 // total. Larger scopes fall back to streaming on the original pins.
 const READ_AHEAD_BYTES: usize = 64 << 20;
+
+struct Prepared<'a> {
+    blocks: Blocks<'a>,
+    rows: Option<Vec<Vec<(&'a str, bytes::Bytes)>>>,
+}
+
+struct TreeReads<'a> {
+    operations: Prepared<'a>,
+    measurements: Prepared<'a>,
+}
 
 pub(super) struct Timeline<'a> {
     thread: &'a str,
@@ -196,7 +207,13 @@ impl<'a> Timeline<'a> {
         expected: u64,
     ) -> Result<Scan> {
         let mut rollup = Rollup::new(Operations::new(worker, self.range, expected)?, self.range);
-        self.extend(root, selected, /*covered*/ 0, &mut rollup)?;
+        self.extend(
+            root,
+            selected,
+            /*covered*/ 0,
+            &mut rollup,
+            /*prepared*/ None,
+        )?;
         Ok(rollup.into_scan())
     }
 
@@ -206,12 +223,13 @@ impl<'a> Timeline<'a> {
         selected: Option<&Selection>,
         covered: usize,
         rollup: &mut Rollup,
+        prepared: Option<Prepared<'_>>,
     ) -> Result<()> {
         let (remaining, skip) = self.uncovered(&self.timelines, covered);
-        let (files, timelines) = if let Some(blocks) =
-            selected.and_then(|selected| selected.blocks(root, self.thread, remaining))
-        {
-            let members = self.filter.thread_ids.as_ref();
+        let members = self.filter.thread_ids.as_ref();
+        let prepared = if prepared.is_some() {
+            prepared
+        } else if let Some(blocks) = selected.and_then(|s| s.blocks(root, self.thread, remaining)) {
             let buffered = if let Some(ids) = members.filter(|ids| ids.len() > 1) {
                 crate::report::ReportProfile::preparation().stage("tree_operation_read", || {
                     blocks.read_ahead(
@@ -224,7 +242,15 @@ impl<'a> Timeline<'a> {
             } else {
                 None
             };
-            blocks.visit_prepared(members, skip, buffered, |thread, block| {
+            Some(Prepared {
+                blocks,
+                rows: buffered,
+            })
+        } else {
+            None
+        };
+        let (files, timelines) = if let Some(Prepared { blocks, rows }) = prepared {
+            blocks.visit_prepared(members, skip, rows, |thread, block| {
                 packed_operations::decode(
                     block,
                     thread,
@@ -328,29 +354,45 @@ impl Timeline<'_> {
         // Checkpoints have neither per-hour breakdowns nor every raw link.
         // Revisit each selected measurement when either is required.
         let hourly = crate::report_facets::hourly(self.range, descriptor.complete_from_sequence);
-        let mut checkpoint = if hourly || self.requires_packed_links() {
-            None
+        let (mut checkpoint, ahead) = if hourly || self.requires_packed_links() {
+            (None, None)
         } else {
-            profile.stage("chat_prefix", || self.restore(root, selected, db, clusters))?
+            self.restore_with_reads(root, selected, db, clusters)?
         };
         let expected = reader
             .manifest
             .review_counts
             .get(&format!("thread:{}", self.thread))
             .map_or(0, |c| c.operations);
-        // Probe immutable prefix aliases while reading both the operation
-        // and measurement suffixes. The entire result remains tentative
+        // Probe immutable prefix aliases while extending the checkpoint.
+        // The entire result remains tentative
         // until every selected proof page and tail has been verified.
         let missing = checkpoint
             .as_mut()
             .map(|saved| std::mem::take(&mut saved.aliases))
             .unwrap_or_default();
         let reduce = || {
-            let planned = checkpoint.as_ref().map_or(0, |saved| saved.covered);
+            let mut planned = checkpoint.as_ref().map_or(0, |saved| saved.covered);
+            let ready = if let Some(tree) = ahead
+                && let Some(saved) = checkpoint.take()
+            {
+                let result = profile.stage("packed_operations", || {
+                    saved.extend(self, root, selected, Some(tree.operations))
+                })?;
+                // A late operation can still invalidate a checked payload.
+                // Drop both speculative buffers and pins before a full scan.
+                if result.is_none() {
+                    planned = 0;
+                }
+                result.map(|scan| (scan, tree.measurements))
+            } else {
+                None
+            };
             let prepare = || {
                 profile.stage("packed_operations", || {
                     if let Some(checkpoint) = checkpoint
-                        && let Some(reduction) = checkpoint.extend(self, root, selected)?
+                        && let Some(reduction) =
+                            checkpoint.extend(self, root, selected, /*prepared*/ None)?
                     {
                         return Ok(reduction);
                     }
@@ -362,37 +404,43 @@ impl Timeline<'_> {
                 })
             };
             let (files, skip) = self.uncovered(clusters, planned);
-            let mut blocks = selected.blocks(root, self.thread, files);
-            if blocks.is_none() && !files.is_empty() {
-                return Ok(None);
-            }
             // A direct chat can fetch its measurement suffix while extending
             // the checkpoint. Keep full single-chat scans streaming.
             let members = self.filter.thread_ids.as_ref();
             let tree = members.is_some_and(|ids| ids.len() > 1);
-            let ((scan, mut totals, covered), mut buffered) = if let Some(blocks) = &blocks
-                && (tree || planned != 0)
-            {
-                crate::read_cancel::parallel(db, prepare, |_| {
-                    crate::report::ReportProfile::preparation().stage(
-                        if tree {
-                            "tree_measurement_read"
-                        } else {
-                            "chat_measurement_read"
-                        },
-                        || {
-                            blocks.read_ahead(
-                                members,
-                                skip,
-                                READ_AHEAD_BYTES,
-                                crate::read_cancel::scoped_check(),
+            let ((scan, mut totals, covered), mut blocks, mut buffered) =
+                if let Some((scan, prepared)) = ready {
+                    (scan, Some(prepared.blocks), prepared.rows)
+                } else {
+                    let blocks = selected.blocks(root, self.thread, files);
+                    if blocks.is_none() && !files.is_empty() {
+                        return Ok(None);
+                    }
+                    let (scan, buffered) = if let Some(blocks) = &blocks
+                        && (tree || planned != 0)
+                    {
+                        crate::read_cancel::parallel(db, prepare, |_| {
+                            crate::report::ReportProfile::preparation().stage(
+                                if tree {
+                                    "tree_measurement_read"
+                                } else {
+                                    "chat_measurement_read"
+                                },
+                                || {
+                                    blocks.read_ahead(
+                                        members,
+                                        skip,
+                                        READ_AHEAD_BYTES,
+                                        crate::read_cancel::scoped_check(),
+                                    )
+                                },
                             )
-                        },
-                    )
-                })?
-            } else {
-                (prepare()?, None)
-            };
+                        })?
+                    } else {
+                        (prepare()?, None)
+                    };
+                    (scan, blocks, buffered)
+                };
             let (remaining, skip) = self.uncovered(clusters, covered);
             if hourly {
                 totals.hours = Some(Default::default());

@@ -1921,6 +1921,29 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             review,
             original.review_from_query(range, filter, &canonical)?
         );
+        if range == all && filter == &tree {
+            // The input binding is still correct, so the speculative read
+            // skips thread-1 in both families. Losing just the checkpoint
+            // marker must discard those buffers and scan both threads.
+            let mut lost = selection(&root, scoped, range, filter).unwrap();
+            let metrics = lost.measurement_files(&lost.contributions).unwrap();
+            assert!(lost.prefix_hint("thread-1", &timelines, &metrics).is_some());
+            lost.chat_prefixes
+                .get_mut(&prefix::key("thread-1"))
+                .unwrap()
+                .run
+                .file = "missing.chat".into();
+            let restarted = prepare(Some(lost))?;
+            assert_eq!(restarted.timeline.as_ref().unwrap().reused_measurements, 0);
+            assert_eq!(
+                original.review_from_query(range, filter, &restarted)?,
+                review
+            );
+            assert_eq!(
+                original.summary_from_query(range, filter, &restarted)?,
+                original.summary_from_query(range, filter, &canonical)?
+            );
+        }
         if range == multi_hour {
             assert_eq!(
                 &review["providerTokenHours"].as_array().unwrap()[1..],
