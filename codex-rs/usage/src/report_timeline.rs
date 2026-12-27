@@ -33,6 +33,7 @@ use crate::review_state::ReviewOperationKind;
 mod prefix;
 use prefix::Rollup;
 pub(crate) use prefix::build_chat_prefix;
+pub(crate) use prefix::checkpoint_aliases;
 
 // Two independent lanes can retain at most 128 MiB of block payloads in
 // total. Larger scopes fall back to streaming on the original pins.
@@ -523,9 +524,7 @@ impl Timeline<'_> {
         let checking = !missing.is_empty();
         let (measured, proof) = if checking {
             crate::read_cancel::parallel(db, reduce, |_| {
-                Ok(selected
-                    .operation_filter(root, descriptor)
-                    .filter(|filter| filter.excludes_all(missing)))
+                Ok(selected.checkpoint_filter(root, descriptor, self.thread, missing))
             })?
         } else {
             (reduce()?, None)

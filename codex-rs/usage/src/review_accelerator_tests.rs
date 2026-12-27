@@ -1676,6 +1676,11 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         partition.operation_index_file = format!("fixture-index-{number}.parquet");
         partition.partition = number as u64;
         partition.operation_count = 1;
+        // Keep the original token's uncaptured operation-1 reference as
+        // a real missing alias in the saved thread-1 checkpoint.
+        if cases == PageProofCases::ChatWindows && number == 1 {
+            row.operation_id = "operation-1-source".into();
+        }
         if number == 1 || number == 3 {
             row.kind = crate::review_state::ReviewOperationKind::Tool;
             row.tool = Some("fixture-tool".into());
@@ -2357,21 +2362,28 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     .unwrap();
     assert!(narrow.operations.is_empty());
     let filter = narrow.operation_filter(&root, &header).unwrap();
+    let checkpoint = narrow.chat_prefixes.get(&prefix::key("thread-1"));
+    let alias = crate::id_hash("operation-1");
     let requested = vec![
         String::from("operation-0"),
         "operation-7".into(),
-        "alias".into(),
+        "operation-1".into(),
     ];
     let mut ids = requested.clone();
-    assert!(filter.excludes_all(vec![crate::id_hash("alias")]));
+    assert!(filter.excludes_all(vec![alias], checkpoint));
+    assert!(filter.excludes_all(vec![alias], /*checkpoint*/ None));
     // Exercise a negative lookup that must actually consult the page.
-    let interior = (0..8)
-        .map(|n| crate::id_hash(&format!("operation-{n}")))
+    let interior = expected
+        .iter()
+        .map(|row| crate::id_hash(&row.operation_id))
         .min()
         .unwrap()
         + 1;
-    assert!(filter.excludes_all(vec![interior]));
-    assert!(!filter.excludes_all(requested.iter().map(|id| crate::id_hash(id)).collect()));
+    assert!(filter.excludes_all(vec![interior], checkpoint));
+    assert!(!filter.excludes_all(
+        requested.iter().map(|id| crate::id_hash(id)).collect(),
+        checkpoint
+    ));
     filter.retain_candidates(&mut ids);
     assert_eq!(ids, ["operation-0", "operation-7"]);
 
@@ -2382,16 +2394,20 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     crate::review_storage::write_rows(
         &root,
         &appended.partitions[0].operation_index_file,
-        &[serde_json::json!({"operation_id":"alias","first_sequence":1})],
+        &[serde_json::json!({"operation_id":"operation-1","first_sequence":1})],
         crate::review_storage::OPERATION_INDEX_COLUMNS,
     )?;
-    let mut ids = vec![String::from("operation-7"), "alias".into(), "other".into()];
+    let mut ids = vec![
+        String::from("operation-7"),
+        "operation-1".into(),
+        "other".into(),
+    ];
     let updated = narrow.operation_filter(&root, &appended).unwrap();
-    assert!(!updated.excludes_all(vec![crate::id_hash("alias")]));
-    assert!(filter.excludes_all(vec![crate::id_hash("alias")]));
+    assert!(!updated.excludes_all(vec![alias], checkpoint));
+    assert!(filter.excludes_all(vec![alias], checkpoint));
     updated.retain_candidates(&mut ids);
     drop(updated);
-    assert_eq!(ids, ["operation-7", "alias"]);
+    assert_eq!(ids, ["operation-7", "operation-1"]);
 
     // Keep the original selection pinned across an address replacement
     // and new partitions that have yet to make it into a filter.
@@ -2453,7 +2469,8 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     let mut bytes = fs::read(&data)?;
     bytes[0] ^= 1;
     fs::write(&data, bytes)?;
-    assert!(!filter.excludes_all(vec![interior]));
+    assert!(!filter.excludes_all(vec![interior], checkpoint));
+    assert!(!filter.excludes_all(vec![alias], checkpoint));
     let mut ids = requested.clone();
     filter.retain_candidates(&mut ids);
     assert_eq!(ids, requested);

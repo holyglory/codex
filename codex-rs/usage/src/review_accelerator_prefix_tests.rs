@@ -219,6 +219,7 @@ pub(in crate::review_accelerator) fn check_storage(
         measurements: metrics.len(),
         binding: binding(&selected, thread, &timelines, &metrics).unwrap(),
         checksum: blake3::hash(payload).to_hex().to_string(),
+        alias_checks: None,
         retry: None,
     };
     candidate.chat_prefixes.insert(key(thread), entry);
@@ -274,7 +275,7 @@ pub(in crate::review_accelerator) fn check_storage(
     drop(pin);
     writer.sweep(&original)?;
     assert!(!path.exists());
-    let payload = crate::report_query::build_chat_prefix(
+    let built = crate::report_query::build_chat_prefix(
         root,
         &selected,
         descriptor,
@@ -285,6 +286,7 @@ pub(in crate::review_accelerator) fn check_storage(
         Instant::now() + Duration::from_secs(/*secs*/ 30),
     )?
     .expect("fixture reduction");
+    let payload = built.bytes;
     let run = writer.write_chat_prefix(&mut files, &payload)?.unwrap();
     original.chat_prefixes.insert(
         key(thread),
@@ -294,10 +296,52 @@ pub(in crate::review_accelerator) fn check_storage(
             measurements: metrics.len(),
             binding: binding(&selected, thread, &timelines, &metrics).unwrap(),
             checksum: blake3::hash(&payload).to_hex().to_string(),
+            alias_checks: None,
             retry: None,
         },
     );
     writer.publish(&mut original)?;
+    // Pick up an existing plain checkpoint without replacing it. The next
+    // pass must keep both its identity and the completed attempt unchanged.
+    let mut manifest = crate::ManifestStore::new(root.join("manifest.json")).load()?;
+    manifest.thread_totals.get_mut(thread).unwrap().records = 200_000;
+    let id = key(thread);
+    let prior = original.chat_prefixes[&id].run.file.clone();
+    let deadline = Instant::now() + Duration::from_secs(/*secs*/ 30);
+    original.refresh_chat_prefixes(&mut writer, &manifest, descriptor, pages, deadline)?;
+    let mut original = storage::load(root).unwrap();
+    let current = &original.chat_prefixes[&id];
+    assert_eq!(current.run.file, prior);
+    if report.is_some() {
+        assert_eq!(built.aliases, [crate::id_hash("operation-1")]);
+        let proof = &original.operation_proofs[0];
+        let matches = current.exclusions(&built.aliases).unwrap();
+        assert!(matches(proof));
+        let mut changed = serde_json::to_value(proof)?;
+        changed["pages"][0]["checksum"] = "damaged".into();
+        assert!(!matches(&serde_json::from_value(changed)?));
+        let mut changed = current.clone();
+        changed.binding.clear();
+        assert!(!changed.exclusions(&built.aliases).unwrap()(proof));
+        assert!(!current
+            .exclusions(&[crate::id_hash("operation-7")])
+            .unwrap()(proof));
+        // A live ID in the batch must leave the entire group unapproved.
+        let mut blocked = original.chat_prefixes.clone();
+        let mut batch = aliases::Batch::default();
+        batch.include(
+            &id,
+            blocked.get_mut(&id).unwrap(),
+            vec![crate::id_hash("operation-7")],
+        );
+        batch.finish(root, &original.operation_proofs, &mut blocked, deadline);
+        assert_eq!(blocked[&id].alias_checks, Some(Vec::new()));
+    } else {
+        assert_eq!(current.alias_checks, Some(Vec::new()));
+    }
+    let unchanged = storage::digest(&original)?;
+    original.refresh_chat_prefixes(&mut writer, &manifest, descriptor, pages, deadline)?;
+    assert_eq!(storage::digest(&original)?, unchanged);
     check_late_completion(root, descriptor, pages, writer, original, report)
 }
 
@@ -623,6 +667,14 @@ fn check_late_completion(
     let entry = &advanced.chat_prefixes[&id];
     assert_ne!(&entry.run.file, first);
     assert!(entry.retry.is_none());
+    if report.is_some() {
+        assert!(
+            entry
+                .alias_checks
+                .as_ref()
+                .is_some_and(|checks| !checks.is_empty())
+        );
+    }
     let current = Inputs::prepare(root, &advanced, &after, pages).unwrap();
     let (n, m, _) = current
         .selected

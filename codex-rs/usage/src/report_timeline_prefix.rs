@@ -153,36 +153,13 @@ impl Bounds {
     }
 }
 
-/// Called by the bounded maintenance worker. No part of a failed
-/// checkpoint is published, even when the deadline falls between sections.
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn build_chat_prefix(
+fn checkpoint_database(
     root: &Path,
-    selected: &Selection,
     descriptor: &ReviewProjectionDescriptor,
-    thread: &str,
-    timelines: &[String],
-    measurements: &[String],
-    expected: u64,
-    deadline: Instant,
-) -> Result<Option<Vec<u8>>> {
-    let budget = || {
-        check()?;
-        if Instant::now() >= deadline {
-            return Err(invalid("review checkpoint budget exhausted"));
-        }
-        Ok(())
-    };
-    budget()?;
-    let Some(operations) = selected.blocks(root, thread, timelines) else {
-        return Ok(None);
-    };
-    let Some(metrics) = selected.blocks(root, thread, measurements) else {
-        return Ok(None);
-    };
+) -> Result<(crate::read_cancel::Registration, Connection)> {
     let db =
         crate::duckdb_connection::open_read_in_memory(ReadBudget::Report).map_err(query_error)?;
-    let _registration = crate::read_cancel::register(&db)?;
+    let registration = crate::read_cancel::register(&db)?;
     let inputs = Inputs {
         root,
         connection: &db,
@@ -198,6 +175,57 @@ pub(crate) fn build_chat_prefix(
         "CREATE TEMP TABLE selected_classifications AS {classifications}"
     ))
     .map_err(query_error)?;
+    Ok((registration, db))
+}
+
+pub(crate) struct BuiltPrefix {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) aliases: Vec<u64>,
+}
+
+/// Reuse the ordinary decoder on an already authenticated retained payload.
+/// A read must independently repeat these checks on its own pinned inputs.
+pub(crate) fn checkpoint_aliases(
+    root: &Path,
+    descriptor: &ReviewProjectionDescriptor,
+    thread: &str,
+    bytes: &[u8],
+) -> Result<Option<Vec<u64>>> {
+    let (_registration, db) = checkpoint_database(root, descriptor)?;
+    Ok(
+        decode_prefix(&db, thread, TimeRange::all(), &HashSet::new(), bytes)?
+            .map(|(mut rollup, _)| rollup.operations.take_prefix_aliases()),
+    )
+}
+
+/// Called by the bounded maintenance worker. No part of a failed
+/// checkpoint is published, even when the deadline falls between sections.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn build_chat_prefix(
+    root: &Path,
+    selected: &Selection,
+    descriptor: &ReviewProjectionDescriptor,
+    thread: &str,
+    timelines: &[String],
+    measurements: &[String],
+    expected: u64,
+    deadline: Instant,
+) -> Result<Option<BuiltPrefix>> {
+    let budget = || {
+        check()?;
+        if Instant::now() >= deadline {
+            return Err(invalid("review checkpoint budget exhausted"));
+        }
+        Ok(())
+    };
+    budget()?;
+    let Some(operations) = selected.blocks(root, thread, timelines) else {
+        return Ok(None);
+    };
+    let Some(metrics) = selected.blocks(root, thread, measurements) else {
+        return Ok(None);
+    };
+    let (_registration, db) = checkpoint_database(root, descriptor)?;
     let range = TimeRange::all();
     let mut rollup = Rollup::new(Operations::for_prefix(&db, range, expected)?, range);
     let mut bounds = Bounds {
@@ -247,7 +275,10 @@ pub(crate) fn build_chat_prefix(
     budget()?;
     totals.save_prefix(&mut out)?;
     budget()?;
-    Ok(Some(out))
+    Ok(Some(BuiltPrefix {
+        bytes: out,
+        aliases: rollup.operations.take_prefix_aliases(),
+    }))
 }
 
 impl Timeline<'_> {
@@ -353,7 +384,9 @@ impl Timeline<'_> {
             return Ok(None);
         };
         let profile = ReportProfile::preparation();
-        let restored = profile.stage("prefix_decode", || self.decode_prefix(db, &bytes));
+        let restored = profile.stage("prefix_decode", || {
+            decode_prefix(db, self.thread, self.range, &self.excluded, &bytes)
+        });
         drop(bytes);
         let Ok(Some((mut rollup, totals))) = restored else {
             check()?;
@@ -367,25 +400,31 @@ impl Timeline<'_> {
             covered,
         }))
     }
+}
 
-    fn decode_prefix(&self, db: &Connection, mut input: &[u8]) -> Result<Option<(Rollup, Totals)>> {
-        let (bounds, detail_count, retries): (Bounds, u64, Vec<(RetryKey, Value)>) =
-            checkpoint::take_json(&mut input)?;
-        if retries.len() > 17 || !bounds.accepts(self.range, &self.excluded) {
-            return Ok(None);
-        }
-        let operations = Operations::restore_prefix(db, self.range, &mut input)?;
-        let intervals = IntervalAccumulator::restore_prefix(self.range, &mut input)?;
-        let totals = Totals::restore_prefix(&mut input, self.thread)?;
-        if !input.is_empty() {
-            return Err(invalid("trailing data in review checkpoint"));
-        }
-        let rollup = Rollup {
-            operations,
-            intervals,
-            retries: retries.into_iter().collect(),
-            detail_count,
-        };
-        Ok(Some((rollup, totals)))
+fn decode_prefix(
+    db: &Connection,
+    thread: &str,
+    range: TimeRange,
+    excluded: &HashSet<u64>,
+    mut input: &[u8],
+) -> Result<Option<(Rollup, Totals)>> {
+    let (bounds, detail_count, retries): (Bounds, u64, Vec<(RetryKey, Value)>) =
+        checkpoint::take_json(&mut input)?;
+    if retries.len() > 17 || !bounds.accepts(range, excluded) {
+        return Ok(None);
     }
+    let operations = Operations::restore_prefix(db, range, &mut input)?;
+    let intervals = IntervalAccumulator::restore_prefix(range, &mut input)?;
+    let totals = Totals::restore_prefix(&mut input, thread)?;
+    if !input.is_empty() {
+        return Err(invalid("trailing data in review checkpoint"));
+    }
+    let rollup = Rollup {
+        operations,
+        intervals,
+        retries: retries.into_iter().collect(),
+        detail_count,
+    };
+    Ok(Some((rollup, totals)))
 }

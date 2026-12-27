@@ -137,8 +137,16 @@ impl super::super::Index {
                 self.chat_prefixes
                     .get(&super::super::prefix::key(scope.thread))
             })
-            .flatten()
-            .map(|entry| &entry.run);
+            .flatten();
+        // Avoid faulting in whole filters speculatively when the prefix
+        // may already cover them. The real probe checks each group itself.
+        let checked = saved.is_some_and(|entry| {
+            entry
+                .alias_checks
+                .as_ref()
+                .is_some_and(|checks| !checks.is_empty())
+        });
+        let saved = saved.map(|entry| &entry.run);
         let (cold, prefix, members) = {
             let Ok(mut cache) = CACHE.try_lock() else {
                 return read();
@@ -185,7 +193,11 @@ impl super::super::Index {
             saved,
             prefix,
             records: records.map_or(&[][..], |proof| &proof.parts),
-            operations: if cold { &self.operation_proofs } else { &[] },
+            operations: if cold && !checked {
+                &self.operation_proofs
+            } else {
+                &[]
+            },
         };
         request.during(read)
     }

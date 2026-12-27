@@ -524,6 +524,16 @@ impl<'a> Writer<'a> {
 
     pub(super) fn publish(&self, index: &mut Index) -> Result<()> {
         let mut bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        // Optional exclusions must not crowd out data needed for complete
+        // reports. Keep the attempt marker to avoid repeated idle probes.
+        if bytes.len() as u64 > MAX_METADATA {
+            for entry in index.chat_prefixes.values_mut() {
+                if let Some(checks) = &mut entry.alias_checks {
+                    checks.clear();
+                }
+            }
+            bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;
+        }
         if bytes.len() as u64 > MAX_METADATA && !index.observation_times.is_empty() {
             index.observation_times.clear();
             bytes = serde_json::to_vec(&(index_digest(index)?, &*index))?;

@@ -10,6 +10,8 @@ use super::Index;
 use super::Pin;
 use super::Selection;
 use super::blocks::read_markers;
+use super::prefix::ChatPrefix;
+use super::prefix::key;
 use super::proof::KeyRows;
 use super::proof::PART_ROWS;
 use super::proof::Proof;
@@ -34,8 +36,8 @@ const MAX_TAIL_FILES: usize = 16;
 const MAX_TAIL_KEYS: usize = 4 * REVIEW_PARTITION_SIZE as usize;
 
 impl Proof {
-    fn addresses(&self, root: &Path) -> Option<(Pin, Vec<String>)> {
-        if !self.valid() {
+    pub(super) fn addresses(&self, root: &Path) -> Option<(Pin, Vec<String>)> {
+        if self.filter.source_count > GROUP || !self.valid() {
             return None;
         }
         self.filter.pin_sources(root)
@@ -192,6 +194,20 @@ pub(crate) struct OperationFilter<'a> {
 }
 
 impl Selection {
+    /// Only the decoded checkpoint can use a saved exclusion. Reconcile
+    /// every live source and read the complete tail on the current pins.
+    pub(crate) fn checkpoint_filter<'a>(
+        &'a self,
+        root: &'a Path,
+        descriptor: &Descriptor,
+        thread: &str,
+        hashes: Vec<u64>,
+    ) -> Option<OperationFilter<'a>> {
+        let entry = self.chat_prefixes.get(&key(thread));
+        self.operation_filter(root, descriptor)
+            .filter(|filter| filter.excludes_all(hashes, entry))
+    }
+
     pub(crate) fn operation_filter<'a>(
         &'a self,
         root: &'a Path,
@@ -221,10 +237,6 @@ impl Selection {
                 read_markers(
                     &self.operation_proofs,
                     |proof| {
-                        // Keep each queued result within the writer's bound.
-                        if proof.filter.source_count > GROUP {
-                            return Ok(None);
-                        }
                         Ok(proof.addresses(root).map(|(pin, sources)| {
                             let live = sources
                                 .iter()
@@ -289,14 +301,33 @@ impl Selection {
 impl OperationFilter<'_> {
     /// False positives and incomplete reads both require exact resolution.
     /// Stop on the first candidate when only a proof of absence is needed.
-    pub(crate) fn excludes_all(&self, mut hashes: Vec<u64>) -> bool {
+    pub(super) fn excludes_all(
+        &self,
+        mut hashes: Vec<u64>,
+        checkpoint: Option<&ChatPrefix>,
+    ) -> bool {
         if hashes.iter().any(|hash| self.tail.contains(hash)) {
             return false;
         }
         hashes.sort_unstable();
-        hashes.dedup();
-        let proofs = self.groups.iter().map(|(proof, _pin)| *proof);
         let result = ReportProfile::preparation().stage("operation_id_proof", || {
+            let mut proofs = Vec::new();
+            {
+                let saved = checkpoint.and_then(|entry| entry.exclusions(&hashes));
+                for (proof, _pin) in &self.groups {
+                    crate::read_cancel::check()?;
+                    if saved.as_ref().is_some_and(|matches| matches(proof)) {
+                        // As for a verified page-cache hit, reconfirm both
+                        // stamps while the original source pin is still held.
+                        if proof.filter.pin(self.root).is_none() {
+                            return Ok(None);
+                        }
+                    } else {
+                        proofs.push(*proof);
+                    }
+                }
+            }
+            hashes.dedup();
             Ok(Proof::probe(self.root, proofs, &hashes, |_| None))
         });
         matches!(result, Ok(Some(())))

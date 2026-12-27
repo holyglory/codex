@@ -59,6 +59,7 @@ mod timeline;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub(crate) use timeline::Scope as ChatScope;
 pub(crate) use timeline::build_chat_prefix;
+pub(crate) use timeline::checkpoint_aliases;
 #[path = "report_timeline_scan.rs"]
 pub(crate) mod timeline_scan;
 #[path = "report_work_lookup.rs"]

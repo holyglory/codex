@@ -27,6 +27,9 @@ use crate::TimeRange;
 use crate::UsageFilter;
 use crate::UsageManifest;
 
+#[path = "review_accelerator_prefix_aliases.rs"]
+mod aliases;
+
 pub(super) const MAX_CHATS: usize = 16;
 pub(super) const MAX_BYTES: u64 = 64 << 20;
 pub(super) const BUDGET: u64 = 512 << 20;
@@ -45,6 +48,8 @@ pub(super) struct ChatPrefix {
     measurements: usize,
     binding: String,
     checksum: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) alias_checks: Option<Vec<String>>,
     // A failed expansion is remembered against the exact stable input
     // binding. This bounds retries when the candidate cannot be completed
     // under the output or time budget while leaving the old payload usable.
@@ -387,6 +392,8 @@ impl Index {
                 timelines,
                 measurements,
             } = inputs;
+            let mut aliases = aliases::Batch::default();
+            let mut retained_aliases = None;
             for (id, thread, expected) in chats {
                 if Instant::now() >= deadline
                     || crate::read_cancel::check().is_err()
@@ -402,6 +409,9 @@ impl Index {
                         .saturating_add(measurements.len().saturating_sub(entry.measurements))
                         < ADVANCE_MIN_FILES
                 {
+                    if entry.alias_checks.is_none() && retained_aliases.is_none() {
+                        retained_aliases = Some((id, thread));
+                    }
                     continue;
                 }
                 let Some(binding) = binding(&selected, thread, &timelines, &measurements) else {
@@ -423,25 +433,25 @@ impl Index {
                     expected,
                     deadline,
                 );
-                if let Ok(Some(bytes)) = result
+                if let Ok(Some(built)) = result
                     && Instant::now() < deadline
                 {
                     let mut files = [timelines.as_slice(), measurements.as_slice()].concat();
                     // Charge the replacement alongside all retained and reader-pinned
                     // runs. Only replace the binding once the new run is complete.
-                    match writer.write_chat_prefix(&mut files, &bytes) {
+                    match writer.write_chat_prefix(&mut files, &built.bytes) {
                         Ok(Some(run)) => {
-                            self.chat_prefixes.insert(
-                                id,
-                                ChatPrefix {
-                                    run,
-                                    timelines: timelines.len(),
-                                    measurements: measurements.len(),
-                                    binding,
-                                    checksum: blake3::hash(&bytes).to_hex().to_string(),
-                                    retry: None,
-                                },
-                            );
+                            let mut entry = ChatPrefix {
+                                run,
+                                timelines: timelines.len(),
+                                measurements: measurements.len(),
+                                binding,
+                                checksum: blake3::hash(&built.bytes).to_hex().to_string(),
+                                alias_checks: None,
+                                retry: None,
+                            };
+                            aliases.include(&id, &mut entry, built.aliases);
+                            self.chat_prefixes.insert(id, entry);
                             continue;
                         }
                         Ok(None) => {}
@@ -467,6 +477,35 @@ impl Index {
                     break;
                 }
             }
+            // Spend spare time on at most one retained payload. Never
+            // rewrite it, advance its binding, or request an extra pass.
+            if !interrupted
+                && !writer.full()
+                && Instant::now() < deadline
+                && crate::read_cancel::check().is_ok()
+                && let Some((id, thread)) = retained_aliases
+                && let Some(entry) = self.chat_prefixes.get_mut(&id)
+            {
+                // Remember the attempt even if the payload fails validation
+                // or uses up the remaining time before probing its aliases.
+                entry.alias_checks = Some(Vec::new());
+                let hashes = selected
+                    .chat_prefix(input, thread, &timelines, &measurements)
+                    .filter(|_| Instant::now() < deadline)
+                    .and_then(|(_, _, bytes)| {
+                        crate::report_query::checkpoint_aliases(input, descriptor, thread, &bytes)
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                aliases.include(&id, entry, hashes);
+            }
+            aliases.finish(
+                input,
+                &selected.operation_proofs,
+                &mut self.chat_prefixes,
+                deadline,
+            );
         }
         let changed = storage::digest(&self.chat_prefixes)? != before;
         if changed {
