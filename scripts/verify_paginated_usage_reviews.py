@@ -279,6 +279,9 @@ def measure(candidate):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         ) as worker:
+            # Include startup I/O in the first sample, as we do for wall time.
+            # Kernel storage reads exclude data served from the page cache.
+            previous_reads = 0
             for iteration in range(2):
                 finish = time.time_ns() // 1_000_000
                 if window == "hourly":
@@ -288,6 +291,15 @@ def measure(candidate):
                     result = read_review(
                         worker, home, current, thread, begin, finish, descendants, start
                     )
+                    counters = dict(
+                        line.split(": ", 1)
+                        for line in Path(f"/proc/{worker.pid}/io")
+                        .read_text()
+                        .splitlines()
+                    )
+                    reads = int(counters["read_bytes"])
+                    result["storageReadBytes"] = reads - previous_reads
+                    previous_reads = reads
                     print(
                         json.dumps(
                             dict(
