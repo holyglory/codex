@@ -287,18 +287,40 @@ impl Timeline<'_> {
         // until every selected proof page and tail has been verified.
         let missing = checkpoint.as_mut().map(|saved| std::mem::take(&mut saved.aliases)).unwrap_or_default();
         let reduce = || {
-            let (scan, mut totals, covered) = profile.stage("packed_operations", || {
+            let planned = checkpoint.as_ref().map_or(0, |saved| saved.covered);
+            let prepare = || profile.stage("packed_operations", || {
                 if let Some(checkpoint) = checkpoint
                     && let Some(reduction) = checkpoint.extend(self, root, selected)?
                 {
                     return Ok(reduction);
                 }
                 Ok((self.scan(root, db, Some(selected), expected)?, Totals::default(), 0))
-            })?;
-            let (remaining, skip) = self.uncovered(clusters, covered);
-            let blocks = selected.blocks(root, self.thread, remaining);
-            if blocks.is_none() && !remaining.is_empty() {
+            });
+            let (files, skip) = self.uncovered(clusters, planned);
+            let mut blocks = selected.blocks(root, self.thread, files);
+            if blocks.is_none() && !files.is_empty() {
                 return Ok(None);
+            }
+            let ((scan, mut totals, covered), mut buffered) = if let Some(members) = &self.filter.thread_ids
+                && members.len() > 1 && let Some(blocks) = &blocks
+            {
+                crate::read_cancel::parallel(db, prepare, |_| {
+                    crate::report::ReportProfile::preparation().stage("tree_measurement_read", || {
+                        blocks.read_ahead(members, skip, /*budget*/ 64 << 20, crate::read_cancel::scoped_check())
+                    })
+                })?
+            } else {
+                (prepare()?, None)
+            };
+            let (remaining, skip) = self.uncovered(clusters, covered);
+            if planned != covered {
+                // A late operation invalidated the prefix. All the original
+                // measurements, including its previously skipped rows, apply.
+                buffered = None;
+                blocks = selected.blocks(root, self.thread, remaining);
+                if blocks.is_none() && !remaining.is_empty() {
+                    return Ok(None);
+                }
             }
             // The interval union no longer needs the operation dictionary. Sort
             // and merge it while the primary thread uses that index to resolve
@@ -319,10 +341,16 @@ impl Timeline<'_> {
                             }
                             Ok(())
                         };
-                        if let Some(blocks) = blocks {
-                            blocks.visit_scope(self.filter.thread_ids.as_ref(), skip, |thread, block| {
-                                packed_metrics::decode(block, &mut |row| visit(thread, row))
-                            })?;
+                        let mut decode = |thread: &str, block: &[u8]| {
+                            packed_metrics::decode(block, &mut |row| visit(thread, row))
+                        };
+                        if let Some(files) = buffered {
+                            for (thread, block) in files.into_iter().flatten() {
+                                crate::read_cancel::check()?;
+                                decode(thread, &block)?;
+                            }
+                        } else if let Some(blocks) = blocks {
+                            blocks.visit_scope(self.filter.thread_ids.as_ref(), skip, decode)?;
                         }
                         profile.stage("measurement_partitions", || {
                             if let Some(rows) = fresh(tail)? {

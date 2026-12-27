@@ -39,6 +39,7 @@ const MAX_THREAD: usize = 4096;
 pub(super) const TRAILER: u64 = 36;
 const KEY_BYTES: usize = 16;
 const RECORD: usize = KEY_BYTES + 4 + 4 + 32;
+const READERS: usize = 8;
 
 pub(super) fn thread_key(thread: &str) -> [u8; KEY_BYTES] {
     let mut key = [0; KEY_BYTES];
@@ -126,7 +127,6 @@ pub(crate) fn read_ordered<T: Sync, U: Send>(
     read: impl Fn(&T, &mut dyn FnMut(U) -> Result<()>) -> Result<()> + Sync,
     mut visit: impl FnMut(U) -> Result<()>,
 ) -> Result<()> {
-    const READERS: usize = 8;
     check()?;
     if let [file] = files {
         read(file, &mut |value| {
@@ -226,6 +226,15 @@ pub(crate) struct Blocks<'a> {
     files: Vec<(&'a Run, Pin)>,
 }
 
+fn scope_keys<'a>(thread: &'a str, members: Option<&'a BTreeSet<String>>) -> Vec<(&'a str, [u8; KEY_BYTES])> {
+    let mut keys = vec![(thread, thread_key(thread))];
+    if let Some(members) = members {
+        keys.extend(members.iter().filter(|id| id.as_str() != thread)
+            .map(|id| (id.as_str(), thread_key(id))));
+    }
+    keys
+}
+
 impl Blocks<'_> {
     pub(crate) fn visit(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         self.visit_scope(/*members*/ None, /*covered*/ 0, |_, block| visit(block))
@@ -239,11 +248,7 @@ impl Blocks<'_> {
         covered: usize,
         mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let mut keys = vec![(self.thread, thread_key(self.thread))];
-        if let Some(members) = members {
-            keys.extend(members.iter().filter(|id| id.as_str() != self.thread)
-                .map(|id| (id.as_str(), thread_key(id))));
-        }
+        let keys = scope_keys(self.thread, members);
         let files = self.files.iter().enumerate().collect::<Vec<_>>();
         let check_request = crate::read_cancel::scoped_check();
         read_ordered(

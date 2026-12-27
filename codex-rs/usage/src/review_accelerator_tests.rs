@@ -1030,8 +1030,10 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let members = (0..320).step_by(2).map(|id| format!("other-{id}"))
         .collect::<std::collections::BTreeSet<_>>();
     let mut seen = std::collections::BTreeSet::new();
-    both.blocks(&root, "other-0", &supplements).unwrap()
-        .visit_scope(Some(&members), /*covered*/ 0, |thread, block| {
+    let tree_blocks = both.blocks(&root, "other-0", &supplements).unwrap();
+    let mut streamed = Vec::new();
+    tree_blocks.visit_scope(Some(&members), /*covered*/ 0, |thread, block| {
+            streamed.push((thread.to_owned(), block.to_vec()));
             crate::report_query::packed_metrics::decode(block, &mut |row| {
                 assert_eq!(thread, row.record_id);
                 assert!(seen.insert(thread.to_owned()));
@@ -1039,6 +1041,39 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
             })
         })?;
     assert_eq!(seen, members);
+    let ahead = tree_blocks.read_ahead(&members, /*covered*/ 0, /*budget*/ 1 << 20,
+        crate::read_cancel::scoped_check())?.expect("complete tree reads");
+    assert_eq!(
+        ahead.into_iter().flatten().map(|(id, bytes)| (id.to_owned(), bytes.to_vec()))
+            .collect::<Vec<_>>(),
+        streamed
+    );
+    assert!(tree_blocks.read_ahead(&members, /*covered*/ 0, /*budget*/ 1,
+        crate::read_cancel::scoped_check())?.is_none());
+    // Interrupt a reader while it is validating payloads. Do not publish
+    // an already completed file or silently fall back to another read.
+    let (active, started) = std::sync::mpsc::sync_channel(/*bound*/ 0);
+    let (resume, waiting) = std::sync::mpsc::sync_channel(/*bound*/ 0);
+    let waiting = std::sync::Mutex::new(waiting);
+    let (guard, read) = crate::cancellable_read(move || {
+        let check = crate::read_cancel::scoped_check();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        tree_blocks.read_ahead(&members, /*covered*/ 0, /*budget*/ 1 << 20, || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 8 {
+                active.send(()).unwrap();
+                waiting.lock().unwrap().recv().unwrap();
+            }
+            check()
+        }).map(|rows| rows.is_some())
+    });
+    let cancelled = std::thread::scope(|scope| {
+        let job = scope.spawn(read);
+        started.recv().unwrap();
+        drop(guard);
+        resume.send(()).unwrap();
+        job.join().unwrap().unwrap()
+    });
+    assert!(matches!(cancelled, Err(crate::StorageError::InvalidData(message)) if message == "usage read cancelled"));
     // Cross a full rotation of eight marker groups and end on a partial
     // group. A three-file pattern makes out-of-order groups observable.
     let files = supplements
@@ -1896,6 +1931,9 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             assert!(
                 matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block")
             );
+            let error = pinned.read_ahead(tree.thread_ids.as_ref().unwrap(),
+                /*covered*/ 0, /*budget*/ 1 << 20, crate::read_cancel::scoped_check()).unwrap_err();
+            assert!(matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block"));
             data[position] ^= 1;
             let checksum = data.len() - 36;
             data[checksum] ^= 1;

@@ -50,7 +50,7 @@ pub(super) struct Reduction {
     rollup: Rollup,
     totals: Totals,
     timelines: usize,
-    covered: usize,
+    pub(super) covered: usize,
     pub(super) aliases: Vec<u64>,
 }
 

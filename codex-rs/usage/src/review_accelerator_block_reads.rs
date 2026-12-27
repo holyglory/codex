@@ -1,20 +1,27 @@
 //! A tree can touch hundreds of tiny, neighboring blocks in one run.
 //! Seek in physical order and verify each selected block independently.
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
+use super::Blocks;
 use super::KEY_BYTES;
 use super::MAX_BLOCK_BYTES;
 use super::MAX_DIRECTORY;
+use super::READERS;
 use super::RECORD;
 use super::Run;
 use super::codec;
 use super::directory_tail;
 use super::read_directory;
+use super::read_ordered;
+use super::scope_keys;
 use crate::Result;
 use crate::review_state::invalid;
 
@@ -25,6 +32,67 @@ struct Address<'a> {
 }
 
 type Batch<'a> = Vec<(&'a str, bytes::Bytes)>;
+
+impl<'a> Blocks<'a> {
+    /// Fetch independently addressed tree measurements while operations
+    /// are reducing. Return only complete, in-order files. On overflow
+    /// discard the attempt and let the caller stream the same pinned runs.
+    pub(crate) fn read_ahead(
+        &self,
+        members: &'a BTreeSet<String>,
+        covered: usize,
+        budget: usize,
+        check: impl Fn() -> Result<()> + Sync,
+    ) -> Result<Option<Vec<Batch<'a>>>> {
+        let keys = scope_keys(self.thread, Some(members));
+        let remaining = AtomicUsize::new(budget);
+        let next = AtomicUsize::new(0);
+        let mut ordered = vec![Vec::new(); self.files.len()];
+        let readers = self.files.len().min(READERS);
+        let result = read_ordered(
+            &[(); READERS][..readers],
+            |_, emit| {
+                let mut output = Vec::new();
+                while remaining.load(Ordering::Relaxed) != 0 {
+                    check()?;
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((run, _pin)) = self.files.get(index) else { break };
+                    let skip = usize::from(index < covered);
+                    let mut rows = Vec::new();
+                    read_blocks(self.root, run, &keys[skip..], &check, &mut |batch| {
+                        // A raw Bytes slice also retains its header and thread.
+                        // Allow for vector growth as well as decoded payloads.
+                        let charge = batch.iter().map(|row| {
+                            2 * std::mem::size_of_val(row) + 4 + row.0.len() + row.1.len()
+                        }).sum::<usize>();
+                        if remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                            |n| n.checked_sub(charge)).is_err()
+                        {
+                            remaining.store(0, Ordering::Relaxed);
+                            return Err(invalid("review read-ahead capacity exceeded"));
+                        }
+                        rows.extend(batch);
+                        Ok(())
+                    })?;
+                    output.push((index, rows));
+                }
+                emit(output)
+            },
+            |output| {
+                for (index, rows) in output {
+                    ordered[index] = rows;
+                }
+                Ok(())
+            },
+        );
+        check()?;
+        if remaining.into_inner() == 0 {
+            return Ok(None);
+        }
+        result?;
+        Ok(Some(ordered))
+    }
+}
 
 pub(super) fn read_blocks<'a>(
     root: &Path,
