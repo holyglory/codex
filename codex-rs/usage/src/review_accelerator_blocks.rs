@@ -30,6 +30,8 @@ use crate::review_state::invalid;
 
 #[path = "review_accelerator_block_codec.rs"]
 mod codec;
+#[path = "review_accelerator_block_reads.rs"]
+mod reads;
 
 pub(crate) const MAX_BLOCK_BYTES: usize = 4 << 20;
 const MAX_DIRECTORY: usize = 4 << 20;
@@ -243,43 +245,22 @@ impl Blocks<'_> {
                 .map(|id| (id.as_str(), thread_key(id))));
         }
         let files = self.files.iter().enumerate().collect::<Vec<_>>();
+        let check_request = crate::read_cancel::scoped_check();
         read_ordered(
             &files,
             |&(index, (run, _pin)), emit| {
                 let skip = usize::from(index < covered);
-                read_blocks(self.root, run, &keys[skip..], emit)
+                reads::read_blocks(self.root, run, &keys[skip..], &check_request, emit)
             },
-            |(thread, block)| visit(thread, &block),
+            |batch| {
+                for (thread, block) in batch {
+                    check()?;
+                    visit(thread, &block)?;
+                }
+                Ok(())
+            },
         )
     }
-}
-
-fn read_blocks<'a>(
-    root: &Path,
-    run: &Run,
-    keys: &[(&'a str, [u8; KEY_BYTES])],
-    emit: &mut dyn FnMut((&'a str, bytes::Bytes)) -> Result<()>,
-) -> Result<()> {
-    let mut file = File::open(root.join("segments").join(&run.file))?;
-    let bytes = run.data_bytes();
-    let directory = read_directory(&mut file, bytes, directory_tail(bytes), |_| Ok(()))?;
-    for &(thread, key) in keys {
-        directory.visit(&key, |range, checksum| {
-            file.seek(SeekFrom::Start(range.start))?;
-            let mut block = vec![0; (range.end - range.start) as usize];
-            file.read_exact(&mut block)?;
-            if blake3::hash(&block).as_bytes() != checksum {
-                return Err(invalid("damaged review thread block"));
-            }
-            // Verify the exact on-disk bytes before parsing the frame. Decode
-            // independently on the same bounded readers as the file lookups.
-            if let Some(payload) = codec::decode(block, thread)? {
-                emit((thread, payload))?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 // Read the trailer and usually the entire directory in one I/O. Small

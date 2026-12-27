@@ -729,6 +729,10 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let descriptor = load_review_projection(&root, pinned.manifest())?.unwrap();
     let canonical = fs::read(root.join("manifest.json"))?;
     let before = pinned.performance_review(window, &thread)?;
+    let singleton = UsageFilter::default().for_threads(
+        pinned.thread_scope("thread-1", crate::ThreadLineageScope::Descendants)?
+    );
+    let tree_before = pinned.performance_review(window, &singleton)?;
     let shifted_before = pinned.performance_review(shifted, &thread)?;
     let window_counts = pinned.prepare_window(window, &thread)?.summary()?;
     let lifetime_before = pinned.performance_review(all, &thread)?;
@@ -757,6 +761,18 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert_eq!(leased.performance_review(window, &thread)?, before);
     assert_eq!(INDEXED_OBSERVATIONS.take(), Some(3));
     assert!(leased.review_index.as_ref().unwrap().get().is_some());
+    // A descendant request with no children still gets timestamp pruning
+    // and its own lease. The evidence describes the original set request.
+    {
+        let reader = UsageReader::open_for_review(directory.path())?;
+        assert_eq!(reader.performance_review(window, &singleton)?, tree_before);
+        assert_eq!(INDEXED_OBSERVATIONS.take(), Some(3));
+        assert!(reader.review_index.as_ref().unwrap().get().is_some());
+        let single = UsageReader::open_for_single_review(directory.path())?;
+        assert_eq!(single.performance_review(window, &singleton)?, tree_before);
+        assert_eq!(INDEXED_OBSERVATIONS.take(), Some(3));
+        assert!(single.review_index.is_none());
+    }
     // Independent leases of the same store must not retain four copies
     // of every marker. Each still selects its own time and thread scope.
     #[cfg(unix)]
@@ -1009,6 +1025,20 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     check_crossing(None)?;
     drop(clipped);
     let supplements = both.measurement_files(&both.contributions).unwrap();
+    // Alternate selected and unselected chats across a batch boundary.
+    // Neighboring bytes can share a disk read, never an identity or a row.
+    let members = (0..320).step_by(2).map(|id| format!("other-{id}"))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut seen = std::collections::BTreeSet::new();
+    both.blocks(&root, "other-0", &supplements).unwrap()
+        .visit_scope(Some(&members), /*covered*/ 0, |thread, block| {
+            crate::report_query::packed_metrics::decode(block, &mut |row| {
+                assert_eq!(thread, row.record_id);
+                assert!(seen.insert(thread.to_owned()));
+                Ok(())
+            })
+        })?;
+    assert_eq!(seen, members);
     // Cross a full rotation of eight marker groups and end on a partial
     // group. A three-file pattern makes out-of-order groups observable.
     let files = supplements
@@ -1623,6 +1653,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     // Both threads overlap in wall time, with distinct model costs, operation
     // kinds and work assignments. Only thread-1 has a saved checkpoint.
     let tree = UsageFilter::default().for_threads((0..762).map(|id| format!("thread-{id}")));
+    let subset = UsageFilter::default().for_threads(["thread-1".into(), "unseen-'β".into()]);
     let all = TimeRange::all();
     for (original, scoped, filter, range, batches, details) in [
         (&appended, &extended, &thread, all, 2, 4),
@@ -1636,6 +1667,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         (&overlay, &recent, &thread, active, 1, 4),
         (&overlay, &recent, &thread, before_start, 1, 3),
         (&live, &oversized, &thread, over_limit, 1, 3),
+        (&live, &recent, &subset, crossing, 1, 4),
         (&live, &recent, &tree, crossing, 1, 8),
         (&original, &scoped, &tree, all, 1, 8),
         (&original, &scoped, &thread, all, 1, 4),

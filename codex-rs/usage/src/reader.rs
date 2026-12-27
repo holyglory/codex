@@ -147,11 +147,22 @@ impl UsageReader {
     }
 
     pub(crate) fn open_review_at(root: PathBuf) -> Result<Self> {
-        crate::read_cancel::check()?;
-        let (pin, parsed, pages) = crate::metadata_pages::RawPages::open(&root)?;
-        let mut reader = Self::from_snapshot(root, pin, parsed, pages)?;
+        let mut reader = Self::open_paged_snapshot(root)?;
         reader.review_index = Some(OnceLock::new());
         Ok(reader)
+    }
+
+    /// Pin a single report whose completed result is frozen for pagination.
+    /// Its query pins all selected inputs, without taking a second lease on
+    /// every unused accelerator for possible future queries.
+    pub fn open_for_single_review(codex_home: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_paged_snapshot(codex_home.into().join(USAGE_DIRECTORY_NAME))
+    }
+
+    fn open_paged_snapshot(root: PathBuf) -> Result<Self> {
+        crate::read_cancel::check()?;
+        let (pin, parsed, pages) = crate::metadata_pages::RawPages::open(&root)?;
+        Self::from_snapshot(root, pin, parsed, pages)
     }
 
     /// Pin published metadata and a bounded, complete journal tail.

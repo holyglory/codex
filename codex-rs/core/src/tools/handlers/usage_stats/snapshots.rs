@@ -148,7 +148,7 @@ impl SnapshotCache {
                 (None, filter, None)
             } else {
                 let reader = if is_review {
-                    UsageReader::open_for_review(&context.codex_home)
+                    UsageReader::open_for_single_review(&context.codex_home)
                 } else {
                     UsageReader::open(&context.codex_home)
                 }
