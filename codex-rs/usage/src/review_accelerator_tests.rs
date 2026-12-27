@@ -1934,6 +1934,19 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             let error = pinned.read_ahead(tree.thread_ids.as_ref().unwrap(),
                 /*covered*/ 0, /*budget*/ 1 << 20, crate::read_cancel::scoped_check()).unwrap_err();
             assert!(matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block"));
+            // Admit both files before either read finishes. The good file
+            // exhausts the allowance while the other detects corruption.
+            assert_eq!(files.len(), 2);
+            let admitted = std::sync::Barrier::new(2);
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let error = pinned.read_ahead(tree.thread_ids.as_ref().unwrap(),
+                /*covered*/ 0, /*budget*/ 1, || {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                        admitted.wait();
+                    }
+                    Ok(())
+                }).unwrap_err();
+            assert!(matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block"));
             data[position] ^= 1;
             let checksum = data.len() - 36;
             data[checksum] ^= 1;

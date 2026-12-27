@@ -121,7 +121,8 @@ fn read_size(bytes: &[u8]) -> usize {
 /// Stripe files across a fixed number of readers. Each sends its results
 /// followed by an end-of-file marker, including for an empty match. Draining
 /// the channels in turn preserves both file order and order within a file.
-/// A reader holds at most one directory, one queued block and one in progress.
+/// Each channel queues one result, either a block or a bounded batch.
+/// Callers bound their own read buffers and retained results separately.
 pub(crate) fn read_ordered<T: Sync, U: Send>(
     files: &[T],
     read: impl Fn(&T, &mut dyn FnMut(U) -> Result<()>) -> Result<()> + Sync,
@@ -255,7 +256,10 @@ impl Blocks<'_> {
             &files,
             |&(index, (run, _pin)), emit| {
                 let skip = usize::from(index < covered);
-                reads::read_blocks(self.root, run, &keys[skip..], &check_request, emit)
+                reads::read_blocks(self.root, run, &keys[skip..], &check_request, &mut |batch| {
+                    emit(batch)?;
+                    Ok(std::ops::ControlFlow::Continue(()))
+                })
             },
             |batch| {
                 for (thread, block) in batch {

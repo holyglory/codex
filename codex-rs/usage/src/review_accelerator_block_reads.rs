@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::ops::ControlFlow;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -65,14 +66,14 @@ impl<'a> Blocks<'a> {
                         let charge = batch.iter().map(|row| {
                             2 * std::mem::size_of_val(row) + 4 + row.0.len() + row.1.len()
                         }).sum::<usize>();
-                        if remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                        if remaining.try_update(Ordering::Relaxed, Ordering::Relaxed,
                             |n| n.checked_sub(charge)).is_err()
                         {
                             remaining.store(0, Ordering::Relaxed);
-                            return Err(invalid("review read-ahead capacity exceeded"));
+                            return Ok(ControlFlow::Break(()));
                         }
                         rows.extend(batch);
-                        Ok(())
+                        Ok(ControlFlow::Continue(()))
                     })?;
                     output.push((index, rows));
                 }
@@ -86,10 +87,11 @@ impl<'a> Blocks<'a> {
             },
         );
         check()?;
+        // A capacity miss must never hide a concurrent failed read.
+        result?;
         if remaining.into_inner() == 0 {
             return Ok(None);
         }
-        result?;
         Ok(Some(ordered))
     }
 }
@@ -99,7 +101,7 @@ pub(super) fn read_blocks<'a>(
     run: &Run,
     keys: &[(&'a str, [u8; KEY_BYTES])],
     check: &impl Fn() -> Result<()>,
-    emit: &mut dyn FnMut(Batch<'a>) -> Result<()>,
+    emit: &mut dyn FnMut(Batch<'a>) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
     check()?;
     let mut file = File::open(root.join("segments").join(&run.file))?;
@@ -168,13 +170,17 @@ pub(super) fn read_blocks<'a>(
             }
             let Some(payload) = codec::decode(block, address.thread)? else { continue };
             if keys.len() == 1 {
-                emit(vec![(address.thread, payload)])?;
+                if emit(vec![(address.thread, payload)])?.is_break() {
+                    return Ok(());
+                }
                 continue;
             }
             // A reader must be able to fetch the rest of a sparse run while
             // the caller drains an earlier file. Charge decompressed bytes.
             if !batch.is_empty() && (queued + payload.len() > MAX_BLOCK_BYTES || batch.len() >= 128) {
-                emit(std::mem::take(&mut batch))?;
+                if emit(std::mem::take(&mut batch))?.is_break() {
+                    return Ok(());
+                }
                 queued = 0;
             }
             queued += payload.len();
@@ -182,7 +188,7 @@ pub(super) fn read_blocks<'a>(
         }
     }
     if !batch.is_empty() {
-        emit(batch)?;
+        return emit(batch).map(|_| ());
     }
     Ok(())
 }
