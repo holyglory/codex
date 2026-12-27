@@ -397,7 +397,7 @@ command = [
     "-E",
     """
     (package(codex-core) &
-        (test(scenarios) | test(prompt_caching) | test(account_profile) | test(account_capacity)
+        (test(usage_stats) | test(performance_review) | test(scenarios) | test(prompt_caching) | test(account_profile) | test(account_capacity)
         | test(rejected_profiles_survive_same_turn_reentry) | test(usage_work)
         | test(token_usage_rollout) | test(usage_stats) | test(unified_exec) | test(compact_resume_fork)
         | test(local_compaction_retries_preserve_instructions_and_tool_metadata)
@@ -407,7 +407,8 @@ command = [
         | test(queued_mail_and_cancelled_eviction_keep_worker_ownership)
         | test(shell_snapshot::sandbox::tests::snapshot_failure_omits_credentials_and_stops_descendants)))
     | (package(codex-app-server) &
-        (test(thread_sample) | test(message_processor_tracing_tests) | test(thread_reconnect)
+        (test(thread_sample) | test(message_processor_tracing_tests) | test(thread_reconnect) | test(daemon_update_recovery) | test(daemon_continuation)
+        | test(independent_cold_resumes_overlap) | test(thread_resume) | test(request_serialization)
         | test(model_list_discovers_https_gateway) | test(account) | test(local_usage)
         | test(skips_slow_inventory_calls)
         | test(review_and_delivery_reminders_wake_only_their_owning_chat_after_restart)))
@@ -1030,7 +1031,7 @@ with tempfile.TemporaryDirectory(prefix="codex-clippy-") as directory:
     "just", "fix", "--locked", "--allow-staged",
     "-p", "codex-login", "-p", "codex-features", "-p", "codex-account-selection",
     "-p", "codex-api", "-p", "codex-mcp", "-p", "codex-model-provider",
-    "-p", "codex-core", "-p", "codex-history-notes-extension", "-p", "codex-protocol",
+    "-p", "codex-usage", "-p", "codex-core", "-p", "codex-history-notes-extension", "-p", "codex-protocol",
     "-p", "codex-app-server-protocol", "-p", "codex-app-server", "-p", "codex-cli", "-p", "codex-utils-cli",
     "-p", "codex-tui", "-p", "codex-linux-sandbox", "-p", "codex-voice-host",
     "-p", "codex-image-generation-extension", "-p", "codex-web-search-extension",
