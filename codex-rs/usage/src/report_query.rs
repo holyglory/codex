@@ -56,6 +56,8 @@ pub(crate) use selection::operation_batch_size;
 mod tail;
 #[path = "report_timeline.rs"]
 mod timeline;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+pub(crate) use timeline::Scope as ChatScope;
 pub(crate) use timeline::build_chat_prefix;
 #[path = "report_timeline_scan.rs"]
 pub(crate) mod timeline_scan;
@@ -259,18 +261,6 @@ impl ReportQuery {
         let chat = filter.thread_id.is_some() || chat_scope.is_some();
         let metadata_summary = reader.can_read_metadata_summary(filter)
             || (filter.thread_ids.is_some() && chat_scope.is_some());
-        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-        if !background
-            && matches!(materialization, Materialization::Foreground)
-            && uncorrected
-            && complete_contributions
-            && let Some(selected) = &sources.clustered
-            && selected.operations.len() <= MAX_PARQUET_FILES
-            && let Some(scope) = chat_scope
-            && metadata_summary
-        {
-            selected.hint_cold_chat_proofs(reader, scope.thread, range, &profile)?;
-        }
         let mut planned = sources.planned.take();
         let descriptor = &sources.descriptor;
         let mut complete_from_sequence = reader.manifest.watermark.saturating_add(1);

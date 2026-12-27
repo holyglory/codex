@@ -152,6 +152,9 @@ fn consecutive_probes_recheck_each_file_and_search_new_keys_in_verified_bytes() 
         let mut cold = VerifiedPages::default();
         assert!(cold.claim_hints());
         assert!(!cold.claim_hints());
+        assert!(cold.claim_prefix("one"));
+        assert!(!cold.claim_prefix("one"));
+        assert!(cold.claim_prefix("two"));
     }
     let reads = AtomicUsize::new(0);
     let lookup = |queries: &[u64], confirm: &mut dyn FnMut() -> Option<()>| {

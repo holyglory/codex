@@ -35,6 +35,10 @@ struct VerifiedPages {
     order: VecDeque<String>,
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     hinted: bool,
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    tree_hinted: bool,
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    prefixes: VecDeque<String>,
 }
 
 impl VerifiedPages {
@@ -44,6 +48,18 @@ impl VerifiedPages {
             return false;
         }
         self.hinted = true;
+        true
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    fn claim_prefix(&mut self, file: &str) -> bool {
+        if self.prefixes.iter().any(|name| name == file) {
+            return false;
+        }
+        if self.prefixes.len() == super::super::prefix::MAX_CHATS {
+            self.prefixes.pop_front();
+        }
+        self.prefixes.push_back(file.to_owned());
         true
     }
 
@@ -84,69 +100,94 @@ fn may_span_filter(pages: usize, candidates: u64) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-impl super::Selection {
-    /// Operation aliases are known only after the chat fold. Let their
-    /// immutable filters start arriving while this worker checks record IDs.
-    /// Advice is opportunistic and never contributes to a proof.
-    pub(crate) fn hint_cold_chat_proofs(
+impl super::super::Index {
+    /// Start cold reads during routing-page verification. This index has
+    /// passed its own checksum, but is not yet a source of report facts.
+    pub(in crate::review_accelerator) fn during_projection<T>(
         &self,
         reader: &crate::UsageReader,
-        thread: &str,
         range: crate::TimeRange,
-        profile: &crate::report::ReportProfile<'_>,
-    ) -> crate::Result<()> {
-        if self.bounded_contribution_tail().is_none()
-            || reader
-                .manifest
+        filter: &crate::UsageFilter,
+        read: impl FnOnce() -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        use super::super::warm;
+        check()?;
+        let Some(scope) = crate::report_query::ChatScope::select(reader, filter) else {
+            return read();
+        };
+        let manifest = &reader.manifest;
+        if manifest.retired_review_contributions != 0
+            || !manifest.correction_files.is_empty()
+            || !reader.corrections.is_empty()
+            || self.operations.len() > crate::review_storage::MAX_PARQUET_FILES
+            || manifest
                 .thread_totals
-                .get(thread)
+                .get(scope.thread)
                 .is_none_or(|row| row.records < 200_000)
-            || check().is_err()
         {
-            return Ok(());
+            return read();
         }
-        // Filters are shared across chats, checkpoint payloads are not.
-        // Start this chat's read-ahead during the record proof and SQL setup
-        // even when an unrelated first request already warmed the filters.
-        let prefix = self
-            .chat_prefixes
-            .get(&crate::review_accelerator::prefix::key(thread))
+        let full = !self.contributions.is_empty()
+            && self
+                .contributions
+                .iter()
+                .all(|run| range.start_ms() <= run.first && run.last < range.end_ms());
+        let saved = full
+            .then(|| {
+                self.chat_prefixes
+                    .get(&super::super::prefix::key(scope.thread))
+            })
+            .flatten()
             .map(|entry| &entry.run);
-        let cold = CACHE.try_lock().is_ok_and(|mut cache| cache.claim_hints());
-        if !cold && prefix.is_none() {
-            return Ok(());
+        let (cold, prefix, members) = {
+            let Ok(mut cache) = CACHE.try_lock() else {
+                return read();
+            };
+            let cold = full && cache.claim_hints();
+            let prefix = saved.filter(|run| cache.claim_prefix(&run.file));
+            let members = filter
+                .thread_ids
+                .as_ref()
+                .filter(|ids| ids.len() > 1 && !std::mem::replace(&mut cache.tree_hinted, true));
+            (cold, prefix, members)
+        };
+        if !cold && prefix.is_none() && members.is_none() {
+            return read();
         }
-        let record = self.contribution_tail.as_ref().and_then(|tail| {
-            let proof = &tail.proof.as_ref()?.proof;
-            let cutoff = reader.manifest.raw_admission_cutoff_at_ms?;
-            // Fragments have no row counts. The difference can include
-            // already clustered appends, so use it only to size advice.
-            let mut candidates = reader.records.len() as u64;
-            if !tail.fragments.is_empty() {
-                let published = reader.manifest.snapshot_totals.records;
-                candidates = candidates.saturating_add(published.saturating_sub(proof.rows));
+        let records = self.proof.as_ref().filter(|proof| {
+            if !cold || manifest.retired_observations == 0 {
+                return false;
             }
-            (reader.manifest.retired_observations != 0
-                && range.start_ms() < cutoff
-                && may_span_filter(
-                    proof.parts.iter().map(|part| part.pages.len()).sum(),
-                    candidates,
-                )
-                && proof.covers(cutoff))
-            .then_some(proof.parts.as_slice())
+            // Only the unclustered append and accepted journal reach the
+            // foreground proof. This estimate never proves any ID absent.
+            let unclustered = self
+                .contributions
+                .iter()
+                .fold(manifest.snapshot_totals.records, |left, run| {
+                    left.saturating_sub(run.rows)
+                });
+            let candidates = unclustered.saturating_add(reader.records.len() as u64);
+            manifest.raw_admission_cutoff_at_ms.is_some_and(|cutoff| {
+                range.start_ms() < cutoff
+                    && proof.covers(cutoff)
+                    && may_span_filter(
+                        proof.parts.iter().map(|part| part.pages.len()).sum(),
+                        candidates,
+                    )
+            })
         });
-        if prefix.is_none() && record.is_none() && self.operation_proofs.is_empty() {
-            return Ok(());
-        }
-        profile.stage("chat_proof_hints", || {
-            super::super::warm::hint_chat_proofs(
-                &reader.root,
-                prefix,
-                record.filter(|_| cold).unwrap_or_default(),
-                if cold { &self.operation_proofs } else { &[] },
-            );
-            Ok(())
-        })
+        let request = warm::Foreground {
+            root: &reader.root,
+            index: self,
+            range,
+            thread: scope.thread,
+            members,
+            saved,
+            prefix,
+            records: records.map_or(&[][..], |proof| &proof.parts),
+            operations: if cold { &self.operation_proofs } else { &[] },
+        };
+        request.during(read)
     }
 }
 

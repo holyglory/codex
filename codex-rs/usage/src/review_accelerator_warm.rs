@@ -2,6 +2,7 @@
 //! historical reads. Never scan chat payloads or depend on cache residency.
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::BinaryHeap;
 use std::collections::HashSet;
 use std::fs::File;
@@ -9,6 +10,9 @@ use std::fs::Metadata;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -27,7 +31,9 @@ const MAX_FILES_PER_KIND: usize = 256;
 const MAX_CHATS: usize = 16;
 const HINT_BUDGET: u64 = 256 << 20;
 const FILTER_BUDGET: u64 = 128 << 20;
-const CHAT_HINT_TIME: Duration = Duration::from_millis(/*millis*/ 8);
+const CHAT_HINT_TIME: Duration = Duration::from_millis(/*millis*/ 128);
+const CHAT_RECORD_BUDGET: u64 = 96 << 20;
+const CHAT_BLOCK_BUDGET: u64 = 16 << 20;
 const CHAT_OPERATION_BUDGET: u64 = 48 << 20;
 const MAX_CHAT_OPERATION_FILES: usize = 16;
 const SUFFIX_BUDGET: u64 = 32 << 20;
@@ -57,25 +63,69 @@ pub(crate) fn prefetch_existing(root: &Path, totals: &BTreeMap<String, UsageTota
     }
 }
 
-/// Queue reads in the kernel only. A foreground request cannot spend the
-/// maintenance time budget, wait for a worker or depend on hint success.
-pub(super) fn hint_chat_proofs(
-    root: &Path,
-    prefix: Option<&Run>,
-    records: &[Proof],
-    operations: &[Proof],
-) {
-    let mut hints = Hints {
-        deadline: Instant::now() + CHAT_HINT_TIME,
-        remaining: FILTER_BUDGET,
-        request: |file: &File, offset, len| fadvise(file, offset, Some(len), Advice::WillNeed),
-    };
-    hints.chat_filters(
-        root,
-        prefix,
-        records.iter().map(|proof| &proof.filter),
-        operations.iter().map(|proof| &proof.filter),
-    );
+/// References only the already loaded candidate. Hints authorize neither a
+/// file selection nor an ID lookup, including on an index replacement.
+pub(super) struct Foreground<'a> {
+    pub(super) root: &'a Path,
+    pub(super) index: &'a Index,
+    pub(super) range: crate::TimeRange,
+    pub(super) thread: &'a str,
+    pub(super) members: Option<&'a BTreeSet<String>>,
+    pub(super) saved: Option<&'a Run>,
+    pub(super) prefix: Option<&'a Run>,
+    pub(super) records: &'a [Proof],
+    pub(super) operations: &'a [Proof],
+}
+
+impl Foreground<'_> {
+    pub(super) fn during<T>(self, read: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
+        static ACTIVE: Mutex<()> = Mutex::new(());
+        let Ok(_permit) = ACTIVE.try_lock() else {
+            return read();
+        };
+        let done = AtomicBool::new(false);
+        let check = crate::read_cancel::scoped_check();
+        let deadline = Instant::now() + CHAT_HINT_TIME;
+        std::thread::scope(|scope| {
+            let helper = std::thread::Builder::new()
+                .name("usage-review-hints".into())
+                .spawn_scoped(scope, || {
+                    let stopped = || done.load(Ordering::Acquire) || check().is_err();
+                    let mut hints = Hints {
+                        deadline,
+                        remaining: FILTER_BUDGET,
+                        stopped: &stopped,
+                        request: |file: &File, offset, len| {
+                            fadvise(file, offset, Some(len), Advice::WillNeed)
+                        },
+                    };
+                    let _ = crate::report::ReportProfile::preparation().stage(
+                        "chat_proof_hints",
+                        || {
+                            hints.filters(
+                                self.root,
+                                self.records.iter().map(|proof| &proof.filter),
+                                CHAT_RECORD_BUDGET,
+                            );
+                            hints.selected_blocks(&self);
+                            hints.chat_filters(
+                                self.root,
+                                self.prefix,
+                                self.operations.iter().map(|proof| &proof.filter),
+                            );
+                            Ok(())
+                        },
+                    );
+                });
+            let result = read();
+            done.store(true, Ordering::Release);
+            if let Ok(helper) = helper {
+                let _ = helper.join();
+            }
+            crate::read_cancel::check()?;
+            result
+        })
+    }
 }
 
 pub(super) fn prefetch(
@@ -88,20 +138,20 @@ pub(super) fn prefetch(
     let mut hints = Hints {
         deadline: pass_deadline.min(Instant::now() + TIME_LIMIT),
         remaining: HINT_BUDGET,
+        stopped: &|| false,
         request: |file: &File, offset, len| fadvise(file, offset, Some(len), Advice::WillNeed),
     };
     // Both the record and operation filters receive scattered probes. Let
     // the kernel skip cached pages and reduce read-ahead under pressure.
-    let filters = index
-        .proof
-        .iter()
-        .flat_map(|proof| &proof.parts)
-        .chain(&index.operation_proofs)
-        .map(|proof| {
-            let run = &proof.filter;
-            (run, 0..run.data_bytes())
-        });
-    hints.advise(root, filters, FILTER_BUDGET);
+    hints.shared_filters(
+        root,
+        index
+            .proof
+            .iter()
+            .flat_map(|proof| &proof.parts)
+            .map(|proof| &proof.filter),
+        index.operation_proofs.iter().map(|proof| &proof.filter),
+    );
 
     // Keep the newest canonical operation partitions ahead of the first
     // timeline read. They are intentionally outside the clustered index while
@@ -142,30 +192,91 @@ pub(super) fn prefetch(
     hints.chats(root, index, totals, DIRECTORY_READ_BUDGET);
 }
 
-struct Hints<F> {
+struct Hints<'a, F> {
     deadline: Instant,
     remaining: u64,
+    stopped: &'a dyn Fn() -> bool,
     request: F,
 }
 
-impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
+impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<'_, F> {
     fn available(&self) -> bool {
-        self.remaining > 0 && Instant::now() < self.deadline && crate::read_cancel::check().is_ok()
+        self.remaining > 0
+            && Instant::now() < self.deadline
+            && !(self.stopped)()
+            && crate::read_cancel::check().is_ok()
+    }
+
+    /// Full chats need only their uncovered suffix. For a tree, exclude
+    /// the saved thread alone in each covered file, just as in the read.
+    fn selected_blocks(&mut self, request: &Foreground<'_>) {
+        if !self.available() || (request.members.is_none() && request.saved.is_none()) {
+            return;
+        }
+        let mut directories = DIRECTORY_READ_BUDGET;
+        let mut payloads = CHAT_BLOCK_BUDGET;
+        let covered = if let Some(saved) = request.saved {
+            let size = saved.marker_bytes();
+            if size > (64 << 10) || size > self.remaining || saved.source_count > super::MAX_PINS {
+                return;
+            }
+            self.remaining -= size;
+            let Some((_pin, files)) = saved.pin_sources(request.root) else {
+                return;
+            };
+            files
+        } else {
+            Vec::new()
+        };
+        let keys = blocks::scope_keys(request.thread, request.members);
+        for (source, run) in request.index.hint_runs(MAX_FILES_PER_KIND) {
+            if directories < blocks::TRAILER || payloads == 0 || !self.available() {
+                break;
+            }
+            let skip = usize::from(covered.binary_search(&source.file).is_ok());
+            if keys.len() == skip || !run.overlaps(request.range) {
+                continue;
+            }
+            let Some(_pin) = run.pin(request.root) else {
+                continue;
+            };
+            let Ok(mut file) = File::open(request.root.join("segments").join(&run.file)) else {
+                continue;
+            };
+            let bytes = run.data_bytes();
+            let Ok(directory) =
+                blocks::read_directory(&mut file, bytes, blocks::directory_tail(bytes), |n| {
+                    if !self.available() || n > directories || n > self.remaining {
+                        return Err(invalid("review directory prefetch budget exhausted"));
+                    }
+                    directories -= n;
+                    self.remaining -= n;
+                    Ok(())
+                })
+            else {
+                continue;
+            };
+            let _ = directory.hint_ranges(bytes, &keys[skip..], |range| {
+                let end = range.end.min(range.start + payloads);
+                payloads -= self.issue(&file, range.start..end);
+                payloads > 0 && self.available()
+            });
+        }
     }
 
     fn chat_filters<'a>(
         &mut self,
         root: &Path,
         prefix: Option<&Run>,
-        records: impl IntoIterator<Item = &'a Run>,
         operations: impl Iterator<Item = &'a Run>,
     ) {
-        // A single foreground deadline and byte budget cover all three
-        // families. The record probe starts its own reads immediately next.
-        let operations = operations
-            .take(MAX_CHAT_OPERATION_FILES)
-            .map(|run| (run, 0..run.data_bytes()));
-        self.advise(root, operations, CHAT_OPERATION_BUDGET);
+        // The shared filter and the private prefix use only the room
+        // left by dense record probes and selected block advice.
+        self.filters(
+            root,
+            operations.take(MAX_CHAT_OPERATION_FILES),
+            CHAT_OPERATION_BUDGET,
+        );
         if let Some(run) = prefix {
             self.advise(
                 root,
@@ -173,8 +284,27 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<F> {
                 super::prefix::MAX_BYTES,
             );
         }
-        let records = records.into_iter().map(|run| (run, 0..run.data_bytes()));
-        self.advise(root, records, self.remaining);
+    }
+
+    fn shared_filters<'a>(
+        &mut self,
+        root: &Path,
+        records: impl IntoIterator<Item = &'a Run>,
+        operations: impl IntoIterator<Item = &'a Run>,
+    ) {
+        // A single full record filter can consume its entire allowance.
+        // Keep shared operation proofs ahead of individual chat payloads
+        // without reducing the record allowance or increasing the total.
+        self.filters(root, records, FILTER_BUDGET);
+        self.filters(root, operations, CHAT_OPERATION_BUDGET);
+    }
+
+    fn filters<'a>(&mut self, root: &Path, runs: impl IntoIterator<Item = &'a Run>, budget: u64) {
+        self.advise(
+            root,
+            runs.into_iter().map(|run| (run, 0..run.data_bytes())),
+            budget,
+        );
     }
 
     fn issue(&mut self, file: &File, range: Range<u64>) -> u64 {

@@ -229,7 +229,7 @@ pub(crate) struct Blocks<'a> {
     files: Vec<(&'a Run, Pin)>,
 }
 
-fn scope_keys<'a>(
+pub(super) fn scope_keys<'a>(
     thread: &'a str,
     members: Option<&'a BTreeSet<String>>,
 ) -> Vec<(&'a str, [u8; KEY_BYTES])> {
@@ -393,6 +393,20 @@ impl Kind {
 }
 
 impl Index {
+    /// Advisory order only. Timelines contain the scattered operation
+    /// blocks, so put them ahead of the more numerous measurement runs.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    pub(super) fn hint_runs(&self, limit: usize) -> impl Iterator<Item = (&Run, &Run)> {
+        [
+            (Kind::Operations, &self.timelines),
+            (Kind::Metrics, &self.measurements),
+        ]
+        .into_iter()
+        .flat_map(|(kind, sources)| sources.values().map(move |run| (kind, run)))
+        .take(limit)
+        .filter_map(move |(kind, source)| Some((source, self.blocks.get(&kind.key(source).ok()?)?)))
+    }
+
     pub(super) fn refresh_blocks(
         &mut self,
         writer: &mut Writer<'_>,

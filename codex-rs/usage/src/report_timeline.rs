@@ -61,13 +61,13 @@ pub(super) struct Timeline<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Scope<'a> {
-    pub(super) thread: &'a str,
+pub(crate) struct Scope<'a> {
+    pub(crate) thread: &'a str,
     filter: &'a UsageFilter,
 }
 
 impl<'a> Scope<'a> {
-    pub(super) fn select(reader: &crate::UsageReader, filter: &'a UsageFilter) -> Option<Self> {
+    pub(crate) fn select(reader: &crate::UsageReader, filter: &'a UsageFilter) -> Option<Self> {
         let UsageFilter {
             thread_id,
             thread_ids,

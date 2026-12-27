@@ -24,6 +24,7 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
     };
     let run = filter("source.parquet", CHAT_OPERATION_BUDGET + CHUNK_BYTES)?;
     let records = filter("records.parquet", CHUNK_BYTES)?;
+    let full = filter("full.parquet", FILTER_BUDGET)?;
     let prefix = filter("prefix.parquet", CHUNK_BYTES + 1)?;
     drop(writer);
 
@@ -34,6 +35,7 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
         let mut hints = Hints {
             deadline,
             remaining: HINT_BUDGET,
+            stopped: &|| false,
             request: |_: &File, offset, len: NonZeroU64| {
                 observed.push((offset, len.get()));
                 Ok(())
@@ -56,6 +58,18 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
             (2 * CHUNK_BYTES, 7),
         ]
     );
+    // A full record filter must still leave the operation allowance available.
+    let mut idle = Hints {
+        deadline,
+        remaining: HINT_BUDGET,
+        stopped: &|| false,
+        request: |_: &File, _, _| Ok(()),
+    };
+    idle.shared_filters(root, [&full], [&run]);
+    assert_eq!(
+        idle.remaining,
+        HINT_BUDGET - FILTER_BUDGET - CHAT_OPERATION_BUDGET - 2 * MARKER_BYTES
+    );
     // The operation filter, requested chat payload and record probe share
     // one foreground allowance, including all three markers.
     let chat = |remaining, after_marker: &mut dyn FnMut()| {
@@ -63,6 +77,7 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
         let mut hints = Hints {
             deadline,
             remaining,
+            stopped: &|| false,
             request: |_: &File, offset, len: NonZeroU64| {
                 requested.push((offset, len.get()));
                 if requested.len() == 1 {
@@ -71,20 +86,15 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
                 Ok(())
             },
         };
-        hints.chat_filters(root, Some(&prefix), Some(&records), std::iter::once(&run));
+        hints.filters(root, [&records], CHAT_RECORD_BUDGET);
+        hints.chat_filters(root, Some(&prefix), std::iter::once(&run));
         requested
     };
-    let mut expected = vec![(0, MARKER_BYTES)];
+    let mut expected = vec![(0, MARKER_BYTES), (0, CHUNK_BYTES), (0, MARKER_BYTES)];
     expected.extend(
         (0..CHAT_OPERATION_BUDGET / CHUNK_BYTES).map(|index| (index * CHUNK_BYTES, CHUNK_BYTES)),
     );
-    expected.extend([
-        (0, MARKER_BYTES),
-        (0, CHUNK_BYTES),
-        (CHUNK_BYTES, 1),
-        (0, MARKER_BYTES),
-        (0, 7),
-    ]);
+    expected.extend([(0, MARKER_BYTES), (0, 8)]);
     assert_eq!(
         chat(
             CHAT_OPERATION_BUDGET + CHUNK_BYTES + 1 + 3 * MARKER_BYTES + 7,
@@ -114,9 +124,9 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
         [
             (0, MARKER_BYTES),
             (0, CHUNK_BYTES),
-            (CHUNK_BYTES, 1),
             (0, MARKER_BYTES),
-            (0, CHUNK_BYTES)
+            (0, CHUNK_BYTES),
+            (CHUNK_BYTES, 1),
         ]
     );
     Ok(())
@@ -184,6 +194,7 @@ fn largest_chats_get_verified_ranges_across_files_in_record_count_order() -> Res
         let mut hints = Hints {
             deadline: Instant::now() + Duration::from_secs(/*secs*/ 30),
             remaining,
+            stopped: &|| false,
             request: |_: &File, offset, len: NonZeroU64| {
                 observed.push((offset, len.get()));
                 Err(rustix::io::Errno::IO)
@@ -204,6 +215,25 @@ fn largest_chats_get_verified_ranges_across_files_in_record_count_order() -> Res
         [marker, (18, 8), marker, (0, 3)]
     );
     assert!(requests(HINT_BUDGET, blocks::TRAILER).is_empty());
+
+    // The full tree reads one span across the middle gap. A saved root
+    // removes only its own block. Anything in the tail is already buffered.
+    let first = &index.blocks["first"];
+    let mut input = File::open(root.join("segments").join(&first.file))?;
+    let bytes = first.data_bytes();
+    let members = BTreeSet::from(["cold".to_owned(), "hot".to_owned()]);
+    let keys = blocks::scope_keys("hot", Some(&members));
+    let mut ranges = Vec::new();
+    for tail in [blocks::TRAILER, blocks::directory_tail(bytes)] {
+        let directory = blocks::read_directory(&mut input, bytes, tail, |_| Ok(()))?;
+        for selected in [&keys[..], &keys[1..]] {
+            directory.hint_ranges(bytes, selected, |range| {
+                ranges.push(range);
+                true
+            })?;
+        }
+    }
+    assert_eq!(ranges, [0..26, 0..9]);
     Ok(())
 }
 
@@ -227,6 +257,7 @@ fn suffix_hints_prioritize_recent_unique_files_with_a_small_budget() -> Result<(
     let mut hints = Hints {
         deadline: Instant::now() + Duration::from_secs(/*secs*/ 30),
         remaining: HINT_BUDGET,
+        stopped: &|| false,
         request: |file: &File, offset, len: NonZeroU64| {
             observed.push((file.metadata().unwrap().len(), offset, len.get()));
             Ok(())

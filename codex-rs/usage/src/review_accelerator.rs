@@ -272,43 +272,57 @@ impl std::fmt::Debug for PinnedIndex {
 
 pub(crate) fn for_reader(
     reader: &crate::UsageReader,
-    descriptor: &Descriptor,
-    pages: &[String],
+    file: &str,
     range: TimeRange,
     filter: &UsageFilter,
-) -> Option<Selection> {
+) -> crate::Result<(Descriptor, Vec<String>, Option<Selection>)> {
     let root = &reader.root;
-    let Some(slot) = reader
+    let slot = reader
         .review_index
         .as_ref()
-        .filter(|_| filter.thread_id.is_some() && reader.can_read_metadata_summary(filter))
-    else {
-        return select_paged(root, descriptor, pages, range, filter);
+        .filter(|_| filter.thread_id.is_some() && reader.can_read_metadata_summary(filter));
+    let pinned = slot.and_then(std::sync::OnceLock::get);
+    let index = if let Some(pinned) = pinned {
+        storage::check_directories(root).map(|()| pinned.index.clone())
+    } else {
+        storage::load(root)
     };
-    if let Some(pinned) = slot.get() {
-        // Recompute coverage, stamps, range pruning and lazy pins for each
-        // request. Neither the chat nor its end timestamp is part of the index.
-        storage::check_directories(root)?;
-        return pinned
-            .index
-            .clone()
-            .select(root, descriptor, pages, range, filter)
-            .or_else(|| select_paged(root, descriptor, pages, range, filter));
-    }
-    let index = storage::load(root)?;
-    let selected = index
-        .clone()
-        .select(root, descriptor, pages, range, filter)?;
-    // Keep the matching generation for every bounded record count, even
-    // when the first window cuts through a run. Re-prune it on each read.
-    if selected.can_count_window(&selected.contributions)
-        && let Some(pinned) = PinnedIndex::retain(root, index, &selected.pins)
+    let header = || crate::metadata_pages::review_header(root, file);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let header = || match &index {
+        Some(index) => index.during_projection(reader, range, filter, header),
+        None => header(),
+    };
+    let (descriptor, pages) = header()?;
+    if descriptor.watermark.sequence != reader.manifest.watermark
+        || descriptor.watermark.byte_offset != reader.manifest.journal_byte_offset
     {
-        // A racing first request can win. Never hold a lock across I/O
-        // or turn failure to retain optional inputs into a failed read.
-        let _ = slot.set(pinned);
+        return Err(crate::review_state::invalid(
+            "review projection and manifest frontiers disagree",
+        ));
     }
-    Some(selected)
+    // Hints have no bearing on coverage. Recheck all inputs against the
+    // pinned descriptor, including for a reused immutable generation.
+    let selected = index.and_then(|index| {
+        let select = |index: Index| index.select(root, &descriptor, &pages, range, filter);
+        let Some(slot) = slot else {
+            return select(index);
+        };
+        if pinned.is_some() {
+            return select(index)
+                .or_else(|| select_paged(root, &descriptor, &pages, range, filter));
+        }
+        let selected = select(index.clone())?;
+        if selected.can_count_window(&selected.contributions)
+            && let Some(pinned) = PinnedIndex::retain(root, index, &selected.pins)
+        {
+            // A racing first request can win. Never hold a lock across I/O
+            // or turn failure to retain optional inputs into a failed read.
+            let _ = slot.set(pinned);
+        }
+        Some(selected)
+    });
+    Ok((descriptor, pages, selected))
 }
 
 /// Use exact page commitments to avoid loading all source names on every

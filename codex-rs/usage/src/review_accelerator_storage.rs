@@ -76,6 +76,10 @@ impl Run {
         self.data.bytes
     }
 
+    pub(super) fn marker_bytes(&self) -> u64 {
+        self.proof.bytes
+    }
+
     pub(super) fn charge(&self, remaining: u64) -> Option<u64> {
         remaining
             .checked_sub(self.data.bytes)?
@@ -137,7 +141,7 @@ pub(super) fn read_source_markers(
 ) -> Result<()> {
     static BATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if (3..=super::MAX_PARQUET_FILES).contains(&runs.len())
-        && runs.iter().map(|run| run.proof.bytes).sum::<u64>() <= 1 << 20
+        && runs.iter().map(Run::marker_bytes).sum::<u64>() <= 1 << 20
         && let Ok(_batch) = BATCH.try_lock()
     {
         return super::blocks::read_markers(

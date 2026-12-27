@@ -151,18 +151,10 @@ impl<'a> Blocks<'a> {
     }
 }
 
-pub(super) fn read_blocks<'a>(
-    root: &Path,
-    run: &Run,
+fn selected_addresses<'a>(
+    directory: &super::Directory,
     keys: &[(&'a str, [u8; KEY_BYTES])],
-    check: &impl Fn() -> Result<()>,
-    stats: Option<&ReadStats>,
-    emit: &mut dyn FnMut(Batch<'a>) -> Result<ControlFlow<()>>,
-) -> Result<()> {
-    check()?;
-    let mut file = File::open(root.join("segments").join(&run.file))?;
-    let bytes = run.data_bytes();
-    let directory = read_directory(&mut file, bytes, directory_tail(bytes), |_| Ok(()))?;
+) -> Result<Vec<Address<'a>>> {
     let mut addresses = Vec::new();
     for &(thread, key) in keys {
         directory.visit(&key, |range, checksum| {
@@ -182,6 +174,76 @@ pub(super) fn read_blocks<'a>(
     if keys.len() > 1 {
         addresses.sort_unstable_by_key(|row| row.range.start);
     }
+    Ok(addresses)
+}
+
+fn spans<'a, 'b>(
+    bytes: u64,
+    keys: usize,
+    addresses: &'a [Address<'b>],
+) -> impl Iterator<Item = (&'a [Address<'b>], Range<u64>)> {
+    // Bound both the largest span and the total extra input per file.
+    // Never parse or return the contents of a gap between selected ranges.
+    let (mut gaps, max_gap) = if bytes > 8 << 20 {
+        (1 << 20, 128 << 10)
+    } else {
+        (256 << 10, 64 << 10)
+    };
+    let mut pending = addresses;
+    std::iter::from_fn(move || {
+        let first = pending.first()?;
+        let start = first.range.start;
+        let mut end = first.range.end;
+        let mut count = 1;
+        for next in &pending[1..] {
+            let gap = next.range.start.saturating_sub(end);
+            if keys == 1 || gap > gaps || gap > max_gap || next.range.end > start + (2 << 20) {
+                break;
+            }
+            end = end.max(next.range.end);
+            gaps -= gap;
+            count += 1;
+        }
+        let (group, rest) = pending.split_at(count);
+        pending = rest;
+        Some((group, start..end))
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+impl super::Directory {
+    /// Match the exact foreground reads, including the small intervals
+    /// between neighbors. Advising only the payloads would miss those pages.
+    pub(in crate::review_accelerator) fn hint_ranges(
+        &self,
+        bytes: u64,
+        keys: &[(&str, [u8; KEY_BYTES])],
+        mut advise: impl FnMut(Range<u64>) -> bool,
+    ) -> Result<()> {
+        let addresses = selected_addresses(self, keys)?;
+        let buffered = self.start - self.skip as u64;
+        for (_, range) in spans(bytes, keys.len(), &addresses) {
+            if range.start < buffered && !advise(range) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn read_blocks<'a>(
+    root: &Path,
+    run: &Run,
+    keys: &[(&'a str, [u8; KEY_BYTES])],
+    check: &impl Fn() -> Result<()>,
+    stats: Option<&ReadStats>,
+    emit: &mut dyn FnMut(Batch<'a>) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    check()?;
+    let mut file = File::open(root.join("segments").join(&run.file))?;
+    let bytes = run.data_bytes();
+    let directory = read_directory(&mut file, bytes, directory_tail(bytes), |_| Ok(()))?;
+    let addresses = selected_addresses(&directory, keys)?;
     if let Some(stats) = stats {
         stats.blocks.fetch_add(addresses.len(), Ordering::Relaxed);
         let size = addresses
@@ -191,34 +253,12 @@ pub(super) fn read_blocks<'a>(
         stats.selected_bytes.fetch_add(size, Ordering::Relaxed);
     }
 
-    // Bound both the largest span and the total extra input per file.
-    // Never parse or return the contents of a gap between selected ranges.
-    let (mut gaps, max_gap) = if bytes > 8 << 20 {
-        (1 << 20, 128 << 10)
-    } else {
-        (256 << 10, 64 << 10)
-    };
     let mut seeks = 0;
-    let mut pending = addresses.as_slice();
     let mut batch = Vec::new();
     let mut queued = 0;
-    while let Some(first) = pending.first() {
+    for (group, Range { start, end }) in spans(bytes, keys.len(), &addresses) {
         check()?;
-        let start = first.range.start;
-        let mut end = first.range.end;
-        let mut count = 1;
-        for next in &pending[1..] {
-            let gap = next.range.start.saturating_sub(end);
-            if keys.len() == 1 || gap > gaps || gap > max_gap || next.range.end > start + (2 << 20)
-            {
-                break;
-            }
-            end = end.max(next.range.end);
-            gaps -= gap;
-            count += 1;
-        }
-        let (group, rest) = pending.split_at(count);
-        pending = rest;
+        let count = group.len();
         // The trailer read often already includes the last few payloads.
         let buffered = directory.start - directory.skip as u64;
         let mut span = if start >= buffered {
