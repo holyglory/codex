@@ -256,7 +256,7 @@ impl Blocks<'_> {
             &files,
             |&(index, (run, _pin)), emit| {
                 let skip = usize::from(index < covered);
-                reads::read_blocks(self.root, run, &keys[skip..], &check_request, &mut |batch| {
+                reads::read_blocks(self.root, run, &keys[skip..], &check_request, /*stats*/ None, &mut |batch| {
                     emit(batch)?;
                     Ok(std::ops::ControlFlow::Continue(()))
                 })

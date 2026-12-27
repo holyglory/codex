@@ -33,6 +33,10 @@ mod prefix;
 use prefix::Rollup;
 pub(crate) use prefix::build_chat_prefix;
 
+// Two independent lanes can retain at most 128 MiB of tree payloads in
+// total. Larger scopes fall back to streaming on the original pins.
+const TREE_READ_BYTES: usize = 64 << 20;
+
 pub(super) struct Timeline<'a> {
     thread: &'a str,
     filter: &'a UsageFilter,
@@ -187,7 +191,15 @@ impl<'a> Timeline<'a> {
         let (files, timelines) = if let Some(blocks) =
             selected.and_then(|selected| selected.blocks(root, self.thread, remaining))
         {
-            blocks.visit_scope(self.filter.thread_ids.as_ref(), skip, |thread, block| {
+            let members = self.filter.thread_ids.as_ref();
+            let buffered = if let Some(ids) = members.filter(|ids| ids.len() > 1) {
+                crate::report::ReportProfile::preparation().stage("tree_operation_read", || {
+                    blocks.read_ahead(ids, skip, TREE_READ_BYTES, crate::read_cancel::scoped_check())
+                })?
+            } else {
+                None
+            };
+            blocks.visit_prepared(members, skip, buffered, |thread, block| {
                 packed_operations::decode(
                     block,
                     thread,
@@ -306,7 +318,7 @@ impl Timeline<'_> {
             {
                 crate::read_cancel::parallel(db, prepare, |_| {
                     crate::report::ReportProfile::preparation().stage("tree_measurement_read", || {
-                        blocks.read_ahead(members, skip, /*budget*/ 64 << 20, crate::read_cancel::scoped_check())
+                        blocks.read_ahead(members, skip, TREE_READ_BYTES, crate::read_cancel::scoped_check())
                     })
                 })?
             } else {
@@ -341,16 +353,10 @@ impl Timeline<'_> {
                             }
                             Ok(())
                         };
-                        let mut decode = |thread: &str, block: &[u8]| {
-                            packed_metrics::decode(block, &mut |row| visit(thread, row))
-                        };
-                        if let Some(files) = buffered {
-                            for (thread, block) in files.into_iter().flatten() {
-                                crate::read_cancel::check()?;
-                                decode(thread, &block)?;
-                            }
-                        } else if let Some(blocks) = blocks {
-                            blocks.visit_scope(self.filter.thread_ids.as_ref(), skip, decode)?;
+                        if let Some(blocks) = blocks {
+                            blocks.visit_prepared(self.filter.thread_ids.as_ref(), skip, buffered, |thread, block| {
+                                packed_metrics::decode(block, &mut |row| visit(thread, row))
+                            })?;
                         }
                         profile.stage("measurement_partitions", || {
                             if let Some(rows) = fresh(tail)? {

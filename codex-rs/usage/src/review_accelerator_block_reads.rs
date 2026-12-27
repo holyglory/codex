@@ -34,9 +34,18 @@ struct Address<'a> {
 
 type Batch<'a> = Vec<(&'a str, bytes::Bytes)>;
 
+#[derive(Default)]
+pub(super) struct ReadStats {
+    blocks: AtomicUsize,
+    selected_bytes: AtomicUsize,
+    seeks: AtomicUsize,
+    read_bytes: AtomicUsize,
+    max_seeks: AtomicUsize,
+}
+
 impl<'a> Blocks<'a> {
-    /// Fetch independently addressed tree measurements while operations
-    /// are reducing. Return only complete, in-order files. On overflow
+    /// Fetch independently addressed tree blocks in parallel, retaining
+    /// only complete, in-order files. On overflow
     /// discard the attempt and let the caller stream the same pinned runs.
     pub(crate) fn read_ahead(
         &self,
@@ -50,6 +59,8 @@ impl<'a> Blocks<'a> {
         let next = AtomicUsize::new(0);
         let mut ordered = vec![Vec::new(); self.files.len()];
         let readers = self.files.len().min(READERS);
+        let stats = std::env::var_os("CODEX_USAGE_PROFILE_REPORT")
+            .is_some_and(|v| v == "1").then(ReadStats::default);
         let result = read_ordered(
             &[(); READERS][..readers],
             |_, emit| {
@@ -60,7 +71,7 @@ impl<'a> Blocks<'a> {
                     let Some((run, _pin)) = self.files.get(index) else { break };
                     let skip = usize::from(index < covered);
                     let mut rows = Vec::new();
-                    read_blocks(self.root, run, &keys[skip..], &check, &mut |batch| {
+                    read_blocks(self.root, run, &keys[skip..], &check, stats.as_ref(), &mut |batch| {
                         // A raw Bytes slice also retains its header and thread.
                         // Allow for vector growth as well as decoded payloads.
                         let charge = batch.iter().map(|row| {
@@ -89,10 +100,35 @@ impl<'a> Blocks<'a> {
         check()?;
         // A capacity miss must never hide a concurrent failed read.
         result?;
+        if let Some(stats) = stats {
+            eprintln!("usage-report-blocks {}", serde_json::json!({
+                "files": self.files.len(), "blocks": stats.blocks.into_inner(),
+                "selectedBytes": stats.selected_bytes.into_inner(), "readBytes": stats.read_bytes.into_inner(),
+                "seeks": stats.seeks.into_inner(), "maxSeeksPerFile": stats.max_seeks.into_inner(),
+                "bufferedBytes": budget - remaining.load(Ordering::Relaxed)
+            }));
+        }
         if remaining.into_inner() == 0 {
             return Ok(None);
         }
         Ok(Some(ordered))
+    }
+
+    pub(crate) fn visit_prepared(
+        &self,
+        members: Option<&BTreeSet<String>>,
+        covered: usize,
+        buffered: Option<Vec<Batch<'_>>>,
+        mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let Some(files) = buffered else {
+            return self.visit_scope(members, covered, visit);
+        };
+        for (thread, block) in files.into_iter().flatten() {
+            crate::read_cancel::check()?;
+            visit(thread, &block)?;
+        }
+        Ok(())
     }
 }
 
@@ -101,6 +137,7 @@ pub(super) fn read_blocks<'a>(
     run: &Run,
     keys: &[(&'a str, [u8; KEY_BYTES])],
     check: &impl Fn() -> Result<()>,
+    stats: Option<&ReadStats>,
     emit: &mut dyn FnMut(Batch<'a>) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
     check()?;
@@ -124,10 +161,20 @@ pub(super) fn read_blocks<'a>(
     if keys.len() > 1 {
         addresses.sort_unstable_by_key(|row| row.range.start);
     }
+    if let Some(stats) = stats {
+        stats.blocks.fetch_add(addresses.len(), Ordering::Relaxed);
+        let size = addresses.iter().map(|row| (row.range.end - row.range.start) as usize).sum();
+        stats.selected_bytes.fetch_add(size, Ordering::Relaxed);
+    }
 
     // Bound both the largest span and the total extra input per file.
     // Never parse or return the contents of a gap between selected ranges.
-    let mut gaps = 256 << 10;
+    let (mut gaps, max_gap) = if bytes > 8 << 20 {
+        (1 << 20, 128 << 10)
+    } else {
+        (256 << 10, 64 << 10)
+    };
+    let mut seeks = 0;
     let mut pending = addresses.as_slice();
     let mut batch = Vec::new();
     let mut queued = 0;
@@ -138,7 +185,7 @@ pub(super) fn read_blocks<'a>(
         let mut count = 1;
         for next in &pending[1..] {
             let gap = next.range.start.saturating_sub(end);
-            if keys.len() == 1 || gap > gaps || gap > 64 << 10 || next.range.end > start + (2 << 20) {
+            if keys.len() == 1 || gap > gaps || gap > max_gap || next.range.end > start + (2 << 20) {
                 break;
             }
             end = end.max(next.range.end);
@@ -155,6 +202,10 @@ pub(super) fn read_blocks<'a>(
             file.seek(SeekFrom::Start(start))?;
             let mut span = vec![0; (end - start) as usize];
             file.read_exact(&mut span)?;
+            seeks += 1;
+            if let Some(stats) = stats {
+                stats.read_bytes.fetch_add(span.len(), Ordering::Relaxed);
+            }
             span
         };
         for address in group {
@@ -186,6 +237,10 @@ pub(super) fn read_blocks<'a>(
             queued += payload.len();
             batch.push((address.thread, payload));
         }
+    }
+    if let Some(stats) = stats {
+        stats.seeks.fetch_add(seeks, Ordering::Relaxed);
+        stats.max_seeks.fetch_max(seeks, Ordering::Relaxed);
     }
     if !batch.is_empty() {
         return emit(batch).map(|_| ());
