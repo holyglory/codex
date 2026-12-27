@@ -47,6 +47,7 @@ pub(crate) mod packed_operations;
 #[path = "report_record_count.rs"]
 mod record_count;
 pub(crate) use record_count::in_window as count_window_records;
+pub(crate) use record_count::read_with_count;
 #[path = "report_selection.rs"]
 mod selection;
 #[cfg(test)]
@@ -190,7 +191,7 @@ impl ReportQuery {
         background_cancellation: Option<
             std::sync::Arc<crate::global_review_cancel::GlobalReviewCancellation>,
         >,
-        sources: crate::report_sources::Sources,
+        mut sources: crate::report_sources::Sources,
     ) -> Result<Self> {
         let registration = crate::read_cancel::register(&connection)?;
         // Keep both guards local until the query takes ownership. On an early
@@ -250,13 +251,10 @@ impl ReportQuery {
                 || (!background
                     && uncorrected
                     && complete_contributions
-                    && sources.clustered.as_ref().is_some_and(|selected| {
-                        selected.full_contribution_window()
-                            || selected.bounded_contribution_tail().is_some()
-                            || selected
-                                .clipped_contribution_sources(&selected.contributions)
-                                .is_some()
-                    }))
+                    && sources
+                        .clustered
+                        .as_ref()
+                        .is_some_and(|selected| selected.can_count_window(&selected.contributions)))
         });
         let chat = filter.thread_id.is_some() || chat_scope.is_some();
         let metadata_summary = reader.can_read_metadata_summary(filter)
@@ -273,22 +271,13 @@ impl ReportQuery {
         {
             selected.hint_cold_chat_proofs(reader, scope.thread, range, &profile)?;
         }
-        let exact_record_ids = profile.stage("record_id_coverage", || {
-            Ok(sources.planned.as_ref().map_or_else(
-                || sources.exact_record_ids(reader, range),
-                |plan| plan.exact_record_ids,
-            ))
-        })?;
-        let crate::report_sources::Sources {
-            descriptor,
-            mut clustered,
-            mut planned,
-        } = sources;
+        let mut planned = sources.planned.take();
+        let descriptor = &sources.descriptor;
         let mut complete_from_sequence = reader.manifest.watermark.saturating_add(1);
-        if let Some(descriptor) = &descriptor {
+        if let Some(descriptor) = descriptor {
             complete_from_sequence = descriptor.complete_from_sequence;
             check()?;
-            if let Some(selected) = &mut clustered {
+            if let Some(selected) = &mut sources.clustered {
                 operation_files = std::mem::take(&mut selected.operations);
                 contribution_files = std::mem::take(&mut selected.contributions);
             } else {
@@ -319,6 +308,7 @@ impl ReportQuery {
             }
             classification_files.clone_from(&descriptor.classification_files);
         }
+        let clustered = &sources.clustered;
         let large_selection = !background
             && (clustered.is_some()
                 || finite_report
@@ -378,7 +368,7 @@ impl ReportQuery {
         check()?;
         let tail = canonical_tail(reader, &connection)?;
         let mut states = if !tail.is_empty()
-            && let Some(descriptor) = &descriptor
+            && let Some(descriptor) = descriptor
         {
             check()?;
             profile
@@ -469,12 +459,11 @@ impl ReportQuery {
         // Packed measurements stream through bounded block readers. Only
         // the fresh suffix needs one Parquet scan here. Both SQL fallback
         // and deferred details batch the complete selection below.
-        let indexed_preparation = fold_statistics
+        let index_candidate = fold_statistics
             && !background
             && matches!(materialization, Materialization::Foreground)
             && uncorrected
             && complete_contributions
-            && exact_record_ids
             && operation_files.len() <= MAX_PARQUET_FILES
             && {
                 let packed = contribution_files
@@ -484,7 +473,7 @@ impl ReportQuery {
         // Avoid spawning a parallel SQL pool only to tear it down immediately
         // for the indexed path. Its bulk reads are outside the SQL engine.
         if clustered.is_some() && chat && !background {
-            execute(if indexed_preparation {
+            execute(if index_candidate {
                 "SET threads=1"
             } else {
                 "SET threads=12"
@@ -492,7 +481,7 @@ impl ReportQuery {
         }
         // The large canonical path already scoped the merged states. Retain
         // the complete tail for the other paths' latest-state selection.
-        let replacements = if batched_operations && let Some(descriptor) = &descriptor {
+        let replacements = if batched_operations && let Some(descriptor) = descriptor {
             selection::replacements(descriptor, &states)?
         } else {
             states.extend(unrelated);
@@ -506,7 +495,7 @@ impl ReportQuery {
         // The worker has its own temporary schema. Use the ordinary-table
         // storage mode for its inputs within this private in-memory database.
         let operation_tables = tail::TailTables {
-            materialization: if indexed_preparation {
+            materialization: if index_candidate {
                 Materialization::Background
             } else {
                 materialization
@@ -642,7 +631,7 @@ impl ReportQuery {
                 range.start_ms()
             ))
         };
-        let contribution_tail = tail_tables.write(
+        let contribution_tail = operation_tables.write(
             "journal_tail_contributions",
             &contribution_columns,
             &contributions,
@@ -661,53 +650,148 @@ impl ReportQuery {
         };
         let typed_batches =
             clustered.is_some() && (complete_contributions || weighted_contributions);
-        // Measurement-only files omit lifecycle rows. Only substitute them
-        // when the complete, scoped record count is independently known.
-        let mut selected_record_count = None;
+        let timeline = if index_candidate
+            && let Some(scope) = chat_scope
+            && let Some(selected) = clustered
+            && let Some(descriptor) = descriptor
+        {
+            timeline::Timeline::select(
+                selected,
+                descriptor,
+                &operation_files,
+                scope,
+                range,
+                &replacements,
+                &states,
+            )
+            .map(|timeline| (timeline, selected, descriptor))
+        } else {
+            None
+        };
+        let verify_ids = || {
+            profile.stage("record_id_coverage", || {
+                Ok(sources.exact_record_ids(reader, range))
+            })
+        };
         let mut compact_columns = contribution_columns.clone();
+        compact_columns.retain(|(field, _)| {
+            !matches!(
+                *field,
+                "source_sequence" | "tool" | "attempt_number" | "rework_of_operation_id"
+            )
+        });
+        let clustered_batch = |files: &[String], first_batch: bool, input| {
+            selection::clustered_batch(
+                &directory,
+                files,
+                if input == selection::ClusterInput::Measurements {
+                    &compact_columns
+                } else {
+                    &contribution_columns
+                },
+                (first_batch && !contributions.is_empty()).then_some(contribution_tail.as_str()),
+                input,
+                scope,
+            )
+        };
+        // The packed reader can check its immutable blocks while the caller
+        // verifies every record ID and counts the selected lifecycle rows.
+        // Keep the entire canonical selection until both reads have joined.
+        let mut evidence = None;
+        let mut selected_record_count = None;
         let mut cluster_input = if uncorrected {
             selection::ClusterInput::Uncorrected
         } else {
             selection::ClusterInput::Captured
         };
-        let measurement_files = if let Some(plan) = planned {
+        let (exact_record_ids, measurement_files) = if let Some(plan) = planned {
             selected_record_count = plan.record_count;
-            plan.measurement_files
-        } else if let Some(selected) = &clustered
+            (plan.exact_record_ids, plan.measurement_files)
+        } else if let Some(selected) = clustered
             && uncorrected
-            && exact_record_ids
             && complete_contributions
             && metadata_summary
             && (background || chat)
         {
-            selected_record_count = profile.stage("scoped_record_count", || {
-                record_count::in_window(
-                    reader,
-                    range,
-                    filter,
-                    selected,
-                    indexed_preparation.then_some((&connection, contribution_files.as_slice())),
-                )
-            })?;
-            if selected_record_count.is_some() {
+            let verify = || -> Result<_> {
+                if !verify_ids()? {
+                    return Ok((false, None));
+                }
+                let count = profile.stage("scoped_record_count", || {
+                    record_count::in_window(
+                        reader,
+                        range,
+                        filter,
+                        selected,
+                        index_candidate.then_some((&connection, contribution_files.as_slice())),
+                    )
+                })?;
+                Ok((true, count))
+            };
+            let pin = || {
                 profile.stage("measurement_pins", || {
                     Ok(selected.measurement_files(&contribution_files))
-                })?
+                })
+            };
+            if let Some((timeline, _, descriptor)) = &timeline
+                && selected.can_count_window(&contribution_files)
+            {
+                // Configure the pool before cloning. The worker sees only
+                // committed tables in this request's private database.
+                execute("SET preserve_insertion_order = false")?;
+                let (exact, count, prepared) =
+                    read_with_count(&connection, verify, |worker, admission| {
+                        let Some(files) = pin()? else {
+                            return Ok((None, Ok(None)));
+                        };
+                        let attempt =
+                            timeline.reduce(reader, worker, selected, descriptor, &files, |tail| {
+                                if tail.is_empty() && contributions.is_empty() {
+                                    return Ok(None);
+                                }
+                                // Raw append files must pass the count and
+                                // ID budgets before binding the wider rows.
+                                admission.wait()?;
+                                let source = clustered_batch(
+                                    tail,
+                                    /*first_batch*/ true,
+                                    selection::ClusterInput::Measurements,
+                                )?;
+                                Ok(Some(format!(
+                                    "SELECT * FROM ({source}) WHERE has_measurement"
+                                )))
+                            });
+                        Ok((Some(files), attempt))
+                    })?;
+                execute("RESET preserve_insertion_order")?;
+                selected_record_count = count;
+                if let Some((files, attempt)) = prepared {
+                    match attempt {
+                        Ok(reduced) => evidence = reduced,
+                        Err(error) => {
+                            // Never log a database error containing a row or path.
+                            tracing::debug!(kind = ?std::mem::discriminant(&error), "using canonical chat measurements");
+                        }
+                    }
+                    (exact, files)
+                } else {
+                    (exact, None)
+                }
             } else {
-                None
+                let (exact, count) = verify()?;
+                selected_record_count = count;
+                (exact, if count.is_some() { pin()? } else { None })
             }
         } else {
-            None
+            (verify_ids()?, None)
         };
+        let indexed_preparation = index_candidate && exact_record_ids;
+        if index_candidate && !exact_record_ids {
+            execute("SET threads=12")?;
+        }
         if let Some(files) = measurement_files {
             contribution_files = files;
             cluster_input = selection::ClusterInput::Measurements;
-            compact_columns.retain(|(field, _)| {
-                !matches!(
-                    *field,
-                    "source_sequence" | "tool" | "attempt_number" | "rework_of_operation_id"
-                )
-            });
         }
         let batch_source = |files: &[String], first_batch: bool| -> Result<String> {
             if let Some(cancellation) = inputs.cancellation {
@@ -715,15 +799,7 @@ impl ReportQuery {
             }
             check()?;
             if typed_batches {
-                return selection::clustered_batch(
-                    &directory,
-                    files,
-                    &compact_columns,
-                    (first_batch && !contributions.is_empty())
-                        .then_some(contribution_tail.as_str()),
-                    cluster_input,
-                    scope,
-                );
+                return clustered_batch(files, first_batch, cluster_input);
             }
             let mut rows = if let Some(hourly) = &hourly_contribution_source {
                 scope(hourly)
@@ -861,24 +937,6 @@ impl ReportQuery {
             |range| crate::review_aggregate::retained_statistics_source(&rollups, range, filter);
         let retained_operation_statistics = retained(range);
         let lifetime_retained_operation_statistics = retained(TimeRange::all());
-        let timeline = if indexed_preparation
-            && let Some(scope) = chat_scope
-            && let Some(selected) = &clustered
-            && let Some(descriptor) = &descriptor
-        {
-            timeline::Timeline::select(
-                selected,
-                descriptor,
-                &operation_files,
-                scope,
-                range,
-                &replacements,
-                &states,
-            )
-            .map(|timeline| (timeline, selected, descriptor))
-        } else {
-            None
-        };
         let report_operations = "SELECT * FROM selected_operations";
         // Every report facet uses the same additive operation counters.
         // Fold the pruned thread slice only. A global group-by on arbitrary
@@ -1012,7 +1070,6 @@ impl ReportQuery {
         // Materializing only the selected indexed slice avoids repeating Parquet
         // reads for the small aggregate and detail queries that form one report.
         let mut prepared_records = None;
-        let mut evidence = None;
         let mut deferred = None;
         let operation_details = if indexed_preparation {
             let operations = operation_batch(&operation_files, /*first_batch*/ true)?;
@@ -1028,43 +1085,8 @@ impl ReportQuery {
                     .map_err(query_error)
             };
             let root = &reader.root;
-            if cluster_input == selection::ClusterInput::Measurements
-                && let Some((timeline, selected, descriptor)) = &timeline
-            {
-                execute("BEGIN TRANSACTION")?;
-                let attempt = timeline.reduce(
-                    reader,
-                    &connection,
-                    selected,
-                    descriptor,
-                    &contribution_files,
-                    |files| {
-                        if files.is_empty() && contributions.is_empty() {
-                            return Ok(None);
-                        }
-                        let source = batch_source(files, /*first_batch*/ true)?;
-                        Ok(Some(format!(
-                            "SELECT * FROM ({source}) WHERE has_measurement"
-                        )))
-                    },
-                );
-                match attempt {
-                    Ok(Some(facts)) => {
-                        execute("COMMIT")?;
-                        evidence = Some(facts);
-                        deferred = Some(measurement_sources().collect::<Result<Vec<_>>>()?);
-                    }
-                    other => {
-                        check()?;
-                        connection.execute_batch("ROLLBACK").map_err(query_error)?;
-                        if let Err(error) = other {
-                            // Database errors can contain row contents and local paths.
-                            tracing::debug!(kind = ?std::mem::discriminant(&error), "using canonical chat measurements");
-                        }
-                    }
-                }
-            }
             let records = if evidence.is_some() {
+                deferred = Some(measurement_sources().collect::<Result<Vec<_>>>()?);
                 selected_record_count
                     .ok_or_else(|| crate::review_state::invalid("missing selected record count"))?
             } else {
@@ -1238,7 +1260,7 @@ impl ReportQuery {
             }
         };
         let links_covered = if links.needs_lookup
-            && let Some(descriptor) = &descriptor
+            && let Some(descriptor) = descriptor
         {
             check()?;
             profile.stage("work_operation_lookup", || {
@@ -1358,7 +1380,7 @@ impl ReportQuery {
             _registration: registration,
             _background_registration: background_registration,
             connection,
-            _inputs: clustered,
+            _inputs: sources.clustered,
             background_cancellation,
             operations: report_operations.into(),
             activity_operations: links.operations,

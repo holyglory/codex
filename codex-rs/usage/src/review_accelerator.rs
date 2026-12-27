@@ -299,11 +299,7 @@ pub(crate) fn for_reader(
         .select(root, descriptor, pages, range, filter)?;
     // Keep the matching generation for every bounded record count, even
     // when the first window cuts through a run. Re-prune it on each read.
-    if (selected.full_contribution_window()
-        || selected.bounded_contribution_tail().is_some()
-        || selected
-            .clipped_contribution_sources(&selected.contributions)
-            .is_some())
+    if selected.can_count_window(&selected.contributions)
         && let Some(pinned) = PinnedIndex::retain(root, index)
     {
         // A racing first request can win. Never hold a lock across I/O
@@ -335,6 +331,14 @@ pub(crate) fn selection(
 }
 
 impl Selection {
+    /// Eligibility only. The reader must still prove unique record IDs and
+    /// validate the actual clipped rows and append before accepting a count.
+    pub(crate) fn can_count_window(&self, files: &[String]) -> bool {
+        self.full_contribution_window()
+            || self.bounded_contribution_tail().is_some()
+            || self.clipped_contribution_sources(files).is_some()
+    }
+
     /// Bounds of all canonical contribution sources, before pruning. The
     /// caller checks completeness, deduplication and the journal separately.
     pub(crate) fn full_contribution_window(&self) -> bool {

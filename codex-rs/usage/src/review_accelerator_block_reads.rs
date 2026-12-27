@@ -44,17 +44,17 @@ pub(super) struct ReadStats {
 }
 
 impl<'a> Blocks<'a> {
-    /// Fetch independently addressed tree blocks in parallel, retaining
-    /// only complete, in-order files. On overflow
-    /// discard the attempt and let the caller stream the same pinned runs.
+    /// Fetch independently addressed blocks in parallel, retaining only
+    /// complete, in-order files. On overflow discard the attempt and let
+    /// the caller stream the same pinned runs.
     pub(crate) fn read_ahead(
         &self,
-        members: &'a BTreeSet<String>,
+        members: Option<&'a BTreeSet<String>>,
         covered: usize,
         budget: usize,
         check: impl Fn() -> Result<()> + Sync,
     ) -> Result<Option<Vec<Batch<'a>>>> {
-        let keys = scope_keys(self.thread, Some(members));
+        let keys = scope_keys(self.thread, members);
         let remaining = AtomicUsize::new(budget);
         let next = AtomicUsize::new(0);
         let mut ordered = vec![Vec::new(); self.files.len()];

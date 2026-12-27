@@ -33,9 +33,9 @@ mod prefix;
 use prefix::Rollup;
 pub(crate) use prefix::build_chat_prefix;
 
-// Two independent lanes can retain at most 128 MiB of tree payloads in
+// Two independent lanes can retain at most 128 MiB of block payloads in
 // total. Larger scopes fall back to streaming on the original pins.
-const TREE_READ_BYTES: usize = 64 << 20;
+const READ_AHEAD_BYTES: usize = 64 << 20;
 
 pub(super) struct Timeline<'a> {
     thread: &'a str,
@@ -215,9 +215,9 @@ impl<'a> Timeline<'a> {
             let buffered = if let Some(ids) = members.filter(|ids| ids.len() > 1) {
                 crate::report::ReportProfile::preparation().stage("tree_operation_read", || {
                     blocks.read_ahead(
-                        ids,
+                        Some(ids),
                         skip,
-                        TREE_READ_BYTES,
+                        READ_AHEAD_BYTES,
                         crate::read_cancel::scoped_check(),
                     )
                 })?
@@ -366,19 +366,25 @@ impl Timeline<'_> {
             if blocks.is_none() && !files.is_empty() {
                 return Ok(None);
             }
-            let ((scan, mut totals, covered), mut buffered) = if let Some(members) =
-                &self.filter.thread_ids
-                && members.len() > 1
-                && let Some(blocks) = &blocks
+            // A direct chat can fetch its measurement suffix while extending
+            // the checkpoint. Keep full single-chat scans streaming.
+            let members = self.filter.thread_ids.as_ref();
+            let tree = members.is_some_and(|ids| ids.len() > 1);
+            let ((scan, mut totals, covered), mut buffered) = if let Some(blocks) = &blocks
+                && (tree || planned != 0)
             {
                 crate::read_cancel::parallel(db, prepare, |_| {
                     crate::report::ReportProfile::preparation().stage(
-                        "tree_measurement_read",
+                        if tree {
+                            "tree_measurement_read"
+                        } else {
+                            "chat_measurement_read"
+                        },
                         || {
                             blocks.read_ahead(
                                 members,
                                 skip,
-                                TREE_READ_BYTES,
+                                READ_AHEAD_BYTES,
                                 crate::read_cancel::scoped_check(),
                             )
                         },

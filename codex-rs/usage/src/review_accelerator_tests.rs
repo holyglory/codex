@@ -1048,7 +1048,7 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert_eq!(seen, members);
     let ahead = tree_blocks
         .read_ahead(
-            &members,
+            Some(&members),
             /*covered*/ 0,
             /*budget*/ 1 << 20,
             crate::read_cancel::scoped_check(),
@@ -1065,7 +1065,7 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     assert!(
         tree_blocks
             .read_ahead(
-                &members,
+                Some(&members),
                 /*covered*/ 0,
                 /*budget*/ 1,
                 crate::read_cancel::scoped_check()
@@ -1081,13 +1081,18 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         let check = crate::read_cancel::scoped_check();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         tree_blocks
-            .read_ahead(&members, /*covered*/ 0, /*budget*/ 1 << 20, || {
-                if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 8 {
-                    active.send(()).unwrap();
-                    waiting.lock().unwrap().recv().unwrap();
-                }
-                check()
-            })
+            .read_ahead(
+                Some(&members),
+                /*covered*/ 0,
+                /*budget*/ 1 << 20,
+                || {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 8 {
+                        active.send(()).unwrap();
+                        waiting.lock().unwrap().recv().unwrap();
+                    }
+                    check()
+                },
+            )
             .map(|rows| rows.is_some())
     });
     let cancelled = std::thread::scope(|scope| {
@@ -1499,6 +1504,12 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     }
     let live = UsageReader::open_at(&root)?;
     assert_eq!(live.records.len(), 2);
+    // Keep the same pinned files and scope, but require a proof across
+    // the raw admission cutoff when exercising failed ID coverage below.
+    let mut retired = UsageReader::open_at(&root)?;
+    let retired_manifest = Arc::make_mut(&mut retired.manifest);
+    retired_manifest.retired_observations = 1;
+    retired_manifest.raw_admission_cutoff_at_ms = Some(1_200);
     // At a clipped start, count the lifecycle row without a measurement.
     // The seconds-only row precedes the cut and the published ID wins
     // over a repeated journal entry even though its timestamp differs.
@@ -1780,13 +1791,13 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         (&original, &scoped, &tree, all, 1, 8),
         (&original, &scoped, &thread, all, 1, 4),
     ] {
-        let prepare_for = |filter: &UsageFilter, clustered| {
+        let prepare_reader = |reader: &UsageReader, filter: &UsageFilter, clustered| {
             let connection = crate::duckdb_connection::open_read_in_memory(
                 crate::duckdb_connection::ReadBudget::Report,
             )
             .map_err(crate::review_storage::query_error)?;
             crate::report_query::ReportQuery::from_sources(
-                original,
+                reader,
                 range,
                 filter,
                 connection,
@@ -1799,6 +1810,8 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 },
             )
         };
+        let prepare_for =
+            |filter: &UsageFilter, clustered| prepare_reader(original, filter, clustered);
         let prepare = |clustered| prepare_for(filter, clustered);
         INDEXED_OBSERVATIONS.set(None);
         let accelerated = prepare(selection(&root, scoped, range, filter))?;
@@ -1874,6 +1887,42 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             assert_eq!(
                 review,
                 original.review_from_query(range, filter, &projected)?
+            );
+            // A count can fail after admission. The immutable measurement
+            // read alone cannot establish the number of lifecycle records.
+            let mut missing = selection(&root, scoped, range, filter).unwrap();
+            missing.can_project_count = false;
+            missing.observation_times.clear();
+            assert!(missing.can_count_window(&missing.contributions));
+            let fallback = prepare(Some(missing))?;
+            assert!(fallback.chat_facets().is_none());
+            assert_eq!(
+                fallback.selected_record_count,
+                canonical.selected_record_count
+            );
+            assert_eq!(
+                review,
+                original.review_from_query(range, filter, &fallback)?
+            );
+        }
+        if range == crossing && filter == &tree {
+            // Even a valid prefix and measurement set must lose to the
+            // canonical winner scan if the raw ID proof is unavailable.
+            let mut unproven = selection(&root, scoped, range, filter).unwrap();
+            unproven.contribution_tail.as_mut().unwrap().proof = None;
+            let fallback = prepare_reader(&retired, filter, Some(unproven))?;
+            assert!(fallback.timeline.is_none());
+            let mut ordinary = selection(&root, scoped, range, filter).unwrap();
+            ordinary.timelines = timeline::Inputs::default();
+            ordinary.contribution_tail = None;
+            let sql = prepare_reader(&retired, filter, Some(ordinary))?;
+            assert_eq!(
+                retired.review_from_query(range, filter, &fallback)?,
+                retired.review_from_query(range, filter, &sql)?
+            );
+            assert_eq!(
+                retired.summary_from_query(range, filter, &fallback)?,
+                retired.summary_from_query(range, filter, &sql)?
             );
         }
         assert_eq!(
@@ -2041,7 +2090,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             );
             let error = pinned
                 .read_ahead(
-                    tree.thread_ids.as_ref().unwrap(),
+                    tree.thread_ids.as_ref(),
                     /*covered*/ 0,
                     /*budget*/ 1 << 20,
                     crate::read_cancel::scoped_check(),
@@ -2057,7 +2106,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             let calls = std::sync::atomic::AtomicUsize::new(0);
             let error = pinned
                 .read_ahead(
-                    tree.thread_ids.as_ref().unwrap(),
+                    tree.thread_ids.as_ref(),
                     /*covered*/ 0,
                     /*budget*/ 1,
                     || {

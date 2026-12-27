@@ -268,7 +268,7 @@ fn abandoned_reads_interrupt_duckdb_and_release_the_blocking_thread() {
     let (guard, read) = crate::cancellable_read(move || {
         let connection = crate::duckdb_connection::open_read_in_memory(ReadBudget::Raw).unwrap();
         let _registration = crate::read_cancel::register(&connection).unwrap();
-        let blocking_scan = |db: &duckdb::Connection| {
+        let blocking_scan = |db: &duckdb::Connection| -> Result<()> {
             let mut query = db
                 .prepare("SELECT count(*) FROM range(10000000) a, range(1000000) b")
                 .unwrap();
@@ -281,8 +281,22 @@ fn abandoned_reads_interrupt_duckdb_and_release_the_blocking_thread() {
             assert!(error.to_ascii_lowercase().contains("interrupt"), "{error}");
             Ok(())
         };
-        crate::read_cancel::parallel(&connection, || blocking_scan(&connection), blocking_scan)
-            .expect_err("cancellation must prevent publication")
+        // Both readers are in-flight when cancelled. Even an apparent
+        // success from the interrupted count cannot authorize a fresh scan.
+        crate::report_query::read_with_count(
+            &connection,
+            || {
+                blocking_scan(&connection)?;
+                Ok((true, Some(1)))
+            },
+            |worker, admission| {
+                blocking_scan(worker)?;
+                let result = admission.wait();
+                assert!(result.is_err());
+                result
+            },
+        )
+        .expect_err("cancellation must prevent publication")
     });
     let worker = std::thread::spawn(move || {
         let result = read();

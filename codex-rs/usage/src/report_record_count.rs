@@ -15,6 +15,41 @@ use crate::review_storage::FOOTER_BUDGET;
 use crate::review_storage::parquet_source;
 use crate::review_storage::segment_path;
 
+/// One admission for binding the raw append after the primary read has
+/// verified IDs and counts. A failed or cancelled primary drops the sender.
+pub(crate) struct AppendAdmission(std::sync::mpsc::Receiver<()>);
+
+impl AppendAdmission {
+    pub(crate) fn wait(self) -> Result<()> {
+        let ready = self.0.recv();
+        check()?;
+        ready.map_err(|_| crate::review_state::invalid("unverified contribution append"))
+    }
+}
+
+/// The sibling may reduce bounded immutable blocks immediately. No result,
+/// even one without any append, survives a missing proof or count.
+pub(crate) fn read_with_count<T: Send>(
+    db: &Connection,
+    verify: impl FnOnce() -> Result<(bool, Option<u64>)>,
+    read: impl FnOnce(&Connection, AppendAdmission) -> Result<T> + Send,
+) -> Result<(bool, Option<u64>, Option<T>)> {
+    let (admit, ready) = std::sync::mpsc::channel();
+    let ((exact, count), prepared) = crate::read_cancel::parallel(
+        db,
+        move || {
+            let (exact, count) = verify()?;
+            if exact && count.is_some() {
+                let _ = admit.send(());
+            }
+            Ok((exact, count))
+        },
+        move |worker| read(worker, AppendAdmission(ready)),
+    )?;
+    let count = count.filter(|_| exact);
+    Ok((exact, count, count.map(|_| prepared)))
+}
+
 /// The caller has already checked complete contribution coverage, exact
 /// identities, absence of corrections and a metadata-only scope.
 pub(crate) fn in_window(
