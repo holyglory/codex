@@ -1,5 +1,5 @@
 //! Recover the count of all records, including non-measurement events.
-//! Use lifetime totals when possible. For a clipped window count a chat's
+//! Use lifetime totals when possible. For a clipped window count the chats'
 //! indexed timestamps or project those two columns from the immutable runs.
 use duckdb::Connection;
 
@@ -44,10 +44,6 @@ pub(crate) fn in_window(
             return Ok(None);
         };
         if let Some((runs, tail)) = selected.clipped_contribution_sources(files) {
-            // Hourly facets need the ordinary SQL rows anyway.
-            if crate::report_facets::hourly(range, /*complete_from_sequence*/ 1) {
-                return Ok(None);
-            }
             let included = projected_count(db, reader, range, filter, selected, runs, tail);
             check()?;
             return Ok(included.and_then(|n| n.checked_add(journal(WindowPart::Inside))));
@@ -81,9 +77,15 @@ fn projected_count(
     runs: &[String],
     tail: &[ReviewContributionFragment],
 ) -> Option<u64> {
-    let thread = filter.thread_id.as_deref()?;
+    let scope = super::timeline::Scope::select(reader, filter)?;
     let fresh = append_count(db, reader, range, filter, tail, WindowPart::Inside)?;
-    if let Some(rows) = selected.count_observations(&reader.root, range, thread, runs) {
+    if let Some(rows) = selected.count_observations(
+        &reader.root,
+        range,
+        scope.thread,
+        filter.thread_ids.as_ref(),
+        runs,
+    ) {
         return rows.checked_add(fresh);
     }
     if !selected.can_project_count {
@@ -99,13 +101,14 @@ fn projected_count(
     )
     .ok()?;
     check().ok()?;
+    let predicate = super::dimension_predicate(filter);
     let rows: u64 = db
         .query_row(
             &format!(
-                "SELECT count(*) FROM ({source})
-                 WHERE thread_id = ? AND observed_at_ms >= ? AND observed_at_ms < ?"
+                "SELECT count(*) FROM ({source}) AS r
+                 WHERE ({predicate}) AND observed_at_ms >= ? AND observed_at_ms < ?"
             ),
-            duckdb::params![thread, range.start_ms(), range.end_ms()],
+            duckdb::params![range.start_ms(), range.end_ms()],
             |row| row.get(0),
         )
         .ok()?;

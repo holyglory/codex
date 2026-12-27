@@ -39,6 +39,8 @@ pub(super) struct Totals {
     // restore, then clear it if another member contributes to the same job.
     #[serde(skip)]
     work_threads: Vec<Option<String>>,
+    #[serde(skip)]
+    pub(super) hours: Option<crate::report_facets::TokenHours>,
     costs: Costs,
 }
 
@@ -119,6 +121,7 @@ pub(crate) struct Facets {
     pub(crate) context: Value,
     pub(crate) gaps: Vec<Value>,
     pub(crate) activities: Vec<Value>,
+    pub(crate) hours: Option<Vec<Value>>,
     pub(crate) costs: BTreeMap<String, Value>,
 }
 
@@ -281,6 +284,15 @@ impl Totals {
             .lookup([d.phase, d.activity, d.classification].map(Some))?;
         add(&mut activity[0], measured)?;
         add(&mut activity[1], unknown)?;
+        if let Some(hours) = &mut self.hours {
+            hours.observe(
+                row.observed_at_ms,
+                d.phase,
+                row.provider_total_tokens,
+                n,
+                unknown,
+            )?;
+        }
         if d.work_native_project_id.is_some() {
             let work =
                 self.work
@@ -358,6 +370,7 @@ impl Totals {
             context,
             gaps,
             activities,
+            hours: self.hours.map(crate::report_facets::TokenHours::into_rows),
             costs,
         })
     }

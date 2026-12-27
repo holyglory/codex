@@ -1,4 +1,6 @@
 //! Bounded report breakdowns over the prepared operation and token selection.
+use std::collections::BTreeMap;
+
 use duckdb::Connection;
 use serde_json::Value;
 use serde_json::json;
@@ -40,6 +42,68 @@ pub(crate) fn hourly(range: TimeRange, complete_from_sequence: u64) -> bool {
         && end.saturating_sub(start) <= HOUR_MS * MAX_HOURS as i64
 }
 
+/// Request-local aggregates over complete, unretired measurements. An
+/// unknown total contributes observations but never a synthetic phase zero.
+#[derive(Default)]
+pub(crate) struct TokenHours(BTreeMap<i64, TokenHour>);
+
+#[derive(Default)]
+struct TokenHour {
+    measured: u64,
+    observations: u64,
+    unknown: u64,
+    phases: [Option<u64>; PHASES.len()],
+}
+
+impl TokenHours {
+    pub(crate) fn observe(
+        &mut self,
+        at: i64,
+        phase: &str,
+        measured: Option<u64>,
+        observations: u64,
+        unknown: u64,
+    ) -> Result<()> {
+        let overflow = || invalid("review token hour overflow");
+        let start = at
+            .checked_sub(at.rem_euclid(HOUR_MS))
+            .ok_or_else(overflow)?;
+        let hour = self.0.entry(start).or_default();
+        hour.observations = hour
+            .observations
+            .checked_add(observations)
+            .ok_or_else(overflow)?;
+        hour.unknown = hour.unknown.checked_add(unknown).ok_or_else(overflow)?;
+        if let Some(value) = measured {
+            hour.measured = hour.measured.checked_add(value).ok_or_else(overflow)?;
+            if let Some(index) = PHASES.iter().position(|&name| name == phase) {
+                let total = hour.phases[index].get_or_insert(0);
+                *total = total.checked_add(value).ok_or_else(overflow)?;
+            }
+        }
+        if self.0.len() > MAX_HOURS {
+            return Err(overflow());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_rows(self) -> Vec<Value> {
+        self.0
+            .into_iter()
+            .map(|(start, hour)| {
+                let mut row = json!({"startMs":start,"measuredTokens":hour.measured,
+                "observationCount":hour.observations,"unknownObservations":hour.unknown});
+                for (phase, value) in PHASES.into_iter().zip(hour.phases) {
+                    if let Some(value) = value {
+                        row["phases"][phase] = json!(value);
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+}
+
 pub(crate) fn token_activity(
     query: &ReportQuery,
     range: TimeRange,
@@ -48,7 +112,10 @@ pub(crate) fn token_activity(
 ) -> Result<(Vec<Value>, Option<Vec<Value>>)> {
     let end = range.end_ms();
     if let Some(facets) = query.chat_facets() {
-        return Ok((facets.activities.clone(), None));
+        return Ok((
+            facets.activities.clone(),
+            reconciled_hours(facets.hours.clone(), totals),
+        ));
     }
     let hourly = hourly(range, query.complete_from_sequence);
     let mut fields = String::new();
@@ -122,9 +189,13 @@ pub(crate) fn token_activity(
             hours.push(hour);
         }
     }
-    // A series is optional. Only publish it when every reported observation,
-    // including unknown provider totals, is represented exactly once.
-    let hours = hours.filter(|hours| {
+    Ok((activities, reconciled_hours(hours, totals)))
+}
+
+// A series is optional. Only publish it when every reported observation,
+// including unknown provider totals, is represented exactly once.
+fn reconciled_hours(hours: Option<Vec<Value>>, totals: &Value) -> Option<Vec<Value>> {
+    hours.filter(|hours| {
         [
             ("measuredTokens", "provider_total"),
             ("observationCount", "observations"),
@@ -137,8 +208,7 @@ pub(crate) fn token_activity(
                 .try_fold(0u64, |sum, hour| sum.checked_add(hour[key].as_u64()?));
             sum.is_some() && sum == totals[total].as_u64()
         })
-    });
-    Ok((activities, hours))
+    })
 }
 
 #[derive(Debug, PartialEq)]

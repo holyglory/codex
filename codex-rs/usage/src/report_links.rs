@@ -22,15 +22,16 @@ pub(super) enum OperationKeys {
 /// Match the final interval predicate in ReportQuery, including point events
 /// exactly at the lower bound. An excluded state may still supply late work.
 pub(super) fn overlay_in_window(states: &[ReviewOperation], range: TimeRange) -> bool {
-    states.iter().all(|state| {
-        state
-            .started_at_ms
-            .is_none_or(|start| start < range.end_ms())
-            && state.ended_at_ms.is_none_or(|end| {
-                end > range.start_ms()
-                    || (end == range.start_ms() && state.started_at_ms == Some(end))
-            })
-    })
+    states.iter().all(|state| in_window(state, range))
+}
+
+pub(super) fn in_window(state: &ReviewOperation, range: TimeRange) -> bool {
+    state
+        .started_at_ms
+        .is_none_or(|start| start < range.end_ms())
+        && state.ended_at_ms.is_none_or(|end| {
+            end > range.start_ms() || (end == range.start_ms() && state.started_at_ms == Some(end))
+        })
 }
 
 /// The in-window candidate set is shared, but late operations may contribute

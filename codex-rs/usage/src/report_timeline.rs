@@ -45,6 +45,8 @@ pub(super) struct Timeline<'a> {
     excluded: HashSet<u64>,
     range: TimeRange,
     states: &'a [ReviewOperation],
+    omitted_operations: HashSet<&'a str>,
+    omitted_responses: HashSet<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -152,13 +154,20 @@ impl<'a> Timeline<'a> {
         replacements: &BTreeMap<&str, Vec<u64>>,
         states: &'a [ReviewOperation],
     ) -> Option<Self> {
-        // Retired statistics and clipped journal rows need the more
-        // general joins for work and activity, which have different scopes.
-        if !descriptor.operation_rollup_files.is_empty()
-            || descriptor.retired_operation_rows != 0
-            || !links::overlay_in_window(states, range)
-        {
+        if !descriptor.operation_rollup_files.is_empty() || descriptor.retired_operation_rows != 0 {
             return None;
+        }
+        // All journal replacements shadow their immutable addresses. Only
+        // in-window states count toward activity. Others may still supply
+        // work or change response uniqueness, so retain their exact keys.
+        let mut omitted_operations = HashSet::new();
+        let mut omitted_responses = HashSet::new();
+        for state in states
+            .iter()
+            .filter(|state| !links::in_window(state, range))
+        {
+            omitted_operations.insert(state.operation_id.as_str());
+            omitted_responses.extend(state.response_id.as_deref());
         }
         let prefix = files.partition_point(|file| is_clustered_file(file));
         let clusters = &files[..prefix];
@@ -170,7 +179,13 @@ impl<'a> Timeline<'a> {
             excluded: replacements.values().flatten().copied().collect(),
             range,
             states,
+            omitted_operations,
+            omitted_responses,
         })
+    }
+
+    pub(super) fn requires_packed_links(&self) -> bool {
+        !self.omitted_operations.is_empty()
     }
 
     pub(super) fn scan(
@@ -243,6 +258,12 @@ impl<'a> Timeline<'a> {
         })?;
         for state in self.states {
             crate::read_cancel::check()?;
+            if self
+                .omitted_operations
+                .contains(state.operation_id.as_str())
+            {
+                continue;
+            }
             visit(BorrowedOperation {
                 operation_id: &state.operation_id,
                 kind: match state.kind {
@@ -304,8 +325,14 @@ impl Timeline<'_> {
         let prefix = files.partition_point(|file| is_clustered_file(file));
         let (clusters, tail) = files.split_at(prefix);
         let profile = crate::report::ReportProfile::preparation();
-        let mut checkpoint =
-            profile.stage("chat_prefix", || self.restore(root, selected, db, clusters))?;
+        // Checkpoints have neither per-hour breakdowns nor every raw link.
+        // Revisit each selected measurement when either is required.
+        let hourly = crate::report_facets::hourly(self.range, descriptor.complete_from_sequence);
+        let mut checkpoint = if hourly || self.requires_packed_links() {
+            None
+        } else {
+            profile.stage("chat_prefix", || self.restore(root, selected, db, clusters))?
+        };
         let expected = reader
             .manifest
             .review_counts
@@ -361,6 +388,9 @@ impl Timeline<'_> {
                 (prepare()?, None)
             };
             let (remaining, skip) = self.uncovered(clusters, covered);
+            if hourly {
+                totals.hours = Some(Default::default());
+            }
             if planned != covered {
                 // A late operation invalidated the prefix. All the original
                 // measurements, including its previously skipped rows, apply.
@@ -385,6 +415,18 @@ impl Timeline<'_> {
                     profile.stage("packed_measurements", || {
                         let mut visit = |thread: &str, row: packed_metrics::BorrowedMetric<'_>| {
                             if self.range.contains_millis(row.observed_at_ms) {
+                                if row
+                                    .operation_id
+                                    .is_some_and(|id| self.omitted_operations.contains(id))
+                                    || row
+                                        .response_id
+                                        .is_some_and(|id| self.omitted_responses.contains(id))
+                                {
+                                    // Let the canonical joins resolve the two scopes.
+                                    return Err(crate::review_state::invalid(
+                                        "late journal work link",
+                                    ));
+                                }
                                 totals.observe(&mut operations, thread, row)?;
                             }
                             Ok(())

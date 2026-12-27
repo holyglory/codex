@@ -160,13 +160,22 @@ fn private_live_chat_tree_read() -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        let end: i64 = end.try_into().unwrap();
-        let start_ms = if std::env::var_os("CODEX_USAGE_REPLAY_LAST_DAY").is_some() {
-            end - 86_400_000
+        let now: i64 = end.try_into().unwrap();
+        let day = 86_400_000;
+        let hour = 3_600_000;
+        let (start_ms, end_ms) = if std::env::var_os("CODEX_USAGE_REPLAY_LAST_DAY").is_some() {
+            // Daily reviews can run to the present, end at the last full hour,
+            // or revisit a completed period with arbitrary endpoints.
+            let finish = match iteration {
+                0 => now,
+                1 => now - now.rem_euclid(hour),
+                _ => now - day,
+            };
+            (finish - day, finish)
         } else {
-            0
+            (0, now)
         };
-        let range = TimeRange::from_millis(start_ms, end)?;
+        let range = TimeRange::from_millis(start_ms, end_ms)?;
         let ids = reader.thread_scope(&current, crate::ThreadLineageScope::Descendants)?;
         let threads = ids.len();
         assert!(threads > 1 && ids.contains(&current));
@@ -180,6 +189,19 @@ fn private_live_chat_tree_read() -> Result<()> {
             "Tree iteration={iteration} threads={threads} scope={scope:?} elapsed={elapsed:?} operations={operations}"
         );
         assert!(elapsed < TIME_LIMIT);
+        if start_ms != 0 && start_ms.rem_euclid(hour) == 0 {
+            let hours = review["providerTokenHours"]
+                .as_array()
+                .expect("sparse hours");
+            let tokens: u64 = hours
+                .iter()
+                .map(|row| row["measuredTokens"].as_u64().unwrap())
+                .sum();
+            assert_eq!(
+                review["outcomes"]["totals"]["providerTotalTokens"]["measured"],
+                tokens
+            );
+        }
         assert!(operations > 0);
         assert_eq!(review["outcomes"]["timing"], review["timing"]);
         assert_eq!(review["outcomes"]["cost"], review["cost"]);

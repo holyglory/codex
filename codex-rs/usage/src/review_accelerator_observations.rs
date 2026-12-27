@@ -3,6 +3,7 @@
 //! ID proof and append limits are still required before reading these blocks.
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
@@ -237,15 +238,18 @@ impl Selection {
         root: &Path,
         range: TimeRange,
         thread: &str,
+        members: Option<&BTreeSet<String>>,
         runs: &[String],
     ) -> Option<u64> {
         if runs.len() != self.observation_times.len() {
             return None;
         }
         let blocks = Blocks::open(root, thread, runs, &self.observation_times)?;
+        // Every selected thread needs every intersecting run, even if a
+        // separate operation/measurement checkpoint covers part of it.
         let mut total = 0;
         blocks
-            .visit(|block| {
+            .visit_scope(members, /*covered*/ 0, |_, block| {
                 let (times, remainder) = block.as_chunks::<8>();
                 if !remainder.is_empty() {
                     return Err(invalid("invalid observation block"));

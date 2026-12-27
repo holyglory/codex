@@ -1512,6 +1512,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     .with_operation("fresh-operation");
     lifecycle.event = Some("tool_started".into());
     lifecycle.started_at_ms = Some(1_119);
+    lifecycle.response_id = Some("outside-response".into());
     journal.append_record(lifecycle)?;
     journal.append_record(
         crate::UsageRecord::new(
@@ -1531,6 +1532,40 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     )?;
     let overlay = UsageReader::open_at(&root)?;
     assert_eq!(overlay.records.len(), 4);
+    // Unknowns and measured zero occupy different hours. The excluded
+    // upper endpoint must not introduce a third measured phase.
+    for (name, at, measured) in [
+        ("unknown", 3_600_000, None),
+        ("zero", 7_200_000, Some(0)),
+        ("outside", 7_200_001, Some(12)),
+    ] {
+        let mut row = crate::UsageRecord::new_millis(
+            name, at, /*input_tokens*/ 0, /*output_tokens*/ 0,
+        )
+        .with_thread("thread-0")
+        .with_activity("unit_testing", "testing");
+        row.event = Some("token_observation".into());
+        row.provider_total_tokens = measured;
+        journal.append_record(row)?;
+    }
+    let hours = UsageReader::open_at(&root)?;
+    // Disjoint windows select one link by operation and one by response.
+    // Both refer to a journal operation outside the window.
+    let mut link = crate::UsageRecord::new_millis(
+        "direct-link",
+        /*observed_at_ms*/ 1_117,
+        /*input_tokens*/ 1,
+        /*output_tokens*/ 1,
+    )
+    .with_thread("thread-0");
+    link.event = Some("token_observation".into());
+    link.provider_total_tokens = Some(2);
+    journal.append_record(link.clone().with_operation("fresh-operation"))?;
+    link.id = "response-link".into();
+    link.response_id = Some("outside-response".into());
+    link.observed_at_ms = Some(1_116);
+    journal.append_record(link)?;
+    let linked = UsageReader::open_at(&root)?;
     let template = projection.partitions.remove(0);
     let db =
         crate::duckdb_connection::open_read_in_memory(crate::duckdb_connection::ReadBudget::Report)
@@ -1697,6 +1732,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let active = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_301)?;
     let sparse = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_121)?;
     let before_start = TimeRange::from_millis(/*start_ms*/ 1_111, /*end_ms*/ 1_119)?;
+    let direct_only = TimeRange::from_millis(/*start_ms*/ 1_117, /*end_ms*/ 1_119)?;
+    let response_only = TimeRange::from_millis(/*start_ms*/ 1_111, /*end_ms*/ 1_117)?;
+    let hourly = TimeRange::from_millis(/*start_ms*/ 0, /*end_ms*/ 1_165)?;
+    let multi_hour = TimeRange::from_millis(/*start_ms*/ 0, /*end_ms*/ 7_200_001)?;
     let over_limit = TimeRange::from_millis(/*start_ms*/ 1_119, /*end_ms*/ 1_300)?;
     // Reject a run whose advertised input alone exceeds the count budget,
     // even if this particular chat would select only a handful of rows.
@@ -1730,6 +1769,14 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         (&live, &oversized, &thread, over_limit, 1, 3),
         (&live, &recent, &subset, crossing, 1, 4),
         (&live, &recent, &tree, crossing, 1, 8),
+        (&original, &scoped, &subset, clipped, 1, 3),
+        (&original, &scoped, &tree, clipped, 1, 6),
+        (&original, &scoped, &tree, hourly, 1, 8),
+        (&hours, &recent, &tree, multi_hour, 1, 9),
+        (&overlay, &recent, &tree, active, 1, 7),
+        (&overlay, &recent, &tree, before_start, 1, 6),
+        (&linked, &recent, &tree, direct_only, 1, 6),
+        (&linked, &recent, &tree, response_only, 1, 6),
         (&original, &scoped, &tree, all, 1, 8),
         (&original, &scoped, &thread, all, 1, 4),
     ] {
@@ -1755,9 +1802,17 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         let prepare = |clustered| prepare_for(filter, clustered);
         INDEXED_OBSERVATIONS.set(None);
         let accelerated = prepare(selection(&root, scoped, range, filter))?;
-        if range == clipped {
+        if range == clipped && filter == &tree {
+            assert_eq!(INDEXED_OBSERVATIONS.take(), Some(5));
+        } else if range == hourly {
+            assert_eq!(INDEXED_OBSERVATIONS.take(), Some(7));
+        } else if range == active && filter == &tree {
+            assert_eq!(INDEXED_OBSERVATIONS.take(), Some(6));
+        } else if range == clipped {
             assert_eq!(INDEXED_OBSERVATIONS.take(), Some(2));
-        } else if range == sparse || filter == &absent {
+        } else if [sparse, before_start, direct_only, response_only].contains(&range)
+            || filter == &absent
+        {
             assert_eq!(INDEXED_OBSERVATIONS.take(), Some(0));
         } else if range == active {
             // The canonical append and reconciled journal remain separate.
@@ -1778,8 +1833,9 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         }
         let canonical = prepare(Some(ordinary))?;
         assert!(canonical.timeline.is_none());
-        if range == before_start {
-            // A clipped lifecycle overlay still requires the ordinary joins.
+        if range == direct_only || range == response_only {
+            // Either reference to the clipped lifecycle requires ordinary
+            // work joins. A disjoint overlay in the same interval does not.
             assert!(accelerated.timeline.is_none());
         } else {
             let timeline = accelerated.timeline.as_ref().unwrap();
@@ -1790,10 +1846,36 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             assert_eq!(accelerated.chat_facets().is_some(), range != over_limit);
             assert_eq!(timeline.detail_count, details);
         }
+        let review = original.review_from_query(range, filter, &accelerated)?;
         assert_eq!(
-            original.review_from_query(range, filter, &accelerated)?,
-            original.review_from_query(range, filter, &canonical)?,
+            review,
+            original.review_from_query(range, filter, &canonical)?
         );
+        if range == multi_hour {
+            assert_eq!(
+                &review["providerTokenHours"].as_array().unwrap()[1..],
+                &[
+                    serde_json::json!({"startMs":3600000,"measuredTokens":0,"observationCount":1,"unknownObservations":1}),
+                    serde_json::json!({"startMs":7200000,"measuredTokens":0,"observationCount":1,"unknownObservations":0,"phases":{"testing":0}}),
+                ],
+            );
+        }
+        if range == clipped && filter == &subset {
+            // Count the same quoted explicit set from bounded primary
+            // columns if the optional timestamp blocks are unavailable.
+            let mut projected = selection(&root, scoped, range, filter).unwrap();
+            projected.observation_times.clear();
+            let projected = prepare(Some(projected))?;
+            assert!(projected.chat_facets().is_some());
+            assert_eq!(
+                projected.selected_record_count,
+                accelerated.selected_record_count
+            );
+            assert_eq!(
+                review,
+                original.review_from_query(range, filter, &projected)?
+            );
+        }
         assert_eq!(
             original.summary_from_query(range, filter, &accelerated)?,
             original.summary_from_query(range, filter, &canonical)?,

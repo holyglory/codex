@@ -380,6 +380,7 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     // all 35 runs have a verified timestamp block for this chat.
     let pages = recent.prefix.as_ref().unwrap().pages.clone();
     let filter = crate::UsageFilter::default().for_thread("thread");
+    let tree = crate::UsageFilter::default().for_threads(["thread".into(), "absent".into()]);
     let range = crate::TimeRange::from_millis(
         (MEDIUM_THRESHOLD - recent_runs + 1) as i64,
         (MEDIUM_THRESHOLD + 1) as i64,
@@ -391,19 +392,23 @@ fn medium_merges_preserve_page_coverage_order_and_pinned_inputs() -> Result<()> 
     assert!(!selected.can_project_count);
     let db =
         crate::duckdb_connection::open_read_in_memory(ReadBudget::Report).map_err(query_error)?;
-    let count = || {
+    let count = |filter: &crate::UsageFilter| {
         crate::report_query::count_window_records(
             &reader,
             range,
-            &filter,
+            filter,
             &selected,
             Some((&db, &selected.contributions)),
         )
     };
-    assert_eq!(count()?, Some(recent_runs as u64 * recent_rows));
+    for scope in [&filter, &tree] {
+        assert_eq!(count(scope)?, Some(recent_runs as u64 * recent_rows));
+    }
     // Losing a block must not authorize a scan of the oversized prefix.
     let block = &selected.observation_times[selected.contributions.last().unwrap()];
     std::fs::write(segment_path(root, &block.file)?, b"damaged")?;
-    assert_eq!(count()?, None);
+    for scope in [&filter, &tree] {
+        assert_eq!(count(scope)?, None);
+    }
     Ok(())
 }

@@ -253,6 +253,9 @@ impl ReportQuery {
                     && sources.clustered.as_ref().is_some_and(|selected| {
                         selected.full_contribution_window()
                             || selected.bounded_contribution_tail().is_some()
+                            || selected
+                                .clipped_contribution_sources(&selected.contributions)
+                                .is_some()
                     }))
         });
         let chat = filter.thread_id.is_some() || chat_scope.is_some();
@@ -1027,7 +1030,6 @@ impl ReportQuery {
             let root = &reader.root;
             if cluster_input == selection::ClusterInput::Measurements
                 && let Some((timeline, selected, descriptor)) = &timeline
-                && !crate::report_facets::hourly(range, complete_from_sequence)
             {
                 execute("BEGIN TRANSACTION")?;
                 let attempt = timeline.reduce(
@@ -1067,6 +1069,9 @@ impl ReportQuery {
                     .ok_or_else(|| crate::review_state::invalid("missing selected record count"))?
             } else {
                 execute("SET threads=12")?;
+                // Only a completed packed reduction has checked every
+                // measurement against out-of-window journal identities.
+                let timeline = timeline.filter(|(plan, _, _)| !plan.requires_packed_links());
                 let scan = |worker: &Connection| {
                     crate::report::ReportProfile::preparation().stage("selected_operations", || {
                         if let Some((timeline, _, _)) = &timeline {
