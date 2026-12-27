@@ -157,6 +157,14 @@ impl ReportQuery {
         >,
     ) -> Result<Self> {
         let profile = crate::report::ReportProfile::preparation();
+        // A requested tree can consist of its root alone. Plan it exactly
+        // like one chat, including range pruning and the pinned index lease.
+        // The caller still reports the original request's scope.
+        let single = filter.thread_ids.as_ref()
+            .filter(|ids| ids.len() == 1 && filter.thread_id.is_none())
+            .and_then(|ids| ids.first())
+            .map(|id| filter.clone().for_thread(id));
+        let filter = single.as_ref().unwrap_or(filter);
         let sources = profile.stage("review_projection", || {
             crate::report_sources::Sources::for_window(reader, range, filter)
         })?;

@@ -156,6 +156,7 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
         ("new", "gap-response"),
     ] {
         let mut restored = restore()?;
+        assert_eq!(restored.take_prefix_aliases().len(), 2);
         add(&mut restored, "model_request", operation, response)?;
         assert!(restored.prefix_invalid());
     }
@@ -174,6 +175,25 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
         other.bytes,
         prefix.bytes + "other-tail".len() + "tail-response".len()
     );
+    // The early check owns only the two saved aliases. A suffix of the
+    // same cardinality, including a repeated ID, must still be checked.
+    let mut aliases = other.take_prefix_aliases();
+    aliases.sort_unstable();
+    let mut expected = ["missing", "late-missing"].map(crate::id_hash);
+    expected.sort_unstable();
+    assert_eq!(aliases, expected);
+    for id in ["missing", "new-alias"] {
+        other.observe_token(&BorrowedMetric {
+            operation_id: Some(id),
+            response_id: None,
+            ..token
+        }, |_| Ok(()))?;
+    }
+    assert!(other.finish_tokens(|ids| {
+        ids.sort_unstable();
+        assert_eq!(ids.as_slice(), ["missing", "new-alias"]);
+        Ok(true)
+    })?.is_none());
     restored.observe_token(
         &BorrowedMetric {
             operation_id: None,
@@ -198,7 +218,7 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
     missing.sort_unstable();
     assert_eq!(missing, ["late-missing", "missing"]);
     assert_eq!(uncovered, 1);
-    let facets = Totals::default().finish(groups, "thread")?;
+    let facets = Totals::default().finish(groups)?;
     let report = facets.operation_facets()?;
     assert_eq!(report.operation_counts["operations"], tools + 7);
     assert_eq!(report.operation_counts["interval_sum_ms"], (tools + 7) * 10);

@@ -30,7 +30,6 @@ use crate::review_state::ReviewOperationKind;
 
 #[path = "report_timeline_prefix.rs"]
 mod prefix;
-use prefix::Reduction;
 use prefix::Rollup;
 pub(crate) use prefix::build_chat_prefix;
 
@@ -75,7 +74,7 @@ impl<'a> Scope<'a> {
                     let n = reader.manifest.thread_totals.get(id).map_or(0, |row| row.records);
                     records = records.checked_add(n)?;
                     bytes = bytes.checked_add(id.len())?;
-                    if records > 2 << 20 || bytes > 256 << 10 {
+                    if records > 4 << 20 || bytes > 256 << 10 {
                         return None;
                     }
                     largest = largest.max(Some((n, id)));
@@ -93,6 +92,15 @@ pub(super) struct Scan {
     intervals: IntervalAccumulator<'static>,
     retry_links: Vec<Value>,
     detail_count: u64,
+}
+
+struct Measured {
+    operations: Operations,
+    intervals: IntervalReport,
+    retry_links: Vec<Value>,
+    detail_count: u64,
+    totals: Totals,
+    covered: usize,
 }
 
 pub(crate) struct Evidence {
@@ -267,86 +275,89 @@ impl Timeline<'_> {
         let prefix = files.partition_point(|file| is_clustered_file(file));
         let (clusters, tail) = files.split_at(prefix);
         let profile = crate::report::ReportProfile::preparation();
-        let checkpoint =
+        let mut checkpoint =
             profile.stage("chat_prefix", || self.restore(root, selected, db, clusters))?;
         let expected = reader
             .manifest
             .review_counts
             .get(&format!("thread:{}", self.thread))
             .map_or(0, |c| c.operations);
-        let Reduction {
-            scan,
-            mut totals,
-            covered,
-        } = profile.stage("packed_operations", || {
-            if let Some(reduction) = checkpoint {
-                return Ok(reduction);
+        // Probe immutable prefix aliases while reading both the operation
+        // and measurement suffixes. The entire result remains tentative
+        // until every selected proof page and tail has been verified.
+        let missing = checkpoint.as_mut().map(|saved| std::mem::take(&mut saved.aliases)).unwrap_or_default();
+        let reduce = || {
+            let (scan, mut totals, covered) = profile.stage("packed_operations", || {
+                if let Some(checkpoint) = checkpoint
+                    && let Some(reduction) = checkpoint.extend(self, root, selected)?
+                {
+                    return Ok(reduction);
+                }
+                Ok((self.scan(root, db, Some(selected), expected)?, Totals::default(), 0))
+            })?;
+            let (remaining, skip) = self.uncovered(clusters, covered);
+            let blocks = selected.blocks(root, self.thread, remaining);
+            if blocks.is_none() && !remaining.is_empty() {
+                return Ok(None);
             }
-            Ok(Reduction {
-                scan: self.scan(root, db, Some(selected), expected)?,
-                totals: Totals::default(),
-                covered: 0,
-            })
-        })?;
-        let (remaining, skip) = self.uncovered(clusters, covered);
-        let blocks = selected.blocks(root, self.thread, remaining);
-        if blocks.is_none() && !remaining.is_empty() {
+            // The interval union no longer needs the operation dictionary. Sort
+            // and merge it while the primary thread uses that index to resolve
+            // measurements, without reading any input twice.
+            let Scan {
+                mut operations,
+                intervals,
+                retry_links,
+                detail_count,
+            } = scan;
+            let (totals, intervals) = crate::read_cancel::parallel(
+                db,
+                || {
+                    profile.stage("packed_measurements", || {
+                        let mut visit = |thread: &str, row: packed_metrics::BorrowedMetric<'_>| {
+                            if self.range.contains_millis(row.observed_at_ms) {
+                                totals.observe(&mut operations, thread, row)?;
+                            }
+                            Ok(())
+                        };
+                        if let Some(blocks) = blocks {
+                            blocks.visit_scope(self.filter.thread_ids.as_ref(), skip, |thread, block| {
+                                packed_metrics::decode(block, &mut |row| visit(thread, row))
+                            })?;
+                        }
+                        profile.stage("measurement_partitions", || {
+                            if let Some(rows) = fresh(tail)? {
+                                packed_metrics::fresh(db, &rows, &mut visit)?;
+                            }
+                            Ok(())
+                        })
+                    })?;
+                    Ok(totals)
+                },
+                |_| intervals.finish(),
+            )?;
+            Ok(Some(Measured {operations, intervals, retry_links, detail_count, totals, covered}))
+        };
+        let checking = !missing.is_empty();
+        let (measured, proof) = if checking {
+            crate::read_cancel::parallel(db, reduce, |_| {
+                Ok(selected.operation_filter(root, descriptor)
+                    .filter(|filter| filter.excludes_all(missing)))
+            })?
+        } else {
+            (reduce()?, None)
+        };
+        let Some(Measured {operations, intervals, retry_links, detail_count, totals, covered}) = measured
+        else {
             return Ok(None);
-        }
-        // The interval union no longer needs the operation dictionary. Sort
-        // and merge it while the primary thread uses that index to resolve
-        // measurements, without reading any input twice.
-        let Scan {
-            mut operations,
-            intervals,
-            retry_links,
-            detail_count,
-        } = scan;
-        // The restored operation IDs are immutable. Probe their unresolved
-        // aliases while reading fresh measurements, instead of waiting for
-        // their final row to start the first cold filter read.
-        let missing: Vec<_> = operations.missing.iter().map(|id| crate::id_hash(id)).collect();
-        let checked = missing.len();
-        let (totals, (intervals, excluded)) = crate::read_cancel::parallel(
-            db,
-            || {
-                profile.stage("packed_measurements", || {
-                    let mut visit = |thread: &str, row: packed_metrics::BorrowedMetric<'_>| {
-                        if self.range.contains_millis(row.observed_at_ms) {
-                            totals.observe(&mut operations, thread, row)?;
-                        }
-                        Ok(())
-                    };
-                    if let Some(blocks) = blocks {
-                        blocks.visit_scope(self.filter.thread_ids.as_ref(), skip, |thread, block| {
-                            packed_metrics::decode(block, &mut |row| visit(thread, row))
-                        })?;
-                    }
-                    profile.stage("measurement_partitions", || {
-                        if let Some(rows) = fresh(tail)? {
-                            packed_metrics::fresh(db, &rows, &mut visit)?;
-                        }
-                        Ok(())
-                    })
-                })?;
-                Ok(totals)
-            },
-            |_| {
-                let excluded = missing.is_empty()
-                    || selected.operation_filter(root, descriptor)
-                        .is_some_and(|filter| filter.excludes_all(missing));
-                Ok((intervals.finish()?, excluded))
-            },
-        )?;
-        if !excluded {
+        };
+        if checking && covered != 0 && proof.is_none() {
             return Ok(None);
         }
         let Some((model_without_total, groups)) = profile.stage("packed_statistics", || {
             operations.finish_tokens(|ids| {
-                // No removals or replacements are possible. If the suffix
-                // added an alias, recheck all IDs against this same snapshot.
-                if ids.len() == checked {
-                    Ok(false)
+                if let Some(proof) = proof {
+                    proof.retain_candidates(ids);
+                    Ok(!ids.is_empty())
                 } else {
                     needs_lookup(root, selected, descriptor, ids)
                 }

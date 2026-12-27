@@ -260,7 +260,7 @@ fn repeated_groups_and_wide_addresses_preserve_rows_and_replacements() -> Result
     // entire ordered output, including missing dimensions and retry counts.
     let (missing_totals, groups) = packed.finish_tokens(|_| Ok(false))?.unwrap();
     assert_eq!(Some(missing_totals), uncovered);
-    let facets = Totals::default().finish(groups, "thread")?;
+    let facets = Totals::default().finish(groups)?;
     assert_eq!(
         facets.operation_facets()?,
         OperationFacets::from_sql(

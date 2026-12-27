@@ -47,9 +47,31 @@ pub(super) struct Rollup {
 }
 
 pub(super) struct Reduction {
-    pub(super) scan: Scan,
-    pub(super) totals: Totals,
-    pub(super) covered: usize,
+    rollup: Rollup,
+    totals: Totals,
+    timelines: usize,
+    covered: usize,
+    pub(super) aliases: Vec<u64>,
+}
+
+impl Reduction {
+    pub(super) fn extend(
+        mut self,
+        timeline: &Timeline<'_>,
+        root: &Path,
+        selected: &Selection,
+    ) -> Result<Option<(Scan, Totals, usize)>> {
+        // Add all newer operations before resolving any newer metrics.
+        // Old measurements may refer to a now changed/missing operation or
+        // an ambiguous response. In that case redo both scans in full.
+        ReportProfile::preparation().stage("prefix_extend", || {
+            timeline.extend(root, Some(selected), self.timelines, &mut self.rollup)
+        })?;
+        if self.rollup.operations.prefix_invalid() {
+            return Ok(None);
+        }
+        Ok(Some((self.rollup.into_scan(), self.totals, self.covered)))
+    }
 }
 
 impl Rollup {
@@ -238,18 +260,11 @@ impl Timeline<'_> {
             check()?;
             return Ok(None);
         };
-        // Add all newer operations before resolving any newer metrics.
-        // Old measurements may refer to a now changed/missing operation or
-        // an ambiguous response. In that case redo both scans in full.
-        profile.stage("prefix_extend", || {
-            self.extend(root, Some(selected), timelines, &mut rollup)
-        })?;
-        if rollup.operations.prefix_invalid() {
-            return Ok(None);
-        }
         Ok(Some(Reduction {
-            scan: rollup.into_scan(),
+            aliases: rollup.operations.take_prefix_aliases(),
+            rollup,
             totals,
+            timelines,
             covered,
         }))
     }
