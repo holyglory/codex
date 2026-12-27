@@ -155,7 +155,7 @@ fn private_live_chat_tree_read() -> Result<()> {
     let mut slowest = std::time::Duration::ZERO;
     for iteration in 0..3 {
         let start = Instant::now();
-        let reader = UsageReader::open_for_review(&home)?;
+        let reader = UsageReader::open_for_single_review(&home)?;
         let end = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
