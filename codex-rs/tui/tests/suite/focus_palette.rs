@@ -15,6 +15,7 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
+use codex_protocol::openai_models::ModelsResponse;
 use codex_state::SqliteConfig;
 use codex_state::StateRuntime;
 use pretty_assertions::assert_eq;
@@ -769,7 +770,16 @@ async fn start_escape_test(home: TempDir, editor: Option<&Path>) -> Result<PtyCo
     let workspace = home.path().join("workspace");
     std::fs::create_dir(&workspace)?;
     let cwd = workspace.canonicalize()?;
-    prepare_timed_startup(home.path(), &cwd).await?;
+    // Load the real configured model and its migration target. Repeatedly
+    // decoding unrelated instruction templates in a debug build can exhaust
+    // the terminal's outstanding reply window before the first key is sent.
+    let mut catalog = codex_models_manager::bundled_models_response()?;
+    catalog
+        .models
+        .retain(|model| matches!(model.slug.as_str(), "gpt-5.6-terra" | "gpt-6-sol"));
+    ensure!(catalog.models.len() == 2, "missing Escape fixture models");
+    write_test_config_with_catalog(home.path(), &cwd, &catalog)?;
+    prepare_startup_databases(home.path()).await?;
     let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
         .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
     let mut command = Command::new(codex);
@@ -787,9 +797,40 @@ async fn start_escape_test(home: TempDir, editor: Option<&Path>) -> Result<PtyCo
     )
 }
 
-// Keep first-run database migrations outside the terminal's response window.
+// Observe the initial draft, model and mode probe in the same input loop.
+// A single frame can contain all three. Never answer a pending color query.
+fn open_escape_search(terminal: &mut PtyCodex, draft: &str, deadline: Instant) -> Result<()> {
+    terminal.palette_answered = true;
+    terminal.cursor_answered = true;
+    terminal.keyboard_answered = true;
+    let mut answered_mode = false;
+    loop {
+        terminal.ensure_running()?;
+        if !answered_mode && contains_bytes(&terminal.output, b"\x1b[?2031$p") {
+            terminal.write_input(b"\x1b[?2031;0$y")?;
+            answered_mode = true;
+        }
+        let screen = terminal.screen_contents();
+        if answered_mode && screen.contains(draft) && screen.contains("GPT-5.6 Terra") {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "missing startup draft, model or live mode query"
+        );
+        terminal.read_output(Duration::from_millis(/*millis*/ 5))?;
+    }
+    terminal.write_input(b"\x12")?;
+    terminal.wait_for_screen("reverse-i-search:")
+}
+
 pub(super) async fn prepare_timed_startup(codex_home: &Path, repo_root: &Path) -> Result<()> {
     write_test_config_with_bundled_models(codex_home, repo_root)?;
+    prepare_startup_databases(codex_home).await
+}
+
+// Keep first-run database migrations outside the terminal's response window.
+async fn prepare_startup_databases(codex_home: &Path) -> Result<()> {
     let sqlite = SqliteConfig::new_for_testing(codex_home.try_into()?);
     StateRuntime::init(sqlite, OPENAI_PROVIDER_ID.to_owned())
         .await?
@@ -803,13 +844,22 @@ pub(super) fn write_test_config_with_bundled_models(
     codex_home: &Path,
     repo_root: &Path,
 ) -> Result<()> {
+    write_test_config_with_catalog(
+        codex_home,
+        repo_root,
+        &codex_models_manager::bundled_models_response()?,
+    )
+}
+
+fn write_test_config_with_catalog(
+    codex_home: &Path,
+    repo_root: &Path,
+    models: &ModelsResponse,
+) -> Result<()> {
     write_test_config(codex_home, repo_root)?;
     // Model fetches must not delay the startup screens this PTY is waiting for.
     let catalog = codex_home.join("models.json");
-    std::fs::write(
-        &catalog,
-        serde_json::to_vec(&codex_models_manager::bundled_models_response()?)?,
-    )?;
+    std::fs::write(&catalog, serde_json::to_vec(models)?)?;
     let catalog = serde_json::to_string(&catalog)?;
     let path = codex_home.join("config.toml");
     let config = std::fs::read_to_string(&path)?;

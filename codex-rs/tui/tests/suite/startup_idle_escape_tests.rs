@@ -4,6 +4,7 @@
 use super::PtyCodex;
 use super::STARTUP_TIMEOUT;
 use super::contains_bytes;
+use super::open_escape_search;
 use super::start_escape_test;
 use anyhow::Result;
 use anyhow::ensure;
@@ -52,20 +53,7 @@ async fn prepare_idle_escape() -> Result<(PtyCodex, PathBuf, Instant)> {
     // Otherwise an intervening read can permanently mark enhancement unsupported.
     replies.extend_from_slice(b"\x1b[?1;2c\x1b]10;rgb:ffff/ffff/ffff\x1b\\seed-");
     terminal.write_input(&replies)?;
-    terminal.palette_answered = true;
-    terminal.cursor_answered = true;
-    terminal.keyboard_answered = true;
-    terminal.wait_for_screen("seed-")?;
-    terminal.wait_for_screen("GPT-5.6 Terra")?;
-    // Retire the live mode probe so it cannot mask startup-only reply ownership.
-    while !contains_bytes(&terminal.output, b"\x1b[?2031$p") {
-        terminal.ensure_running()?;
-        ensure!(Instant::now() < deadline, "missing live-palette mode query");
-        terminal.read_output(Duration::from_millis(/*millis*/ 5))?;
-    }
-    terminal.write_input(b"\x1b[?2031;0$y")?;
-    terminal.write_input(b"\x12")?;
-    terminal.wait_for_screen("reverse-i-search:")?;
+    open_escape_search(&mut terminal, "seed-", deadline)?;
     Ok((terminal, editor, query_observed_at))
 }
 

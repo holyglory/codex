@@ -3,6 +3,7 @@
 use super::PtyCodex;
 use super::STARTUP_TIMEOUT;
 use super::contains_bytes;
+use super::open_escape_search;
 use super::start_escape_test;
 use super::write_test_config_with_bundled_models;
 use anyhow::Result;
@@ -98,21 +99,7 @@ async fn prepare_consumed_color_paste() -> Result<(PtyCodex, Instant)> {
         }
     }
     terminal.write_input(&input)?;
-    terminal.palette_answered = true;
-    terminal.cursor_answered = true;
-    terminal.keyboard_answered = true;
-    terminal.wait_for_screen("paste-kept")?;
-    terminal.wait_for_screen("GPT-5.6 Terra")?;
-    // Retire the live-palette mode probe without supplying another RGB reply or
-    // handoff marker: neither outstanding startup color slot may be masked here.
-    while !contains_bytes(&terminal.output, b"\x1b[?2031$p") {
-        terminal.ensure_running()?;
-        ensure!(Instant::now() < deadline, "missing live-palette mode query");
-        terminal.read_output(Duration::from_millis(/*millis*/ 5))?;
-    }
-    terminal.write_input(b"\x1b[?2031;0$y")?;
-    terminal.write_input(b"\x12")?;
-    terminal.wait_for_screen("reverse-i-search:")?;
+    open_escape_search(&mut terminal, "paste-kept", deadline)?;
     Ok((terminal, query_observed_at))
 }
 
