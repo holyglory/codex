@@ -40,11 +40,16 @@ fn daemon_continuation_reads_only_the_latest_turn_across_a_checkpoint() -> anyho
         "approval_policy":"never", "sandbox_policy":{"type":"read-only"}, "model":"mock"
     }))?;
     let mut tail = vec![b'\n'; 256 * 1024];
+    serde_json::to_writer(
+        &mut tail,
+        &json!({
+            "timestamp":"2026-01-01T00:00:00Z", "type":"event_msg",
+            "payload":{"type":"task_started","turn_id":"original"}
+        }),
+    )?;
+    tail.push(b'\n');
+    let after_start = tail.len();
     for (kind, payload) in [
-        (
-            "event_msg",
-            json!({"type":"task_started","turn_id":"original"}),
-        ),
         ("turn_context", serde_json::to_value(&context)?),
         (
             "compacted",
@@ -74,6 +79,30 @@ fn daemon_continuation_reads_only_the_latest_turn_across_a_checkpoint() -> anyho
         Some(context)
     );
     assert!(reader.bytes_read <= 256 * 1024);
+
+    // Neither a newer context nor a complete checkpoint can prove what happened
+    // before it. Reject a schema error and a torn record spanning scanner chunks.
+    let (start, suffix) = reader.inner.0.get_ref().split_at(after_start);
+    let mut torn_abort = json!({
+        "timestamp":"2026-01-01T00:00:00Z", "type":"event_msg",
+        "payload":{"type":"turn_aborted","turn_id":"original","reason":"interrupted"},
+        "padding":"x".repeat(80_000)
+    })
+    .to_string();
+    torn_abort.pop();
+    for corrupt in [
+        json!({
+            "timestamp":"2026-01-01T00:00:00Z", "type":"event_msg",
+            "payload":{"type":"task_complete","turn_id":42}
+        })
+        .to_string(),
+        torn_abort,
+    ] {
+        let bytes = [start, corrupt.as_bytes(), b"\n", suffix].concat();
+        let broken = LargeHistory(io::Cursor::new(bytes));
+        assert!(interrupted_turn_context(broken, "original").is_err());
+    }
+
     // A torn final record could conceal a stop. Never fall through to the older start.
     reader.inner.0.get_mut().extend_from_slice(b"{");
     assert!(interrupted_turn_context(&mut reader, "original").is_err());

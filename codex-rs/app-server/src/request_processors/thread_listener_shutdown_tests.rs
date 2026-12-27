@@ -288,7 +288,7 @@ async fn only_canonical_id_resumes_share_list_state() -> Result<()> {
             } if response.id == RequestId::Integer(1)
         ))
     );
-    // The alias uses a different request queue, so it must wait for shared resumes to finish.
+    // Direct processor calls bypass the RPC queue. Aliases still require exclusive list access.
     let alias_resume = processor.thread_resume(
         ThreadResumeTarget::Client(ConnectionRequestId {
             connection_id,

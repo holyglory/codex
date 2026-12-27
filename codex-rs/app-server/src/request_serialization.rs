@@ -8,6 +8,7 @@ use std::sync::Arc;
 use codex_app_server_protocol::ClientRequestSerializationScope;
 use codex_diagnostics::Gauge;
 use codex_diagnostics::GaugeGuard;
+use codex_protocol::ThreadId;
 use futures::stream::FuturesUnordered;
 use futures::stream::StreamExt;
 use tokio::sync::Mutex;
@@ -68,10 +69,17 @@ impl RequestSerializationQueueKey {
             ClientRequestSerializationScope::GlobalSharedRead(name) => {
                 (Self::Global(name), RequestSerializationAccess::SharedRead)
             }
-            ClientRequestSerializationScope::Thread { thread_id } => (
-                Self::Thread { thread_id },
-                RequestSerializationAccess::Exclusive,
-            ),
+            ClientRequestSerializationScope::Thread { thread_id } => {
+                // Daemon restores queue by canonical ID. Serialize every accepted UUID
+                // spelling with that work without changing the request or its validation.
+                let thread_id = ThreadId::from_string(&thread_id)
+                    .map(|id| id.to_string())
+                    .unwrap_or(thread_id);
+                (
+                    Self::Thread { thread_id },
+                    RequestSerializationAccess::Exclusive,
+                )
+            }
             ClientRequestSerializationScope::ThreadPath { path } => (
                 Self::ThreadPath { path },
                 RequestSerializationAccess::Exclusive,
@@ -314,6 +322,7 @@ mod tests {
     use codex_app_server_protocol::ConfigBatchWriteParams;
     use codex_app_server_protocol::HooksListParams;
     use codex_app_server_protocol::RequestId;
+    use codex_app_server_protocol::TurnStartParams;
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
     use tokio::sync::broadcast;
@@ -385,34 +394,74 @@ mod tests {
     async fn different_keys_run_concurrently() {
         let queues = RequestSerializationQueues::default();
         let (blocked_tx, blocked_rx) = oneshot::channel::<()>();
-        let (ran_tx, ran_rx) = oneshot::channel::<()>();
+        let (ran_tx, mut ran_rx) = mpsc::unbounded_channel();
+        let restoring = ThreadId::new();
+        let other = ThreadId::new();
 
         queues
-            .enqueue(
-                RequestSerializationQueueKey::Global("blocked"),
+            .enqueue_background(
+                RequestSerializationQueueKey::Thread {
+                    thread_id: restoring.to_string(),
+                },
                 RequestSerializationAccess::Exclusive,
-                QueuedInitializedRequest::new(gate(), async move {
+                async move {
                     let _ = blocked_rx.await;
-                }),
-            )
-            .await;
-        queues
-            .enqueue(
-                RequestSerializationQueueKey::Global("other"),
-                RequestSerializationAccess::Exclusive,
-                QueuedInitializedRequest::new(gate(), async move {
-                    ran_tx.send(()).expect("receiver should be open");
-                }),
+                },
             )
             .await;
 
-        timeout(queue_drain_timeout(), ran_rx)
-            .await
-            .expect("other key should not be blocked")
-            .expect("sender should be open");
+        // A client using the unhyphenated alias must wait for recovery, while
+        // a turn on another thread can run immediately.
+        for (id, thread_id) in [
+            (restoring, restoring.to_string().replace('-', "")),
+            (other, other.to_string()),
+        ] {
+            let request = ClientRequest::TurnStart {
+                request_id: RequestId::String(id.to_string()),
+                params: TurnStartParams {
+                    thread_id,
+                    ..Default::default()
+                },
+            };
+            let (key, access) = RequestSerializationQueueKey::from_scope(
+                ConnectionId(0),
+                request
+                    .serialization_scope()
+                    .expect("turn should be serialized"),
+            );
+            assert_eq!(
+                key,
+                RequestSerializationQueueKey::Thread {
+                    thread_id: id.to_string(),
+                }
+            );
+            let tx = ran_tx.clone();
+            queues
+                .enqueue(
+                    key,
+                    access,
+                    QueuedInitializedRequest::new(gate(), async move {
+                        tx.send(id).expect("receiver should be open");
+                    }),
+                )
+                .await;
+        }
+
+        assert_eq!(
+            timeout(queue_drain_timeout(), ran_rx.recv())
+                .await
+                .expect("other thread should not be blocked"),
+            Some(other)
+        );
         blocked_tx
             .send(())
             .expect("blocked request should be waiting");
+        assert_eq!(
+            timeout(queue_drain_timeout(), ran_rx.recv())
+                .await
+                .expect("alias should proceed after recovery"),
+            Some(restoring)
+        );
     }
 
     #[tokio::test]
