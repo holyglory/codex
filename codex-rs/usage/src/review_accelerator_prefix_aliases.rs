@@ -44,7 +44,7 @@ impl ChatPrefix {
         let key = self.alias_key(hashes)?;
         // Include the complete ordered page directory, hash version, file
         // stamps and source marker digest. A changed group must be probed.
-        Some(move |proof| {
+        Some(move |proof: &Proof| {
             storage::digest(&(&key, proof)).is_ok_and(|digest| checks.contains(&digest))
         })
     }
