@@ -1216,12 +1216,18 @@ impl MessageProcessor {
             _ => None,
         };
         // A Stop queued behind cold startup would reach a new turn ID too late.
-        // Only consume the exact pending ID. All live turns use normal interrupt handling.
-        let stopped_recovery = matches!(&codex_request,
-            ClientRequest::TurnInterrupt { params, .. }
-                if ThreadId::from_string(&params.thread_id).is_ok_and(|thread_id|
-                    self.thread_processor.pending_daemon_turns.take(thread_id, &params.turn_id))
-        );
+        // Admit the claim itself through the connection gate. A closed or stale
+        // peer must not consume a pending turn before its handler is admitted.
+        let mut stopped_recovery = false;
+        if let ClientRequest::TurnInterrupt { params, .. } = &codex_request
+            && let Ok(thread_id) = ThreadId::from_string(&params.thread_id)
+        {
+            session.rpc_gate.run(async {
+                stopped_recovery = !session.disconnect.is_cancelled()
+                    && !request_context.cancellation.is_cancelled()
+                    && self.thread_processor.pending_daemon_turns.take(thread_id, &params.turn_id);
+            }).await;
+        }
         let serialization_scope = if stopped_recovery {
             None
         } else {

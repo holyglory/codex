@@ -408,6 +408,7 @@ command = [
         | test(shell_snapshot::sandbox::tests::snapshot_failure_omits_credentials_and_stops_descendants)))
     | (package(codex-app-server) &
         (test(thread_sample) | test(message_processor_tracing_tests) | test(thread_reconnect) | test(daemon_update_recovery) | test(daemon_continuation)
+        | test(daemon_recovery_stop_requires_live_connection_and_matching_turn) | test(connection_rpc_gate)
         | test(independent_cold_resumes_overlap) | test(thread_resume) | test(request_serialization)
         | test(model_list_discovers_https_gateway) | test(account) | test(local_usage)
         | test(skips_slow_inventory_calls)

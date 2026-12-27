@@ -17,6 +17,8 @@ use super::message_processor_tracing_tests::read_response_from;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::OutgoingMessage;
+use crate::request_serialization::RequestSerializationAccess;
+use crate::request_serialization::RequestSerializationQueueKey;
 use crate::transport::AppServerTransport;
 use crate::transport::ConnectionOrigin;
 use anyhow::Context;
@@ -32,8 +34,11 @@ use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::ThreadClosedNotification;
 use codex_app_server_protocol::ThreadLoadedListResponse;
 use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol::TurnInterruptResponse;
+use codex_app_server_transport::daemon_recovery::RecoverySnapshot;
 use codex_core::config::ConfigBuilder;
 use codex_login::AuthManager;
+use codex_protocol::ThreadId;
 use core_test_support::fs_wait::wait_for_path_exists;
 use core_test_support::process::wait_for_pid_file;
 use core_test_support::stdio_server_bin;
@@ -42,6 +47,76 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
+
+#[tokio::test]
+async fn daemon_recovery_stop_requires_live_connection_and_matching_turn() -> Result<()> {
+    let home = TempDir::new()?;
+    let mut config = core_test_support::load_default_config_for_test(&home).await;
+    config.features.disable(Feature::Plugins)?;
+    let auth =
+        AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false).await?;
+    let (processor, mut outgoing) = build_test_processor(Arc::new(config), auth).await;
+    let closed = Arc::new(ConnectionSessionState::new(ConnectionOrigin::WebSocket));
+    let live = Arc::new(ConnectionSessionState::new(ConnectionOrigin::WebSocket));
+    let closed_id = ConnectionId(1);
+    let live_id = ConnectionId(2);
+    for (id, session) in [(closed_id, &closed), (live_id, &live)] {
+        send_request(
+            &processor,
+            id,
+            session,
+            json!({"id":1, "method":"initialize", "params":{
+                "clientInfo":{"name":"recovery-client","version":"1"}
+            }}),
+        )
+        .await;
+        let _: InitializeResponse = read_response_from(&mut outgoing, id, /*request_id*/ 1).await;
+    }
+
+    let thread_id = ThreadId::new().to_string();
+    let snapshot = RecoverySnapshot {
+        loaded: [thread_id.clone()].into(),
+        interrupted: [(thread_id.clone(), serde_json::from_value(json!({"turn_id":"restoring"}))?)]
+            .into(),
+    };
+    processor.thread_processor.pending_daemon_turns.register(&snapshot);
+    // Keep cold startup in the queue. An ordinary interrupt must wait there,
+    // while a live request for the interrupted ID must still be able to stop it.
+    let (release, blocked) = oneshot::channel::<()>();
+    processor.request_serialization_queues.enqueue_background(
+        RequestSerializationQueueKey::Thread { thread_id: thread_id.clone() },
+        RequestSerializationAccess::Exclusive,
+        async move { let _ = blocked.await; },
+    ).await;
+    let stop = |id: i64, turn_id: &str| json!({
+        "id":id, "method":"turn/interrupt", "params":{"threadId":thread_id,"turnId":turn_id}
+    });
+    // Simulate a request already read by the transport as the RPC gate closed.
+    closed.rpc_gate.close().await;
+    send_request(&processor, closed_id, &closed, stop(/*id*/ 2, "restoring")).await;
+    send_request(&processor, live_id, &live, stop(/*id*/ 2, "stale")).await;
+    send_request(&processor, live_id, &live, stop(/*id*/ 3, "restoring")).await;
+    let _: TurnInterruptResponse =
+        read_response_from(&mut outgoing, live_id, /*request_id*/ 3).await;
+    release.send(()).expect("cold startup is still blocked");
+    // The stale ID must reach normal interrupt handling after startup releases
+    // the queue. With no live runtime, that handling must return an error.
+    timeout(Duration::from_secs(/*secs*/ 10), async {
+        while let Some(envelope) = outgoing.recv().await {
+            if let OutgoingEnvelope::ToConnection {
+                connection_id, message: OutgoingMessage::Error(error), ..
+            } = envelope && connection_id == live_id && error.id == RequestId::Integer(2) {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("missing stale interrupt error")
+    }).await??;
+    processor.connection_closed(closed_id, &closed).await;
+    processor.connection_closed(live_id, &live).await;
+    processor.shutdown_threads().await;
+    processor.drain_background_tasks().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn thread_start_unloads_after_requesting_connection_closes_during_mcp_startup() -> Result<()>
