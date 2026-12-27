@@ -575,6 +575,7 @@ fn validate_dynamic_tools(tools: &[DynamicToolSpec]) -> Result<(), String> {
 #[derive(Clone)]
 pub(crate) struct ThreadRequestProcessor {
     turn_cache: Arc<TurnCache>,
+    pub(crate) pending_daemon_turns: Arc<crate::daemon_thread_recovery::PendingDaemonTurns>,
     pub(super) auth_manager: Arc<AuthManager>,
     pub(crate) thread_manager: Arc<ThreadManager>,
     pub(super) outgoing: Arc<OutgoingMessageSender>,
@@ -639,6 +640,7 @@ impl ThreadRequestProcessor {
     ) -> Self {
         Self {
             turn_cache: TurnCache::start(config.sqlite_config(), &thread_store),
+            pending_daemon_turns: Arc::default(),
             auth_manager,
             thread_manager,
             outgoing,
@@ -4308,11 +4310,9 @@ impl ThreadRequestProcessor {
         let redact_resume_payloads =
             should_redact_thread_resume_payloads(app_server_client_name.as_deref());
 
-        let exclusive =
-            retry.force_exclusive || matches!(target, ThreadResumeTarget::DaemonRecovery(_));
         let mut permit = match retry.held_permit.take() {
             Some(permit) => permit,
-            None => ResumePermit::acquire(self, params, exclusive).await?,
+            None => ResumePermit::acquire(self, params, retry.force_exclusive).await?,
         };
         let stored_thread_from_running_probe = match target {
             ThreadResumeTarget::Client(request_id) => match self
@@ -4344,11 +4344,34 @@ impl ThreadRequestProcessor {
             ThreadResumeTarget::DaemonRecovery(saved) => {
                 let thread_id = ThreadId::from_string(&params.thread_id)
                     .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-                // Recheck under the same permit as client resume, including after config loading.
-                if self.thread_manager.get_thread(thread_id).await.is_ok() {
+                // Recovery now runs on the canonical thread's request queue. A concurrent
+                // path/alias resume still takes the exclusive list permit during config loading.
+                if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
                     if let Some(saved) = saved {
-                        self.continue_daemon_turn(&params.thread_id, saved.clone())
-                            .await;
+                        if permit.is_shared() {
+                            let stored = self.read_stored_thread_for_resume(
+                                &params.thread_id,
+                                /*path*/ None,
+                                /*include_history*/ false,
+                            ).await?;
+                            permit.check_id(stored.thread_id)?;
+                            let config = thread.config_snapshot().await;
+                            if !resume_permit::source_can_share(&stored)
+                                || !resume_permit::source_kind_can_share(
+                                    &config.session_source,
+                                    config.parent_thread_id,
+                                )
+                            {
+                                retry.upgrade(permit).await?;
+                                return Ok(ControlFlow::Continue(()));
+                            }
+                        }
+                        permit.finish_probe();
+                        // A client may have used this runtime while the daemon was waiting.
+                        // Make its latest cancellation or successor visible to the tail scan.
+                        if !thread.has_active_turn().await && thread.flush_rollout().await.is_ok() {
+                            self.continue_daemon_turn(thread_id, &thread, saved.clone()).await;
+                        }
                     }
                     return Ok(ControlFlow::Break(()));
                 }
@@ -4767,7 +4790,7 @@ impl ThreadRequestProcessor {
                         .emit_thread_idle_lifecycle_if_idle(ThreadIdleCause::Completed)
                         .await;
                     if let ThreadResumeTarget::DaemonRecovery(Some(saved)) = target {
-                        self.continue_daemon_turn(&thread_id.to_string(), saved.clone())
+                        self.continue_daemon_turn(thread_id, &codex_thread, saved.clone())
                             .await;
                     }
                     let state = self.thread_state_manager.thread_state(thread_id).await;

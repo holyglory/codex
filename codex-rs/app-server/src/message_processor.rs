@@ -937,32 +937,20 @@ impl MessageProcessor {
         self.thread_processor.daemon_recovery_snapshot().await
     }
 
-    pub(crate) async fn restore_daemon_threads(
-        &self,
-        mut snapshot: codex_app_server_transport::daemon_recovery::RecoverySnapshot,
-    ) {
-        for thread_id in snapshot.loaded {
-            let Ok(_permit) = self.turn_admission.admit() else {
-                break;
-            };
-            if let Err(err) = self
-                .thread_processor
-                .thread_resume(
-                    ThreadResumeTarget::DaemonRecovery(snapshot.interrupted.remove(&thread_id)),
-                    codex_app_server_protocol::ThreadResumeParams {
-                        thread_id: thread_id.clone(),
-                        exclude_turns: true,
-                        ..Default::default()
-                    },
-                    /*app_server_client_name*/ None,
-                    /*app_server_client_version*/ None,
-                    ClientMcpExtensions::default(),
-                )
-                .await
-            {
-                tracing::warn!(code = err.code, "failed to restore saved daemon thread");
-            }
-        }
+    pub(crate) fn start_daemon_thread_recovery(
+        self: Arc<Self>,
+        snapshot: codex_app_server_transport::daemon_recovery::RecoverySnapshot,
+    ) -> tokio::task::JoinHandle<()> {
+        self.thread_processor.pending_daemon_turns.register(&snapshot);
+        tokio::spawn(async move {
+            crate::daemon_thread_recovery::restore_threads(
+                snapshot,
+                &self.thread_processor,
+                &self.request_serialization_queues,
+                &self.turn_admission,
+            )
+            .await;
+        })
     }
 
     pub(crate) async fn finish_json_initialize(
@@ -1227,7 +1215,18 @@ impl MessageProcessor {
             }
             _ => None,
         };
-        let serialization_scope = codex_request.serialization_scope();
+        // A Stop queued behind cold startup would reach a new turn ID too late.
+        // Only consume the exact pending ID. All live turns use normal interrupt handling.
+        let stopped_recovery = matches!(&codex_request,
+            ClientRequest::TurnInterrupt { params, .. }
+                if ThreadId::from_string(&params.thread_id).is_ok_and(|thread_id|
+                    self.thread_processor.pending_daemon_turns.take(thread_id, &params.turn_id))
+        );
+        let serialization_scope = if stopped_recovery {
+            None
+        } else {
+            codex_request.serialization_scope()
+        };
         let error_request_id = connection_request_id.clone();
         let rpc_gate = Arc::clone(&session.rpc_gate);
         let processor = Arc::clone(self);
@@ -1236,6 +1235,13 @@ impl MessageProcessor {
             rpc_gate,
             async move {
                 let _turn_admission = turn_admission;
+                if stopped_recovery {
+                    processor.outgoing.send_response(
+                        error_request_id,
+                        codex_app_server_protocol::TurnInterruptResponse {},
+                    ).await;
+                    return;
+                }
                 // Runtime changes already admitted before drain finish normally. Turn work
                 // still waiting in serialization must observe the newly closed gate.
                 if recheck_turn_admission && let Err(error) = processor.turn_admission.admit() {

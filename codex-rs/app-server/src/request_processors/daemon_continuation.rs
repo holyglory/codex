@@ -5,6 +5,7 @@
 use super::ThreadRequestProcessor;
 use codex_app_server_protocol::ThreadEnvironment;
 use codex_app_server_transport::daemon_recovery::InterruptedTurn;
+use codex_core::CodexThread;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
@@ -17,62 +18,106 @@ use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
+use codex_protocol::protocol::TurnContextItem;
+use codex_rollout::ReverseJsonlScanner;
 use codex_rollout::RolloutItem;
+use codex_rollout::ScanOutcome;
+use std::io;
+use std::time::Instant;
+
+/// Counts decoded bytes requested by the eligibility scan, separate from model replay.
+struct TailReader<R> {
+    inner: R,
+    bytes_read: u64,
+}
+
+impl<R: io::Read> io::Read for TailReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.bytes_read += count as u64;
+        Ok(count)
+    }
+}
+
+impl<R: io::Seek> io::Seek for TailReader<R> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Check the durable tail, including events written after the shutdown snapshot.
+/// A model-context checkpoint can be newer than the turn start. Walk past it while
+/// retaining only one record and the most recent matching context.
+fn interrupted_turn_context(
+    reader: impl io::Read + io::Seek,
+    turn_id: &str,
+) -> io::Result<Option<TurnContextItem>> {
+    let mut scanner = ReverseJsonlScanner::new(reader)?;
+    let mut context = None;
+    while let Some(record) = scanner.scan_next_rollout_line()? {
+        let ScanOutcome::Parsed(line) = record else {
+            // An unreadable record could be a Stop, completion, or newer turn.
+            return Err(io::Error::other("ambiguous interrupted turn history"));
+        };
+        match line.item {
+            RolloutItem::EventMsg { event: EventMsg::TurnStarted(start), .. } => {
+                return Ok(context.filter(|_| start.turn_id == turn_id));
+            }
+            RolloutItem::EventMsg { event: EventMsg::TurnComplete(end), .. }
+                if end.turn_id == turn_id => return Ok(None),
+            RolloutItem::EventMsg { event: EventMsg::TurnAborted(abort), .. }
+                if abort.turn_id.as_deref().is_none_or(|id| id == turn_id) => return Ok(None),
+            RolloutItem::TurnContext(item)
+                if context.is_none() && item.turn_id.as_deref() == Some(turn_id) =>
+            {
+                context = Some(item);
+            }
+            RolloutItem::SessionMeta(_) => break,
+            _ => {}
+        }
+    }
+    Ok(None)
+}
 
 impl ThreadRequestProcessor {
-    pub(crate) async fn continue_daemon_turn(&self, thread_id: &str, saved: InterruptedTurn) {
-        let Ok(thread_id) = ThreadId::from_string(thread_id) else {
-            return;
-        };
-        let Ok(thread) = self.thread_manager.get_thread(thread_id).await else {
-            return;
-        };
+    pub(super) async fn continue_daemon_turn(
+        &self,
+        thread_id: ThreadId,
+        thread: &CodexThread,
+        saved: InterruptedTurn,
+    ) {
         let Some(path) = thread.rollout_path() else {
             return;
         };
-        let history = match codex_rollout::RolloutRecorder::load_rollout_items(&path).await {
-            Ok((history, _, _)) => history,
+        let started = Instant::now();
+        let turn_id = saved.turn_id.clone();
+        let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
+        let scan = tokio::task::spawn_blocking(move || {
+            let mut reader = TailReader {
+                inner: codex_rollout::open_rollout_seekable_reader(&path, || stop.is_closed())?,
+                bytes_read: 0,
+            };
+            let result = interrupted_turn_context(&mut reader, &turn_id);
+            tracing::info!(
+                %thread_id,
+                scan_ms = started.elapsed().as_millis(),
+                scan_bytes = reader.bytes_read,
+                history_eligible = matches!(&result, Ok(Some(_))),
+                "checked daemon recovery turn history"
+            );
+            result
+        })
+        .await
+        .map_err(io::Error::other)
+        .flatten();
+        drop(keep_running);
+        let previous_context = match scan {
+            Ok(Some(context)) => context,
+            Ok(None) => return,
             Err(err) => {
-                tracing::warn!(%thread_id, %err, "failed to read interrupted turn history");
+                tracing::warn!(%thread_id, kind = ?err.kind(), "failed to read interrupted turn history");
                 return;
             }
-        };
-        // The snapshot has complete recorded input, but the old process may have
-        // completed or replaced its turn during the shutdown grace period.
-        let Some(start) = history.iter().rposition(|item| {
-            matches!(
-                item,
-                RolloutItem::EventMsg {
-                    event: EventMsg::TurnStarted(_),
-                    ..
-                }
-            )
-        }) else {
-            return;
-        };
-        if !matches!(&history[start], RolloutItem::EventMsg { event: EventMsg::TurnStarted(event), .. }
-            if event.turn_id == saved.turn_id)
-            || history[start..].iter().any(|item| match item.event_msg() {
-                Some(EventMsg::TurnComplete(event)) => event.turn_id == saved.turn_id,
-                Some(EventMsg::TurnAborted(event)) => event
-                    .turn_id
-                    .as_ref()
-                    .is_none_or(|turn_id| turn_id == &saved.turn_id),
-                _ => false,
-            })
-        {
-            return;
-        }
-        let previous_context = history.iter().rev().find_map(|item| match item {
-            RolloutItem::TurnContext(context)
-                if context.turn_id.as_ref() == Some(&saved.turn_id) =>
-            {
-                Some(context)
-            }
-            _ => None,
-        });
-        let Some(previous_context) = previous_context else {
-            return;
         };
         let config = thread.config_snapshot().await;
         let [environment] = config.environment_selections() else {
@@ -103,7 +148,7 @@ impl ThreadRequestProcessor {
             },
         );
         // Close the old turn in persisted history before exposing a new running turn.
-        if let Err(err) = thread
+        if thread
             .append_rollout_items(&[RolloutItem::EventMsg(EventMsg::TurnAborted(
                 TurnAbortedEvent {
                     root_turn_id: None,
@@ -117,12 +162,26 @@ impl ThreadRequestProcessor {
                 },
             ))])
             .await
+            .is_err()
         {
-            tracing::warn!(%thread_id, %err, "failed to close interrupted turn history");
+            tracing::warn!(%thread_id, "failed to close interrupted turn history");
+            return;
+        }
+        if !self.pending_daemon_turns.take(thread_id, &saved.turn_id) {
+            if thread.flush_rollout().await.is_err() {
+                tracing::warn!(%thread_id, "failed to flush stopped daemon turn");
+            }
+            tracing::info!(%thread_id, "stopped pending daemon continuation");
             return;
         }
         match thread.continue_turn_if_idle(request, saved.turn_id).await {
-            Ok(TurnInputSubmission::Started { .. }) => {
+            Ok(TurnInputSubmission::Started { turn_id, .. }) => {
+                tracing::info!(
+                    %thread_id,
+                    %turn_id,
+                    continuation_ms = started.elapsed().as_millis(),
+                    "daemon recovery started continuation"
+                );
                 crate::extensions::send_thread_warning(
                     &self.outgoing,
                     &self.thread_state_manager,
@@ -139,7 +198,11 @@ impl ThreadRequestProcessor {
                 // enter the agent-message path that returns Accepted.
                 unreachable!("continuation must start or decline")
             }
-            Err(err) => tracing::warn!(%thread_id, %err, "recovery continuation failed"),
+            Err(_) => tracing::warn!(%thread_id, "recovery continuation failed"),
         }
     }
 }
+
+#[cfg(test)]
+#[path = "daemon_continuation_tests.rs"]
+mod tests;

@@ -12,7 +12,10 @@ use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_transport::daemon_recovery;
 use codex_app_server_transport::daemon_recovery_file_path;
+use codex_core::config::set_project_trust_level;
+use codex_protocol::config_types::TrustLevel;
 use codex_protocol::protocol::EventMsg;
+use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
 use codex_uds::UnixStream;
 use core_test_support::streaming_sse::StreamingSseChunk;
@@ -365,6 +368,127 @@ async fn managed_shutdown_preserves_admitted_resume() -> Result<()> {
     Ok(())
 }
 
+#[test_case::test_case(false; "continue both interrupted turns")]
+#[test_case::test_case(true; "stop the slow turn during restore")]
+#[tokio::test]
+async fn managed_restart_continues_compacted_chat_while_earlier_roots_are_blocked(
+    stop_slow: bool,
+) -> Result<()> {
+    let home = TempDir::new()?;
+    let slow = TempDir::new()?;
+    std::fs::create_dir(slow.path().join(".git"))?;
+    let (_first, first) = oneshot::channel();
+    let (_second, second) = oneshot::channel();
+    let (_third, third) = oneshot::channel();
+    let (_fourth, fourth) = oneshot::channel();
+    let (mock, _completions) = start_streaming_sse_server(vec![
+        vec![stream_chunk(Some(first), "Slow")?],
+        vec![stream_chunk(Some(second), "Quick")?],
+        vec![stream_chunk(Some(third), "Quick continuation")?],
+        vec![stream_chunk(Some(fourth), "Slow continuation")?],
+    ])
+    .await;
+    create_config_toml(home.path(), mock.uri(), "never")?;
+    set_project_trust_level(home.path(), slow.path(), TrustLevel::Trusted)?;
+    let socket = home.path().join("control/server.sock");
+    let mut server = spawn_server(home.path(), &socket)?;
+    let mut client = connect_default_daemon_client(&socket).await?;
+    // Enough older idle roots to fill the entire restore pool without prioritization.
+    for id in 2..6 {
+        start_thread(&mut client, id, json!({"cwd":slow.path()})).await?;
+    }
+    let blocked = start_thread(&mut client, /*id*/ 6, json!({"cwd":slow.path()})).await?;
+    let quick = start_thread(&mut client, /*id*/ 7, json!({})).await?;
+    start_turn(&mut client, /*id*/ 8, &blocked.thread.id).await?;
+    wait_for_requests(&mock, /*count*/ 1).await?;
+    start_turn(&mut client, /*id*/ 9, &quick.thread.id).await?;
+    wait_for_requests(&mock, /*count*/ 2).await?;
+    request_shutdown(&server, &socket).await?;
+    let path = daemon_recovery_file_path(home.path());
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        while !path.exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await?;
+    let saved = daemon_recovery::read_snapshot(&path)?;
+    assert_eq!((saved.loaded.len(), saved.interrupted.len()), (6, 2));
+    if server.try_wait()?.is_none() {
+        server.kill().await?;
+    }
+    // The latest model window omits the durable start and permission context.
+    // The eligibility scan must cross the checkpoint without replaying prior turns.
+    let turn = &saved.interrupted[&quick.thread.id];
+    let checkpoint = serde_json::from_value(json!({
+        "message":"summary", "window_number":1,
+        "replacement_history":[{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"quick checkpoint"}
+        ]}],
+        "resume_metadata":{"last_started_turn_id":turn.turn_id}
+    }))?;
+    codex_rollout::append_rollout_item_to_path(
+        quick.thread.path.as_ref().context("quick rollout")?,
+        &RolloutItem::Compacted(checkpoint),
+    ).await?;
+
+    // Add a required server only in the slow workspace after shutdown. The other
+    // root must send a real model request before this startup is released.
+    let mcp_mock = wiremock::MockServer::start().await;
+    let (mcp, control) =
+        core_test_support::apps_test_server::AppsTestServer::mount_with_startup_control(&mcp_mock)
+            .await?;
+    let release = control.hold_next_successful_initialize();
+    let project = slow.path().join(".codex");
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(
+        project.join("config.toml"),
+        format!(
+            "[mcp_servers.stalled]\nurl = {:?}\nrequired = true\nstartup_timeout_sec = 120\nhttp_headers = {{ Authorization = \"Bearer synthetic-test-token\" }}\n",
+            format!("{}/api/codex/ps/mcp", mcp.chatgpt_base_url),
+        ),
+    )?;
+    let mut successor = spawn_server(home.path(), &socket)?;
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        while control.initialize_attempts() == 0 {
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await.context("slow workspace did not start recovery")?;
+    wait_for_requests(&mock, /*count*/ 3).await?;
+    let body: serde_json::Value = serde_json::from_slice(&mock.requests().await[2])?;
+    let input = body["input"].to_string();
+    assert!(input.contains("quick checkpoint") && input.contains("Continue the unfinished work"));
+    let mut client = connect_default_daemon_client(&socket).await?;
+    request(&mut client, /*id*/ 2, "thread/resume",
+        json!({"threadId":quick.thread.id, "excludeTurns":true})).await?;
+    assert_eq!(mock.requests().await.len(), 3);
+    if stop_slow {
+        request(&mut client, /*id*/ 3, "turn/interrupt", json!({
+            "threadId":blocked.thread.id,
+            "turnId":saved.interrupted[&blocked.thread.id].turn_id
+        })).await?;
+    }
+    release.send(()).expect("slow initialization is pending");
+    if !stop_slow {
+        wait_for_requests(&mock, /*count*/ 4).await?;
+    }
+    request(&mut client, /*id*/ 4, "thread/resume",
+        json!({"threadId":blocked.thread.id, "excludeTurns":true})).await?;
+    let requests = mock.requests().await;
+    if stop_slow {
+        assert_eq!(requests.len(), 3);
+        let response = request(&mut client, /*id*/ 5, "thread/read",
+            json!({"threadId":blocked.thread.id, "includeTurns":true})).await?;
+        assert_eq!(response["thread"]["status"]["type"], "idle");
+        assert_eq!(response["thread"]["turns"][0]["status"], "interrupted");
+    } else {
+        assert_eq!(requests.len(), 4);
+        let body: serde_json::Value = serde_json::from_slice(&requests[3])?;
+        let input = body["input"].to_string();
+        assert!(input.contains("Hello") && input.contains("Continue the unfinished work"));
+    }
+    successor.kill().await?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_force_shutdown_exits_with_blocked_rollout_writer() -> Result<()> {
@@ -639,6 +763,9 @@ async fn assert_still_running(server: &mut Child, message: &str) {
 #[test_case::test_case("stricter_config")]
 #[test_case::test_case("different_environment")]
 #[test_case::test_case("legacy_snapshot")]
+#[test_case::test_case("completed_during_drain")]
+#[test_case::test_case("stopped_during_drain")]
+#[test_case::test_case("superseded_during_drain")]
 #[test_case::test_case("completed")]
 #[test_case::test_case("canceled")]
 #[test_case::test_case("compacting")]
@@ -731,6 +858,9 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
         | "read_only"
         | "stricter_config"
         | "different_environment"
+        | "completed_during_drain"
+        | "stopped_during_drain"
+        | "superseded_during_drain"
         | "legacy_snapshot" => {}
         _ => unreachable!(),
     }
@@ -775,6 +905,26 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
     }
     if !interrupted {
         return Ok(());
+    }
+    // The handoff can be written before the old daemon finishes draining.
+    let late_event = match outcome {
+        "completed_during_drain" => Some(json!({
+            "type":"task_complete","turn_id":turn["turn"]["id"],"last_agent_message":"Done"
+        })),
+        "stopped_during_drain" => Some(json!({
+            "type":"turn_aborted","turn_id":turn["turn"]["id"],"reason":"interrupted"
+        })),
+        "superseded_during_drain" => Some(json!({
+            "type":"task_started","turn_id":"replacement-turn"
+        })),
+        _ => None,
+    };
+    if let Some(payload) = late_event {
+        codex_rollout::append_rollout_item_to_path(
+            thread.thread.path.as_ref().context("rollout path")?,
+            &RolloutItem::EventMsg(serde_json::from_value(payload)?),
+        )
+        .await?;
     }
     let client_turn_id = "caller/turn:017";
     if outcome == "running" {
