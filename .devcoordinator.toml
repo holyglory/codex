@@ -1114,4 +1114,5 @@ done
 python3 -m unittest discover -s codex-cli/tests -p test_build_npm_package.py
 python3 -m unittest discover -s scripts/codex_package -p "test_*v8.py"
 python3 -m unittest discover -s .github/scripts -p test_downstream_windows_native.py
+python3 -m unittest discover -s .github/scripts -p test_run_bazel_downstream.py
 ''']
