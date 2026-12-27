@@ -160,7 +160,13 @@ fn private_live_chat_tree_read() -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        let range = TimeRange::from_millis(/*start_ms*/ 0, end.try_into().unwrap())?;
+        let end: i64 = end.try_into().unwrap();
+        let start_ms = if std::env::var_os("CODEX_USAGE_REPLAY_LAST_DAY").is_some() {
+            end - 86_400_000
+        } else {
+            0
+        };
+        let range = TimeRange::from_millis(start_ms, end)?;
         let ids = reader.thread_scope(&current, crate::ThreadLineageScope::Descendants)?;
         let threads = ids.len();
         assert!(threads > 1 && ids.contains(&current));

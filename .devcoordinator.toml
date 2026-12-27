@@ -865,6 +865,22 @@ tier = "release"
 timeout_seconds = 1600
 command = ["bash", "-ec", "test -s codex-rs/target/review-thread-id; export CODEX_USAGE_REPLAY_TREE=$(git rev-parse --verify HEAD:codex-rs/usage) CODEX_THREAD_ID=$(<codex-rs/target/review-thread-id) CODEX_USAGE_READ_HOME=$HOME/.codex CODEX_USAGE_PROFILE_REPORT=1; cd codex-rs; exec just test --locked --release --lib -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 --no-capture -E 'test(=review_worker::child::tests::private_live_chat_read)'"]
 
+[test.large-chat-tree-day]
+timeout_seconds = 1800
+[test.large-chat-tree-day.env]
+PATH = "/home/holyglory/.cargo/bin:/home/holyglory/.local/bin:/usr/local/bin:/usr/bin:/bin"
+RUSTUP_TOOLCHAIN = "1.99.1"
+CARGO_TARGET_DIR = "/mnt/build-storage/projects/codexmulti/builds/cargo--rf728c0351ad0e386--usage-scan-safety-1779"
+CARGO_PROFILE_RELEASE_LTO = "false"
+INSTA_UPDATE = "no"
+CODEX_USAGE_REPLAY_LAST_DAY = "1"
+[[test.large-chat-tree-day.check]]
+name = "live-tree-review-day"
+tier = "release"
+resources = [{kind = "directory", id = "cargo-usage-scan-safety-1779", access = "exclusive"}]
+timeout_seconds = 1600
+command = ["bash", "-ec", "test -s codex-rs/target/review-thread-id; export CODEX_USAGE_REPLAY_TREE=$(git rev-parse --verify HEAD:codex-rs/usage) CODEX_THREAD_ID=$(<codex-rs/target/review-thread-id) CODEX_USAGE_READ_HOME=$HOME/.codex CODEX_USAGE_PROFILE_REPORT=1; cd codex-rs; exec just test --locked --release --lib -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 --no-capture -E 'test(=review_worker::child::tests::private_live_chat_tree_read)'"]
+
 [test.large-chat-tree]
 timeout_seconds = 1800
 [test.large-chat-tree.env]
