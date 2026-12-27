@@ -14,6 +14,7 @@ from local_deploy_owner import digest, peer
 from verify_large_usage_reviews import require, status
 
 PAGE_BYTES = 24_000
+HOUR_MS = 3_600_000
 TARGET = Path("codex-rs/target")
 
 
@@ -80,11 +81,11 @@ def append_section(report, section, progress):
     progress[path] = (offset, total)
 
 
-def validate(pages, finish, descendants):
+def validate(pages, begin, finish, descendants):
     report = pages[0].copy()
     require(
         report["kind"] == "performanceReview"
-        and report["window"] == {"fromAtMs": 0, "toAtMs": finish}
+        and report["window"] == {"fromAtMs": begin, "toAtMs": finish}
         and report["includeDescendants"] is descendants,
         "wrong review scope",
     )
@@ -117,11 +118,44 @@ def validate(pages, finish, descendants):
         == sum(row["effort"]["operations"] for row in outcomes["rows"]),
         "inconsistent operation totals",
     )
-    groups = [
-        sorted((r["phase"], r["activity"]) for r in report[field])
-        for field in ("operationsByActivity", "timingByActivity", "costsByActivity")
-    ]
-    require(groups[0] == groups[1] == groups[2], "activity gap")
+    # Missing model observations must not discard an operation or its timing.
+    # Multiple token provenances can contribute to one activity cost.
+    groups = {
+        field: [(row["phase"], row["activity"]) for row in report[field]]
+        for field in (
+            "operationsByActivity",
+            "timingByActivity",
+            "tokensByActivity",
+            "costsByActivity",
+        )
+    }
+    operation_keys = sorted(groups["operationsByActivity"])
+    token_keys = set(groups["tokensByActivity"])
+    require(
+        operation_keys == sorted(groups["timingByActivity"])
+        and sorted(token_keys) == sorted(groups["costsByActivity"])
+        and token_keys.issubset(operation_keys),
+        "activity gap",
+    )
+    tokens = next(t for t in report["tokens"] if t["category"] == "total_tokens")
+    require(
+        sum(t["measuredTokens"] for t in report["tokensByActivity"])
+        == tokens["measuredTokens"]
+        == outcomes["totals"]["providerTotalTokens"]["measured"],
+        "inconsistent token totals",
+    )
+    if begin and begin % HOUR_MS == 0:
+        hours = report["providerTokenHours"]
+        starts = [row["startMs"] for row in hours]
+        require(
+            starts == sorted(set(starts))
+            and all(begin <= t < finish and t % HOUR_MS == 0 for t in starts)
+            and sum(row["measuredTokens"] for row in hours) == tokens["measuredTokens"]
+            and sum(row["observationCount"] for row in hours) == tokens["observations"]
+            and sum(row["unknownObservations"] for row in hours)
+            == tokens["unknownObservations"],
+            "inconsistent hourly coverage",
+        )
     cost = report["cost"]
     require(
         report["timing"] == outcomes["timing"]
@@ -152,11 +186,11 @@ def validate(pages, finish, descendants):
     return operations
 
 
-def read_review(worker, home, current, thread, finish, descendants, start):
+def read_review(worker, home, current, thread, begin, finish, descendants, start):
     query = {
         "action": "performance_review",
         "thread_id": thread,
-        "from_at_ms": 0,
+        "from_at_ms": begin,
         "to_at_ms": finish,
         "include_descendants": descendants,
         "outcome_limit": 8,
@@ -188,7 +222,7 @@ def read_review(worker, home, current, thread, finish, descendants, start):
         cursors.add(cursor)
         query["outcome_cursor"] = cursor
     elapsed = (time.perf_counter_ns() - start) / 1e6
-    operations = validate(pages, finish, descendants)
+    operations = validate(pages, begin, finish, descendants)
     soft, hard = resource.prlimit(worker.pid, resource.RLIMIT_AS)
     require(0 < soft <= hard <= 7 << 30, "worker ceiling missing")
     return {
@@ -214,7 +248,12 @@ def measure(candidate):
     )
     samples = []
     # Each scope includes the cost of starting a new process on its first read.
-    for descendants, ids in ((False, [*chats, current, comparison]), (True, [current])):
+    for window, descendants, ids in (
+        ("all", False, [*chats, current, comparison]),
+        ("all", True, [current]),
+        ("rolling", True, [current]),
+        ("hourly", True, [current]),
+    ):
         start = time.perf_counter_ns()
         with subprocess.Popen(
             [binary, "--codex-internal-usage-worker", "tool"],
@@ -225,14 +264,21 @@ def measure(candidate):
         ) as worker:
             for iteration in range(2):
                 finish = time.time_ns() // 1_000_000
+                if window == "hourly":
+                    finish -= finish % HOUR_MS
+                begin = 0 if window == "all" else finish - 24 * HOUR_MS
                 for rank, thread in enumerate(ids, 1):
                     result = read_review(
-                        worker, home, current, thread, finish, descendants, start
+                        worker, home, current, thread, begin, finish, descendants, start
                     )
                     print(
                         json.dumps(
                             dict(
-                                result, tree=descendants, rank=rank, iteration=iteration
+                                result,
+                                window=window,
+                                tree=descendants,
+                                rank=rank,
+                                iteration=iteration,
                             )
                         ),
                         flush=True,
