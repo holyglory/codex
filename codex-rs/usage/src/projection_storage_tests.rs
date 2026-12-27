@@ -309,7 +309,7 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     for i in 0..16_384 {
         extend(&mut manifest, &mut review, i);
     }
-    // Span multiple decode groups even at the writer's largest page size.
+    // Span multiple reader rotations even at the writer's largest page size.
     // Distinct Bloom words expose any mix-up between pages and their keys.
     review.partitions = (0..161)
         .map(|partition| crate::review_projection::ReviewPartition {
@@ -324,6 +324,12 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
             operation_sequences: None,
         })
         .collect();
+    // Include a retained address bitmap and a final page too large for
+    // the parallel buffers. Both must survive the same ordered decode.
+    let mut live = vec![0; crate::review_state::REVIEW_PARTITION_SIZE as usize / 64];
+    live[..32].fill(u64::MAX);
+    review.partitions[80].operation_sequences = Some(live);
+    review.partitions.last_mut().unwrap().operation_id_bloom = vec![u64::MAX; 32_768];
     let publish =
         |manifest: &mut UsageManifest, review: &ReviewProjectionDescriptor| -> Result<()> {
             let slot = ProjectionSlot::reserve(root, manifest)?;
@@ -336,10 +342,14 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     let lazy = UsageReader::open_review_at(root.to_owned())?;
     assert!(lazy.manifest().segment_files.is_empty());
     let file = lazy.manifest().review_projection_file.as_deref().unwrap();
-    // A later group with a valid digest but a different schema must fail the
+    // A later page with a valid digest but a different schema must fail the
     // entire cold read. Reopening the original descriptor must still succeed.
     let mut bad_header: serde_json::Value =
         serde_json::from_slice(&fs::read(segment_path(root, file)?)?)?;
+    let routing = bad_header["metadataPages"][1].as_array().unwrap();
+    let directory = root.join(metadata_pages::REVIEW_PAGES);
+    let small = directory.join(routing.first().unwrap().as_str().unwrap());
+    let large = directory.join(routing.last().unwrap().as_str().unwrap());
     bad_header["metadataPages"][1][8] = bad_header["metadataPages"][0][0].clone();
     let wrong = "wrong-routing-page.json";
     fs::write(segment_path(root, wrong)?, serde_json::to_vec(&bad_header)?)?;
@@ -351,6 +361,21 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     let (mut eager, pages) = metadata_pages::review_header(root, file)?;
     eager.contribution_fragments = metadata_pages::review_fragments(root, &pages)?;
     assert_eq!(eager, review);
+    // Even a valid JSON change on a warm cache hit must fail the digest
+    // check, for both worker-sized and oversized pages.
+    for path in [small, large] {
+        let bytes = fs::read(&path)?;
+        fs::write(&path, [bytes.as_slice(), b" "].concat())?;
+        assert!(matches!(
+            metadata_pages::review_header(root, file),
+            Err(crate::StorageError::InvalidData(message)) if message == "usage page checksum mismatch"
+        ));
+        fs::write(path, bytes)?;
+        assert_eq!(
+            metadata_pages::review_header(root, file)?.0.partitions,
+            review.partitions
+        );
+    }
     let initial = metadata_files(root)?;
     let prior = review.clone();
     extend(&mut manifest, &mut review, 16_384);

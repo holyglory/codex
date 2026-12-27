@@ -8,6 +8,7 @@ use std::hash::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::io;
+use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -140,17 +141,34 @@ impl Writer {
 }
 
 fn verified_page(directory: &Path, name: &str) -> Result<Vec<u8>> {
+    verified_page_up_to(directory, name, usize::MAX)?.ok_or_else(|| invalid("usage page too large"))
+}
+
+/// A page above the parallel reader's allowance is read by the caller.
+/// Never let growth between the metadata check and open expand a buffer.
+fn verified_page_up_to(directory: &Path, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
     crate::read_cancel::check()?;
     let hash = blake3::Hash::from_hex(name).map_err(|_| invalid("invalid usage page name"))?;
     let path = directory.join(name);
-    if !fs::symlink_metadata(&path)?.is_file() {
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_file() {
         return Err(invalid("invalid usage page type"));
     }
-    let bytes = fs::read(&path)?;
-    if blake3::hash(&bytes) != hash {
+    let len = usize::try_from(metadata.len()).map_err(|_| invalid("usage page too large"))?;
+    if len > limit {
+        return Ok(None);
+    }
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| invalid("usage page too large"))?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes)?;
+    if file.read(&mut [0])? != 0 || blake3::hash(&bytes) != hash {
         return Err(invalid("usage page checksum mismatch"));
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 fn read<T: DeserializeOwned>(
