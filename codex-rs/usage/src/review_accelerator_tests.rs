@@ -1476,8 +1476,31 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     Ok(())
 }
 
+// Give the overflow, single-chat and tree comparisons separate fixtures and
+// deadlines. The single-chat group intentionally damages its final checkpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageProofCases {
+    BatchOverflow,
+    ChatWindows,
+    ChatTrees,
+}
+
 #[test]
 fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<()> {
+    exercise_page_proof(PageProofCases::ChatWindows)
+}
+
+#[test]
+fn append_only_page_proof_preserves_packed_overflow_and_fresh_batches() -> Result<()> {
+    exercise_page_proof(PageProofCases::BatchOverflow)
+}
+
+#[test]
+fn append_only_page_proof_matches_explicit_chat_trees() -> Result<()> {
+    exercise_page_proof(PageProofCases::ChatTrees)
+}
+
+fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("usage-v2");
     let journal = UsageJournal::new(root.join("events.jsonl"));
@@ -1823,31 +1846,36 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let tree = UsageFilter::default().for_threads((0..762).map(|id| format!("thread-{id}")));
     let subset = UsageFilter::default().for_threads(["thread-1".into(), "unseen-'β".into()]);
     let all = TimeRange::all();
-    for (original, scoped, filter, range, batches, details) in [
-        (&appended, &extended, &thread, all, 2, 4),
-        (&published, &recent, &thread, before, 1, 4),
-        (&live, &recent, &thread, before, 1, 4),
-        (&published, &recent, &thread, crossing, 1, 4),
-        (&live, &recent, &thread, crossing, 1, 4),
-        (&original, &scoped, &thread, clipped, 1, 3),
-        (&original, &scoped, &thread, sparse, 1, 3),
-        (&published, &recent, &absent, active, 1, 0),
-        (&overlay, &recent, &thread, active, 1, 4),
-        (&overlay, &recent, &thread, before_start, 1, 3),
-        (&live, &oversized, &thread, over_limit, 1, 3),
-        (&live, &recent, &subset, crossing, 1, 4),
-        (&live, &recent, &tree, crossing, 1, 8),
-        (&original, &scoped, &subset, clipped, 1, 3),
-        (&original, &scoped, &tree, clipped, 1, 6),
-        (&original, &scoped, &tree, hourly, 1, 8),
-        (&hours, &recent, &tree, multi_hour, 1, 9),
-        (&overlay, &recent, &tree, active, 1, 7),
-        (&overlay, &recent, &tree, before_start, 1, 6),
-        (&linked, &recent, &tree, direct_only, 1, 6),
-        (&linked, &recent, &tree, response_only, 1, 6),
-        (&original, &scoped, &tree, all, 1, 8),
-        (&original, &scoped, &thread, all, 1, 4),
-    ] {
+    let scenarios = match cases {
+        PageProofCases::BatchOverflow => vec![(&appended, &extended, &thread, all, 2, 4)],
+        PageProofCases::ChatWindows => vec![
+            (&published, &recent, &thread, before, 1, 4),
+            (&live, &recent, &thread, before, 1, 4),
+            (&published, &recent, &thread, crossing, 1, 4),
+            (&live, &recent, &thread, crossing, 1, 4),
+            (&original, &scoped, &thread, clipped, 1, 3),
+            (&original, &scoped, &thread, sparse, 1, 3),
+            (&published, &recent, &absent, active, 1, 0),
+            (&overlay, &recent, &thread, active, 1, 4),
+            (&overlay, &recent, &thread, before_start, 1, 3),
+            (&live, &oversized, &thread, over_limit, 1, 3),
+            (&original, &scoped, &thread, all, 1, 4),
+        ],
+        PageProofCases::ChatTrees => vec![
+            (&live, &recent, &subset, crossing, 1, 4),
+            (&live, &recent, &tree, crossing, 1, 8),
+            (&original, &scoped, &subset, clipped, 1, 3),
+            (&original, &scoped, &tree, clipped, 1, 6),
+            (&original, &scoped, &tree, hourly, 1, 8),
+            (&hours, &recent, &tree, multi_hour, 1, 9),
+            (&overlay, &recent, &tree, active, 1, 7),
+            (&overlay, &recent, &tree, before_start, 1, 6),
+            (&linked, &recent, &tree, direct_only, 1, 6),
+            (&linked, &recent, &tree, response_only, 1, 6),
+            (&original, &scoped, &tree, all, 1, 8),
+        ],
+    };
+    for (original, scoped, filter, range, batches, details) in scenarios {
         let prepare_reader = |reader: &UsageReader, filter: &UsageFilter, clustered| {
             let connection = crate::duckdb_connection::open_read_in_memory(
                 crate::duckdb_connection::ReadBudget::Report,
@@ -2222,6 +2250,10 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             );
         }
     }
+    if cases != PageProofCases::ChatWindows {
+        return Ok(());
+    }
+
     // A replacement may move out of the selected window. A fresh point
     // exactly at its start must still be counted, alongside untouched rows.
     let mut point = expected[1].clone();
