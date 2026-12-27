@@ -149,6 +149,93 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
     // A missing first Arrow batch must not pass as an empty result.
     assert!(arrow::consume(/*expected*/ 1, std::iter::empty(), |_, _| Ok(())).is_err());
 
+    // Compare the captured representation against every field of a normal
+    // resolved row, including context, independent billing and provenance.
+    let at = 1_796_947_200_000;
+    let mut record = crate::UsageRecord::new_millis(
+        "current", at, /*input_tokens*/ 10_000, /*output_tokens*/ 1_000,
+    )
+    .with_thread("thread")
+    .with_operation("op")
+    .with_activity("coding", "implementation");
+    record.event = Some("token_observation".into());
+    record.response_id = Some("reply".into());
+    record.cached_input_tokens = 2_000;
+    record.reasoning_output_tokens = 400;
+    record.cache_write_input_tokens = Some(0);
+    record.provider_total_tokens = Some(11_000);
+    record.actual_billing_micros = Some(u64::MAX);
+    record.context_size = Some(crate::UsageContextSize {
+        prompt_tokens: Some(8_000),
+        context_tokens: Some(10_000),
+        cache_tokens: Some(2_000),
+        compaction_count: Some(0),
+        context_window_tokens: Some(128_000),
+        window_class: Some("window-β".into()),
+    });
+    record.cost_provenance = Some(crate::price_observation(
+        crate::PricingRequest {
+            model: "openai.gpt-6.3-astra",
+            provider_name: "OpenAI",
+            provider: crate::PricingProvider::OpenAiDirect,
+            service_tier: Some("standard"),
+            region: Some("global"),
+            input_tokens: 10_000,
+            cached_tokens: 2_000,
+            write_tokens: 0,
+            output_tokens: 1_000,
+            reasoning_tokens: 400,
+            observed_at_ms: at,
+        },
+        /*metadata*/ None,
+    ));
+    let raw = crate::reader_query::values_source(
+        &[crate::review_state::ReviewContribution::from_fact(/*sequence*/ 1, &record)],
+        &crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS),
+    )?;
+    let resolved = crate::report_metrics::resolve_fresh_measurements(
+        &crate::report_metrics::decode_metrics(&raw),
+    );
+    let mut reference = Block::new();
+    arrow::stream(&db, &resolved, arrow::Input::Fresh, |_, row| {
+        assert!(reference.push(&row));
+        Ok(())
+    })?;
+    let mut seen = 0;
+    assert!(captured::read(&db, &raw, &mut |thread, actual| {
+        assert_eq!(thread, "thread");
+        decode(reference.payload(), &mut |expected| {
+            assert_eq!(actual, expected);
+            seen += 1;
+            Ok(())
+        })
+    })?);
+    assert_eq!(seen, 1);
+    let full = format!("SELECT * FROM ({raw}) CROSS JOIN range({})", arrow::BUFFER_ROWS / 2);
+    assert!(!captured::read(&db, &full, &mut |_, _| panic!("unproven EOF"))?);
+    // A single incompatible final row must send both observations to the
+    // normal resolver, with no callbacks from the discarded probe.
+    for replacement in [
+        "replace(cost_provenance,'token-components-v2','old') AS cost_provenance",
+        "json_merge_patch(cost_provenance,'{\"rateCard\":null,\"estimatedApiEquivalentCostMicros\":null,\"unavailableReason\":\"rate_card_missing\"}')::VARCHAR AS cost_provenance",
+        "json_merge_patch(cost_provenance,'{\"costCoverage\":{\"estimatedUnknown\":1}}')::VARCHAR AS cost_provenance",
+        "'malformed' AS context_size",
+        "2::UBIGINT AS observation_count",
+        "repeat('λ',2200) AS activity",
+    ] {
+        let mixed = format!(
+            "SELECT * FROM ({raw}) UNION ALL SELECT * REPLACE ('late' AS record_id, {replacement}) FROM ({raw})"
+        );
+        assert!(!captured::read(&db, &mixed, &mut |_, _| panic!("partial append"))?);
+        let mut ids = Vec::new();
+        fresh_append(&db, &mixed, &mut |_, row| {
+            ids.push(row.record_id.to_owned());
+            Ok(())
+        })?;
+        ids.sort();
+        assert_eq!(ids, ["current", "late"]);
+    }
+
     let payload = block.payload();
     for end in 0..payload.len() {
         assert!(decode(&payload[..end], &mut |_| Ok(())).is_err());

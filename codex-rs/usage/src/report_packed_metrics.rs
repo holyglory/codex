@@ -14,7 +14,11 @@ use crate::review_storage::quoted;
 
 #[path = "report_packed_metrics_arrow.rs"]
 mod arrow;
+#[path = "report_packed_metrics_captured.rs"]
+mod captured;
+#[cfg(test)]
 pub(crate) use arrow::fresh;
+pub(crate) use captured::fresh_append;
 
 pub(crate) const VERSION: u32 = 1;
 

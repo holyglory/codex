@@ -248,6 +248,26 @@ pub(super) fn wide_tokens(source: &str) -> String {
     )
 }
 
+/// Keep the journal and the published append in identical column order,
+/// including for the narrower measurement projection.
+pub(super) fn raw_append(
+    directory: &Path,
+    files: &[String],
+    columns: &[(&str, &str)],
+    tail: Option<&str>,
+) -> Result<String> {
+    let mut rows = crate::reader_query::parquet_source(directory, files, columns)?;
+    if let Some(tail) = tail {
+        let names = columns
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(",");
+        rows.push_str(&format!(" UNION ALL SELECT {names} FROM ({tail})"));
+    }
+    Ok(rows)
+}
+
 /// Published clusters form a prefix. Raw appends and retained groups follow
 /// it, and the journal belongs to the first batch only. Project identical
 /// column names in canonical order so duplicate selection can span batches.
@@ -285,19 +305,7 @@ pub(super) fn clustered_batch(
         )));
     }
     if !fresh.is_empty() || runs.is_empty() || tail.is_some() {
-        let mut rows = crate::reader_query::parquet_source(directory, fresh, columns)?;
-        if let Some(tail) = tail {
-            rows.push_str(" UNION ALL ");
-            // The journal always has the complete canonical schema. Keep
-            // the same projection order as the published columns even when
-            // the query can skip non-measurement details.
-            let names = columns
-                .iter()
-                .map(|(name, _)| *name)
-                .collect::<Vec<_>>()
-                .join(",");
-            rows.push_str(&format!("SELECT {names} FROM ({tail})"));
-        }
+        let rows = raw_append(directory, fresh, columns, tail)?;
         let decoded = crate::report_metrics::decode_metrics(&scope(&rows));
         parts.push(if input == ClusterInput::Measurements {
             crate::report_metrics::resolve_fresh_measurements(&decoded)

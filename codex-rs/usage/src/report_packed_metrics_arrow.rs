@@ -70,6 +70,11 @@ const COUNTERS: [&str; NUMBERS] = [
     "cost_provenance.costCoverage.componentUnknown",
 ];
 
+// Raw rows carry context and pricing as two JSON strings after the shared
+// identity and dimension columns. The structured counters follow on decode.
+pub(super) const RAW_STRINGS: usize = STRINGS.len() - 1;
+pub(super) const RAW_COUNTERS: usize = 12;
+
 pub(super) enum Input {
     OrderedBlocks,
     Fresh,
@@ -115,14 +120,12 @@ pub(crate) fn fresh(
     result
 }
 
-pub(super) fn stream(
-    connection: &Connection,
-    rows: &str,
-    input: Input,
-    visit: impl FnMut(&str, Row<'_>) -> Result<()>,
-) -> Result<()> {
-    check()?;
-    let source = format!("FROM ({rows}) WHERE thread_id IS NOT NULL");
+pub(super) enum Projection {
+    Captured,
+    Resolved,
+}
+
+pub(super) fn project_rows(source: &str, projection: Projection) -> (String, Arc<Schema>) {
     let mut fields = Vec::new();
     let mut projections = Vec::new();
     let mut project = |expression: &str, data_type| {
@@ -131,21 +134,47 @@ pub(super) fn stream(
         fields.push(Field::new(name, data_type, /*nullable*/ true));
     };
     project("observed_at_ms::BIGINT", DataType::Int64);
-    project("cost_provenance IS NOT NULL", DataType::Boolean);
-    for field in STRINGS {
-        project(&format!("{field}::VARCHAR"), DataType::Utf8);
-    }
-    for field in crate::cost_rollup::IDENTITY {
-        project(&format!("cost_provenance.{field}::VARCHAR"), DataType::Utf8);
-    }
-    for field in COUNTERS {
+    let counters = match projection {
+        Projection::Captured => {
+            for field in STRINGS[..RAW_STRINGS]
+                .iter()
+                .copied()
+                .chain(["context_size", "cost_provenance"])
+            {
+                project(&format!("{field}::VARCHAR"), DataType::Utf8);
+            }
+            &COUNTERS[..RAW_COUNTERS]
+        }
+        Projection::Resolved => {
+            project("cost_provenance IS NOT NULL", DataType::Boolean);
+            for field in STRINGS {
+                project(&format!("{field}::VARCHAR"), DataType::Utf8);
+            }
+            for field in crate::cost_rollup::IDENTITY {
+                project(&format!("cost_provenance.{field}::VARCHAR"), DataType::Utf8);
+            }
+            &COUNTERS[..]
+        }
+    };
+    for field in counters {
         project(&format!("{field}::UBIGINT"), DataType::UInt64);
     }
     let schema = Arc::new(Schema::new(fields));
     let projection = projections.join(",");
-    let query = format!("SELECT {projection} {source}");
+    (format!("SELECT {projection} {source}"), schema)
+}
+
+pub(super) fn stream(
+    connection: &Connection,
+    rows: &str,
+    input: Input,
+    visit: impl FnMut(&str, Row<'_>) -> Result<()>,
+) -> Result<()> {
+    check()?;
+    let source = format!("FROM ({rows}) WHERE thread_id IS NOT NULL");
+    let (query, schema) = project_rows(&source, Projection::Resolved);
     if matches!(input, Input::Fresh)
-        && let Some((expected, batches)) = small_append(connection, &query, &schema)?
+        && let Some((expected, batches)) = small_append(connection, &query, &schema, BUFFER_ROWS)?
     {
         return consume(expected, batches, visit);
     }
@@ -165,10 +194,11 @@ pub(super) fn stream(
 /// Avoid scanning and pricing the same small append twice. Mask every text
 /// column of a wide row before DuckDB buffers its result. Discard the whole
 /// probe on overflow, before any callback can count a partial or masked row.
-fn small_append(
+pub(super) fn small_append(
     connection: &Connection,
     query: &str,
     schema: &Schema,
+    limit: usize,
 ) -> Result<Option<(usize, Vec<RecordBatch>)>> {
     let strings = schema
         .fields()
@@ -188,7 +218,7 @@ fn small_append(
         .prepare(&format!(
             "SELECT * REPLACE ({masked}) FROM (
                 SELECT *, ({bytes}) > {ROW_TEXT_BYTES} AS too_wide
-                FROM ({query} LIMIT {BUFFER_ROWS})
+                FROM ({query} LIMIT {limit})
              )"
         ))
         .map_err(query_error)?;
@@ -198,7 +228,7 @@ fn small_append(
     statement.execute([]).map_err(query_error)?;
     check()?;
     let expected = statement.row_count();
-    if expected >= BUFFER_ROWS {
+    if expected >= limit {
         return Ok(None);
     }
     let mut batches = Vec::new();
@@ -283,7 +313,7 @@ pub(super) fn consume(
     Ok(())
 }
 
-fn column<T: 'static>(batch: &RecordBatch, index: usize) -> Result<&T> {
+pub(super) fn column<T: 'static>(batch: &RecordBatch, index: usize) -> Result<&T> {
     batch
         .columns()
         .get(index)

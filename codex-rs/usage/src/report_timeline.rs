@@ -503,7 +503,7 @@ impl Timeline<'_> {
                         }
                         profile.stage("measurement_partitions", || {
                             if let Some(rows) = fresh(tail)? {
-                                packed_metrics::fresh(db, &rows, &mut visit)?;
+                                packed_metrics::fresh_append(db, &rows, &mut visit)?;
                             }
                             Ok(())
                         })

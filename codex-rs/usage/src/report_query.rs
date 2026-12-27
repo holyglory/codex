@@ -786,14 +786,13 @@ impl ReportQuery {
                                 // Raw append files must pass the count and
                                 // ID budgets before binding the wider rows.
                                 profile.stage("measurement_admission", || admission.wait())?;
-                                let source = clustered_batch(
+                                let source = selection::raw_append(
+                                    &directory,
                                     tail,
-                                    /*first_batch*/ true,
-                                    selection::ClusterInput::Measurements,
+                                    &compact_columns,
+                                    (!contributions.is_empty()).then_some(contribution_tail.as_str()),
                                 )?;
-                                Ok(Some(format!(
-                                    "SELECT * FROM ({source}) WHERE has_measurement"
-                                )))
+                                Ok(Some(scope(&source)))
                             });
                         Ok((Some(files), attempt))
                     })?;
