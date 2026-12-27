@@ -66,7 +66,8 @@ pub(super) fn read(
     let (query, schema) = project_rows(&source, Projection::Captured);
     // Reserve half the ordinary text budget for decoded context and price
     // strings. Release the entire probe before retrying the original scope.
-    let Some((expected, batches)) = small_append(connection, &query, &schema, BUFFER_ROWS / 2)? else {
+    let Some((expected, batches)) = small_append(connection, &query, &schema, BUFFER_ROWS / 2)?
+    else {
         return Ok(false);
     };
     let mut accepted = Vec::with_capacity(expected);
@@ -121,7 +122,13 @@ pub(super) fn read(
                 record_id,
                 operation_id: text(2),
                 response_id: text(3),
-                labels: std::array::from_fn(|n| if 4 + n < RAW_STRINGS { text(4 + n) } else { None }),
+                labels: std::array::from_fn(|n| {
+                    if 4 + n < RAW_STRINGS {
+                        text(4 + n)
+                    } else {
+                        None
+                    }
+                }),
                 numbers: std::array::from_fn(|n| if n < RAW_COUNTERS { number(n) } else { None }),
                 has_provenance,
             };

@@ -190,7 +190,9 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
         /*metadata*/ None,
     ));
     let raw = crate::reader_query::values_source(
-        &[crate::review_state::ReviewContribution::from_fact(/*sequence*/ 1, &record)],
+        &[crate::review_state::ReviewContribution::from_fact(
+            /*sequence*/ 1, &record,
+        )],
         &crate::report_query::sql_columns(crate::review_storage::CONTRIBUTION_COLUMNS),
     )?;
     let resolved = crate::report_metrics::resolve_fresh_measurements(
@@ -211,8 +213,13 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
         })
     })?);
     assert_eq!(seen, 1);
-    let full = format!("SELECT * FROM ({raw}) CROSS JOIN range({})", arrow::BUFFER_ROWS / 2);
-    assert!(!captured::read(&db, &full, &mut |_, _| panic!("unproven EOF"))?);
+    let full = format!(
+        "SELECT * FROM ({raw}) CROSS JOIN range({})",
+        arrow::BUFFER_ROWS / 2
+    );
+    assert!(!captured::read(&db, &full, &mut |_, _| panic!(
+        "unproven EOF"
+    ))?);
     // A single incompatible final row must send both observations to the
     // normal resolver, with no callbacks from the discarded probe.
     for replacement in [
@@ -226,7 +233,9 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
         let mixed = format!(
             "SELECT * FROM ({raw}) UNION ALL SELECT * REPLACE ('late' AS record_id, {replacement}) FROM ({raw})"
         );
-        assert!(!captured::read(&db, &mixed, &mut |_, _| panic!("partial append"))?);
+        assert!(!captured::read(&db, &mixed, &mut |_, _| panic!(
+            "partial append"
+        ))?);
         let mut ids = Vec::new();
         fresh_append(&db, &mixed, &mut |_, row| {
             ids.push(row.record_id.to_owned());

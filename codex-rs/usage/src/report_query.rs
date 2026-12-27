@@ -790,7 +790,8 @@ impl ReportQuery {
                                     &directory,
                                     tail,
                                     &compact_columns,
-                                    (!contributions.is_empty()).then_some(contribution_tail.as_str()),
+                                    (!contributions.is_empty())
+                                        .then_some(contribution_tail.as_str()),
                                 )?;
                                 Ok(Some(scope(&source)))
                             });
