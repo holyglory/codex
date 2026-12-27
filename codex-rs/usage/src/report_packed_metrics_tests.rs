@@ -203,8 +203,28 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
         assert!(reference.push(&row));
         Ok(())
     })?;
+    // A published fragment and a journal can come from different builds.
+    // Generate both writer orders independently of this build's Value map.
+    fn encodings(value: &impl serde::Serialize) -> Result<[String; 2]> {
+        let direct = serde_json::to_string(value)?;
+        let fields: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&direct)?;
+        let sorted = serde_json::to_string(&fields)?;
+        assert_ne!(direct, sorted);
+        Ok([quoted(&direct), quoted(&sorted)])
+    }
+    let prices = encodings(&record.cost_provenance)?;
+    let mut variants = Vec::new();
+    for context in encodings(&record.context_size)? {
+        for price in &prices {
+            variants.push(format!(
+                "SELECT * REPLACE ({context} AS context_size, {price} AS cost_provenance) FROM ({raw})"
+            ));
+        }
+    }
+    let combined = variants.join(" UNION ALL ");
     let mut seen = 0;
-    assert!(captured::read(&db, &raw, &mut |thread, actual| {
+    assert!(captured::read(&db, &combined, &mut |thread, actual| {
         assert_eq!(thread, "thread");
         decode(reference.payload(), &mut |expected| {
             assert_eq!(actual, expected);
@@ -212,7 +232,7 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
             Ok(())
         })
     })?);
-    assert_eq!(seen, 1);
+    assert_eq!(seen, 4);
     let full = format!(
         "SELECT * FROM ({raw}) CROSS JOIN range({})",
         arrow::BUFFER_ROWS / 2
@@ -226,6 +246,9 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
         "replace(cost_provenance,'token-components-v2','old') AS cost_provenance",
         "json_merge_patch(cost_provenance,'{\"rateCard\":null,\"estimatedApiEquivalentCostMicros\":null,\"unavailableReason\":\"rate_card_missing\"}')::VARCHAR AS cost_provenance",
         "json_merge_patch(cost_provenance,'{\"costCoverage\":{\"estimatedUnknown\":1}}')::VARCHAR AS cost_provenance",
+        r#"concat('{"promptTokens":8000,', substring(context_size,2)) AS context_size"#,
+        r#"'{"windowClass":"window-β","cacheTokens":2000,"compactionCount":0,"contextTokens":10000,"contextWindowTokens":128000,"promptTokens":8000}' AS context_size"#,
+        "concat(' ',cost_provenance) AS cost_provenance",
         "'malformed' AS context_size",
         "2::UBIGINT AS observation_count",
         "repeat('λ',2200) AS activity",

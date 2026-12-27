@@ -39,9 +39,10 @@ pub(crate) fn fresh_append(
     })
 }
 
-// Both write_rows and TailTables serialize through Value. Require that exact
-// representation so ignored fields (including aggregate costCoverage), type
-// coercions and ambiguous JSON always go through the ordinary SQL resolver.
+// Both write_rows and TailTables serialize through Value. Builds with
+// preserve_order emit struct order, others sort keys. Compare the original
+// bytes against both typed encodings so ignored or duplicate fields, type
+// coercions and alternate spellings still go to the ordinary SQL resolver.
 fn canonical<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
     cell: Option<&str>,
 ) -> Option<T> {
@@ -49,8 +50,12 @@ fn canonical<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
         return Some(T::default());
     };
     let value = serde_json::from_str(text).ok()?;
-    let encoded = serde_json::to_string(&serde_json::to_value(&value).ok()?).ok()?;
-    (encoded == text).then_some(value)
+    if serde_json::to_string(&value).ok()? == text {
+        return Some(value);
+    }
+    let mut sorted = serde_json::to_value(&value).ok()?;
+    sorted.sort_all_objects();
+    (serde_json::to_string(&sorted).ok()? == text).then_some(value)
 }
 
 pub(super) fn read(
