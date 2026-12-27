@@ -139,6 +139,51 @@ fn private_live_chat_read() -> Result<()> {
     Ok(())
 }
 
+// Exercise lineage resolution and the combined review in a fresh, memory-limited
+// process. A root-only benchmark would miss the fallback for explicit sets.
+#[test]
+#[ignore = "requires the private usage volume and a root with descendants"]
+fn private_live_chat_tree_read() -> Result<()> {
+    let tree = std::env::var("CODEX_USAGE_REPLAY_TREE").expect("candidate source");
+    assert_eq!(option_env!("CODEX_USAGE_REPLAY_TREE"), Some(tree.as_str()));
+    super::limits::enforce()?;
+    let home =
+        std::path::PathBuf::from(std::env::var_os("CODEX_USAGE_READ_HOME").expect("private home"))
+            .canonicalize()?;
+    let _source = crate::storage_file::read_only_replay(&home)?;
+    let current = std::env::var("CODEX_THREAD_ID").expect("current chat");
+    let mut slowest = std::time::Duration::ZERO;
+    for iteration in 0..3 {
+        let start = Instant::now();
+        let reader = UsageReader::open_for_review(&home)?;
+        let end = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let range = TimeRange::from_millis(/*start_ms*/ 0, end.try_into().unwrap())?;
+        let ids = reader.thread_scope(&current, crate::ThreadLineageScope::Descendants)?;
+        let threads = ids.len();
+        assert!(threads > 1 && ids.contains(&current));
+        let filter = UsageFilter::default().for_threads(ids);
+        let scope = start.elapsed();
+        let review = reader.performance_review(range, &filter)?;
+        let elapsed = start.elapsed();
+        slowest = slowest.max(elapsed);
+        let operations = review["counts"]["operations"].as_u64().unwrap();
+        eprintln!("Tree iteration={iteration} threads={threads} scope={scope:?} elapsed={elapsed:?} operations={operations}");
+        assert!(elapsed < TIME_LIMIT);
+        assert!(operations > 0);
+        assert_eq!(review["outcomes"]["timing"], review["timing"]);
+        assert_eq!(review["outcomes"]["cost"], review["cost"]);
+        assert_eq!(review["outcomes"]["totals"]["operations"], operations);
+    }
+    let status = fs::read_to_string("/proc/self/status")?;
+    let peak = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+    eprintln!("Tree slowest={slowest:?} {peak}");
+    assert!(slowest < std::time::Duration::from_secs(1));
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a private replay in a dedicated nextest process"]
 fn private_replay_large_chat_reviews() -> Result<()> {
