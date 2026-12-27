@@ -129,14 +129,31 @@ def validate(pages, begin, finish, descendants):
             "costsByActivity",
         )
     }
-    operation_keys = sorted(groups["operationsByActivity"])
+    operation_keys = set(groups["operationsByActivity"])
     token_keys = set(groups["tokensByActivity"])
+    # A recorded wait can be the only event in a category within this window.
+    wait_keys = {
+        (r["phase"], r["activity"])
+        for r in report["timingByActivity"]
+        if r["timing"]["waitMs"]["measured"] or r["timing"]["waitMs"]["unknown"]
+    }
     require(
-        operation_keys == sorted(groups["timingByActivity"])
+        sorted(operation_keys | wait_keys) == sorted(groups["timingByActivity"])
         and sorted(token_keys) == sorted(groups["costsByActivity"])
         and token_keys.issubset(operation_keys),
         "activity gap",
     )
+    for effort in [
+        outcomes["totals"],
+        outcomes["attributed"],
+        outcomes["unattributed"],
+        *(row["effort"] for row in outcomes["rows"]),
+    ]:
+        require(
+            sum(v["measured"] for v in effort["activities"].values())
+            == effort["providerTotalTokens"]["measured"],
+            "inconsistent outcome activity tokens",
+        )
     tokens = next(t for t in report["tokens"] if t["category"] == "total_tokens")
     require(
         sum(t["measuredTokens"] for t in report["tokensByActivity"])
