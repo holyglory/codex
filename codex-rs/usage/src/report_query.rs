@@ -160,7 +160,9 @@ impl ReportQuery {
         // A requested tree can consist of its root alone. Plan it exactly
         // like one chat, including range pruning and the pinned index lease.
         // The caller still reports the original request's scope.
-        let single = filter.thread_ids.as_ref()
+        let single = filter
+            .thread_ids
+            .as_ref()
             .filter(|ids| ids.len() == 1 && filter.thread_id.is_none())
             .and_then(|ids| ids.first())
             .map(|id| filter.clone().for_thread(id));
@@ -245,9 +247,12 @@ impl ReportQuery {
         let complete_contributions = sources.complete_contributions(reader);
         let chat_scope = timeline::Scope::select(reader, filter).filter(|_| {
             filter.thread_ids.is_none()
-                || (!background && uncorrected && complete_contributions
+                || (!background
+                    && uncorrected
+                    && complete_contributions
                     && sources.clustered.as_ref().is_some_and(|selected| {
-                        selected.full_contribution_window() || selected.bounded_contribution_tail().is_some()
+                        selected.full_contribution_window()
+                            || selected.bounded_contribution_tail().is_some()
                     }))
         });
         let chat = filter.thread_id.is_some() || chat_scope.is_some();
@@ -457,8 +462,7 @@ impl ReportQuery {
         let work_assignment_coverage =
             crate::assign_work_dimensions(&reader.root, &mut states, &[]);
         let batched_operations = (large_selection || background) && canonical_operations;
-        let fold_statistics =
-            clustered.is_some() && chat && batched_operations;
+        let fold_statistics = clustered.is_some() && chat && batched_operations;
         // Packed measurements stream through bounded block readers. Only
         // the fresh suffix needs one Parquet scan here. Both SQL fallback
         // and deferred details batch the complete selection below.

@@ -409,7 +409,8 @@ async fn managed_restart_continues_compacted_chat_while_earlier_roots_are_blocke
         while !path.exists() {
             sleep(Duration::from_millis(25)).await;
         }
-    }).await?;
+    })
+    .await?;
     let saved = daemon_recovery::read_snapshot(&path)?;
     assert_eq!((saved.loaded.len(), saved.interrupted.len()), (6, 2));
     if server.try_wait()?.is_none() {
@@ -428,7 +429,8 @@ async fn managed_restart_continues_compacted_chat_while_earlier_roots_are_blocke
     codex_rollout::append_rollout_item_to_path(
         quick.thread.path.as_ref().context("quick rollout")?,
         &RolloutItem::Compacted(checkpoint),
-    ).await?;
+    )
+    .await?;
 
     // Add a required server only in the slow workspace after shutdown. The other
     // root must send a real model request before this startup is released.
@@ -451,32 +453,55 @@ async fn managed_restart_continues_compacted_chat_while_earlier_roots_are_blocke
         while control.initialize_attempts() == 0 {
             sleep(Duration::from_millis(25)).await;
         }
-    }).await.context("slow workspace did not start recovery")?;
+    })
+    .await
+    .context("slow workspace did not start recovery")?;
     wait_for_requests(&mock, /*count*/ 3).await?;
     let body: serde_json::Value = serde_json::from_slice(&mock.requests().await[2])?;
     let input = body["input"].to_string();
     assert!(input.contains("quick checkpoint") && input.contains("Continue the unfinished work"));
     let mut client = connect_default_daemon_client(&socket).await?;
-    request(&mut client, /*id*/ 2, "thread/resume",
-        json!({"threadId":quick.thread.id, "excludeTurns":true})).await?;
+    request(
+        &mut client,
+        /*id*/ 2,
+        "thread/resume",
+        json!({"threadId":quick.thread.id, "excludeTurns":true}),
+    )
+    .await?;
     assert_eq!(mock.requests().await.len(), 3);
     if stop_slow {
-        request(&mut client, /*id*/ 3, "turn/interrupt", json!({
-            "threadId":blocked.thread.id,
-            "turnId":saved.interrupted[&blocked.thread.id].turn_id
-        })).await?;
+        request(
+            &mut client,
+            /*id*/ 3,
+            "turn/interrupt",
+            json!({
+                "threadId":blocked.thread.id,
+                "turnId":saved.interrupted[&blocked.thread.id].turn_id
+            }),
+        )
+        .await?;
     }
     release.send(()).expect("slow initialization is pending");
     if !stop_slow {
         wait_for_requests(&mock, /*count*/ 4).await?;
     }
-    request(&mut client, /*id*/ 4, "thread/resume",
-        json!({"threadId":blocked.thread.id, "excludeTurns":true})).await?;
+    request(
+        &mut client,
+        /*id*/ 4,
+        "thread/resume",
+        json!({"threadId":blocked.thread.id, "excludeTurns":true}),
+    )
+    .await?;
     let requests = mock.requests().await;
     if stop_slow {
         assert_eq!(requests.len(), 3);
-        let response = request(&mut client, /*id*/ 5, "thread/read",
-            json!({"threadId":blocked.thread.id, "includeTurns":true})).await?;
+        let response = request(
+            &mut client,
+            /*id*/ 5,
+            "thread/read",
+            json!({"threadId":blocked.thread.id, "includeTurns":true}),
+        )
+        .await?;
         assert_eq!(response["thread"]["status"]["type"], "idle");
         assert_eq!(response["thread"]["turns"][0]["status"], "interrupted");
     } else {

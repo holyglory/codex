@@ -60,13 +60,20 @@ fn interrupted_turn_context(
             return Err(io::Error::other("ambiguous interrupted turn history"));
         };
         match line.item {
-            RolloutItem::EventMsg { event: EventMsg::TurnStarted(start), .. } => {
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnStarted(start),
+                ..
+            } => {
                 return Ok(context.filter(|_| start.turn_id == turn_id));
             }
-            RolloutItem::EventMsg { event: EventMsg::TurnComplete(end), .. }
-                if end.turn_id == turn_id => return Ok(None),
-            RolloutItem::EventMsg { event: EventMsg::TurnAborted(abort), .. }
-                if abort.turn_id.as_deref().is_none_or(|id| id == turn_id) => return Ok(None),
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnComplete(end),
+                ..
+            } if end.turn_id == turn_id => return Ok(None),
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnAborted(abort),
+                ..
+            } if abort.turn_id.as_deref().is_none_or(|id| id == turn_id) => return Ok(None),
             RolloutItem::TurnContext(item)
                 if context.is_none() && item.turn_id.as_deref() == Some(turn_id) =>
             {

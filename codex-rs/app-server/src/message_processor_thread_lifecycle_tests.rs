@@ -53,8 +53,7 @@ async fn daemon_recovery_stop_requires_live_connection_and_matching_turn() -> Re
     let home = TempDir::new()?;
     let mut config = core_test_support::load_default_config_for_test(&home).await;
     config.features.disable(Feature::Plugins)?;
-    let auth =
-        AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false).await?;
+    let auth = AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false).await?;
     let (processor, mut outgoing) = build_test_processor(Arc::new(config), auth).await;
     let closed = Arc::new(ConnectionSessionState::new(ConnectionOrigin::WebSocket));
     let live = Arc::new(ConnectionSessionState::new(ConnectionOrigin::WebSocket));
@@ -76,21 +75,36 @@ async fn daemon_recovery_stop_requires_live_connection_and_matching_turn() -> Re
     let thread_id = ThreadId::new().to_string();
     let snapshot = RecoverySnapshot {
         loaded: [thread_id.clone()].into(),
-        interrupted: [(thread_id.clone(), serde_json::from_value(json!({"turn_id":"restoring"}))?)]
-            .into(),
+        interrupted: [(
+            thread_id.clone(),
+            serde_json::from_value(json!({"turn_id":"restoring"}))?,
+        )]
+        .into(),
     };
-    processor.thread_processor.pending_daemon_turns.register(&snapshot);
+    processor
+        .thread_processor
+        .pending_daemon_turns
+        .register(&snapshot);
     // Keep cold startup in the queue. An ordinary interrupt must wait there,
     // while a live request for the interrupted ID must still be able to stop it.
     let (release, blocked) = oneshot::channel::<()>();
-    processor.request_serialization_queues.enqueue_background(
-        RequestSerializationQueueKey::Thread { thread_id: thread_id.clone() },
-        RequestSerializationAccess::Exclusive,
-        async move { let _ = blocked.await; },
-    ).await;
-    let stop = |id: i64, turn_id: &str| json!({
-        "id":id, "method":"turn/interrupt", "params":{"threadId":thread_id,"turnId":turn_id}
-    });
+    processor
+        .request_serialization_queues
+        .enqueue_background(
+            RequestSerializationQueueKey::Thread {
+                thread_id: thread_id.clone(),
+            },
+            RequestSerializationAccess::Exclusive,
+            async move {
+                let _ = blocked.await;
+            },
+        )
+        .await;
+    let stop = |id: i64, turn_id: &str| {
+        json!({
+            "id":id, "method":"turn/interrupt", "params":{"threadId":thread_id,"turnId":turn_id}
+        })
+    };
     // Simulate a request already read by the transport as the RPC gate closed.
     closed.rpc_gate.close().await;
     send_request(&processor, closed_id, &closed, stop(/*id*/ 2, "restoring")).await;
@@ -104,13 +118,19 @@ async fn daemon_recovery_stop_requires_live_connection_and_matching_turn() -> Re
     timeout(Duration::from_secs(/*secs*/ 10), async {
         while let Some(envelope) = outgoing.recv().await {
             if let OutgoingEnvelope::ToConnection {
-                connection_id, message: OutgoingMessage::Error(error), ..
-            } = envelope && connection_id == live_id && error.id == RequestId::Integer(2) {
+                connection_id,
+                message: OutgoingMessage::Error(error),
+                ..
+            } = envelope
+                && connection_id == live_id
+                && error.id == RequestId::Integer(2)
+            {
                 return Ok(());
             }
         }
         anyhow::bail!("missing stale interrupt error")
-    }).await??;
+    })
+    .await??;
     processor.connection_closed(closed_id, &closed).await;
     processor.connection_closed(live_id, &live).await;
     processor.shutdown_threads().await;

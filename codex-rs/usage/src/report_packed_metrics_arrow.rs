@@ -104,7 +104,9 @@ pub(crate) fn fresh(
             .execute_batch("SET preserve_insertion_order=false")
             .map_err(query_error)?;
     }
-    let result = stream(connection, rows, Input::Fresh, |thread, row| visit(thread, row.metric()));
+    let result = stream(connection, rows, Input::Fresh, |thread, row| {
+        visit(thread, row.metric())
+    });
     if ordered {
         connection
             .execute_batch("SET preserve_insertion_order=true")

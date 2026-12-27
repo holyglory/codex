@@ -4349,11 +4349,13 @@ impl ThreadRequestProcessor {
                 if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
                     if let Some(saved) = saved {
                         if permit.is_shared() {
-                            let stored = self.read_stored_thread_for_resume(
-                                &params.thread_id,
-                                /*path*/ None,
-                                /*include_history*/ false,
-                            ).await?;
+                            let stored = self
+                                .read_stored_thread_for_resume(
+                                    &params.thread_id,
+                                    /*path*/ None,
+                                    /*include_history*/ false,
+                                )
+                                .await?;
                             permit.check_id(stored.thread_id)?;
                             let config = thread.config_snapshot().await;
                             if !resume_permit::source_can_share(&stored)
@@ -4370,7 +4372,8 @@ impl ThreadRequestProcessor {
                         // A client may have used this runtime while the daemon was waiting.
                         // Make its latest cancellation or successor visible to the tail scan.
                         if !thread.has_active_turn().await && thread.flush_rollout().await.is_ok() {
-                            self.continue_daemon_turn(thread_id, &thread, saved.clone()).await;
+                            self.continue_daemon_turn(thread_id, &thread, saved.clone())
+                                .await;
                         }
                     }
                     return Ok(ControlFlow::Break(()));

@@ -222,7 +222,9 @@ impl Window<'_> {
                 && !stats.is_min_max_deprecated()
                 && let (Some(min), Some(max)) = (stats.min_bytes_opt(), stats.max_bytes_opt())
                 && min <= max
-                && self.thread.is_some_and(|id| id.as_bytes() < min || id.as_bytes() > max)
+                && self
+                    .thread
+                    .is_some_and(|id| id.as_bytes() < min || id.as_bytes() > max)
             {
                 continue;
             }
@@ -451,8 +453,7 @@ impl Window<'_> {
         let retries = optional::<StringArray>(rows, source, "retry_of_operation_id")?;
         let rework = optional::<StringArray>(rows, source, "rework_of_operation_id")?;
         for row in 0..rows.len() {
-            let Some(thread) = selected
-                .or_else(|| threads.and_then(|values| value(values, row)))
+            let Some(thread) = selected.or_else(|| threads.and_then(|values| value(values, row)))
             else {
                 continue;
             };

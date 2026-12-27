@@ -183,17 +183,24 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
     expected.sort_unstable();
     assert_eq!(aliases, expected);
     for id in ["missing", "new-alias"] {
-        other.observe_token(&BorrowedMetric {
-            operation_id: Some(id),
-            response_id: None,
-            ..token
-        }, |_| Ok(()))?;
+        other.observe_token(
+            &BorrowedMetric {
+                operation_id: Some(id),
+                response_id: None,
+                ..token
+            },
+            |_| Ok(()),
+        )?;
     }
-    assert!(other.finish_tokens(|ids| {
-        ids.sort_unstable();
-        assert_eq!(ids.as_slice(), ["missing", "new-alias"]);
-        Ok(true)
-    })?.is_none());
+    assert!(
+        other
+            .finish_tokens(|ids| {
+                ids.sort_unstable();
+                assert_eq!(ids.as_slice(), ["missing", "new-alias"]);
+                Ok(true)
+            })?
+            .is_none()
+    );
     restored.observe_token(
         &BorrowedMetric {
             operation_id: None,

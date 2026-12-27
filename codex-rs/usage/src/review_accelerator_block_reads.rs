@@ -60,7 +60,8 @@ impl<'a> Blocks<'a> {
         let mut ordered = vec![Vec::new(); self.files.len()];
         let readers = self.files.len().min(READERS);
         let stats = std::env::var_os("CODEX_USAGE_PROFILE_REPORT")
-            .is_some_and(|v| v == "1").then(ReadStats::default);
+            .is_some_and(|v| v == "1")
+            .then(ReadStats::default);
         let result = read_ordered(
             &[(); READERS][..readers],
             |_, emit| {
@@ -68,24 +69,39 @@ impl<'a> Blocks<'a> {
                 while remaining.load(Ordering::Relaxed) != 0 {
                     check()?;
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((run, _pin)) = self.files.get(index) else { break };
+                    let Some((run, _pin)) = self.files.get(index) else {
+                        break;
+                    };
                     let skip = usize::from(index < covered);
                     let mut rows = Vec::new();
-                    read_blocks(self.root, run, &keys[skip..], &check, stats.as_ref(), &mut |batch| {
-                        // A raw Bytes slice also retains its header and thread.
-                        // Allow for vector growth as well as decoded payloads.
-                        let charge = batch.iter().map(|row| {
-                            2 * std::mem::size_of_val(row) + 4 + row.0.len() + row.1.len()
-                        }).sum::<usize>();
-                        if remaining.try_update(Ordering::Relaxed, Ordering::Relaxed,
-                            |n| n.checked_sub(charge)).is_err()
-                        {
-                            remaining.store(0, Ordering::Relaxed);
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        rows.extend(batch);
-                        Ok(ControlFlow::Continue(()))
-                    })?;
+                    read_blocks(
+                        self.root,
+                        run,
+                        &keys[skip..],
+                        &check,
+                        stats.as_ref(),
+                        &mut |batch| {
+                            // A raw Bytes slice also retains its header and thread.
+                            // Allow for vector growth as well as decoded payloads.
+                            let charge = batch
+                                .iter()
+                                .map(|row| {
+                                    2 * std::mem::size_of_val(row) + 4 + row.0.len() + row.1.len()
+                                })
+                                .sum::<usize>();
+                            if remaining
+                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                    n.checked_sub(charge)
+                                })
+                                .is_err()
+                            {
+                                remaining.store(0, Ordering::Relaxed);
+                                return Ok(ControlFlow::Break(()));
+                            }
+                            rows.extend(batch);
+                            Ok(ControlFlow::Continue(()))
+                        },
+                    )?;
                     output.push((index, rows));
                 }
                 emit(output)
@@ -101,12 +117,15 @@ impl<'a> Blocks<'a> {
         // A capacity miss must never hide a concurrent failed read.
         result?;
         if let Some(stats) = stats {
-            eprintln!("usage-report-blocks {}", serde_json::json!({
-                "files": self.files.len(), "blocks": stats.blocks.into_inner(),
-                "selectedBytes": stats.selected_bytes.into_inner(), "readBytes": stats.read_bytes.into_inner(),
-                "seeks": stats.seeks.into_inner(), "maxSeeksPerFile": stats.max_seeks.into_inner(),
-                "bufferedBytes": budget - remaining.load(Ordering::Relaxed)
-            }));
+            eprintln!(
+                "usage-report-blocks {}",
+                serde_json::json!({
+                    "files": self.files.len(), "blocks": stats.blocks.into_inner(),
+                    "selectedBytes": stats.selected_bytes.into_inner(), "readBytes": stats.read_bytes.into_inner(),
+                    "seeks": stats.seeks.into_inner(), "maxSeeksPerFile": stats.max_seeks.into_inner(),
+                    "bufferedBytes": budget - remaining.load(Ordering::Relaxed)
+                })
+            );
         }
         if remaining.into_inner() == 0 {
             return Ok(None);
@@ -153,7 +172,9 @@ pub(super) fn read_blocks<'a>(
             addresses.push(Address {
                 thread,
                 range,
-                checksum: checksum.try_into().map_err(|_| invalid("invalid block digest"))?,
+                checksum: checksum
+                    .try_into()
+                    .map_err(|_| invalid("invalid block digest"))?,
             });
             Ok(())
         })?;
@@ -163,7 +184,10 @@ pub(super) fn read_blocks<'a>(
     }
     if let Some(stats) = stats {
         stats.blocks.fetch_add(addresses.len(), Ordering::Relaxed);
-        let size = addresses.iter().map(|row| (row.range.end - row.range.start) as usize).sum();
+        let size = addresses
+            .iter()
+            .map(|row| (row.range.end - row.range.start) as usize)
+            .sum();
         stats.selected_bytes.fetch_add(size, Ordering::Relaxed);
     }
 
@@ -185,7 +209,8 @@ pub(super) fn read_blocks<'a>(
         let mut count = 1;
         for next in &pending[1..] {
             let gap = next.range.start.saturating_sub(end);
-            if keys.len() == 1 || gap > gaps || gap > max_gap || next.range.end > start + (2 << 20) {
+            if keys.len() == 1 || gap > gaps || gap > max_gap || next.range.end > start + (2 << 20)
+            {
                 break;
             }
             end = end.max(next.range.end);
@@ -219,7 +244,9 @@ pub(super) fn read_blocks<'a>(
             if blake3::hash(&block).as_bytes() != &address.checksum {
                 return Err(invalid("damaged review thread block"));
             }
-            let Some(payload) = codec::decode(block, address.thread)? else { continue };
+            let Some(payload) = codec::decode(block, address.thread)? else {
+                continue;
+            };
             if keys.len() == 1 {
                 if emit(vec![(address.thread, payload)])?.is_break() {
                     return Ok(());
@@ -228,7 +255,8 @@ pub(super) fn read_blocks<'a>(
             }
             // A reader must be able to fetch the rest of a sparse run while
             // the caller drains an earlier file. Charge decompressed bytes.
-            if !batch.is_empty() && (queued + payload.len() > MAX_BLOCK_BYTES || batch.len() >= 128) {
+            if !batch.is_empty() && (queued + payload.len() > MAX_BLOCK_BYTES || batch.len() >= 128)
+            {
                 if emit(std::mem::take(&mut batch))?.is_break() {
                     return Ok(());
                 }

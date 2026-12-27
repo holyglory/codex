@@ -30,7 +30,10 @@ pub(crate) struct PendingDaemonTurns(std::sync::Mutex<HashMap<ThreadId, String>>
 
 impl PendingDaemonTurns {
     pub(crate) fn register(&self, snapshot: &daemon_recovery::RecoverySnapshot) {
-        let mut pending = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (id, turn) in &snapshot.interrupted {
             if let Ok(thread_id) = ThreadId::from_string(id)
                 && thread_id.to_string() == *id
@@ -41,7 +44,10 @@ impl PendingDaemonTurns {
     }
 
     pub(crate) fn take(&self, thread_id: ThreadId, turn_id: &str) -> bool {
-        let mut pending = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pending.get(&thread_id).is_some_and(|id| id == turn_id) {
             pending.remove(&thread_id);
             return true;

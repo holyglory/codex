@@ -144,7 +144,10 @@ impl Totals {
     fn record_work_origin(&mut self, thread: &str) -> Result<()> {
         // Retained origins share the work label budget, including IDs
         // from the fresh tail that never passed through the block writer.
-        self.work.bytes = self.work.bytes.checked_add(thread.len())
+        self.work.bytes = self
+            .work
+            .bytes
+            .checked_add(thread.len())
             .filter(|&bytes| bytes <= MAX_FACET_TEXT)
             .ok_or_else(|| invalid("chat facet capacity exceeded"))?;
         self.work_threads.push(Some(thread.to_owned()));
@@ -252,7 +255,9 @@ impl Totals {
         } else {
             add(&mut self.missing_window, n)?;
         }
-        operations.observe_token(&row, |dimensions| self.attributed(thread, &row, &dimensions, n))
+        operations.observe_token(&row, |dimensions| {
+            self.attributed(thread, &row, &dimensions, n)
+        })
     }
 
     fn attributed(

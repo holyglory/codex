@@ -63,7 +63,8 @@ impl<'a> Scope<'a> {
             repository_id: None,
             worktree_keys: None,
             include_unassigned: None | Some(true),
-        } = filter else {
+        } = filter
+        else {
             return None;
         };
         let thread = match (thread_id, thread_ids) {
@@ -75,7 +76,11 @@ impl<'a> Scope<'a> {
                 let mut bytes = 0usize;
                 let mut largest = None;
                 for id in ids {
-                    let n = reader.manifest.thread_totals.get(id).map_or(0, |row| row.records);
+                    let n = reader
+                        .manifest
+                        .thread_totals
+                        .get(id)
+                        .map_or(0, |row| row.records);
                     records = records.checked_add(n)?;
                     bytes = bytes.checked_add(id.len())?;
                     if records > 4 << 20 || bytes > 256 << 10 {
@@ -194,7 +199,12 @@ impl<'a> Timeline<'a> {
             let members = self.filter.thread_ids.as_ref();
             let buffered = if let Some(ids) = members.filter(|ids| ids.len() > 1) {
                 crate::report::ReportProfile::preparation().stage("tree_operation_read", || {
-                    blocks.read_ahead(ids, skip, TREE_READ_BYTES, crate::read_cancel::scoped_check())
+                    blocks.read_ahead(
+                        ids,
+                        skip,
+                        TREE_READ_BYTES,
+                        crate::read_cancel::scoped_check(),
+                    )
                 })?
             } else {
                 None
@@ -211,7 +221,9 @@ impl<'a> Timeline<'a> {
             (&self.files[self.timelines.len()..], &[][..])
         } else {
             if skip != 0 {
-                return Err(crate::review_state::invalid("missing descendant timeline blocks"));
+                return Err(crate::review_state::invalid(
+                    "missing descendant timeline blocks",
+                ));
             }
             (&self.files[covered..], remaining)
         };
@@ -267,7 +279,12 @@ impl Timeline<'_> {
     // For a single thread avoid even opening covered files. Other members
     // still require every run, excluding just the saved thread's blocks.
     fn uncovered<'a>(&self, files: &'a [String], covered: usize) -> (&'a [String], usize) {
-        if self.filter.thread_ids.as_ref().is_some_and(|ids| ids.len() > 1) {
+        if self
+            .filter
+            .thread_ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() > 1)
+        {
             (files, covered)
         } else {
             (&files[covered..], 0)
@@ -297,29 +314,48 @@ impl Timeline<'_> {
         // Probe immutable prefix aliases while reading both the operation
         // and measurement suffixes. The entire result remains tentative
         // until every selected proof page and tail has been verified.
-        let missing = checkpoint.as_mut().map(|saved| std::mem::take(&mut saved.aliases)).unwrap_or_default();
+        let missing = checkpoint
+            .as_mut()
+            .map(|saved| std::mem::take(&mut saved.aliases))
+            .unwrap_or_default();
         let reduce = || {
             let planned = checkpoint.as_ref().map_or(0, |saved| saved.covered);
-            let prepare = || profile.stage("packed_operations", || {
-                if let Some(checkpoint) = checkpoint
-                    && let Some(reduction) = checkpoint.extend(self, root, selected)?
-                {
-                    return Ok(reduction);
-                }
-                Ok((self.scan(root, db, Some(selected), expected)?, Totals::default(), 0))
-            });
+            let prepare = || {
+                profile.stage("packed_operations", || {
+                    if let Some(checkpoint) = checkpoint
+                        && let Some(reduction) = checkpoint.extend(self, root, selected)?
+                    {
+                        return Ok(reduction);
+                    }
+                    Ok((
+                        self.scan(root, db, Some(selected), expected)?,
+                        Totals::default(),
+                        0,
+                    ))
+                })
+            };
             let (files, skip) = self.uncovered(clusters, planned);
             let mut blocks = selected.blocks(root, self.thread, files);
             if blocks.is_none() && !files.is_empty() {
                 return Ok(None);
             }
-            let ((scan, mut totals, covered), mut buffered) = if let Some(members) = &self.filter.thread_ids
-                && members.len() > 1 && let Some(blocks) = &blocks
+            let ((scan, mut totals, covered), mut buffered) = if let Some(members) =
+                &self.filter.thread_ids
+                && members.len() > 1
+                && let Some(blocks) = &blocks
             {
                 crate::read_cancel::parallel(db, prepare, |_| {
-                    crate::report::ReportProfile::preparation().stage("tree_measurement_read", || {
-                        blocks.read_ahead(members, skip, TREE_READ_BYTES, crate::read_cancel::scoped_check())
-                    })
+                    crate::report::ReportProfile::preparation().stage(
+                        "tree_measurement_read",
+                        || {
+                            blocks.read_ahead(
+                                members,
+                                skip,
+                                TREE_READ_BYTES,
+                                crate::read_cancel::scoped_check(),
+                            )
+                        },
+                    )
                 })?
             } else {
                 (prepare()?, None)
@@ -354,9 +390,14 @@ impl Timeline<'_> {
                             Ok(())
                         };
                         if let Some(blocks) = blocks {
-                            blocks.visit_prepared(self.filter.thread_ids.as_ref(), skip, buffered, |thread, block| {
-                                packed_metrics::decode(block, &mut |row| visit(thread, row))
-                            })?;
+                            blocks.visit_prepared(
+                                self.filter.thread_ids.as_ref(),
+                                skip,
+                                buffered,
+                                |thread, block| {
+                                    packed_metrics::decode(block, &mut |row| visit(thread, row))
+                                },
+                            )?;
                         }
                         profile.stage("measurement_partitions", || {
                             if let Some(rows) = fresh(tail)? {
@@ -369,18 +410,33 @@ impl Timeline<'_> {
                 },
                 |_| intervals.finish(),
             )?;
-            Ok(Some(Measured {operations, intervals, retry_links, detail_count, totals, covered}))
+            Ok(Some(Measured {
+                operations,
+                intervals,
+                retry_links,
+                detail_count,
+                totals,
+                covered,
+            }))
         };
         let checking = !missing.is_empty();
         let (measured, proof) = if checking {
             crate::read_cancel::parallel(db, reduce, |_| {
-                Ok(selected.operation_filter(root, descriptor)
+                Ok(selected
+                    .operation_filter(root, descriptor)
                     .filter(|filter| filter.excludes_all(missing)))
             })?
         } else {
             (reduce()?, None)
         };
-        let Some(Measured {operations, intervals, retry_links, detail_count, totals, covered}) = measured
+        let Some(Measured {
+            operations,
+            intervals,
+            retry_links,
+            detail_count,
+            totals,
+            covered,
+        }) = measured
         else {
             return Ok(None);
         };

@@ -170,7 +170,9 @@ fn private_live_chat_tree_read() -> Result<()> {
         let elapsed = start.elapsed();
         slowest = slowest.max(elapsed);
         let operations = review["counts"]["operations"].as_u64().unwrap();
-        eprintln!("Tree iteration={iteration} threads={threads} scope={scope:?} elapsed={elapsed:?} operations={operations}");
+        eprintln!(
+            "Tree iteration={iteration} threads={threads} scope={scope:?} elapsed={elapsed:?} operations={operations}"
+        );
         assert!(elapsed < TIME_LIMIT);
         assert!(operations > 0);
         assert_eq!(review["outcomes"]["timing"], review["timing"]);
@@ -178,7 +180,10 @@ fn private_live_chat_tree_read() -> Result<()> {
         assert_eq!(review["outcomes"]["totals"]["operations"], operations);
     }
     let status = fs::read_to_string("/proc/self/status")?;
-    let peak = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+    let peak = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap();
     eprintln!("Tree slowest={slowest:?} {peak}");
     assert!(slowest < std::time::Duration::from_secs(1));
     Ok(())

@@ -454,20 +454,24 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
             "SELECT * FROM report_slice.evidence WHERE ({})",
             crate::review_aggregate::TOKEN_PREDICATE,
         );
-        crate::report_query::packed_metrics::fresh(&query.connection, &source, &mut |_, metric| {
-            costs.observe(
-                &metric,
-                &crate::report_query::TokenDimensions {
-                    phase: "testing",
-                    activity: "integration_testing",
-                    classification: "recorded",
-                    work_native_project_id: Some("project"),
-                    workstream_id: Some("stream"),
-                    work_outcome_id: (metric.cache_write_input_tokens != Some(1))
-                        .then_some("outcome"),
-                },
-            )
-        })?;
+        crate::report_query::packed_metrics::fresh(
+            &query.connection,
+            &source,
+            &mut |_, metric| {
+                costs.observe(
+                    &metric,
+                    &crate::report_query::TokenDimensions {
+                        phase: "testing",
+                        activity: "integration_testing",
+                        classification: "recorded",
+                        work_native_project_id: Some("project"),
+                        workstream_id: Some("stream"),
+                        work_outcome_id: (metric.cache_write_input_tokens != Some(1))
+                            .then_some("outcome"),
+                    },
+                )
+            },
+        )?;
         let sql = r#"SELECT * EXCLUDE(phase,activity), 'testing' AS phase,
                      'integration_testing' AS activity,
                      CASE WHEN cache_write_input_tokens=1 THEN 'unattributed'
@@ -729,9 +733,8 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let descriptor = load_review_projection(&root, pinned.manifest())?.unwrap();
     let canonical = fs::read(root.join("manifest.json"))?;
     let before = pinned.performance_review(window, &thread)?;
-    let singleton = UsageFilter::default().for_threads(
-        pinned.thread_scope("thread-1", crate::ThreadLineageScope::Descendants)?
-    );
+    let singleton = UsageFilter::default()
+        .for_threads(pinned.thread_scope("thread-1", crate::ThreadLineageScope::Descendants)?);
     let tree_before = pinned.performance_review(window, &singleton)?;
     let shifted_before = pinned.performance_review(shifted, &thread)?;
     let window_counts = pinned.prepare_window(window, &thread)?.summary()?;
@@ -1027,29 +1030,48 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let supplements = both.measurement_files(&both.contributions).unwrap();
     // Alternate selected and unselected chats across a batch boundary.
     // Neighboring bytes can share a disk read, never an identity or a row.
-    let members = (0..320).step_by(2).map(|id| format!("other-{id}"))
+    let members = (0..320)
+        .step_by(2)
+        .map(|id| format!("other-{id}"))
         .collect::<std::collections::BTreeSet<_>>();
     let mut seen = std::collections::BTreeSet::new();
     let tree_blocks = both.blocks(&root, "other-0", &supplements).unwrap();
     let mut streamed = Vec::new();
     tree_blocks.visit_scope(Some(&members), /*covered*/ 0, |thread, block| {
-            streamed.push((thread.to_owned(), block.to_vec()));
-            crate::report_query::packed_metrics::decode(block, &mut |row| {
-                assert_eq!(thread, row.record_id);
-                assert!(seen.insert(thread.to_owned()));
-                Ok(())
-            })
-        })?;
+        streamed.push((thread.to_owned(), block.to_vec()));
+        crate::report_query::packed_metrics::decode(block, &mut |row| {
+            assert_eq!(thread, row.record_id);
+            assert!(seen.insert(thread.to_owned()));
+            Ok(())
+        })
+    })?;
     assert_eq!(seen, members);
-    let ahead = tree_blocks.read_ahead(&members, /*covered*/ 0, /*budget*/ 1 << 20,
-        crate::read_cancel::scoped_check())?.expect("complete tree reads");
+    let ahead = tree_blocks
+        .read_ahead(
+            &members,
+            /*covered*/ 0,
+            /*budget*/ 1 << 20,
+            crate::read_cancel::scoped_check(),
+        )?
+        .expect("complete tree reads");
     assert_eq!(
-        ahead.into_iter().flatten().map(|(id, bytes)| (id.to_owned(), bytes.to_vec()))
+        ahead
+            .into_iter()
+            .flatten()
+            .map(|(id, bytes)| (id.to_owned(), bytes.to_vec()))
             .collect::<Vec<_>>(),
         streamed
     );
-    assert!(tree_blocks.read_ahead(&members, /*covered*/ 0, /*budget*/ 1,
-        crate::read_cancel::scoped_check())?.is_none());
+    assert!(
+        tree_blocks
+            .read_ahead(
+                &members,
+                /*covered*/ 0,
+                /*budget*/ 1,
+                crate::read_cancel::scoped_check()
+            )?
+            .is_none()
+    );
     // Interrupt a reader while it is validating payloads. Do not publish
     // an already completed file or silently fall back to another read.
     let (active, started) = std::sync::mpsc::sync_channel(/*bound*/ 0);
@@ -1058,13 +1080,15 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
     let (guard, read) = crate::cancellable_read(move || {
         let check = crate::read_cancel::scoped_check();
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        tree_blocks.read_ahead(&members, /*covered*/ 0, /*budget*/ 1 << 20, || {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 8 {
-                active.send(()).unwrap();
-                waiting.lock().unwrap().recv().unwrap();
-            }
-            check()
-        }).map(|rows| rows.is_some())
+        tree_blocks
+            .read_ahead(&members, /*covered*/ 0, /*budget*/ 1 << 20, || {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 8 {
+                    active.send(()).unwrap();
+                    waiting.lock().unwrap().recv().unwrap();
+                }
+                check()
+            })
+            .map(|rows| rows.is_some())
     });
     let cancelled = std::thread::scope(|scope| {
         let job = scope.spawn(read);
@@ -1073,7 +1097,9 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
         resume.send(()).unwrap();
         job.join().unwrap().unwrap()
     });
-    assert!(matches!(cancelled, Err(crate::StorageError::InvalidData(message)) if message == "usage read cancelled"));
+    assert!(
+        matches!(cancelled, Err(crate::StorageError::InvalidData(message)) if message == "usage read cancelled")
+    );
     // Cross a full rotation of eight marker groups and end on a partial
     // group. A three-file pattern makes out-of-order groups observable.
     let files = supplements
@@ -1931,22 +1957,38 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             assert!(
                 matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block")
             );
-            let error = pinned.read_ahead(tree.thread_ids.as_ref().unwrap(),
-                /*covered*/ 0, /*budget*/ 1 << 20, crate::read_cancel::scoped_check()).unwrap_err();
-            assert!(matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block"));
+            let error = pinned
+                .read_ahead(
+                    tree.thread_ids.as_ref().unwrap(),
+                    /*covered*/ 0,
+                    /*budget*/ 1 << 20,
+                    crate::read_cancel::scoped_check(),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block")
+            );
             // Admit both files before either read finishes. The good file
             // exhausts the allowance while the other detects corruption.
             assert_eq!(files.len(), 2);
             let admitted = std::sync::Barrier::new(2);
             let calls = std::sync::atomic::AtomicUsize::new(0);
-            let error = pinned.read_ahead(tree.thread_ids.as_ref().unwrap(),
-                /*covered*/ 0, /*budget*/ 1, || {
-                    if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
-                        admitted.wait();
-                    }
-                    Ok(())
-                }).unwrap_err();
-            assert!(matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block"));
+            let error = pinned
+                .read_ahead(
+                    tree.thread_ids.as_ref().unwrap(),
+                    /*covered*/ 0,
+                    /*budget*/ 1,
+                    || {
+                        if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                            admitted.wait();
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, crate::StorageError::InvalidData(message) if message == "damaged review thread block")
+            );
             data[position] ^= 1;
             let checksum = data.len() - 36;
             data[checksum] ^= 1;
@@ -2055,7 +2097,8 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let interior = (0..8)
         .map(|n| crate::id_hash(&format!("operation-{n}")))
         .min()
-        .unwrap() + 1;
+        .unwrap()
+        + 1;
     assert!(filter.excludes_all(vec![interior]));
     assert!(!filter.excludes_all(requested.iter().map(|id| crate::id_hash(id)).collect()));
     filter.retain_candidates(&mut ids);

@@ -227,18 +227,29 @@ pub(crate) struct Blocks<'a> {
     files: Vec<(&'a Run, Pin)>,
 }
 
-fn scope_keys<'a>(thread: &'a str, members: Option<&'a BTreeSet<String>>) -> Vec<(&'a str, [u8; KEY_BYTES])> {
+fn scope_keys<'a>(
+    thread: &'a str,
+    members: Option<&'a BTreeSet<String>>,
+) -> Vec<(&'a str, [u8; KEY_BYTES])> {
     let mut keys = vec![(thread, thread_key(thread))];
     if let Some(members) = members {
-        keys.extend(members.iter().filter(|id| id.as_str() != thread)
-            .map(|id| (id.as_str(), thread_key(id))));
+        keys.extend(
+            members
+                .iter()
+                .filter(|id| id.as_str() != thread)
+                .map(|id| (id.as_str(), thread_key(id))),
+        );
     }
     keys
 }
 
 impl Blocks<'_> {
     pub(crate) fn visit(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        self.visit_scope(/*members*/ None, /*covered*/ 0, |_, block| visit(block))
+        self.visit_scope(
+            /*members*/ None,
+            /*covered*/ 0,
+            |_, block| visit(block),
+        )
     }
 
     /// Open each file and validate its directory once for the entire scope.
@@ -256,10 +267,17 @@ impl Blocks<'_> {
             &files,
             |&(index, (run, _pin)), emit| {
                 let skip = usize::from(index < covered);
-                reads::read_blocks(self.root, run, &keys[skip..], &check_request, /*stats*/ None, &mut |batch| {
-                    emit(batch)?;
-                    Ok(std::ops::ControlFlow::Continue(()))
-                })
+                reads::read_blocks(
+                    self.root,
+                    run,
+                    &keys[skip..],
+                    &check_request,
+                    /*stats*/ None,
+                    &mut |batch| {
+                        emit(batch)?;
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    },
+                )
             },
             |batch| {
                 for (thread, block) in batch {

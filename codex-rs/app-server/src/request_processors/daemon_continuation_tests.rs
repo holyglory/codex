@@ -23,7 +23,9 @@ impl Seek for LargeHistory {
         const PREFIX: u64 = 12 * 1024 * 1024 * 1024;
         let pos = match pos {
             SeekFrom::Start(offset) => SeekFrom::Start(
-                offset.checked_sub(PREFIX).expect("read before recent history"),
+                offset
+                    .checked_sub(PREFIX)
+                    .expect("read before recent history"),
             ),
             other => other,
         };
@@ -39,23 +41,38 @@ fn daemon_continuation_reads_only_the_latest_turn_across_a_checkpoint() -> anyho
     }))?;
     let mut tail = vec![b'\n'; 256 * 1024];
     for (kind, payload) in [
-        ("event_msg", json!({"type":"task_started","turn_id":"original"})),
+        (
+            "event_msg",
+            json!({"type":"task_started","turn_id":"original"}),
+        ),
         ("turn_context", serde_json::to_value(&context)?),
-        ("compacted", json!({
-            "message":"x".repeat(80_000),"replacement_history":[], "window_number":1
-        })),
-        ("event_msg", json!({"type":"turn_aborted","turn_id":"older","reason":"interrupted"})),
+        (
+            "compacted",
+            json!({
+                "message":"x".repeat(80_000),"replacement_history":[], "window_number":1
+            }),
+        ),
+        (
+            "event_msg",
+            json!({"type":"turn_aborted","turn_id":"older","reason":"interrupted"}),
+        ),
     ] {
-        serde_json::to_writer(&mut tail, &json!({
-            "timestamp":"2026-01-01T00:00:00Z", "type":kind, "payload":payload
-        }))?;
+        serde_json::to_writer(
+            &mut tail,
+            &json!({
+                "timestamp":"2026-01-01T00:00:00Z", "type":kind, "payload":payload
+            }),
+        )?;
         tail.push(b'\n');
     }
     let mut reader = TailReader {
         inner: LargeHistory(io::Cursor::new(tail)),
         bytes_read: 0,
     };
-    assert_eq!(interrupted_turn_context(&mut reader, "original")?, Some(context));
+    assert_eq!(
+        interrupted_turn_context(&mut reader, "original")?,
+        Some(context)
+    );
     assert!(reader.bytes_read <= 256 * 1024);
     // A torn final record could conceal a stop. Never fall through to the older start.
     reader.inner.0.get_mut().extend_from_slice(b"{");

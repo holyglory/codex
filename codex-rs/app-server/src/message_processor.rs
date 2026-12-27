@@ -941,7 +941,9 @@ impl MessageProcessor {
         self: Arc<Self>,
         snapshot: codex_app_server_transport::daemon_recovery::RecoverySnapshot,
     ) -> tokio::task::JoinHandle<()> {
-        self.thread_processor.pending_daemon_turns.register(&snapshot);
+        self.thread_processor
+            .pending_daemon_turns
+            .register(&snapshot);
         tokio::spawn(async move {
             crate::daemon_thread_recovery::restore_threads(
                 snapshot,
@@ -1222,11 +1224,17 @@ impl MessageProcessor {
         if let ClientRequest::TurnInterrupt { params, .. } = &codex_request
             && let Ok(thread_id) = ThreadId::from_string(&params.thread_id)
         {
-            session.rpc_gate.run(async {
-                stopped_recovery = !session.disconnect.is_cancelled()
-                    && !request_context.cancellation.is_cancelled()
-                    && self.thread_processor.pending_daemon_turns.take(thread_id, &params.turn_id);
-            }).await;
+            session
+                .rpc_gate
+                .run(async {
+                    stopped_recovery = !session.disconnect.is_cancelled()
+                        && !request_context.cancellation.is_cancelled()
+                        && self
+                            .thread_processor
+                            .pending_daemon_turns
+                            .take(thread_id, &params.turn_id);
+                })
+                .await;
         }
         let serialization_scope = if stopped_recovery {
             None
@@ -1242,10 +1250,13 @@ impl MessageProcessor {
             async move {
                 let _turn_admission = turn_admission;
                 if stopped_recovery {
-                    processor.outgoing.send_response(
-                        error_request_id,
-                        codex_app_server_protocol::TurnInterruptResponse {},
-                    ).await;
+                    processor
+                        .outgoing
+                        .send_response(
+                            error_request_id,
+                            codex_app_server_protocol::TurnInterruptResponse {},
+                        )
+                        .await;
                     return;
                 }
                 // Runtime changes already admitted before drain finish normally. Turn work

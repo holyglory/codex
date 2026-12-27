@@ -79,11 +79,17 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
         (0..CHAT_OPERATION_BUDGET / CHUNK_BYTES).map(|index| (index * CHUNK_BYTES, CHUNK_BYTES)),
     );
     expected.extend([
-        (0, MARKER_BYTES), (0, CHUNK_BYTES), (CHUNK_BYTES, 1),
-        (0, MARKER_BYTES), (0, 7),
+        (0, MARKER_BYTES),
+        (0, CHUNK_BYTES),
+        (CHUNK_BYTES, 1),
+        (0, MARKER_BYTES),
+        (0, 7),
     ]);
     assert_eq!(
-        chat(CHAT_OPERATION_BUDGET + CHUNK_BYTES + 1 + 3 * MARKER_BYTES + 7, &mut || {}),
+        chat(
+            CHAT_OPERATION_BUDGET + CHUNK_BYTES + 1 + 3 * MARKER_BYTES + 7,
+            &mut || {}
+        ),
         expected
     );
     let (started, ready) = std::sync::mpsc::sync_channel(/*bound*/ 0);
@@ -105,7 +111,13 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
     assert!(hints(deadline).is_empty());
     assert_eq!(
         chat(FILTER_BUDGET, &mut || {}),
-        [(0, MARKER_BYTES), (0, CHUNK_BYTES), (CHUNK_BYTES, 1), (0, MARKER_BYTES), (0, CHUNK_BYTES)]
+        [
+            (0, MARKER_BYTES),
+            (0, CHUNK_BYTES),
+            (CHUNK_BYTES, 1),
+            (0, MARKER_BYTES),
+            (0, CHUNK_BYTES)
+        ]
     );
     Ok(())
 }

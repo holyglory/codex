@@ -92,10 +92,13 @@ impl Operations {
     /// Exact operation IDs and their referenced flags stay in the dictionary.
     /// Every new unresolved ID, even a repeat, gets a separate suffix check.
     pub(in crate::report_query) fn take_prefix_aliases(&mut self) -> Vec<u64> {
-        self.missing.drain().map(|name| {
-            self.bytes -= name.len();
-            crate::id_hash(&name)
-        }).collect()
+        self.missing
+            .drain()
+            .map(|name| {
+                self.bytes -= name.len();
+                crate::id_hash(&name)
+            })
+            .collect()
     }
 
     pub(in crate::report_query) fn save_prefix(&self, out: &mut Vec<u8>) -> Result<()> {
