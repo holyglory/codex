@@ -43,6 +43,7 @@ pub(super) struct Totals {
 }
 
 type Labels = [Option<String>; 3];
+const MAX_FACET_TEXT: usize = 64 << 20;
 
 /// Adjacent measurements often share an activity or assignment. Keep the
 /// original strings once per key and compare every hash hit for equality.
@@ -76,7 +77,7 @@ impl<const N: usize> FacetIndex<N> {
                     .flatten()
                     .map(|name| name.len())
                     .sum::<usize>();
-                if self.rows.len() >= 16_384 || self.bytes > 64 << 20 {
+                if self.rows.len() >= 16_384 || self.bytes > MAX_FACET_TEXT {
                     return Err(invalid("chat facet capacity exceeded"));
                 }
                 self.recent = self.rows.len();
@@ -140,6 +141,16 @@ fn count(labels: &mut BTreeMap<String, u64>, key: &str, n: u64) -> Result<()> {
 }
 
 impl Totals {
+    fn record_work_origin(&mut self, thread: &str) -> Result<()> {
+        // Retained origins share the work label budget, including IDs
+        // from the fresh tail that never passed through the block writer.
+        self.work.bytes = self.work.bytes.checked_add(thread.len())
+            .filter(|&bytes| bytes <= MAX_FACET_TEXT)
+            .ok_or_else(|| invalid("chat facet capacity exceeded"))?;
+        self.work_threads.push(Some(thread.to_owned()));
+        Ok(())
+    }
+
     pub(super) fn save_prefix(&self, out: &mut Vec<u8>) -> Result<()> {
         crate::read_cancel::check()?;
         put_json(out, self)
@@ -157,7 +168,9 @@ impl Totals {
         }
         totals.activities.rebuild_prefix()?;
         totals.work.rebuild_prefix()?;
-        totals.work_threads.resize(totals.work.rows.len(), Some(thread.to_owned()));
+        for _ in 0..totals.work.rows.len() {
+            totals.record_work_origin(thread)?;
+        }
         totals.costs.rebuild_prefix()?;
         Ok(totals)
     }
@@ -272,7 +285,7 @@ impl Totals {
             add(&mut work[2], n)?;
             let index = self.work.recent;
             if index == self.work_threads.len() {
-                self.work_threads.push(Some(thread.to_owned()));
+                self.record_work_origin(thread)?;
             } else if self.work_threads[index].as_deref() != Some(thread) {
                 self.work_threads[index] = None;
             }

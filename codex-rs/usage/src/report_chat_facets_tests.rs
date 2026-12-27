@@ -71,6 +71,10 @@ fn restored_facets_extend_existing_work_preserving_costs_and_unknowns() -> Resul
     let mut input = saved.as_slice();
     let mut restored = Totals::restore_prefix(&mut input, "thread")?;
     assert_eq!(input, b"next");
+    assert_eq!(restored.work.bytes, fresh.work.bytes);
+    let mut limited = Totals::default();
+    limited.work.bytes = MAX_FACET_TEXT - "projectstreamα".len();
+    assert!(limited.observe(&mut operations, "thread", priced).is_err());
     for totals in [&mut fresh, &mut restored] {
         for (thread, metric) in [("child", gap), ("thread", priced)] {
             totals.observe(&mut operations, thread, metric)?;
