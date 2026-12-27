@@ -16,13 +16,13 @@ use super::BorrowedOperation;
 use super::GroupCache;
 use super::IntervalAccumulator;
 use super::Operations;
+use super::PrefixReads;
 use super::Prepared;
 use super::READ_AHEAD_BYTES;
 use super::Scan;
 use super::Selection;
 use super::Timeline;
 use super::Totals;
-use super::TreeReads;
 use super::packed_metrics;
 use super::packed_operations;
 use crate::Result;
@@ -251,35 +251,40 @@ pub(crate) fn build_chat_prefix(
 }
 
 impl Timeline<'_> {
-    /// Fetch both tree suffixes while checking the saved thread. Until
-    /// restore succeeds the skip counts authorize no omissions.
+    /// Fetch uncovered files while checking the saved thread. Only trees
+    /// need the other threads in covered files. Until restore succeeds the
+    /// skip counts authorize no omissions.
     pub(super) fn restore_with_reads<'a>(
         &'a self,
         root: &'a Path,
         selected: &'a Selection,
         db: &Connection,
         measurements: &[String],
-    ) -> Result<(Option<Reduction>, Option<TreeReads<'a>>)> {
+    ) -> Result<(Option<Reduction>, Option<PrefixReads<'a>>)> {
         check()?;
         let restore = || {
             ReportProfile::preparation().stage("chat_prefix", || {
                 self.restore(root, selected, db, measurements)
             })
         };
-        let Some(members) = self.filter.thread_ids.as_ref().filter(|ids| ids.len() > 1) else {
-            return Ok((restore()?, None));
-        };
         let Some((ops, metrics)) = selected.prefix_hint(self.thread, &self.timelines, measurements)
         else {
             return Ok((None, None));
         };
+        let (op_files, op_skip) = self.uncovered(&self.timelines, ops);
+        let (metric_files, metric_skip) = self.uncovered(measurements, metrics);
+        if op_files.is_empty() && metric_files.is_empty() {
+            return Ok((restore()?, None));
+        }
+        let members = self.filter.thread_ids.as_ref();
+        let tree = members.is_some_and(|ids| ids.len() > 1);
         let read = |files: &[String], skip, stage| -> Result<Option<Prepared<'a>>> {
             let Some(blocks) = selected.blocks(root, self.thread, files) else {
                 return Ok(None);
             };
             let rows = ReportProfile::preparation().stage(stage, || {
                 blocks.read_ahead(
-                    Some(members),
+                    members,
                     skip,
                     READ_AHEAD_BYTES,
                     crate::read_cancel::scoped_check(),
@@ -287,24 +292,48 @@ impl Timeline<'_> {
             })?;
             Ok(Some(Prepared { blocks, rows }))
         };
+        let operations = || {
+            read(
+                op_files,
+                op_skip,
+                if tree {
+                    "tree_operation_read"
+                } else {
+                    "chat_operation_read"
+                },
+            )
+        };
+        let metrics_ahead = || {
+            read(
+                metric_files,
+                metric_skip,
+                if tree {
+                    "tree_measurement_read"
+                } else {
+                    "chat_measurement_read"
+                },
+            )
+        };
         let (checkpoint, (operations, measurements)) =
             crate::read_cancel::parallel(db, restore, |worker| {
-                crate::read_cancel::parallel(
-                    worker,
-                    || read(&self.timelines, ops, "tree_operation_read"),
-                    |_| read(measurements, metrics, "tree_measurement_read"),
-                )
+                if op_files.is_empty() {
+                    Ok((None, metrics_ahead()?))
+                } else if metric_files.is_empty() {
+                    Ok((operations()?, None))
+                } else {
+                    crate::read_cancel::parallel(worker, operations, |_| metrics_ahead())
+                }
             })?;
         let prepared = if checkpoint
             .as_ref()
             .is_some_and(|saved| saved.timelines == ops && saved.covered == metrics)
+            && (op_files.is_empty() || operations.is_some())
+            && (metric_files.is_empty() || measurements.is_some())
         {
-            operations
-                .zip(measurements)
-                .map(|(operations, measurements)| TreeReads {
-                    operations,
-                    measurements,
-                })
+            Some(PrefixReads {
+                operations,
+                measurements,
+            })
         } else {
             None
         };

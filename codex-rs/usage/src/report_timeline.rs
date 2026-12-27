@@ -43,9 +43,11 @@ struct Prepared<'a> {
     rows: Option<Vec<Vec<(&'a str, bytes::Bytes)>>>,
 }
 
-struct TreeReads<'a> {
-    operations: Prepared<'a>,
-    measurements: Prepared<'a>,
+// A direct chat can have just one uncovered family. None here means
+// there are no packed files left in that family, not a failed read.
+struct PrefixReads<'a> {
+    operations: Option<Prepared<'a>>,
+    measurements: Option<Prepared<'a>>,
 }
 
 pub(super) struct Timeline<'a> {
@@ -373,18 +375,21 @@ impl Timeline<'_> {
             .unwrap_or_default();
         let reduce = || {
             let mut planned = checkpoint.as_ref().map_or(0, |saved| saved.covered);
-            let ready = if let Some(tree) = ahead
+            let ready = if let Some(reads) = ahead
                 && let Some(saved) = checkpoint.take()
             {
                 let result = profile.stage("packed_operations", || {
-                    saved.extend(self, root, selected, Some(tree.operations))
+                    saved.extend(self, root, selected, reads.operations)
                 })?;
                 // A late operation can still invalidate a checked payload.
                 // Drop both speculative buffers and pins before a full scan.
                 if result.is_none() {
                     planned = 0;
                 }
-                result.map(|scan| (scan, tree.measurements))
+                result.map(|scan| match reads.measurements {
+                    Some(prepared) => (scan, Some(prepared.blocks), prepared.rows),
+                    None => (scan, None, None),
+                })
             } else {
                 None
             };
@@ -408,39 +413,39 @@ impl Timeline<'_> {
             // the checkpoint. Keep full single-chat scans streaming.
             let members = self.filter.thread_ids.as_ref();
             let tree = members.is_some_and(|ids| ids.len() > 1);
-            let ((scan, mut totals, covered), mut blocks, mut buffered) =
-                if let Some((scan, prepared)) = ready {
-                    (scan, Some(prepared.blocks), prepared.rows)
+            let ((scan, mut totals, covered), mut blocks, mut buffered) = if let Some(ready) = ready
+            {
+                ready
+            } else {
+                let blocks = selected.blocks(root, self.thread, files);
+                if blocks.is_none() && !files.is_empty() {
+                    return Ok(None);
+                }
+                let (scan, buffered) = if let Some(blocks) = &blocks
+                    && (tree || planned != 0)
+                {
+                    crate::read_cancel::parallel(db, prepare, |_| {
+                        crate::report::ReportProfile::preparation().stage(
+                            if tree {
+                                "tree_measurement_read"
+                            } else {
+                                "chat_measurement_read"
+                            },
+                            || {
+                                blocks.read_ahead(
+                                    members,
+                                    skip,
+                                    READ_AHEAD_BYTES,
+                                    crate::read_cancel::scoped_check(),
+                                )
+                            },
+                        )
+                    })?
                 } else {
-                    let blocks = selected.blocks(root, self.thread, files);
-                    if blocks.is_none() && !files.is_empty() {
-                        return Ok(None);
-                    }
-                    let (scan, buffered) = if let Some(blocks) = &blocks
-                        && (tree || planned != 0)
-                    {
-                        crate::read_cancel::parallel(db, prepare, |_| {
-                            crate::report::ReportProfile::preparation().stage(
-                                if tree {
-                                    "tree_measurement_read"
-                                } else {
-                                    "chat_measurement_read"
-                                },
-                                || {
-                                    blocks.read_ahead(
-                                        members,
-                                        skip,
-                                        READ_AHEAD_BYTES,
-                                        crate::read_cancel::scoped_check(),
-                                    )
-                                },
-                            )
-                        })?
-                    } else {
-                        (prepare()?, None)
-                    };
-                    (scan, blocks, buffered)
+                    (prepare()?, None)
                 };
+                (scan, blocks, buffered)
+            };
             let (remaining, skip) = self.uncovered(clusters, covered);
             if hourly {
                 totals.hours = Some(Default::default());

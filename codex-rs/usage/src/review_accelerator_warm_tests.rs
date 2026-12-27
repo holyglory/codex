@@ -86,15 +86,25 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
                 Ok(())
             },
         };
-        hints.filters(root, [&records], CHAT_RECORD_BUDGET);
-        hints.chat_filters(root, Some(&prefix), std::iter::once(&run));
+        hints.chat_prefix_and_records(root, Some(&prefix), std::iter::once(&records));
+        hints.filters(root, [&run], CHAT_OPERATION_BUDGET);
         requested
     };
-    let mut expected = vec![(0, MARKER_BYTES), (0, CHUNK_BYTES), (0, MARKER_BYTES)];
+    // The short final chunk identifies the checkpoint. A tight budget
+    // must reach it before the other files, even for the first query.
+    let mut expected = vec![
+        (0, MARKER_BYTES),
+        (0, CHUNK_BYTES),
+        (CHUNK_BYTES, 1),
+        (0, MARKER_BYTES),
+        (0, CHUNK_BYTES),
+        (0, MARKER_BYTES),
+    ];
     expected.extend(
-        (0..CHAT_OPERATION_BUDGET / CHUNK_BYTES).map(|index| (index * CHUNK_BYTES, CHUNK_BYTES)),
+        (0..CHAT_OPERATION_BUDGET / CHUNK_BYTES - 1)
+            .map(|index| (index * CHUNK_BYTES, CHUNK_BYTES)),
     );
-    expected.extend([(0, MARKER_BYTES), (0, 8)]);
+    expected.push((CHAT_OPERATION_BUDGET - CHUNK_BYTES, 7));
     assert_eq!(
         chat(
             CHAT_OPERATION_BUDGET + CHUNK_BYTES + 1 + 3 * MARKER_BYTES + 7,
@@ -124,9 +134,9 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
         [
             (0, MARKER_BYTES),
             (0, CHUNK_BYTES),
+            (CHUNK_BYTES, 1),
             (0, MARKER_BYTES),
             (0, CHUNK_BYTES),
-            (CHUNK_BYTES, 1),
         ]
     );
     Ok(())

@@ -160,6 +160,7 @@ pub(in crate::review_accelerator) fn check_storage(
     root: &Path,
     descriptor: &Descriptor,
     pages: &[String],
+    report: Option<(&crate::UsageReader, &Descriptor)>,
 ) -> Result<()> {
     let thread = "thread-1";
     let filter = UsageFilter::default().for_thread(thread);
@@ -297,7 +298,7 @@ pub(in crate::review_accelerator) fn check_storage(
         },
     );
     writer.publish(&mut original)?;
-    check_late_completion(root, descriptor, pages, writer, original)
+    check_late_completion(root, descriptor, pages, writer, original, report)
 }
 
 /// Extend the eight-partition fixture with a published merge from an
@@ -308,6 +309,7 @@ fn check_late_completion(
     pages: &[String],
     mut writer: Writer<'_>,
     mut original: Index,
+    report: Option<(&crate::UsageReader, &Descriptor)>,
 ) -> Result<()> {
     let thread = "thread-1";
     let mut before = descriptor.clone();
@@ -439,6 +441,72 @@ fn check_late_completion(
     };
     verify(&held.index, &before, /*eligible*/ 1)?;
     verify(&held.index, &after, /*eligible*/ 1)?;
+
+    // The merged run extends only the operations. Include a canonical
+    // partition after it, with no uncovered measurement blocks. A direct
+    // chat and an explicit singleton must both visit all three inputs once.
+    if let Some((reader, base)) = report {
+        let mut snapshot = base.clone();
+        snapshot.partitions.clone_from(&before.partitions);
+        let range = TimeRange::all();
+        for filter in [
+            UsageFilter::default().for_thread(thread),
+            UsageFilter::default().for_threads([thread.to_owned()]),
+        ] {
+            let select = || {
+                previous
+                    .clone()
+                    .select(root, &snapshot, &[], range, &filter)
+                    .unwrap()
+            };
+            let prepare = |selected| {
+                let db = crate::duckdb_connection::open_read_in_memory(
+                    crate::duckdb_connection::ReadBudget::Report,
+                )
+                .map_err(crate::review_storage::query_error)?;
+                crate::report_query::ReportQuery::from_sources(
+                    reader,
+                    range,
+                    &filter,
+                    db,
+                    crate::report_query::Materialization::Foreground,
+                    /*background_cancellation*/ None,
+                    crate::report_sources::Sources {
+                        descriptor: Some(std::sync::Arc::new(snapshot.clone())),
+                        clustered: Some(selected),
+                        ..Default::default()
+                    },
+                )
+            };
+            let mut ordinary = select();
+            ordinary.timelines = super::super::timeline::Inputs::default();
+            let expected = reader.review_from_query(range, &filter, &prepare(ordinary)?)?;
+            let resumed = prepare(select())?;
+            let timeline = resumed.timeline.as_ref().unwrap();
+            assert_eq!(
+                (timeline.reused_measurements, timeline.detail_count),
+                (1, 15)
+            );
+            assert_eq!(
+                reader.review_from_query(range, &filter, &resumed)?,
+                expected
+            );
+            // A valid binding alone cannot authorize skipping any rows.
+            let mut stale = select();
+            stale
+                .chat_prefixes
+                .get_mut(&key(thread))
+                .unwrap()
+                .checksum
+                .clear();
+            let restarted = prepare(stale)?;
+            assert_eq!(restarted.timeline.as_ref().unwrap().reused_measurements, 0);
+            assert_eq!(
+                reader.review_from_query(range, &filter, &restarted)?,
+                expected
+            );
+        }
+    }
 
     // A surviving peer of the replaced file still constrains the metric
     // frontier. A temporary preparation miss must leave the old payload

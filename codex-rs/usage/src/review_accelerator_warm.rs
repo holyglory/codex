@@ -102,16 +102,19 @@ impl Foreground<'_> {
                     let _ = crate::report::ReportProfile::preparation().stage(
                         "chat_proof_hints",
                         || {
-                            hints.filters(
-                                self.root,
-                                self.records.iter().map(|proof| &proof.filter),
-                                CHAT_RECORD_BUDGET,
-                            );
-                            hints.selected_blocks(&self);
-                            hints.chat_filters(
+                            hints.chat_prefix_and_records(
                                 self.root,
                                 self.prefix,
-                                self.operations.iter().map(|proof| &proof.filter),
+                                self.records.iter().map(|proof| &proof.filter),
+                            );
+                            hints.selected_blocks(&self);
+                            hints.filters(
+                                self.root,
+                                self.operations
+                                    .iter()
+                                    .take(MAX_CHAT_OPERATION_FILES)
+                                    .map(|proof| &proof.filter),
+                                CHAT_OPERATION_BUDGET,
                             );
                             Ok(())
                         },
@@ -264,26 +267,19 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<'_, F> {
         }
     }
 
-    fn chat_filters<'a>(
+    fn chat_prefix_and_records<'a>(
         &mut self,
         root: &Path,
         prefix: Option<&Run>,
-        operations: impl Iterator<Item = &'a Run>,
+        records: impl Iterator<Item = &'a Run>,
     ) {
-        // The shared filter and the private prefix use only the room
-        // left by dense record probes and selected block advice.
-        self.filters(
-            root,
-            operations.take(MAX_CHAT_OPERATION_FILES),
-            CHAT_OPERATION_BUDGET,
-        );
+        // A selected checkpoint gates both suffixes. Advise it before
+        // scattered directory reads can exhaust the short routing window.
+        // All requests still share the same foreground byte allowance.
         if let Some(run) = prefix {
-            self.advise(
-                root,
-                std::iter::once((run, 0..run.data_bytes())),
-                super::prefix::MAX_BYTES,
-            );
+            self.filters(root, [run], super::prefix::MAX_BYTES);
         }
+        self.filters(root, records, CHAT_RECORD_BUDGET);
     }
 
     fn shared_filters<'a>(

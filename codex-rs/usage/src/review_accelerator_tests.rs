@@ -1770,7 +1770,6 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     assert_eq!(selected.operations.len(), 1);
     assert_eq!(operations(&selected.operations)?, expected);
     assert_eq!(build_existing_chat_prefixes(&root)?, 0);
-    prefix::tests::check_storage(&root, &header, &pages)?;
     let timelines = selected.timeline_files(&selected.operations).unwrap();
     let thread = UsageFilter::default().for_thread("thread-1");
     let mut scoped = header.clone();
@@ -1780,6 +1779,12 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     scoped.contribution_fragments.retain(|f| f.file != whole);
     scoped.watermark.sequence = original.manifest().watermark;
     scoped.operation_id_index_file = None;
+    prefix::tests::check_storage(
+        &root,
+        &header,
+        &pages,
+        (cases == PageProofCases::ChatWindows).then_some((&original, &scoped)),
+    )?;
     // One clustered file plus a full fresh batch exceeds a single SQL
     // scan. Only the fresh rows require Parquet on the packed path. The
     // explicit override below must later reopen both bounded batches.
