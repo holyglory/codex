@@ -62,23 +62,23 @@ fn restored_facets_extend_existing_work_preserving_costs_and_unknowns() -> Resul
     };
     let mut fresh = Totals::default();
     for metric in [priced, gap] {
-        fresh.observe(&mut operations, metric)?;
+        fresh.observe(&mut operations, "thread", metric)?;
     }
     let mut saved = Vec::new();
     fresh.save_prefix(&mut saved)?;
-    assert!(Totals::restore_prefix(&mut &saved[..saved.len() - 1]).is_err());
+    assert!(Totals::restore_prefix(&mut &saved[..saved.len() - 1], "thread").is_err());
     saved.extend_from_slice(b"next");
     let mut input = saved.as_slice();
-    let mut restored = Totals::restore_prefix(&mut input)?;
+    let mut restored = Totals::restore_prefix(&mut input, "thread")?;
     assert_eq!(input, b"next");
     for totals in [&mut fresh, &mut restored] {
-        for metric in [gap, priced] {
-            totals.observe(&mut operations, metric)?;
+        for (thread, metric) in [("child", gap), ("thread", priced)] {
+            totals.observe(&mut operations, thread, metric)?;
         }
     }
     assert_eq!(restored.work.rows, fresh.work.rows);
-    let expected = fresh.finish(Vec::new(), "thread")?;
-    let actual = restored.finish(Vec::new(), "thread")?;
+    let expected = fresh.finish(Vec::new())?;
+    let actual = restored.finish(Vec::new())?;
     assert_eq!(
         actual.costs["totals"]["rateCardRefs"],
         json!(["rateCard@rateCardVersion"])
@@ -96,7 +96,7 @@ fn restored_facets_extend_existing_work_preserving_costs_and_unknowns() -> Resul
             .collect::<Vec<_>>(),
         [
             (Some("α"), Some("thread"), 36, 2, 0),
-            (Some("β"), Some("thread"), 0, 6, 6),
+            (Some("β"), None, 0, 6, 6),
         ]
     );
     assert_eq!(actual, expected);

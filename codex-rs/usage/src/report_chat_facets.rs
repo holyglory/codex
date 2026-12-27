@@ -35,6 +35,10 @@ pub(super) struct Totals {
     gaps: BTreeMap<String, [u64; 2]>,
     activities: FacetIndex<2>,
     work: FacetIndex<3>,
+    // Every saved prefix belongs to one thread. Reconstruct the origin on
+    // restore, then clear it if another member contributes to the same job.
+    #[serde(skip)]
+    work_threads: Vec<Option<String>>,
     costs: Costs,
 }
 
@@ -108,7 +112,7 @@ impl<const N: usize> FacetIndex<N> {
 pub(crate) struct Facets {
     groups: Vec<Group>,
     work: Vec<(Labels, [u64; 3])>,
-    thread: String,
+    work_threads: Vec<Option<String>>,
     pub(crate) totals: [i64; 4],
     pub(crate) tokens: Value,
     pub(crate) context: Value,
@@ -141,7 +145,7 @@ impl Totals {
         put_json(out, self)
     }
 
-    pub(super) fn restore_prefix(input: &mut &[u8]) -> Result<Self> {
+    pub(super) fn restore_prefix(input: &mut &[u8], thread: &str) -> Result<Self> {
         crate::read_cancel::check()?;
         let mut totals: Self = take_json(input)?;
         if totals.windows.len() > 16_384
@@ -153,6 +157,7 @@ impl Totals {
         }
         totals.activities.rebuild_prefix()?;
         totals.work.rebuild_prefix()?;
+        totals.work_threads.resize(totals.work.rows.len(), Some(thread.to_owned()));
         totals.costs.rebuild_prefix()?;
         Ok(totals)
     }
@@ -160,6 +165,7 @@ impl Totals {
     pub(super) fn observe(
         &mut self,
         operations: &mut Operations,
+        thread: &str,
         row: BorrowedMetric<'_>,
     ) -> Result<()> {
         let tokens = [
@@ -233,11 +239,12 @@ impl Totals {
         } else {
             add(&mut self.missing_window, n)?;
         }
-        operations.observe_token(&row, |dimensions| self.attributed(&row, &dimensions, n))
+        operations.observe_token(&row, |dimensions| self.attributed(thread, &row, &dimensions, n))
     }
 
     fn attributed(
         &mut self,
+        thread: &str,
         row: &BorrowedMetric<'_>,
         d: &TokenDimensions<'_>,
         n: u64,
@@ -263,11 +270,17 @@ impl Totals {
             add(&mut work[0], measured)?;
             add(&mut work[1], unknown)?;
             add(&mut work[2], n)?;
+            let index = self.work.recent;
+            if index == self.work_threads.len() {
+                self.work_threads.push(Some(thread.to_owned()));
+            } else if self.work_threads[index].as_deref() != Some(thread) {
+                self.work_threads[index] = None;
+            }
         }
         Ok(())
     }
 
-    pub(super) fn finish(self, groups: Vec<Group>, thread: &str) -> Result<Facets> {
+    pub(super) fn finish(self, groups: Vec<Group>) -> Result<Facets> {
         crate::read_cancel::check()?;
         let costs = self.costs.finish()?;
         let totals = self.all.map(i64::try_from);
@@ -321,7 +334,7 @@ impl Totals {
         Ok(Facets {
             groups,
             work: self.work.rows,
-            thread: thread.to_owned(),
+            work_threads: self.work_threads,
             totals,
             tokens,
             context,

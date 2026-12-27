@@ -2,6 +2,7 @@
 //! pin the original selection, any typed supplement and the whole block
 //! file. Never mix two generations.
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufWriter;
 use std::io::Read;
@@ -225,39 +226,60 @@ pub(crate) struct Blocks<'a> {
 
 impl Blocks<'_> {
     pub(crate) fn visit(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let key = thread_key(self.thread);
+        self.visit_scope(/*members*/ None, /*covered*/ 0, |_, block| visit(block))
+    }
+
+    /// Open each file and validate its directory once for the entire scope.
+    /// A checkpoint covers only its own thread, never the other members.
+    pub(crate) fn visit_scope(
+        &self,
+        members: Option<&BTreeSet<String>>,
+        covered: usize,
+        mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut keys = vec![(self.thread, thread_key(self.thread))];
+        if let Some(members) = members {
+            keys.extend(members.iter().filter(|id| id.as_str() != self.thread)
+                .map(|id| (id.as_str(), thread_key(id))));
+        }
+        let files = self.files.iter().enumerate().collect::<Vec<_>>();
         read_ordered(
-            &self.files,
-            |(run, _pin), emit| read_blocks(self.root, run, &key, self.thread, emit),
-            |block| visit(&block),
+            &files,
+            |&(index, (run, _pin)), emit| {
+                let skip = usize::from(index < covered);
+                read_blocks(self.root, run, &keys[skip..], emit)
+            },
+            |(thread, block)| visit(thread, &block),
         )
     }
 }
 
-fn read_blocks(
+fn read_blocks<'a>(
     root: &Path,
     run: &Run,
-    key: &[u8],
-    thread: &str,
-    emit: &mut dyn FnMut(bytes::Bytes) -> Result<()>,
+    keys: &[(&'a str, [u8; KEY_BYTES])],
+    emit: &mut dyn FnMut((&'a str, bytes::Bytes)) -> Result<()>,
 ) -> Result<()> {
     let mut file = File::open(root.join("segments").join(&run.file))?;
     let bytes = run.data_bytes();
     let directory = read_directory(&mut file, bytes, directory_tail(bytes), |_| Ok(()))?;
-    directory.visit(key, |range, checksum| {
-        file.seek(SeekFrom::Start(range.start))?;
-        let mut block = vec![0; (range.end - range.start) as usize];
-        file.read_exact(&mut block)?;
-        if blake3::hash(&block).as_bytes() != checksum {
-            return Err(invalid("damaged review thread block"));
-        }
-        // Verify the exact on-disk bytes before parsing the frame. Decode
-        // independently on the same bounded readers as the file lookups.
-        if let Some(payload) = codec::decode(block, thread)? {
-            emit(payload)?;
-        }
-        Ok(())
-    })
+    for &(thread, key) in keys {
+        directory.visit(&key, |range, checksum| {
+            file.seek(SeekFrom::Start(range.start))?;
+            let mut block = vec![0; (range.end - range.start) as usize];
+            file.read_exact(&mut block)?;
+            if blake3::hash(&block).as_bytes() != checksum {
+                return Err(invalid("damaged review thread block"));
+            }
+            // Verify the exact on-disk bytes before parsing the frame. Decode
+            // independently on the same bounded readers as the file lookups.
+            if let Some(payload) = codec::decode(block, thread)? {
+                emit((thread, payload))?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 // Read the trailer and usually the entire directory in one I/O. Small

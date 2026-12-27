@@ -80,12 +80,12 @@ pub(super) enum Input {
 pub(super) const BUFFER_ROWS: usize = 2_048;
 pub(super) const ROW_TEXT_BYTES: usize = 4_096;
 
-/// The caller selects an uncorrected, already priced single-thread append,
+/// The caller selects an uncorrected, already priced append in scope,
 /// including coverage evidence. The token predicate belongs to aggregation.
 pub(crate) fn fresh(
     connection: &Connection,
     rows: &str,
-    visit: &mut impl FnMut(BorrowedMetric<'_>) -> Result<()>,
+    visit: &mut impl FnMut(&str, BorrowedMetric<'_>) -> Result<()>,
 ) -> Result<()> {
     check()?;
     // A UNION of fresh and immutable batches can restart DuckDB's batch
@@ -104,7 +104,7 @@ pub(crate) fn fresh(
             .execute_batch("SET preserve_insertion_order=false")
             .map_err(query_error)?;
     }
-    let result = stream(connection, rows, Input::Fresh, |_, row| visit(row.metric()));
+    let result = stream(connection, rows, Input::Fresh, |thread, row| visit(thread, row.metric()));
     if ordered {
         connection
             .execute_batch("SET preserve_insertion_order=true")

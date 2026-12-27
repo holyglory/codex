@@ -454,7 +454,7 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
             "SELECT * FROM report_slice.evidence WHERE ({})",
             crate::review_aggregate::TOKEN_PREDICATE,
         );
-        crate::report_query::packed_metrics::fresh(&query.connection, &source, &mut |metric| {
+        crate::report_query::packed_metrics::fresh(&query.connection, &source, &mut |_, metric| {
             costs.observe(
                 &metric,
                 &crate::report_query::TokenDimensions {
@@ -1620,6 +1620,9 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             .is_none()
     );
     let absent = UsageFilter::default().for_thread("absent");
+    // Both threads overlap in wall time, with distinct model costs, operation
+    // kinds and work assignments. Only thread-1 has a saved checkpoint.
+    let tree = UsageFilter::default().for_threads((0..762).map(|id| format!("thread-{id}")));
     let all = TimeRange::all();
     for (original, scoped, filter, range, batches, details) in [
         (&appended, &extended, &thread, all, 2, 4),
@@ -1633,6 +1636,8 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
         (&overlay, &recent, &thread, active, 1, 4),
         (&overlay, &recent, &thread, before_start, 1, 3),
         (&live, &oversized, &thread, over_limit, 1, 3),
+        (&live, &recent, &tree, crossing, 1, 8),
+        (&original, &scoped, &tree, all, 1, 8),
         (&original, &scoped, &thread, all, 1, 4),
     ] {
         let prepare_for = |filter: &UsageFilter, clustered| {
@@ -1829,7 +1834,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 many.contributions.pop();
             }
         }
-        if range == TimeRange::all() && batches == 1 {
+        if range == TimeRange::all() && batches == 1 && filter == &thread {
             // Damage a directory after its reader acquired the original stamp.
             // That reader must detect it, and the next report must use the
             // original measurement input without losing any categories.
@@ -1870,6 +1875,15 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
                 original.review_from_query(range, &thread, &fallback)?,
                 original.review_from_query(range, &thread, &canonical)?,
             );
+            let fallback = prepare_for(&tree, selection(&root, scoped, range, &tree))?;
+            assert!(fallback.chat_facets().is_none());
+            let mut plain = selection(&root, scoped, range, &tree).unwrap();
+            plain.timelines = timeline::Inputs::default();
+            let sql = prepare_for(&tree, Some(plain))?;
+            assert_eq!(
+                original.review_from_query(range, &tree, &fallback)?,
+                original.review_from_query(range, &tree, &sql)?,
+            );
         }
     }
     // A replacement may move out of the selected window. A fresh point
@@ -1896,7 +1910,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
             &root,
             files,
             timelines,
-            "thread-1",
+            &UsageFilter::default().for_thread("thread-1"),
             &excluded,
             clipped,
             |row| {
@@ -1954,6 +1968,12 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     ];
     let mut ids = requested.clone();
     assert!(filter.excludes_all(vec![crate::id_hash("alias")]));
+    // Exercise a negative lookup that must actually consult the page.
+    let interior = (0..8)
+        .map(|n| crate::id_hash(&format!("operation-{n}")))
+        .min()
+        .unwrap() + 1;
+    assert!(filter.excludes_all(vec![interior]));
     assert!(!filter.excludes_all(requested.iter().map(|id| crate::id_hash(id)).collect()));
     filter.retain_candidates(&mut ids);
     assert_eq!(ids, ["operation-0", "operation-7"]);
@@ -2036,6 +2056,7 @@ fn append_only_page_proof_rejects_replacements_and_damaged_outputs() -> Result<(
     let mut bytes = fs::read(&data)?;
     bytes[0] ^= 1;
     fs::write(&data, bytes)?;
+    assert!(!filter.excludes_all(vec![interior]));
     let mut ids = requested.clone();
     filter.retain_candidates(&mut ids);
     assert_eq!(ids, requested);

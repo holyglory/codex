@@ -190,12 +190,12 @@ impl Facets {
                 add(&mut effort.unknown_execution_intervals, unknown)?;
             }
         }
-        for (labels, [measured, unknown, observations]) in &self.work {
+        for ((labels, [measured, unknown, observations]), thread) in self.work.iter().zip(&self.work_threads) {
             check()?;
             let [Some(project), stream, outcome] = labels.each_ref().map(Option::as_deref) else {
                 continue;
             };
-            let effort = work_row(&mut rows, project, stream, outcome, Some(&self.thread))?;
+            let effort = work_row(&mut rows, project, stream, outcome, thread.as_deref())?;
             add(&mut effort.provider_total_tokens, *measured)?;
             add(&mut effort.unknown_token_observations, *unknown)?;
             add(&mut effort.token_observations, *observations)?;

@@ -199,7 +199,7 @@ pub(crate) fn build_chat_prefix(
         packed_metrics::decode(block, &mut |row| {
             bounds.include(row.observed_at_ms);
             rollup.operations.track_metric(&row)?;
-            totals.observe(&mut rollup.operations, row)
+            totals.observe(&mut rollup.operations, thread, row)
         })
     })?;
     if rollup.operations.prefix_invalid() || bounds.last == i64::MAX {
@@ -262,7 +262,7 @@ impl Timeline<'_> {
         }
         let operations = Operations::restore_prefix(db, self.range, &mut input)?;
         let intervals = IntervalAccumulator::restore_prefix(self.range, &mut input)?;
-        let totals = Totals::restore_prefix(&mut input)?;
+        let totals = Totals::restore_prefix(&mut input, self.thread)?;
         if !input.is_empty() {
             return Err(invalid("trailing data in review checkpoint"));
         }

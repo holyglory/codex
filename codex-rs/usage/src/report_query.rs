@@ -235,6 +235,16 @@ impl ReportQuery {
             None
         };
         let complete_contributions = sources.complete_contributions(reader);
+        let chat_scope = timeline::Scope::select(reader, filter).filter(|_| {
+            filter.thread_ids.is_none()
+                || (!background && uncorrected && complete_contributions
+                    && sources.clustered.as_ref().is_some_and(|selected| {
+                        selected.full_contribution_window() || selected.bounded_contribution_tail().is_some()
+                    }))
+        });
+        let chat = filter.thread_id.is_some() || chat_scope.is_some();
+        let metadata_summary = reader.can_read_metadata_summary(filter)
+            || (filter.thread_ids.is_some() && chat_scope.is_some());
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
         if !background
             && matches!(materialization, Materialization::Foreground)
@@ -242,10 +252,10 @@ impl ReportQuery {
             && complete_contributions
             && let Some(selected) = &sources.clustered
             && selected.operations.len() <= MAX_PARQUET_FILES
-            && let Some(thread) = filter.thread_id.as_deref()
-            && reader.can_read_metadata_summary(filter)
+            && let Some(scope) = chat_scope
+            && metadata_summary
         {
-            selected.hint_cold_chat_proofs(reader, thread, range, &profile)?;
+            selected.hint_cold_chat_proofs(reader, scope.thread, range, &profile)?;
         }
         let exact_record_ids = profile.stage("record_id_coverage", || {
             Ok(sources.planned.as_ref().map_or_else(
@@ -307,7 +317,7 @@ impl ReportQuery {
             execute("SET memory_limit='2560MiB'")?;
             if background {
                 execute("SET threads=8")?;
-            } else if filter.thread_id.is_none() {
+            } else if !chat {
                 execute("SET threads=4")?;
             }
         }
@@ -320,7 +330,7 @@ impl ReportQuery {
         // in the bounded pool without a second compressed database and a
         // synchronous checkpoint per batch. Keep the compressed path for
         // broader, unbounded foreground scopes.
-        let direct_metrics = background || (clustered.is_some() && filter.thread_id.is_some());
+        let direct_metrics = background || (clustered.is_some() && chat);
         if direct_metrics && !background {
             // In DuckDB a parallel writer that fills less than one row
             // group copies every row again under a global lock. A chat's
@@ -440,7 +450,7 @@ impl ReportQuery {
             crate::assign_work_dimensions(&reader.root, &mut states, &[]);
         let batched_operations = (large_selection || background) && canonical_operations;
         let fold_statistics =
-            clustered.is_some() && filter.thread_id.is_some() && batched_operations;
+            clustered.is_some() && chat && batched_operations;
         // Packed measurements stream through bounded block readers. Only
         // the fresh suffix needs one Parquet scan here. Both SQL fallback
         // and deferred details batch the complete selection below.
@@ -458,7 +468,7 @@ impl ReportQuery {
             };
         // Avoid spawning a parallel SQL pool only to tear it down immediately
         // for the indexed path. Its bulk reads are outside the SQL engine.
-        if clustered.is_some() && filter.thread_id.is_some() && !background {
+        if clustered.is_some() && chat && !background {
             execute(if indexed_preparation {
                 "SET threads=1"
             } else {
@@ -652,8 +662,8 @@ impl ReportQuery {
             && uncorrected
             && exact_record_ids
             && complete_contributions
-            && reader.can_read_metadata_summary(filter)
-            && (background || filter.thread_id.is_some())
+            && metadata_summary
+            && (background || chat)
         {
             selected_record_count = profile.stage("scoped_record_count", || {
                 record_count::in_window(
@@ -837,6 +847,7 @@ impl ReportQuery {
         let retained_operation_statistics = retained(range);
         let lifetime_retained_operation_statistics = retained(TimeRange::all());
         let timeline = if indexed_preparation
+            && let Some(scope) = chat_scope
             && let Some(selected) = &clustered
             && let Some(descriptor) = &descriptor
         {
@@ -844,7 +855,7 @@ impl ReportQuery {
                 selected,
                 descriptor,
                 &operation_files,
-                filter,
+                scope,
                 range,
                 &replacements,
                 &states,

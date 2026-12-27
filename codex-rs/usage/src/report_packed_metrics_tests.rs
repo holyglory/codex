@@ -94,7 +94,10 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
         if packed {
             decode(block.payload(), &mut visit)?;
         } else {
-            fresh(&db, &rows, &mut visit)?;
+            fresh(&db, &rows, &mut |thread, row| {
+                assert_eq!(thread, "thread");
+                visit(row)
+            })?;
         }
         assert_eq!(count, 4);
     }
@@ -106,7 +109,7 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
         .map_err(query_error)?;
     let measured = format!("SELECT * FROM ({one}) WHERE nextval('fresh_reads') > 0");
     let mut visited = 0;
-    fresh(&db, &measured, &mut |_| {
+    fresh(&db, &measured, &mut |_, _| {
         visited += 1;
         Ok(())
     })?;
@@ -121,7 +124,7 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
     for size in [0, limit - 1, limit, limit + 1] {
         let repeated = format!("SELECT s.* FROM ({one}) s CROSS JOIN range({size})");
         let mut count = 0;
-        fresh(&db, &repeated, &mut |metric| {
+        fresh(&db, &repeated, &mut |_, metric| {
             assert_eq!(metric.record_id, "r-α");
             count += 1;
             Ok(())
@@ -137,7 +140,7 @@ fn packed_and_fresh_measurements_preserve_every_component_and_coverage_gap() -> 
          FROM ({one}) s CROSS JOIN range(3) r(i)"
     );
     let mut ids = Vec::new();
-    fresh(&db, &wide, &mut |metric| {
+    fresh(&db, &wide, &mut |_, metric| {
         ids.push(metric.record_id.to_owned());
         Ok(())
     })?;

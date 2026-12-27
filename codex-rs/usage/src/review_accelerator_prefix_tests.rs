@@ -413,7 +413,7 @@ fn check_late_completion(
             root,
             &files[covered..],
             &timelines[covered..],
-            thread,
+            &crate::UsageFilter::default().for_thread(thread),
             &HashSet::new(),
             TimeRange::all(),
             |row| {

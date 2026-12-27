@@ -1,11 +1,13 @@
 //! Stream one pinned chat's immutable operations without materializing the
 //! expanded timeline. Journal replacements suppress their original address
 //! even when the merged state falls outside this window.
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
 use std::path::Path;
+use std::sync::Arc;
 
 use arrow_array::Array;
 use arrow_array::ArrayAccessor;
@@ -72,7 +74,8 @@ enum Source {
 }
 
 struct Window<'a> {
-    thread: &'a str,
+    thread: Option<&'a str>,
+    members: Option<Arc<BTreeSet<String>>>,
     excluded: &'a HashSet<u64>,
     range: TimeRange,
 }
@@ -94,7 +97,7 @@ pub(crate) fn scan(
     root: &Path,
     files: &[String],
     timeline_files: &[String],
-    thread: &str,
+    filter: &crate::UsageFilter,
     excluded: &HashSet<u64>,
     range: TimeRange,
     mut visit: impl FnMut(BorrowedOperation<'_>) -> Result<()>,
@@ -112,7 +115,8 @@ pub(crate) fn scan(
         return Ok(());
     }
     let window = Window {
-        thread,
+        thread: filter.thread_id.as_deref(),
+        members: filter.thread_ids.clone().map(Arc::new),
         excluded,
         range,
     };
@@ -218,7 +222,7 @@ impl Window<'_> {
                 && !stats.is_min_max_deprecated()
                 && let (Some(min), Some(max)) = (stats.min_bytes_opt(), stats.max_bytes_opt())
                 && min <= max
-                && (self.thread.as_bytes() < min || self.thread.as_bytes() > max)
+                && self.thread.is_some_and(|id| id.as_bytes() < min || id.as_bytes() > max)
             {
                 continue;
             }
@@ -248,11 +252,12 @@ impl Window<'_> {
         let projected = OPERATION_FACTS
             .split(',')
             .map(str::trim)
-            .filter(|field| *field != "thread_id")
+            .filter(|field| self.thread.is_none() || *field != "thread_id")
             .chain(["first_sequence", "intervals", "operation_ids"]);
         let mask = ProjectionMask::columns(schema, projected);
         let thread_mask = ProjectionMask::leaves(schema, [thread_column]);
-        let thread = self.thread.to_owned();
+        let thread = self.thread.map(str::to_owned);
+        let members = self.members.clone();
         let predicate = ArrowPredicateFn::new(thread_mask, move |batch| {
             check().map_err(|error| ArrowError::ExternalError(Box::new(error)))?;
             let values = batch
@@ -261,7 +266,8 @@ impl Window<'_> {
                 .downcast_ref::<StringArray>()
                 .ok_or_else(|| ArrowError::CastError("invalid operation thread column".into()))?;
             Ok(BooleanArray::from_unary(values, |value| {
-                value == thread.as_str()
+                thread.as_deref() == Some(value)
+                    || members.as_ref().is_some_and(|ids| ids.contains(value))
             }))
         });
         let reader = builder
@@ -418,7 +424,8 @@ impl Window<'_> {
         window: Option<&Self>,
         visit: &mut impl FnMut(u64, BorrowedOperation<'_>) -> Result<()>,
     ) -> Result<()> {
-        let threads = if window.is_none() {
+        let selected = window.and_then(|w| w.thread);
+        let threads = if selected.is_none() {
             Some(column::<StringArray>(rows, "thread_id")?)
         } else {
             None
@@ -444,8 +451,7 @@ impl Window<'_> {
         let retries = optional::<StringArray>(rows, source, "retry_of_operation_id")?;
         let rework = optional::<StringArray>(rows, source, "rework_of_operation_id")?;
         for row in 0..rows.len() {
-            let Some(thread) = window
-                .map(|w| w.thread)
+            let Some(thread) = selected
                 .or_else(|| threads.and_then(|values| value(values, row)))
             else {
                 continue;

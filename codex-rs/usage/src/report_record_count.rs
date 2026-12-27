@@ -16,7 +16,7 @@ use crate::review_storage::parquet_source;
 use crate::review_storage::segment_path;
 
 /// The caller has already checked complete contribution coverage, exact
-/// identities, absence of corrections and a metadata-only single scope.
+/// identities, absence of corrections and a metadata-only scope.
 pub(crate) fn in_window(
     reader: &UsageReader,
     range: TimeRange,
@@ -40,7 +40,7 @@ pub(crate) fn in_window(
     let published = if selected.full_contribution_window() {
         0
     } else {
-        let (Some((db, files)), Some(thread)) = (indexed_chat, filter.thread_id.as_deref()) else {
+        let Some((db, files)) = indexed_chat else {
             return Ok(None);
         };
         if let Some((runs, tail)) = selected.clipped_contribution_sources(files) {
@@ -48,14 +48,14 @@ pub(crate) fn in_window(
             if crate::report_facets::hourly(range, /*complete_from_sequence*/ 1) {
                 return Ok(None);
             }
-            let included = projected_count(db, reader, range, thread, selected, runs, tail);
+            let included = projected_count(db, reader, range, filter, selected, runs, tail);
             check()?;
             return Ok(included.and_then(|n| n.checked_add(journal(WindowPart::Inside))));
         }
         let Some(tail) = selected.bounded_contribution_tail() else {
             return Ok(None);
         };
-        let excluded = append_count(db, reader, range, thread, tail, WindowPart::Outside);
+        let excluded = append_count(db, reader, range, filter, tail, WindowPart::Outside);
         // An unavailable optional count selects the normal contribution
         // scan. An interrupted scan must instead cancel the whole request.
         check()?;
@@ -76,12 +76,13 @@ fn projected_count(
     db: &Connection,
     reader: &UsageReader,
     range: TimeRange,
-    thread: &str,
+    filter: &UsageFilter,
     selected: &Selection,
     runs: &[String],
     tail: &[ReviewContributionFragment],
 ) -> Option<u64> {
-    let fresh = append_count(db, reader, range, thread, tail, WindowPart::Inside)?;
+    let thread = filter.thread_id.as_deref()?;
+    let fresh = append_count(db, reader, range, filter, tail, WindowPart::Inside)?;
     if let Some(rows) = selected.count_observations(&reader.root, range, thread, runs) {
         return rows.checked_add(fresh);
     }
@@ -120,7 +121,7 @@ fn append_count(
     db: &Connection,
     reader: &UsageReader,
     range: TimeRange,
-    thread: &str,
+    filter: &UsageFilter,
     tail: &[ReviewContributionFragment],
     part: WindowPart,
 ) -> Option<u64> {
@@ -149,6 +150,7 @@ fn append_count(
     // the end. Bound the full input before applying thread/time predicates.
     let source = parquet_source(&reader.root, &files).ok()?;
     let limit = REVIEW_PARTITION_SIZE + 1;
+    let scope = super::dimension_predicate(filter);
     let predicate = match part {
         WindowPart::Inside => "observed_at_ms >= ? AND observed_at_ms < ?",
         WindowPart::Outside => "observed_at_ms < ? OR observed_at_ms >= ?",
@@ -158,10 +160,10 @@ fn append_count(
         .query_row(
             &format!(
                 "SELECT count(*), count(observed_at_ms),
-                        count(*) FILTER (WHERE thread_id = ? AND ({predicate}))
-                 FROM (SELECT thread_id, observed_at_ms FROM {source} LIMIT {limit})"
+                        count(*) FILTER (WHERE ({scope}) AND ({predicate}))
+                 FROM (SELECT thread_id, observed_at_ms FROM {source} LIMIT {limit}) AS r"
             ),
-            duckdb::params![thread, range.start_ms(), range.end_ms()],
+            duckdb::params![range.start_ms(), range.end_ms()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .ok()?;

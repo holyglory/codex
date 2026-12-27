@@ -1,4 +1,4 @@
-//! Reduce one chat's immutable timeline in a single pass alongside token
+//! Reduce a chat or explicit chat tree in a single pass alongside token
 //! selection. Raw details stay available for pages and explicit overrides.
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -36,11 +36,56 @@ pub(crate) use prefix::build_chat_prefix;
 
 pub(super) struct Timeline<'a> {
     thread: &'a str,
+    filter: &'a UsageFilter,
     files: &'a [String],
     timelines: Vec<String>,
     excluded: HashSet<u64>,
     range: TimeRange,
     states: &'a [ReviewOperation],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'a> {
+    pub(super) thread: &'a str,
+    filter: &'a UsageFilter,
+}
+
+impl<'a> Scope<'a> {
+    pub(super) fn select(reader: &crate::UsageReader, filter: &'a UsageFilter) -> Option<Self> {
+        let UsageFilter {
+            thread_id,
+            thread_ids,
+            account_id: None,
+            model: None,
+            repository_id: None,
+            worktree_keys: None,
+            include_unassigned: None | Some(true),
+        } = filter else {
+            return None;
+        };
+        let thread = match (thread_id, thread_ids) {
+            (Some(id), None) => id,
+            (None, Some(ids)) if ids.len() <= 4096 => {
+                // Choose one checkpoint by cost only. Membership always
+                // comes from the exact pinned set, including journal rows.
+                let mut records = 0u64;
+                let mut bytes = 0usize;
+                let mut largest = None;
+                for id in ids {
+                    let n = reader.manifest.thread_totals.get(id).map_or(0, |row| row.records);
+                    records = records.checked_add(n)?;
+                    bytes = bytes.checked_add(id.len())?;
+                    if records > 2 << 20 || bytes > 256 << 10 {
+                        return None;
+                    }
+                    largest = largest.max(Some((n, id)));
+                }
+                largest?.1
+            }
+            _ => return None,
+        };
+        Some(Self { thread, filter })
+    }
 }
 
 pub(super) struct Scan {
@@ -85,23 +130,11 @@ impl<'a> Timeline<'a> {
         selected: &Selection,
         descriptor: &ReviewProjectionDescriptor,
         files: &'a [String],
-        filter: &'a UsageFilter,
+        scope: Scope<'a>,
         range: TimeRange,
         replacements: &BTreeMap<&str, Vec<u64>>,
         states: &'a [ReviewOperation],
     ) -> Option<Self> {
-        let UsageFilter {
-            thread_id: Some(thread),
-            account_id: None,
-            model: None,
-            repository_id: None,
-            thread_ids: None,
-            worktree_keys: None,
-            include_unassigned: None | Some(true),
-        } = filter
-        else {
-            return None;
-        };
         // Retired statistics and clipped journal rows need the more
         // general joins for work and activity, which have different scopes.
         if !descriptor.operation_rollup_files.is_empty()
@@ -113,7 +146,8 @@ impl<'a> Timeline<'a> {
         let prefix = files.partition_point(|file| is_clustered_file(file));
         let clusters = &files[..prefix];
         Some(Self {
-            thread,
+            thread: scope.thread,
+            filter: scope.filter,
             files,
             timelines: selected.timeline_files(clusters)?,
             excluded: replacements.values().flatten().copied().collect(),
@@ -141,14 +175,14 @@ impl<'a> Timeline<'a> {
         covered: usize,
         rollup: &mut Rollup,
     ) -> Result<()> {
-        let remaining = &self.timelines[covered..];
+        let (remaining, skip) = self.uncovered(&self.timelines, covered);
         let (files, timelines) = if let Some(blocks) =
             selected.and_then(|selected| selected.blocks(root, self.thread, remaining))
         {
-            blocks.visit(|block| {
+            blocks.visit_scope(self.filter.thread_ids.as_ref(), skip, |thread, block| {
                 packed_operations::decode(
                     block,
-                    self.thread,
+                    thread,
                     &self.excluded,
                     self.range,
                     &mut |_, row, group| rollup.observe(row, group),
@@ -156,6 +190,9 @@ impl<'a> Timeline<'a> {
             })?;
             (&self.files[self.timelines.len()..], &[][..])
         } else {
+            if skip != 0 {
+                return Err(crate::review_state::invalid("missing descendant timeline blocks"));
+            }
             (&self.files[covered..], remaining)
         };
         // Fresh partitions and journal rows have no verified shared tuple.
@@ -166,7 +203,7 @@ impl<'a> Timeline<'a> {
                 root,
                 files,
                 timelines,
-                self.thread,
+                self.filter,
                 &self.excluded,
                 self.range,
                 &mut visit,
@@ -207,6 +244,16 @@ impl<'a> Timeline<'a> {
 }
 
 impl Timeline<'_> {
+    // For a single thread avoid even opening covered files. Other members
+    // still require every run, excluding just the saved thread's blocks.
+    fn uncovered<'a>(&self, files: &'a [String], covered: usize) -> (&'a [String], usize) {
+        if self.filter.thread_ids.as_ref().is_some_and(|ids| ids.len() > 1) {
+            (files, covered)
+        } else {
+            (&files[covered..], 0)
+        }
+    }
+
     pub(super) fn reduce(
         &self,
         reader: &crate::UsageReader,
@@ -241,7 +288,7 @@ impl Timeline<'_> {
                 covered: 0,
             })
         })?;
-        let remaining = &clusters[covered..];
+        let (remaining, skip) = self.uncovered(clusters, covered);
         let blocks = selected.blocks(root, self.thread, remaining);
         if blocks.is_none() && !remaining.is_empty() {
             return Ok(None);
@@ -264,14 +311,16 @@ impl Timeline<'_> {
             db,
             || {
                 profile.stage("packed_measurements", || {
-                    let mut visit = |row: packed_metrics::BorrowedMetric<'_>| {
+                    let mut visit = |thread: &str, row: packed_metrics::BorrowedMetric<'_>| {
                         if self.range.contains_millis(row.observed_at_ms) {
-                            totals.observe(&mut operations, row)?;
+                            totals.observe(&mut operations, thread, row)?;
                         }
                         Ok(())
                     };
                     if let Some(blocks) = blocks {
-                        blocks.visit(|block| packed_metrics::decode(block, &mut visit))?;
+                        blocks.visit_scope(self.filter.thread_ids.as_ref(), skip, |thread, block| {
+                            packed_metrics::decode(block, &mut |row| visit(thread, row))
+                        })?;
                     }
                     profile.stage("measurement_partitions", || {
                         if let Some(rows) = fresh(tail)? {
@@ -306,7 +355,7 @@ impl Timeline<'_> {
         else {
             return Ok(None);
         };
-        let facets = profile.stage("packed_costs", || totals.finish(groups, self.thread))?;
+        let facets = profile.stage("packed_costs", || totals.finish(groups))?;
         Ok(Some(Evidence {
             #[cfg(test)]
             reused_measurements: covered,
