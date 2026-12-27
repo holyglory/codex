@@ -18,7 +18,10 @@ case "$mode" in
     check=private_replay_large_chat_reviews
     options=(--release --lib --no-capture)
     ;;
-  projection) check=private_replay_keeps_reports_advancing ;;
+  projection)
+    check=private_replay_keeps_reports_advancing
+    options=(--release --lib --no-capture)
+    ;;
   raw)
     check=private_replay_bounds_raw_pages
     # Stream each page measurement even if a later scan times out.

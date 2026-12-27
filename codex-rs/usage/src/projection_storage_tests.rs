@@ -204,6 +204,30 @@ fn private_replay_keeps_reports_advancing() -> Result<()> {
 
     let root = private_replay_root();
     let oldest = UsageReader::open_at(&root)?;
+    let routing = |manifest: &UsageManifest| -> Result<_> {
+        let file = manifest
+            .review_projection_file
+            .as_deref()
+            .expect("published review");
+        let bytes = fs::read(segment_path(&root, file)?)?;
+        let header: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let names = header["metadataPages"][1]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let (descriptor, _) = metadata_pages::review_header(&root, file)?;
+        let directory = root.join(metadata_pages::REVIEW_PAGES);
+        let mut bytes = 0u64;
+        for name in names {
+            bytes += directory.join(name.as_str().unwrap()).metadata()?.len();
+        }
+        eprintln!(
+            "Verified routing pages={} bytes={bytes} partitions={}",
+            names.len(),
+            descriptor.partitions.len(),
+        );
+        Ok((descriptor, bytes))
+    };
+    let (original, initial_bytes) = routing(oldest.manifest())?;
     let journal = UsageJournal::new(root.join("events.jsonl"));
     let target = journal.checkpoint()?;
     let mut before = oldest.manifest().watermark;
@@ -267,6 +291,22 @@ fn private_replay_keeps_reports_advancing() -> Result<()> {
         let review = load_review_projection_shared(&root, reader.manifest())?.unwrap();
         assert_eq!(review.watermark.sequence, reader.manifest().watermark);
     }
+    let latest = UsageReader::open_at(&root)?;
+    let (current, _) = routing(latest.manifest())?;
+    if current.operation_id_index_file.is_some() {
+        assert!(
+            current
+                .partitions
+                .iter()
+                .all(|p| p.operation_id_bloom.is_empty())
+        );
+    }
+    // Both content and byte count must survive the change in page boundaries.
+    let unchanged = routing(oldest.manifest())?;
+    assert!(
+        unchanged == (original, initial_bytes),
+        "pinned routing changed"
+    );
     Ok(())
 }
 
