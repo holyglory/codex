@@ -875,12 +875,14 @@ INSTA_UPDATE = "no"
 [[test.large-chat-tree.check]]
 name = "live-tree-review"
 tier = "release"
+resources = [{kind = "directory", id = "cargo-usage-scan-safety-1779", access = "exclusive"}]
 timeout_seconds = 1600
 command = ["bash", "-ec", "test -s codex-rs/target/review-thread-id; export CODEX_USAGE_REPLAY_TREE=$(git rev-parse --verify HEAD:codex-rs/usage) CODEX_THREAD_ID=$(<codex-rs/target/review-thread-id) CODEX_USAGE_READ_HOME=$HOME/.codex CODEX_USAGE_PROFILE_REPORT=1; cd codex-rs; exec just test --locked --release --lib -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 --no-capture -E 'test(=review_worker::child::tests::private_live_chat_tree_read)'"]
 
 [[test.large-chat-tree.check]]
 name = "review-integrity"
 tier = "release"
+resources = [{kind = "directory", id = "cargo-usage-scan-safety-1779", access = "exclusive"}]
 timeout_seconds = 1600
 command = ["bash", "-ec", "export CODEX_USAGE_REPLAY_TREE=$(git rev-parse --verify HEAD:codex-rs/usage); cd codex-rs; exec just test --locked --release --lib -p codex-usage --no-tests=fail --retries 0 --test-threads 4"]
 
