@@ -2,6 +2,7 @@ use std::fs;
 use std::process::Command;
 
 use pretty_assertions::assert_eq;
+use rustix::fs::inotify;
 
 use super::*;
 use crate::Result;
@@ -50,24 +51,48 @@ fn overlapping_leases_share_the_process_pin_budget() -> Result<()> {
     let retired = root.join("segments").join(&index.contributions[0].file);
     let mut readers = Vec::new();
     for _ in 0..4 {
-        let lease = PinnedIndex::retain_with_budget(root, index.clone(), budget).unwrap();
-        let mut active = Vec::new();
+        let mut active = Primaries::new();
         for (i, run) in index.contributions.iter().enumerate() {
             let (pin, sources) = run.pin_sources(root).unwrap();
             assert_eq!(sources, vec![format!("source-{i}")]);
-            assert!(Arc::ptr_eq(&pin, &lease.pins[i]));
-            active.push(pin);
+            active.insert(run.file.clone(), pin);
+        }
+        // The first selection already opened and verified these markers.
+        // A second open would return the same Arc on Unix, so watch the I/O.
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
+            .expect("watch primary pins");
+        inotify::add_watch(
+            &watch,
+            root.join("clustered-review"),
+            inotify::WatchFlags::OPEN,
+        )
+        .expect("watch marker opens");
+        let lease = PinnedIndex::retain_with_budget(root, index.clone(), &active, budget).unwrap();
+        assert_eq!(
+            rustix::io::read(&watch, &mut [0_u8; 1024]),
+            Err(rustix::io::Errno::AGAIN)
+        );
+        for (run, lock) in index.runs().zip(&lease.pins) {
+            assert!(Arc::ptr_eq(&active[&run.file], lock));
         }
         readers.push(lease);
     }
     // A replacement still serves a fresh query. It cannot consume the
     // reserve as a new lease until the last owner of the old pin is gone.
     index.contributions[0] = replacement;
-    let retain = || PinnedIndex::retain_with_budget(root, index.clone(), budget);
+    let retain = || PinnedIndex::retain_with_budget(root, index.clone(), &Primaries::new(), budget);
     assert!(retain().is_none());
     let (active, _) = index.contributions[0].pin_sources(root).unwrap();
     readers.truncate(1);
     assert!(retain().is_none());
+    // Reusing every verified lock must still respect the tighter budget
+    // while a lease for the previous generation holds the retired file.
+    let selected = index
+        .runs()
+        .map(|run| (run.file.clone(), run.pin_sources(root).unwrap().0))
+        .collect();
+    assert!(PinnedIndex::retain_with_budget(root, index.clone(), &selected, budget).is_none());
+    drop(selected);
     writer.sweep(&index)?;
     assert!(retired.is_file());
     drop(readers);

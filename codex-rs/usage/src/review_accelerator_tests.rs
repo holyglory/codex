@@ -60,6 +60,63 @@ fn global_analytics_only_reopens_a_replaced_partition_for_an_exact_journal_hit()
             i64::MAX,
             |path| fs::write(path, &saved).map_err(Into::into),
         )?);
+        // The first complete claim wins in index order. A lost marker and
+        // a competing merge must leave the other source available verbatim.
+        let competing = writer.write_run(
+            storage::Contents::Parquet,
+            &mut [file.clone(), "other".into()],
+            /*rows*/ 2,
+            i64::MIN,
+            i64::MAX,
+            |path| fs::write(path, &saved).map_err(Into::into),
+        )?;
+        let mut lost = competing.clone();
+        lost.file = "missing.parquet".into();
+        let mut candidates = vec![lost, index.operations[0].clone(), competing];
+        // Cancel after the first valid marker. Even a ready sibling must
+        // not enter the caller's selection, or hold the join open.
+        let (ready, started) = std::sync::mpsc::sync_channel(/*bound*/ 0);
+        let (resume, wait) = std::sync::mpsc::sync_channel(/*bound*/ 0);
+        let inputs = &candidates;
+        let (guard, read) = crate::cancellable_read(move || {
+            let mut visits = 0;
+            let result = storage::read_source_markers(root, inputs, |_, _, _| {
+                visits += 1;
+                if visits == 1 {
+                    ready.send(()).unwrap();
+                    wait.recv().unwrap();
+                }
+            });
+            (visits, result)
+        });
+        let (visits, result) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                started.recv().unwrap();
+                drop(guard);
+                resume.send(()).unwrap();
+            });
+            read().unwrap()
+        });
+        assert_eq!(visits, 1);
+        assert!(
+            matches!(result, Err(crate::StorageError::InvalidData(message)) if message == "usage read cancelled")
+        );
+        let mut verified = pins::Primaries::new();
+        let remaining = reconcile(
+            root,
+            &mut candidates,
+            [file.as_str(), "other"].into_iter(),
+            &mut verified,
+        )?;
+        assert_eq!(remaining, HashSet::from(["other"]));
+        assert_eq!(
+            candidates.iter().map(|run| &run.file).collect::<Vec<_>>(),
+            vec![&index.operations[0].file]
+        );
+        assert_eq!(
+            verified.keys().collect::<Vec<_>>(),
+            vec![&index.operations[0].file]
+        );
         writer.publish(&mut index)?;
     }
     let publish_report = || {
@@ -815,7 +872,7 @@ fn clustered_reports_survive_restart_append_retirement_and_interrupted_rebuild()
             assert!(
                 selected
                     .pins
-                    .iter()
+                    .values()
                     .all(|pin| held.pins.iter().any(|other| Arc::ptr_eq(pin, other)))
             );
             let shared = peer.review_index.as_ref().unwrap().get().unwrap();

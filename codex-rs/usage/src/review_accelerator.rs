@@ -118,7 +118,7 @@ impl Prefix {
 pub(crate) struct Selection {
     pub(crate) operations: Vec<String>,
     pub(crate) contributions: Vec<String>,
-    pins: Vec<Pin>,
+    pins: pins::Primaries,
     contribution_tail: Option<ContributionTail>,
     operation_proofs: Vec<proof::Proof>,
     measurements: measurements::Inputs,
@@ -148,23 +148,19 @@ fn reconcile<'a>(
     root: &Path,
     runs: &mut Vec<Run>,
     available: impl Iterator<Item = &'a str>,
-    pins: &mut Vec<Pin>,
-) -> HashSet<&'a str> {
+    pins: &mut pins::Primaries,
+) -> crate::Result<HashSet<&'a str>> {
     let mut remaining = available.collect::<HashSet<_>>();
-    runs.retain(|run| {
-        let Some((pin, names)) = run.pin_sources(root) else {
-            return false;
-        };
-        if !names.iter().all(|name| remaining.contains(name.as_str())) {
-            return false;
+    storage::read_source_markers(root, runs, |run, pin, names| {
+        if names.iter().all(|name| remaining.contains(name.as_str())) {
+            for name in names {
+                remaining.remove(name.as_str());
+            }
+            pins.insert(run.file.clone(), pin);
         }
-        for name in names {
-            remaining.remove(name.as_str());
-        }
-        pins.push(pin);
-        true
-    });
-    remaining
+    })?;
+    runs.retain(|run| pins.contains_key(&run.file));
+    Ok(remaining)
 }
 
 /// Late completions still replace operations in recently sealed partitions.
@@ -184,8 +180,8 @@ impl Index {
         &mut self,
         root: &Path,
         partitions: &'a [ReviewPartition],
-        pins: &mut Vec<Pin>,
-    ) -> HashSet<&'a str> {
+        pins: &mut pins::Primaries,
+    ) -> crate::Result<HashSet<&'a str>> {
         reconcile(
             root,
             &mut self.operations,
@@ -198,31 +194,35 @@ impl Index {
         &mut self,
         root: &Path,
         fragments: &[Fragment],
-        pins: &mut Vec<Pin>,
-    ) -> Vec<Fragment> {
+        pins: &mut pins::Primaries,
+    ) -> crate::Result<Vec<Fragment>> {
         let remaining = reconcile(
             root,
             &mut self.contributions,
             fragments.iter().map(|f| f.file.as_str()),
             pins,
-        );
-        fragments
+        )?;
+        Ok(fragments
             .iter()
             .filter(|f| remaining.contains(f.file.as_str()))
             .cloned()
-            .collect()
+            .collect())
     }
 
     fn paged_tail(
         &self,
         root: &Path,
         pages: &[String],
-        pins: &mut Vec<Pin>,
+        pins: &mut pins::Primaries,
     ) -> Option<Vec<Fragment>> {
         let tail = self.prefix.as_ref()?.remaining(root, pages)?;
-        pins.extend(pins::collect(&self.contributions, |run| {
-            pins::share(run.pin(root)?)
-        })?);
+        let primary = pins::collect(&self.contributions, |run| pins::share(run.pin(root)?))?;
+        pins.extend(
+            self.contributions
+                .iter()
+                .map(|run| run.file.clone())
+                .zip(primary),
+        );
         Some(tail)
     }
 
@@ -241,6 +241,7 @@ impl Index {
                 &descriptor.contribution_fragments,
                 &mut selected.pins,
             )
+            .ok()?
         } else {
             self.paged_tail(root, pages, &mut selected.pins)?
         };
@@ -300,7 +301,7 @@ pub(crate) fn for_reader(
     // Keep the matching generation for every bounded record count, even
     // when the first window cuts through a run. Re-prune it on each read.
     if selected.can_count_window(&selected.contributions)
-        && let Some(pinned) = PinnedIndex::retain(root, index)
+        && let Some(pinned) = PinnedIndex::retain(root, index, &selected.pins)
     {
         // A racing first request can win. Never hold a lock across I/O
         // or turn failure to retain optional inputs into a failed read.
@@ -379,7 +380,9 @@ impl Selection {
         {
             return Some(Self::default());
         }
-        let remaining = index.uncovered_operations(root, &descriptor.partitions, &mut self.pins);
+        let remaining = index
+            .uncovered_operations(root, &descriptor.partitions, &mut self.pins)
+            .ok()?;
         if self.pins.is_empty() {
             return None;
         }

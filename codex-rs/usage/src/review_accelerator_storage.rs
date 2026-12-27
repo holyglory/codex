@@ -127,6 +127,39 @@ impl Run {
     }
 }
 
+/// Apply source claims in index order even if reads finish out of order.
+/// Only one pass per process may queue decoded lists, and only for a
+/// bounded set of small inputs. Contending passes keep streaming.
+pub(super) fn read_source_markers(
+    root: &Path,
+    runs: &[Run],
+    mut accept: impl FnMut(&Run, Pin, Vec<String>),
+) -> Result<()> {
+    static BATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if (3..=super::MAX_PARQUET_FILES).contains(&runs.len())
+        && runs.iter().map(|run| run.proof.bytes).sum::<u64>() <= 1 << 20
+        && let Ok(_batch) = BATCH.try_lock()
+    {
+        return super::blocks::read_markers(
+            runs,
+            |run| Ok((run, run.pin_sources(root))),
+            |(run, entry)| {
+                if let Some((pin, names)) = entry {
+                    accept(run, pin, names);
+                }
+                Ok(())
+            },
+        );
+    }
+    for run in runs {
+        crate::read_cancel::check()?;
+        if let Some((pin, names)) = run.pin_sources(root) {
+            accept(run, pin, names);
+        }
+    }
+    crate::read_cancel::check()
+}
+
 pub(super) fn regular(path: &Path) -> io::Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() {

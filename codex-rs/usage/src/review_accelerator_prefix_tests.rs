@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 
+use super::super::pins::Primaries;
 use super::*;
 use crate::metadata_pages;
 use crate::review_operation_storage::write_operation_rows;
@@ -37,7 +38,8 @@ impl LivePrefixes {
             if index.runs().count() + MAX_CHATS > super::super::MAX_PINS {
                 return Err(invalid("live index exceeds candidate pin budget"));
             }
-            if let Some(pinned) = super::super::PinnedIndex::retain(root, index) {
+            if let Some(pinned) = super::super::PinnedIndex::retain(root, index, &Primaries::new())
+            {
                 return Ok(pinned);
             }
         }
@@ -174,7 +176,8 @@ pub(in crate::review_accelerator) fn check_storage(
     assert!(Inputs::prepare(root, &original, descriptor, pages).is_some());
     // Holding the previous runs open protects their bytes, but a
     // replacement in the newer snapshot must invalidate that prefix.
-    let held = super::super::PinnedIndex::retain(root, original.clone()).unwrap();
+    let held =
+        super::super::PinnedIndex::retain(root, original.clone(), &Primaries::new()).unwrap();
     let sources = held.index.operations[0].sources(root)?;
     let mut replaced = descriptor.clone();
     let part = replaced
@@ -369,7 +372,8 @@ fn check_late_completion(
     assert!(!previous.refresh_timelines(&mut writer, Instant::now(), budget)?);
     assert!(!previous.refresh_blocks(&mut writer, Instant::now(), budget)?);
     writer.publish(&mut previous)?;
-    let held = super::super::PinnedIndex::retain(root, previous.clone()).unwrap();
+    let held =
+        super::super::PinnedIndex::retain(root, previous.clone(), &Primaries::new()).unwrap();
 
     let mut after = before.clone();
     after.watermark.sequence += 1;

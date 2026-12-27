@@ -20,6 +20,7 @@ use crate::review_state::invalid;
 
 const MAX_SHARED_PINS: usize = 2_048;
 pub(super) type Pin = Arc<Marker>;
+pub(super) type Primaries = BTreeMap<String, Pin>;
 
 pub(super) struct Marker {
     _file: File,
@@ -133,22 +134,38 @@ pub(super) fn lease_budget(soft: usize) -> usize {
 }
 
 impl PinnedIndex {
-    pub(super) fn retain(root: &Path, index: Index) -> Option<Self> {
+    pub(super) fn retain(root: &Path, index: Index, selected: &Primaries) -> Option<Self> {
         #[cfg(unix)]
         let budget = lease_budget(inherited_limit()?);
         #[cfg(not(unix))]
         let budget = MAX_PINS;
-        Self::retain_with_budget(root, index, budget)
+        Self::retain_with_budget(root, index, selected, budget)
     }
 
-    fn retain_with_budget(root: &Path, index: Index, budget: usize) -> Option<Self> {
+    fn retain_with_budget(
+        root: &Path,
+        index: Index,
+        selected: &Primaries,
+        budget: usize,
+    ) -> Option<Self> {
         let count = index.runs().count();
         if count > MAX_PINS.min(budget) {
             return None;
         }
+        // Only the selection just made from this exact index can provide
+        // verified pins. File names are unique in a validated index. Later
+        // requests still reopen and check every selected primary.
         let pins = collect(&index.runs().collect::<Vec<_>>(), |run| {
-            admit(run.pin(root)?, budget)
+            selected
+                .get(&run.file)
+                .cloned()
+                .or_else(|| admit(run.pin(root)?, budget))
         })?;
+        // A lease consisting entirely of reused pins never called admit.
+        #[cfg(unix)]
+        if LIVE.lock().ok()?.len() > budget {
+            return None;
+        }
         Some(Self { index, pins })
     }
 }

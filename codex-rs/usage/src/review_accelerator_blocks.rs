@@ -189,8 +189,7 @@ pub(super) fn read_markers<'a, T: Sync, U: Send>(
     read: impl Fn(&'a T) -> Result<U> + Sync,
     mut visit: impl FnMut(U) -> Result<()>,
 ) -> Result<()> {
-    const GROUP: usize = 8;
-    if items.len() <= GROUP {
+    if items.len() <= 2 {
         for item in items {
             check()?;
             let value = read(item)?;
@@ -200,7 +199,10 @@ pub(super) fn read_markers<'a, T: Sync, U: Send>(
         return check();
     }
     let check_request = crate::read_cancel::scoped_check();
-    let groups = items.chunks(GROUP).collect::<Vec<_>>();
+    // Keep short lists of operation markers spread across readers instead
+    // of queuing an entire group behind its first cold read.
+    let group = items.len().div_ceil(READERS).min(8);
+    let groups = items.chunks(group).collect::<Vec<_>>();
     read_ordered(
         &groups,
         |&group, emit| {

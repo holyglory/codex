@@ -420,11 +420,11 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
     let previous_runs = index.operations.len() + index.contributions.len();
     let previous_operations = index.operations.len();
     let first_operation = index.operations.first().map(|run| run.file.clone());
-    let mut pins = Vec::new();
+    let mut pins = super::pins::Primaries::new();
     // Reconcile old generations against the same eligible set used for
     // new batches. An older merge may still include a recent partition.
     let (stable, _) = super::operation_partitions(&descriptor);
-    let remaining = index.uncovered_operations(root, stable, &mut pins);
+    let remaining = index.uncovered_operations(root, stable, &mut pins)?;
     let repairing_suffix = index.operations.len() + 1 == previous_operations
         && index
             .operations
@@ -461,7 +461,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             expanded = metadata_pages::review_fragments(root, &pages)?;
             &expanded
         };
-        index.uncovered_contributions(root, fragments, &mut pins)
+        index.uncovered_contributions(root, fragments, &mut pins)?
     };
     let last_rows = if let Some(prefix) = &index.prefix
         && prefix.pages.last() == pages.last()
