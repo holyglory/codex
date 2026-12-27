@@ -908,6 +908,26 @@ tier = "release"
 timeout_seconds = 1600
 command = ["bash", "-ec", "test -s codex-rs/target/review-thread-id; export CODEX_USAGE_REPLAY_TREE=$(git rev-parse --verify HEAD:codex-rs/usage) CODEX_THREAD_ID=$(<codex-rs/target/review-thread-id) CODEX_USAGE_READ_HOME=$HOME/.codex CODEX_USAGE_PROFILE_REPORT=1; cd codex-rs; exec just test --locked --release --lib -p codex-usage --run-ignored ignored-only --no-tests=fail --retries 0 --no-capture -E 'test(=review_worker::child::tests::private_startup_hints)'"]
 
+[test.large-chat-pages]
+timeout_seconds = 1100
+[test.large-chat-pages.env]
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.large-chat-pages.check]]
+name = "complete-candidate-pages"
+tier = "release"
+timeout_seconds = 1050
+command = ["python3", "scripts/verify_paginated_usage_reviews.py", "--candidate", "codex-rs/target/stable180-0-m2-native"]
+
+[test.large-chat-pages-live]
+timeout_seconds = 1100
+[test.large-chat-pages-live.env]
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.large-chat-pages-live.check]]
+name = "complete-installed-pages"
+tier = "release"
+timeout_seconds = 1050
+command = ["python3", "scripts/verify_paginated_usage_reviews.py"]
+
 [test.large-chat-live]
 timeout_seconds = 1800
 [test.large-chat-live.env]
