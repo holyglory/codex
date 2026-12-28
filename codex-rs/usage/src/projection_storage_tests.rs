@@ -466,10 +466,36 @@ fn shared_metadata_survives_partial_commits_pins_and_reclamation() -> Result<()>
     assert_eq!(load_review_projection(root, &store.load()?)?, Some(review));
     let bytes = fs::read(store.path())?;
     let index: serde_json::Value = serde_json::from_slice(&bytes)?;
+    // Neither the page directory nor any typed field can be shadowed by a
+    // second key. Escaped keys are compared after JSON decoding.
+    let text = std::str::from_utf8(&bytes).unwrap().trim_end();
+    let fields = text.strip_suffix('}').unwrap();
+    for malformed in [
+        format!(r#"{fields},"metadata\u0050ages":[]}}"#),
+        format!(r#"{fields},"formatVersion":4}}"#),
+        format!("{text}{{}}"),
+    ] {
+        assert!(matches!(
+            metadata_pages::decode_manifest(store.path(), malformed.as_bytes()),
+            Err(crate::StorageError::Json(_))
+        ));
+    }
     let damaged = root.join("incomplete.json");
     let mut truncated = index.clone();
-    truncated.as_object_mut().unwrap().remove("metadataPages");
-    fs::write(&damaged, serde_json::to_vec(&truncated)?)?;
+    let pages = truncated
+        .as_object_mut()
+        .unwrap()
+        .remove("metadataPages")
+        .unwrap();
+    let missing = serde_json::to_string(&truncated)?;
+    let fields = missing.strip_suffix('}').unwrap();
+    let reordered = format!(r#"{fields},"metadataPages":{pages}}}"#);
+    assert_eq!(
+        metadata_pages::decode_manifest(store.path(), reordered.as_bytes())?.0,
+        manifest
+    );
+    assert!(metadata_pages::decode_manifest(store.path(), missing.as_bytes()).is_err());
+    fs::write(&damaged, missing)?;
     let directory = root.join(metadata_pages::MANIFEST_PAGES);
     let before = metadata_files(root)?;
     assert!(metadata_pages::sweep(&directory, std::slice::from_ref(&damaged)).is_err());

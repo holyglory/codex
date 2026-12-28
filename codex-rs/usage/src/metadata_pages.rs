@@ -26,6 +26,8 @@ use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_state::invalid;
 use crate::storage_file;
 
+#[path = "metadata_pages_header.rs"]
+mod header;
 #[path = "metadata_pages_routing.rs"]
 mod routing;
 
@@ -266,10 +268,11 @@ pub(crate) fn decode_review(
     root: &Path,
     bytes: &[u8],
 ) -> Result<(ReviewProjectionDescriptor, usize)> {
-    let mut review: ReviewProjectionDescriptor = serde_json::from_slice(bytes)?;
+    let (mut review, index) = header::decode::<ReviewProjectionDescriptor>(bytes, |review| {
+        review.version == PAGED_REVIEW
+    })?;
     let mut size = bytes.len();
-    if review.version == PAGED_REVIEW {
-        let index: Index = serde_json::from_slice(bytes)?;
+    if let Some(index) = index {
         let [contributions, partitions] = index.metadata_pages.as_slice() else {
             return Err(invalid("invalid review page index"));
         };
@@ -291,16 +294,18 @@ pub(crate) fn review_header(
     let path = crate::review_storage::segment_path(root, file)?;
     storage_file::protect_existing(&path)?;
     let bytes = fs::read(&path)?;
-    let mut descriptor: ReviewProjectionDescriptor = serde_json::from_slice(&bytes)?;
+    let (mut descriptor, index) = header::decode::<ReviewProjectionDescriptor>(&bytes, |review| {
+        review.version == PAGED_REVIEW
+    })?;
     let mut pages = Vec::new();
-    if descriptor.version == PAGED_REVIEW {
-        let index: Index = serde_json::from_slice(&bytes)?;
-        let [contributions, partitions] = index.metadata_pages.as_slice() else {
-            return Err(invalid("invalid review page index"));
-        };
-        descriptor.partitions = routing::load(&root.join(REVIEW_PAGES), partitions)?;
+    if let Some(index) = index {
+        let [contributions, partitions]: [_; 2] = index
+            .metadata_pages
+            .try_into()
+            .map_err(|_| invalid("invalid review page index"))?;
+        descriptor.partitions = routing::load(&root.join(REVIEW_PAGES), &partitions)?;
         descriptor.version = 1;
-        pages.clone_from(contributions);
+        pages = contributions;
     }
     crate::review_projection::validate_descriptor(root, &descriptor)?;
     Ok((descriptor, pages))
@@ -374,10 +379,11 @@ pub(crate) fn encode_manifest(path: &Path, manifest: &mut UsageManifest) -> Resu
 }
 
 pub(crate) fn decode_manifest(path: &Path, bytes: &[u8]) -> Result<(UsageManifest, usize)> {
-    let mut manifest: UsageManifest = serde_json::from_slice(bytes)?;
+    let (mut manifest, index) = header::decode::<UsageManifest>(bytes, |manifest| {
+        manifest.format_version == PAGED_MANIFEST
+    })?;
     let mut size = bytes.len();
-    if manifest.format_version == PAGED_MANIFEST {
-        let index: Index = serde_json::from_slice(bytes)?;
+    if let Some(index) = index {
         let [segments, memberships, contributions] = index.metadata_pages.as_slice() else {
             return Err(invalid("invalid manifest page index"));
         };
@@ -424,13 +430,12 @@ impl RawPages {
                 Option<Index>,
             )> = crate::metadata_cache::JsonCache::new();
             let header = match CACHE.load_with(store.path(), |bytes| {
-                let mut manifest: UsageManifest = serde_json::from_slice(bytes)?;
-                let index = if manifest.format_version == PAGED_MANIFEST {
+                let (mut manifest, index) = header::decode::<UsageManifest>(bytes, |manifest| {
+                    manifest.format_version == PAGED_MANIFEST
+                })?;
+                if index.is_some() {
                     manifest.format_version = MANIFEST_FORMAT_VERSION;
-                    Some(serde_json::from_slice::<Index>(bytes)?)
-                } else {
-                    None
-                };
+                }
                 Ok(((std::sync::Arc::new(manifest), index), bytes.len()))
             }) {
                 Err(crate::StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
