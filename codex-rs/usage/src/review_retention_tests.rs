@@ -425,14 +425,18 @@ fn mixed_detail_retires_without_losing_live_membership_or_resumed_chat_totals() 
     // Only the summary needs the separate raw rollup to prove coverage.
     let tree = UsageFilter::default().for_threads(["idle".into(), "active".into()]);
     let clipped = TimeRange::from_millis(9 * DAY, 9 * DAY + 3_600_000).expect("first hour");
-    let window = restarted.prepare_window(clipped, &tree).expect("retained tree");
+    let window = restarted
+        .prepare_window(clipped, &tree)
+        .expect("retained tree");
     let review = window.performance_review().expect("prepared review");
     assert_eq!(review["coverage"]["tokenTotals"], "partial_retention");
     let mut missing = UsageReader::open_at(&root).expect("independent reader");
     std::sync::Arc::make_mut(&mut missing.manifest).token_rollup_files =
         vec!["missing-rollup.parquet".into()];
     assert_eq!(
-        missing.performance_review(clipped, &tree).expect("review facts"),
+        missing
+            .performance_review(clipped, &tree)
+            .expect("review facts"),
         review
     );
     assert!(missing.prepare_window(clipped, &tree).is_err());
