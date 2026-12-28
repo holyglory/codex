@@ -84,14 +84,21 @@ pub(crate) fn foreground_tail<T: serde::Serialize>(
 #[derive(Clone, Copy)]
 pub(crate) enum Materialization {
     Foreground,
+    /// A one-shot foreground review cannot be reused for a raw summary.
+    StandaloneReview,
     Background,
 }
 
 impl Materialization {
+    fn is_foreground(self) -> bool {
+        matches!(self, Self::Foreground | Self::StandaloneReview)
+    }
+
     pub(crate) fn table(self) -> &'static str {
-        match self {
-            Self::Foreground => "TEMP TABLE",
-            Self::Background => "TABLE",
+        if self.is_foreground() {
+            "TEMP TABLE"
+        } else {
+            "TABLE"
         }
     }
 }
@@ -138,6 +145,15 @@ impl ReportQuery {
         range: TimeRange,
         filter: &UsageFilter,
     ) -> Result<Self> {
+        Self::open(reader, range, filter, Materialization::Foreground)
+    }
+
+    pub(crate) fn open(
+        reader: &UsageReader,
+        range: TimeRange,
+        filter: &UsageFilter,
+        materialization: Materialization,
+    ) -> Result<Self> {
         let connection = crate::duckdb_connection::open_read_in_memory(ReadBudget::Report)
             .map_err(query_error)?;
         Self::with_connection(
@@ -145,7 +161,7 @@ impl ReportQuery {
             range,
             filter,
             connection,
-            Materialization::Foreground,
+            materialization,
             /*background_cancellation*/ None,
         )
     }
@@ -226,8 +242,7 @@ impl ReportQuery {
             cancellation: background_cancellation.as_deref(),
         };
         let background = inputs.cancellation.is_some();
-        let finite_report =
-            range != TimeRange::all() && matches!(materialization, Materialization::Foreground);
+        let finite_report = range != TimeRange::all() && materialization.is_foreground();
         let profile = crate::report::ReportProfile::preparation();
         let directory = reader.root.join("segments");
         let operation_columns = sql_columns(OPERATION_COLUMNS);
@@ -452,7 +467,7 @@ impl ReportQuery {
         // and deferred details batch the complete selection below.
         let index_candidate = fold_statistics
             && !background
-            && matches!(materialization, Materialization::Foreground)
+            && materialization.is_foreground()
             && uncorrected
             && complete_contributions
             && operation_files.len() <= MAX_PARQUET_FILES
@@ -515,19 +530,14 @@ impl ReportQuery {
                 "CREATE {table} selected_classifications AS {classifications}"
             ))
         })?;
-        // A clipped tree has only one dimension. Keep its exact, bounded
-        // membership in this private database so the sibling can bind the
-        // fresh rows without expanding hundreds of literals per predicate.
-        let clipped_tree = filter.thread_ids.as_ref().filter(|_| {
-            index_candidate
-                && chat_scope.is_some()
-                && clustered.as_ref().is_some_and(|selected| {
-                    selected
-                        .clipped_contribution_sources(&contribution_files)
-                        .is_some()
-                })
-        });
-        let predicate = if let Some(members) = clipped_tree.filter(|ids| ids.len() > 64) {
+        // Scope::select admits only bounded, single-dimension trees. Keep
+        // their exact membership in the private database for both the
+        // sibling's fresh rows and deferred detail queries in every window.
+        let indexed_tree = filter
+            .thread_ids
+            .as_ref()
+            .filter(|_| index_candidate && chat_scope.is_some());
+        let predicate = if let Some(members) = indexed_tree.filter(|ids| ids.len() > 64) {
             profile.stage("scoped_threads", || {
                 execute("CREATE TABLE selected_chat_threads (thread_id VARCHAR NOT NULL)")?;
                 let mut writer = connection
@@ -771,7 +781,7 @@ impl ReportQuery {
                                 // Keep every candidate regardless of work IDs.
                                 if tail.is_empty()
                                     && (contributions.is_empty()
-                                        || clipped_tree.is_some_and(|members| {
+                                        || indexed_tree.is_some_and(|members| {
                                             !contributions.iter().any(|row| {
                                                 range.contains_millis(row.observed_at_ms)
                                                     && row
@@ -1236,7 +1246,7 @@ impl ReportQuery {
         // Detail-only statistics read the already selected operation table.
         // Keep immutable rollups materialized for reuse across report facets.
         let statistics = if !fold_statistics
-            && (clustered.is_some() || matches!(materialization, Materialization::Foreground))
+            && (clustered.is_some() || materialization.is_foreground())
             && descriptor
                 .as_ref()
                 .is_none_or(|value| value.operation_rollup_files.is_empty())
@@ -1388,9 +1398,11 @@ impl ReportQuery {
                 resolve()?;
             }
         }
-        // Only a foreground summary can substitute review observations for
-        // the raw summary. A background review never opens raw token rollups.
+        // Only reusable queries need to prove that review observations
+        // can replace raw summary totals. Reviews use exact_token_window
+        // independently, including for partially retained intervals.
         let complete_observations = !background
+            && !matches!(materialization, Materialization::StandaloneReview)
             && complete_selection
             && reader.manifest.unapplied_retention_records == 0
             && reader.manifest.unapplied_retention_corrections == 0

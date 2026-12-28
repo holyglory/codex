@@ -37,11 +37,11 @@ impl TailTables<'_> {
                 self.materialization.table()
             ))
             .map_err(query_error)?;
-        let mut appender = match self.materialization {
-            Materialization::Foreground => self
-                .connection
-                .appender_to_catalog_and_db(name, "temp", "main"),
-            Materialization::Background => self.connection.appender(name),
+        let mut appender = if self.materialization.is_foreground() {
+            self.connection
+                .appender_to_catalog_and_db(name, "temp", "main")
+        } else {
+            self.connection.appender(name)
         }
         .map_err(query_error)?;
         for chunk in rows.chunks(256) {

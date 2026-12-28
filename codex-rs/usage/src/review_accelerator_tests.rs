@@ -1854,6 +1854,7 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     // Both threads overlap in wall time, with distinct model costs, operation
     // kinds and work assignments. Only thread-1 has a saved checkpoint.
     let tree = UsageFilter::default().for_threads((0..762).map(|id| format!("thread-{id}")));
+    let sparse_tree = UsageFilter::default().for_threads((1..763).map(|id| format!("thread-{id}")));
     let subset = UsageFilter::default().for_threads(["thread-1".into(), "unseen-'β".into()]);
     let all = TimeRange::all();
     let scenarios = match cases {
@@ -1873,6 +1874,7 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         ],
         PageProofCases::ChatTrees => vec![
             (&live, &recent, &subset, crossing, 1, 4),
+            (&live, &recent, &sparse_tree, crossing, 1, 4),
             (&live, &recent, &tree, crossing, 1, 8),
             // A rolling cut selects a published append with no journal.
             // At a historical cut both append files and journal are pruned.
@@ -1887,6 +1889,7 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             (&linked, &recent, &tree, direct_only, 1, 6),
             (&linked, &recent, &tree, response_only, 1, 6),
             (&original, &scoped, &tree, all, 1, 8),
+            (&original, &scoped, &sparse_tree, all, 1, 4),
         ],
     };
     for (original, scoped, filter, range, batches, details) in scenarios {
@@ -2089,6 +2092,14 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             )?)
         };
         assert_eq!(work(&accelerated)?, work(&canonical)?);
+        if filter == &sparse_tree {
+            // Both scopes contain only thread-1 of the two live chats.
+            // Compare the shared table against the literal predicate,
+            // including the sibling's append and later lazy work lookup.
+            let small = prepare_for(&subset, selection(&root, scoped, range, &subset))?;
+            assert_eq!(review, original.review_from_query(range, &subset, &small)?);
+            assert_eq!(work(&accelerated)?, work(&small)?);
+        }
         if range == all && batches == 2 {
             // Simulate maintenance packing the fresh batch one run at a time.
             // Crossing the SQL scan limit must not discard the chat prefix.

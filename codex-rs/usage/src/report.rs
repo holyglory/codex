@@ -49,7 +49,12 @@ impl UsageReader {
     /// Query one exact interval from its indexed operation partitions and token
     /// observation fragments. Timing sums describe overlap, never active time.
     pub fn performance_review(&self, range: TimeRange, filter: &UsageFilter) -> Result<Value> {
-        let query = ReportQuery::new(self, range, filter)?;
+        let query = ReportQuery::open(
+            self,
+            range,
+            filter,
+            crate::report_query::Materialization::StandaloneReview,
+        )?;
         self.review_from_query(range, filter, &query)
     }
 
