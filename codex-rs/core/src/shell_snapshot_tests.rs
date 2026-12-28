@@ -1594,123 +1594,143 @@ async fn snapshot_discovers_and_restores_inherited_credential_aliases() -> Resul
     assert!(!unset_path_snapshot.contains("declare -x PATH="));
     assert!(!unset_path_snapshot.contains("ghp_unset_path_secret"));
 
-    for real in [
-        "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH",
-        "opaque_enterprise_credential",
-        "0123456789abcdef0123456789abcdef01234567",
-    ] {
-        std::fs::write(
-            &startup,
-            format!(
-                "unset GH_HOST\nexport GH_ENTERPRISE_TOKEN='{real}'\nexport AUTH_HEADER=\"Bearer $GH_ENTERPRISE_TOKEN\"\n"
-            ),
-        )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test_case::test_case("ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"; "prefixed")]
+#[test_case::test_case("opaque_enterprise_credential"; "opaque")]
+#[test_case::test_case("0123456789abcdef0123456789abcdef01234567"; "hexadecimal")]
+#[tokio::test]
+async fn snapshot_restores_hostless_enterprise_aliases(real: &'static str) -> Result<()> {
+    let dir = tempdir()?;
+    let startup = dir.path().join("startup.sh");
+    let started_proxy = credential_snapshot_proxy().await?;
+    let network_proxy = started_proxy.proxy();
+    let shell = Shell {
+        shell_type: ShellType::Bash,
+        shell_path: PathBuf::from("/bin/bash"),
+    };
+    let trusted_startup = ("BASH_ENV".to_string(), startup.display().to_string());
+    let inherited_credential_broker = SnapshotCredentialBroker {
+        network_proxy: network_proxy.clone(),
+        shell_environment_policy: ShellEnvironmentPolicy {
+            r#set: HashMap::from([trusted_startup]),
+            ..ShellEnvironmentPolicy::default()
+        },
+        allow_login_shell: false,
+    };
+    std::fs::write(
+        &startup,
+        format!(
+            "unset GH_HOST\nexport GH_ENTERPRISE_TOKEN='{real}'\nexport AUTH_HEADER=\"Bearer $GH_ENTERPRISE_TOKEN\"\n"
+        ),
+    )?;
+    let (snapshot, credentials) = capture_snapshot(
+        &shell,
+        &dir.path().abs(),
+        &inherited_credential_broker.shell_environment_policy,
+        Some(&inherited_credential_broker),
+        /*sandbox*/ None,
+    )
+    .await?;
+    assert!(!snapshot.contains(real));
+    let snapshot_file = ShellSnapshotFile {
+        shell_environment_policy: ShellEnvironmentPolicy::default(),
+        path: dir.path().join("hostless-snapshot.sh").abs(),
+        credentials,
+    };
+    let policy = &inherited_credential_broker.shell_environment_policy;
+    let mut restored = HashMap::new();
+    let context = snapshot_file.restore_credentials(&mut restored, policy);
+    restored = context
+        .prepare_child_environment(&network_proxy, restored, /*environment_id*/ None)?
+        .env;
+    snapshot_file.restore_fail_open_aliases(&mut restored, /*environment_id*/ None);
+    assert_eq!(
+        restored.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
+        Some(real)
+    );
+
+    let mut excluded = policy.clone();
+    excluded
+        .exclude
+        .push(EnvironmentVariablePattern::new_case_insensitive(
+            "GH_ENTERPRISE_TOKEN",
+        ));
+    let mut filtered = HashMap::new();
+    let _ = snapshot_file.restore_credentials(&mut filtered, &excluded);
+    assert!(!filtered.contains_key("GH_ENTERPRISE_TOKEN"));
+
+    let mut overridden = policy.clone();
+    overridden
+        .r#set
+        .insert("GH_ENTERPRISE_TOKEN".to_string(), String::new());
+    let mut empty = overridden.r#set.clone();
+    let _ = snapshot_file.restore_credentials(&mut empty, &overridden);
+    assert_eq!(
+        empty.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
+        Some("")
+    );
+
+    let policies = if real.starts_with("ghp_") {
+        vec![excluded, overridden]
+    } else {
+        vec![policy.clone(), excluded, overridden]
+    };
+    for policy in policies {
+        let broker = SnapshotCredentialBroker {
+            network_proxy: network_proxy.clone(),
+            shell_environment_policy: policy.clone(),
+            allow_login_shell: false,
+        };
         let (snapshot, credentials) = capture_snapshot(
             &shell,
             &dir.path().abs(),
-            &inherited_credential_broker.shell_environment_policy,
-            Some(&inherited_credential_broker),
+            &broker.shell_environment_policy,
+            Some(&broker),
             /*sandbox*/ None,
         )
         .await?;
         assert!(!snapshot.contains(real));
         let snapshot_file = ShellSnapshotFile {
             shell_environment_policy: ShellEnvironmentPolicy::default(),
-            path: dir.path().join("hostless-snapshot.sh").abs(),
+            path: dir.path().join("hostless-alias-snapshot.sh").abs(),
             credentials,
         };
-        let policy = &inherited_credential_broker.shell_environment_policy;
-        let mut restored = HashMap::new();
-        let context = snapshot_file.restore_credentials(&mut restored, policy);
-        restored = context
-            .prepare_child_environment(&network_proxy, restored, /*environment_id*/ None)?
+        std::fs::write(&snapshot_file.path, snapshot)?;
+        let mut env = HashMap::from([("AUTH_HEADER".to_string(), format!("Bearer {real}"))]);
+        let context = snapshot_file.restore_credentials(&mut env, &policy);
+        env = context
+            .prepare_child_environment(&network_proxy, env, /*environment_id*/ None)?
             .env;
-        snapshot_file.restore_fail_open_aliases(&mut restored, /*environment_id*/ None);
-        assert_eq!(
-            restored.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
-            Some(real)
-        );
-
-        let mut excluded = policy.clone();
-        excluded
-            .exclude
-            .push(EnvironmentVariablePattern::new_case_insensitive(
-                "GH_ENTERPRISE_TOKEN",
-            ));
-        let mut filtered = HashMap::new();
-        let _ = snapshot_file.restore_credentials(&mut filtered, &excluded);
-        assert!(!filtered.contains_key("GH_ENTERPRISE_TOKEN"));
-
-        let mut overridden = policy.clone();
-        overridden
-            .r#set
-            .insert("GH_ENTERPRISE_TOKEN".to_string(), String::new());
-        let mut empty = overridden.r#set.clone();
-        let _ = snapshot_file.restore_credentials(&mut empty, &overridden);
-        assert_eq!(
-            empty.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
-            Some("")
-        );
-
-        let policies = if real.starts_with("ghp_") {
-            vec![excluded, overridden]
-        } else {
-            vec![policy.clone(), excluded, overridden]
-        };
-        for policy in policies {
-            let broker = SnapshotCredentialBroker {
-                network_proxy: network_proxy.clone(),
-                shell_environment_policy: policy.clone(),
-                allow_login_shell: false,
+        snapshot_file.restore_fail_open_aliases(&mut env, /*environment_id*/ None);
+        let replayed = Command::new("/bin/bash")
+            .args([
+                "-c",
+                ". \"$1\"; printf '%s' \"${AUTH_HEADER-}\"",
+                "snapshot",
+            ])
+            .arg(snapshot_file.path.as_path())
+            .env_clear()
+            .envs(env)
+            .output()?;
+        assert!(replayed.status.success());
+        let expected =
+            if policy.exclude.is_empty() && !policy.r#set.contains_key("GH_ENTERPRISE_TOKEN") {
+                format!("Bearer {real}")
+            } else {
+                String::new()
             };
-            let (snapshot, credentials) = capture_snapshot(
-                &shell,
-                &dir.path().abs(),
-                &broker.shell_environment_policy,
-                Some(&broker),
-                /*sandbox*/ None,
-            )
-            .await?;
-            assert!(!snapshot.contains(real));
-            let snapshot_file = ShellSnapshotFile {
-                shell_environment_policy: ShellEnvironmentPolicy::default(),
-                path: dir.path().join("hostless-alias-snapshot.sh").abs(),
-                credentials,
-            };
-            std::fs::write(&snapshot_file.path, snapshot)?;
-            let mut env = HashMap::from([("AUTH_HEADER".to_string(), format!("Bearer {real}"))]);
-            let context = snapshot_file.restore_credentials(&mut env, &policy);
-            env = context
-                .prepare_child_environment(&network_proxy, env, /*environment_id*/ None)?
-                .env;
-            snapshot_file.restore_fail_open_aliases(&mut env, /*environment_id*/ None);
-            let replayed = Command::new("/bin/bash")
-                .args([
-                    "-c",
-                    ". \"$1\"; printf '%s' \"${AUTH_HEADER-}\"",
-                    "snapshot",
-                ])
-                .arg(snapshot_file.path.as_path())
-                .env_clear()
-                .envs(env)
-                .output()?;
-            assert!(replayed.status.success());
-            let expected =
-                if policy.exclude.is_empty() && !policy.r#set.contains_key("GH_ENTERPRISE_TOKEN") {
-                    format!("Bearer {real}")
-                } else {
-                    String::new()
-                };
-            assert_eq!(String::from_utf8(replayed.stdout)?, expected);
-        }
-
-        restored.insert("GH_HOST".to_string(), "github.later.example".to_string());
-        network_proxy.apply_to_env(&mut restored).unwrap();
-        assert_ne!(
-            restored.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
-            Some(real)
-        );
+        assert_eq!(String::from_utf8(replayed.stdout)?, expected);
     }
+
+    restored.insert("GH_HOST".to_string(), "github.later.example".to_string());
+    network_proxy.apply_to_env(&mut restored).unwrap();
+    assert_ne!(
+        restored.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
+        Some(real)
+    );
 
     Ok(())
 }
