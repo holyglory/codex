@@ -102,7 +102,14 @@ struct Statistics {
 }
 
 impl Statistics {
-    fn group(&mut self, dimensions: [Option<&str>; 11], bytes: &mut usize) -> Option<u32> {
+    fn group<S: std::ops::Deref<Target = str> + Into<Box<str>>>(
+        &mut self,
+        labels: [Option<S>; 11],
+        bytes: &mut usize,
+    ) -> Option<u32> {
+        // A restored group already owns each label. Fresh observations
+        // continue to allocate only after a miss.
+        let dimensions = labels.each_ref().map(Option::as_deref);
         let matches =
             |group: &Group| group.dimensions.each_ref().map(Option::as_deref) == dimensions;
         // Timeline spans are adjacent within a group. Avoid rehashing
@@ -129,7 +136,7 @@ impl Statistics {
         }
         self.recent = self.groups.len() as u32;
         self.groups.push(Group {
-            dimensions: dimensions.map(|value| value.map(Box::from)),
+            dimensions: labels.map(|value| value.map(Into::into)),
             counts: [0; 8],
         });
         bucket.push(self.recent);

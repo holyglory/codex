@@ -156,11 +156,12 @@ impl Operations {
         self.response_ids.save(out)
     }
 
-    pub(in crate::report_query) fn restore_prefix(
+    pub(in crate::report_query) fn restore_prefix<'a, T: Send>(
         db: &Connection,
         range: TimeRange,
-        input: &mut &[u8],
-    ) -> Result<Self> {
+        input: &mut &'a [u8],
+        remaining: impl FnOnce(&mut &'a [u8]) -> Result<T> + Send,
+    ) -> Result<(Self, T)> {
         if input.len() > checkpoint::MAX_BYTES {
             return Err(invalid("oversized chat operation prefix"));
         }
@@ -177,9 +178,7 @@ impl Operations {
             return Err(invalid("invalid chat prefix counters"));
         }
         operations.metrics = metrics;
-        // Locate both ID sections without decoding the group JSON yet.
-        // Only the operation index needs the extra reader. The caller can
-        // validate every group and numeric link independently of its names.
+        // Locate both ID dictionaries without decoding the group JSON yet.
         let mut statistics = *input;
         for _ in 0..groups {
             take(input)?;
@@ -193,8 +192,16 @@ impl Operations {
         {
             return Err(invalid("invalid chat prefix dictionaries"));
         }
-        let (operation_ids, first_missing) = Ids::restore_pair(
-            input,
+        // Each dictionary has one text and one offset section. Bound the
+        // ID reader to those bytes so a second reader can validate spans
+        // and totals without waiting for the cold index build.
+        let names = *input;
+        for _ in 0..4 {
+            take(input)?;
+        }
+        let mut names = &names[..names.len() - input.len()];
+        let mut restore = || Ids::restore_pair(
+            &mut names,
             direct.len(),
             responses.len(),
             |response_ids, operation_bytes| {
@@ -208,7 +215,16 @@ impl Operations {
                 operations.response_ids = response_ids;
                 operations.restore_links(direct, responses, &mut remaining, bytes)
             },
-        )?;
+        );
+        let ((operation_ids, first_missing), tail) =
+            if direct.len() >= super::ids::PARALLEL_IDS {
+                crate::read_cancel::parallel_read(restore, || remaining(input))?
+            } else {
+                (restore()?, remaining(input)?)
+            };
+        if !names.is_empty() {
+            return Err(invalid("incomplete chat prefix ID read"));
+        }
         for id in 0..operations.corrections.len() as u32 {
             if id.is_multiple_of(4096) {
                 check()?;
@@ -238,7 +254,7 @@ impl Operations {
             return Err(invalid("inconsistent chat prefix counters"));
         }
         check()?;
-        Ok(operations)
+        Ok((operations, tail))
     }
 
     fn restore_groups(
@@ -250,19 +266,21 @@ impl Operations {
         // Keep the remaining count and model flag together. Repeated
         // operations need neither the group labels nor the full ID strings.
         let mut remaining = Vec::with_capacity(groups);
+        self.statistics.groups.reserve(groups);
+        self.statistics.buckets.reserve(groups);
         for index in 0..groups {
             check()?;
             let group: Group = take_json(input)?;
-            let dimensions = group.dimensions.each_ref().map(Option::as_deref);
+            let model = group.dimensions[3].as_deref() == Some("model_request");
             let counts = group.counts;
             if counts[0] == 0
                 || counts[0] > observed as u64
                 || counts[2..].iter().any(|&count| count > counts[0])
-                || self.statistics.group(dimensions, &mut self.bytes) != Some(index as u32)
+                || self.statistics.group(group.dimensions, &mut self.bytes) != Some(index as u32)
             {
                 return Err(invalid("invalid chat prefix statistics"));
             }
-            remaining.push((counts[0], dimensions[3] == Some("model_request")));
+            remaining.push((counts[0], model));
             self.statistics.groups[index].counts = counts;
         }
         Ok(remaining)

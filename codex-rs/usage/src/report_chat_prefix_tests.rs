@@ -143,7 +143,7 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
     .map_err(query_error)?;
     let restore = || {
         let mut input = saved.as_slice();
-        let ops = Operations::restore_prefix(&db, range, &mut input)?;
+        let (ops, ()) = Operations::restore_prefix(&db, range, &mut input, |_| Ok(()))?;
         assert!(input.is_empty());
         Ok::<_, crate::StorageError>(ops)
     };
@@ -238,9 +238,18 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
         .rposition(|name| name == last.as_bytes())
         .unwrap();
     duplicate[offset + last.len() - 1] -= 1;
-    assert!(Operations::restore_prefix(&db, range, &mut duplicate.as_slice()).is_err());
+    assert!(Operations::restore_prefix(&db, range, &mut duplicate.as_slice(), |_| Ok(())).is_err());
     assert_eq!(restore()?.bytes, prefix.bytes);
-    assert!(Operations::restore_prefix(&db, range, &mut &saved[..saved.len() - 1]).is_err());
+    assert!(Operations::restore_prefix(&db, range, &mut &saved[..saved.len() - 1], |_| Ok(())).is_err());
+    // The independently decoded tail begins exactly after both dictionaries.
+    // A valid (even cached) name index cannot hide a truncated tail.
+    let mut joined = saved.clone();
+    put(&mut joined, b"intervals")?;
+    let mut input = joined.as_slice();
+    let (_, tail) = Operations::restore_prefix(&db, range, &mut input, take)?;
+    assert_eq!((tail, input), (&b"intervals"[..], &b""[..]));
+    joined.pop();
+    assert!(Operations::restore_prefix(&db, range, &mut joined.as_slice(), take).is_err());
     db.execute_batch(
         "UPDATE selected_classifications SET source_sequence=3 WHERE operation_id='direct'",
     )

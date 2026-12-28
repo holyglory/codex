@@ -30,7 +30,7 @@ const REGION_SLOTS: usize = 1 << 14;
 const MAX_REGIONS: usize = 64;
 const BUFFER_SLOTS: usize = 8192;
 // Below this point a worker is unlikely to amortize its startup cost.
-const PARALLEL_IDS: usize = 1 << 16;
+pub(super) const PARALLEL_IDS: usize = 1 << 16;
 
 enum Staging {
     Single,

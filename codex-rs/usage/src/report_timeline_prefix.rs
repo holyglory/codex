@@ -428,9 +428,13 @@ fn decode_prefix(
     if retries.len() > 17 || !bounds.accepts(range, excluded) {
         return Ok(None);
     }
-    let operations = Operations::restore_prefix(db, range, &mut input)?;
-    let intervals = IntervalAccumulator::restore_prefix(range, &mut input)?;
-    let totals = Totals::restore_prefix(&mut input, thread)?;
+    let (operations, (intervals, totals)) = Operations::restore_prefix(db, range, &mut input, |tail| {
+        ReportProfile::preparation().stage("prefix_intervals_and_totals", || {
+            let intervals = IntervalAccumulator::restore_prefix(range, tail)?;
+            let totals = Totals::restore_prefix(tail, thread)?;
+            Ok((intervals, totals))
+        })
+    })?;
     if !input.is_empty() {
         return Err(invalid("trailing data in review checkpoint"));
     }
