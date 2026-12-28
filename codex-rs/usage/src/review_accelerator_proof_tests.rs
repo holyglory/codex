@@ -214,7 +214,10 @@ fn consecutive_probes_recheck_each_file_and_search_new_keys_in_verified_bytes() 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     assert!(!cache.lock().unwrap().claim_hints());
     assert_eq!(reads.swap(/*val*/ 0, Ordering::Relaxed), 2);
-    assert_eq!(lookup(&[a - 1, b], &mut confirm), Some(vec![(0, b), (1, b)]));
+    assert_eq!(
+        lookup(&[a - 1, b], &mut confirm),
+        Some(vec![(0, b), (1, b)])
+    );
     assert_eq!(reads.swap(/*val*/ 0, Ordering::Relaxed), 0);
     // Both files lack the short final page. The previously checked full
     // pages still have to reject absent keys in this different query.

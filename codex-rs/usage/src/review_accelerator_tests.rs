@@ -1977,28 +1977,26 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         ],
     };
     for (original, scoped, filter, range, batches, details) in scenarios {
-        let prepare_reader = |reader: &UsageReader,
-                              filter: &UsageFilter,
-                              scoped: &Descriptor,
-                              clustered| {
-            let connection = crate::duckdb_connection::open_read_in_memory(
-                crate::duckdb_connection::ReadBudget::Report,
-            )
-            .map_err(crate::review_storage::query_error)?;
-            crate::report_query::ReportQuery::from_sources(
-                reader,
-                range,
-                filter,
-                connection,
-                crate::report_query::Materialization::Foreground,
-                /*background_cancellation*/ None,
-                crate::report_sources::Sources {
-                    descriptor: Some(std::sync::Arc::new(scoped.clone())),
-                    clustered,
-                    ..Default::default()
-                },
-            )
-        };
+        let prepare_reader =
+            |reader: &UsageReader, filter: &UsageFilter, scoped: &Descriptor, clustered| {
+                let connection = crate::duckdb_connection::open_read_in_memory(
+                    crate::duckdb_connection::ReadBudget::Report,
+                )
+                .map_err(crate::review_storage::query_error)?;
+                crate::report_query::ReportQuery::from_sources(
+                    reader,
+                    range,
+                    filter,
+                    connection,
+                    crate::report_query::Materialization::Foreground,
+                    /*background_cancellation*/ None,
+                    crate::report_sources::Sources {
+                        descriptor: Some(std::sync::Arc::new(scoped.clone())),
+                        clustered,
+                        ..Default::default()
+                    },
+                )
+            };
         let prepare_for =
             |filter: &UsageFilter, clustered| prepare_reader(original, filter, scoped, clustered);
         let prepare = |clustered| prepare_for(filter, clustered);

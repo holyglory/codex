@@ -251,7 +251,9 @@ impl Selection {
                             let live = sources
                                 .iter()
                                 .filter_map(|name| {
-                                    inventory.get_key_value(name.as_str()).map(|(&file, _)| file)
+                                    inventory
+                                        .get_key_value(name.as_str())
+                                        .map(|(&file, _)| file)
                                 })
                                 .collect::<Vec<_>>();
                             (proof, pin, live)

@@ -84,7 +84,9 @@ pub(super) fn packed(
             .values()
             .any(|first| !candidates.contains(&((first - 1) / REVIEW_PARTITION_SIZE)))
     {
-        resolve_operations(root, descriptor, &ids, /*parquet_fallback*/ None, check)?
+        resolve_operations(
+            root, descriptor, &ids, /*parquet_fallback*/ None, check,
+        )?
     } else {
         OperationLookup::from_addresses(&partitions, addresses)
     };
