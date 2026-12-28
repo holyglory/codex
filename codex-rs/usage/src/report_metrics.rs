@@ -1,5 +1,6 @@
 //! Bounded context, cost, and interval metrics used by performance reports.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use duckdb::Connection;
 use serde::Deserialize;
@@ -179,10 +180,14 @@ pub(crate) fn context_metrics(query: &ReportQuery) -> Result<Value> {
     Ok(totals.value())
 }
 
+/// A selection can feed both the report and a subsequent outcome query.
+/// Keep its checked, immutable totals typed until a consumer needs JSON.
+pub(crate) type CostGroups = Arc<BTreeMap<String, CostTotals>>;
+
 pub(crate) fn grouped_costs(
     connection: &Connection,
     rows: &str,
-) -> Result<BTreeMap<String, Value>> {
+) -> Result<CostGroups> {
     #[derive(Deserialize)]
     struct Group {
         cost_group: String,
@@ -194,10 +199,10 @@ pub(crate) fn grouped_costs(
         &sql::cost_query(rows),
         /*max_rows*/ 262_144,
     )?;
-    Ok(groups
+    Ok(Arc::new(groups
         .into_iter()
-        .map(|group| (group.cost_group, group.cost.value()))
-        .collect())
+        .map(|group| (group.cost_group, group.cost))
+        .collect()))
 }
 
 pub(crate) fn empty_cost() -> Value {
@@ -245,10 +250,10 @@ impl ContextTotals {
     }
 }
 
-#[derive(Default, Deserialize)]
-struct CostTotals {
+#[derive(Debug, Default, Deserialize, PartialEq)]
+pub(crate) struct CostTotals {
     uncached_input_tokens: i64,
-    unknown_token_observations: u64,
+    pub(crate) unknown_token_observations: u64,
     unknown_tokens: u64,
     unknown_writes: u64,
     observations: u64,
@@ -275,13 +280,13 @@ struct CostTotals {
     cache_write_cost: u64,
     output_cost: u64,
     reasoning_cost: u64,
-    provider_total_tokens: u64,
+    pub(crate) provider_total_tokens: u64,
     priced_observations: u64,
     rate_card_refs: Vec<String>,
 }
 
 impl CostTotals {
-    fn value(&self) -> Value {
+    pub(crate) fn value(&self) -> Value {
         let has_estimate = self.priced_observations > 0;
         // A provider total does not supply the component prices required by
         // consumers for complete cost coverage. Preserve the known estimate,

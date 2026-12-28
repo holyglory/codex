@@ -84,7 +84,7 @@ fn restored_facets_extend_existing_work_preserving_costs_and_unknowns() -> Resul
     let expected = fresh.finish(Vec::new())?;
     let actual = restored.finish(Vec::new())?;
     assert_eq!(
-        actual.costs["totals"]["rateCardRefs"],
+        actual.costs["totals"].value()["rateCardRefs"],
         json!(["rateCard@rateCardVersion"])
     );
     let work = actual.bound_work_effort()?;

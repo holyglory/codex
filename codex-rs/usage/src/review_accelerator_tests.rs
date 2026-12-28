@@ -534,10 +534,12 @@ fn typed_measurements_match_canonical_rates_context_and_late_deltas() -> Result<
                      CASE WHEN cache_write_input_tokens=1 THEN 'unattributed'
                           ELSE 'group:["project","stream","outcome"]' END AS bucket
                      FROM report_slice.token_metrics"#;
-        assert_eq!(
-            costs.finish()?,
-            crate::report_metrics::grouped_costs(&query.connection, sql)?
-        );
+        let packed = costs.finish()?;
+        let grouped = crate::report_metrics::grouped_costs(&query.connection, sql)?;
+        assert_eq!(packed, grouped);
+        for (key, total) in packed.iter() {
+            assert_eq!(total.value(), grouped[key].value());
+        }
         assert_eq!(reader.review_from_query(range, &filter, &query)?, expected);
     }
     // Corrections may create new measurements or leave an estimate intact.

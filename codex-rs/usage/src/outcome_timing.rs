@@ -1,5 +1,6 @@
 //! Execution unions for explicit work sets. Delivery duration is not inferred.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -30,7 +31,7 @@ pub struct OutcomeTimingContext {
 pub struct OutcomeTimings {
     groups: BTreeMap<String, IntervalMetrics>,
     pub(crate) facets: BTreeMap<String, IntervalMetrics>,
-    breakdown: OutcomeBreakdown,
+    breakdown: Arc<OutcomeBreakdown>,
 }
 
 /// Immutable assignment scope shared by execution timing and token effort.
@@ -210,7 +211,7 @@ pub(crate) fn from_query(
     let costs = |connection: &duckdb::Connection| {
         crate::report::ReportProfile::preparation().stage("outcome_costs", || {
             if default_scope && let Some(facets) = packed {
-                return Ok(facets.costs.clone());
+                return Ok(Arc::clone(&facets.costs));
             }
             crate::report_metrics::grouped_costs(connection, &rows)
         })
@@ -232,7 +233,7 @@ pub(crate) fn from_query(
     let timings = OutcomeTimings {
         groups: intervals.outcomes,
         facets: intervals.facets,
-        breakdown: OutcomeBreakdown::from_costs(costs, intervals.activities)?,
+        breakdown: Arc::new(OutcomeBreakdown::from_costs(&costs, intervals.activities)?),
     };
     // Keep one small successful result. Scoped or exceptional requests never
     // read or replace it, and a new prepared query always starts empty.

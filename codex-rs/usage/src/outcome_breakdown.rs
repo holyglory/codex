@@ -5,6 +5,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::Result;
+use crate::report_metrics::CostTotals;
 use crate::report_query::ReportQuery;
 use crate::review_state::invalid;
 
@@ -41,19 +42,17 @@ impl OutcomeBreakdown {
     }
 
     pub(super) fn from_costs(
-        costs: BTreeMap<String, Value>,
+        costs: &BTreeMap<String, CostTotals>,
         operation_activities: BTreeMap<String, Vec<String>>,
     ) -> Result<Self> {
         let mut breakdown = Self::default();
         for (group, cost) in costs {
             if let Some(key) = group.strip_prefix("membership:") {
+                // Memberships supply only the per-outcome activity token
+                // counts. The separate cost groups retain full provenance.
                 let [bucket, activity]: [String; 2] = serde_json::from_str(key)?;
-                let measured = cost["providerTotalTokens"]
-                    .as_u64()
-                    .ok_or_else(|| invalid("missing activity tokens"))?;
-                let unknown = cost["unknownTokenObservations"]
-                    .as_u64()
-                    .ok_or_else(|| invalid("missing activity coverage"))?;
+                let measured = cost.provider_total_tokens;
+                let unknown = cost.unknown_token_observations;
                 for key in memberships(&bucket) {
                     let target = breakdown
                         .groups
@@ -74,11 +73,11 @@ impl OutcomeBreakdown {
                 }
             } else if let Some(key) = group.strip_prefix("activity:") {
                 let [phase, activity]: [String; 2] = serde_json::from_str(key)?;
-                breakdown
-                    .activity_costs
-                    .push(json!({"phase":phase,"activity":activity,"cost":cost}));
+                let mut row = json!({"phase":phase,"activity":activity});
+                row["cost"] = cost.value();
+                breakdown.activity_costs.push(row);
             } else {
-                breakdown.groups.entry(group).or_default().cost = Some(cost);
+                breakdown.groups.entry(group.clone()).or_default().cost = Some(cost.value());
             }
         }
         // A tool or wait may have no token record. Use all captured operations,

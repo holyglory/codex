@@ -8,6 +8,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeSet;
 
+use super::CostGroups;
 use super::CostTotals;
 use crate::Result;
 use crate::cost_rollup::IDENTITY;
@@ -266,7 +267,7 @@ impl Costs {
     // Group already priced rows by immutable rate identity. Prefixes use
     // DuckDB's struct field order for ORDER BY to_json(provenance); every
     // identity is unique inside a group so charges never break a tie.
-    pub(crate) fn finish(self) -> Result<BTreeMap<String, Value>> {
+    pub(crate) fn finish(self) -> Result<CostGroups> {
         let mut groups =
             BTreeMap::<String, BTreeMap<[Option<&str>; IDENTITY.len()], Subtotal>>::new();
         let mut bytes = MAX_TEXT;
@@ -403,8 +404,8 @@ impl Costs {
                 .observations
                 .checked_sub(total.estimated_unknown)
                 .ok_or_else(|| invalid("invalid priced chat coverage"))?;
-            costs.insert(key, total.value());
+            costs.insert(key, total);
         }
-        Ok(costs)
+        Ok(std::sync::Arc::new(costs))
     }
 }

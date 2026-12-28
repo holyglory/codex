@@ -122,7 +122,7 @@ pub(crate) struct Facets {
     pub(crate) gaps: Vec<Value>,
     pub(crate) activities: Vec<Value>,
     pub(crate) hours: Option<Vec<Value>>,
-    pub(crate) costs: BTreeMap<String, Value>,
+    pub(crate) costs: crate::report_metrics::CostGroups,
 }
 
 fn add(destination: &mut u64, value: u64) -> Result<()> {
