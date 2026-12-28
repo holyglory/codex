@@ -17,7 +17,9 @@ async fn weekly_samples_survive_boundary_jitter_and_keep_real_gaps() -> io::Resu
     let mut started = BASE + 59;
     let early = QuotaSample::observed(started);
     let mut ready = BASE + 63;
-    health.record_weekly(&account, started, /*used_percent*/ 10.0, /*resets_at*/ None)?;
+    health.record_weekly(
+        &account, started, /*used_percent*/ 10.0, /*resets_at*/ None,
+    )?;
 
     // At the first :20 tick only the profile that replied at :59 needs a
     // reading. The peer that replied at :03 already covered that minute.
@@ -31,7 +33,12 @@ async fn weekly_samples_survive_boundary_jitter_and_keep_real_gaps() -> io::Resu
         assert_eq!(late.covers(started.div_euclid(60)), minute == 1);
         ready = started + latency.unwrap_or(10);
         if latency.is_some() {
-            health.record_weekly(&account, ready, 10.0 + minute as f64, /*resets_at*/ None)?;
+            health.record_weekly(
+                &account,
+                ready,
+                10.0 + minute as f64,
+                /*resets_at*/ None,
+            )?;
         }
     }
     // A backwards UTC correction cannot leave a stale success blocking future reads.
