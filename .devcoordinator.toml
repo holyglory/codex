@@ -963,6 +963,26 @@ tier = "release"
 timeout_seconds = 1050
 command = ["python3", "scripts/verify_paginated_usage_reviews.py"]
 
+[test.large-chat-concurrent]
+timeout_seconds = 1100
+[test.large-chat-concurrent.env]
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.large-chat-concurrent.check]]
+name = "concurrent-candidate-reviews"
+tier = "release"
+timeout_seconds = 1050
+command = ["python3", "scripts/verify_concurrent_usage_reviews.py", "--candidate", "codex-rs/target/stable180-0-m3-native"]
+
+[test.large-chat-concurrent-live]
+timeout_seconds = 1100
+[test.large-chat-concurrent-live.env]
+PYTHONDONTWRITEBYTECODE = "1"
+[[test.large-chat-concurrent-live.check]]
+name = "concurrent-installed-reviews"
+tier = "release"
+timeout_seconds = 1050
+command = ["python3", "scripts/verify_concurrent_usage_reviews.py"]
+
 [test.large-chat-live]
 timeout_seconds = 1800
 [test.large-chat-live.env]

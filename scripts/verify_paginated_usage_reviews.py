@@ -203,6 +203,23 @@ def validate(pages, begin, finish, descendants):
     return operations
 
 
+def exchange(worker, request, start, max_bytes):
+    payload = json.dumps(request).encode()
+    remaining = start + 60_000_000_000 - time.perf_counter_ns()
+    require(remaining > 0, "review exceeded one minute")
+    worker.stdin.write(struct.pack(">QI", remaining, len(payload)) + payload)
+    worker.stdin.flush()
+    header = worker.stdout.read(4)
+    require(len(header) == 4, "worker exited")
+    (size,) = struct.unpack(">I", header)
+    require(0 < size <= max_bytes, "unexpected frame length")
+    response = worker.stdout.read(size)
+    require(len(response) == size, "short frame")
+    page = json.loads(response).get("Ok")
+    require(page is not None, "review unavailable")
+    return page
+
+
 def read_review(worker, home, current, thread, begin, finish, descendants, start):
     query = {
         "action": "performance_review",
@@ -216,19 +233,7 @@ def read_review(worker, home, current, thread, begin, finish, descendants, start
     request.extend([current, PAGE_BYTES, query])
     pages, cursors = [], set()
     while True:
-        payload = json.dumps(request).encode()
-        remaining = start + 60_000_000_000 - time.perf_counter_ns()
-        require(remaining > 0, "review exceeded one minute")
-        worker.stdin.write(struct.pack(">QI", remaining, len(payload)) + payload)
-        worker.stdin.flush()
-        header = worker.stdout.read(4)
-        require(len(header) == 4, "worker exited")
-        (size,) = struct.unpack(">I", header)
-        require(0 < size <= PAGE_BYTES + len(b'{"Ok":}'), "unexpected frame length")
-        response = worker.stdout.read(size)
-        require(len(response) == size, "short frame")
-        page = json.loads(response).get("Ok")
-        require(page is not None, "review unavailable")
+        page = exchange(worker, request, start, PAGE_BYTES + len(b'{"Ok":}'))
         if not pages:
             first = (time.perf_counter_ns() - start) / 1e6
         pages.append(page)
