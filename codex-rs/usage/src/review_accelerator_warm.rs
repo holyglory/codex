@@ -22,6 +22,7 @@ use rustix::fs::fadvise;
 use super::Index;
 use super::Run;
 use super::blocks;
+use super::proof::Ids;
 use super::proof::Proof;
 use crate::UsageTotals;
 use crate::review_state::invalid;
@@ -279,7 +280,7 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<'_, F> {
         if let Some(run) = prefix {
             self.filters(root, [run], super::prefix::MAX_BYTES);
         }
-        self.filters(root, records, CHAT_RECORD_BUDGET);
+        self.record_filters(root, records, CHAT_RECORD_BUDGET);
     }
 
     fn shared_filters<'a>(
@@ -288,11 +289,19 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<'_, F> {
         records: impl IntoIterator<Item = &'a Run>,
         operations: impl IntoIterator<Item = &'a Run>,
     ) {
-        // A single full record filter can consume its entire allowance.
-        // Keep shared operation proofs ahead of individual chat payloads
-        // without reducing the record allowance or increasing the total.
-        self.filters(root, records, FILTER_BUDGET);
+        // Record parts share one allowance. Keep operation proofs ahead
+        // of individual chat payloads even when that allowance is spent.
+        self.record_filters(root, records, FILTER_BUDGET);
         self.filters(root, operations, CHAT_OPERATION_BUDGET);
+    }
+
+    fn record_filters<'a>(&mut self, root: &Path, runs: impl IntoIterator<Item = &'a Run>, budget: u64) {
+        // Only a low-word hit needs the corresponding high page.
+        self.advise(
+            root,
+            runs.into_iter().map(|run| (run, 0..Ids::Record.column_bytes(run))),
+            budget,
+        );
     }
 
     fn filters<'a>(&mut self, root: &Path, runs: impl IntoIterator<Item = &'a Run>, budget: u64) {

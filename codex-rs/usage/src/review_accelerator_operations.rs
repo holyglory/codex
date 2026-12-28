@@ -12,8 +12,8 @@ use super::Selection;
 use super::blocks::read_markers;
 use super::prefix::ChatPrefix;
 use super::prefix::key;
+use super::proof::Ids;
 use super::proof::KeyRows;
-use super::proof::PART_ROWS;
 use super::proof::Proof;
 use super::proof::SCAN_BUDGET;
 use super::proof::read_tail;
@@ -37,7 +37,7 @@ const MAX_TAIL_KEYS: usize = 4 * REVIEW_PARTITION_SIZE as usize;
 
 impl Proof {
     pub(super) fn addresses(&self, root: &Path) -> Option<(Pin, Vec<String>)> {
-        if self.filter.source_count > GROUP || !self.valid() {
+        if self.filter.source_count > GROUP || !self.valid(Ids::Operation) {
             return None;
         }
         self.filter.pin_sources(root)
@@ -76,11 +76,11 @@ impl Proof {
         let [proof]: [Self; 1] = Self::build_keys(
             writer,
             keys,
-            "operation_id",
+            Ids::Operation,
             i64::MIN,
             i64::MAX,
             deadline,
-            PART_ROWS,
+            Ids::Operation.part_rows(),
         )?
         .try_into()
         .ok()?;
@@ -328,7 +328,7 @@ impl OperationFilter<'_> {
                 }
             }
             hashes.dedup();
-            Ok(Proof::probe(self.root, proofs, &hashes, |_| None))
+            Ok(Proof::probe(self.root, Ids::Operation, proofs, &hashes, |_| None))
         });
         matches!(result, Ok(Some(())))
     }
@@ -343,7 +343,7 @@ impl OperationFilter<'_> {
         let proofs = self.groups.iter().map(|(proof, _pin)| *proof);
         let profile = ReportProfile::preparation();
         let result = profile.stage("operation_id_proof", || {
-            Ok(Proof::probe(self.root, proofs, &hashes, |hash| {
+            Ok(Proof::probe(self.root, Ids::Operation, proofs, &hashes, |hash| {
                 possible.insert(hash);
                 Some(())
             }))

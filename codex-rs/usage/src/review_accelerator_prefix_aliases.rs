@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+use super::super::proof::Ids;
 use super::super::proof::Proof;
 use super::ChatPrefix;
 use super::MAX_CHATS;
@@ -106,7 +107,7 @@ impl Batch {
                 continue;
             };
             if Instant::now() >= deadline
-                || Proof::probe(root, [proof], &self.hashes, |_| None).is_none()
+                || Proof::probe(root, Ids::Operation, [proof], &self.hashes, |_| None).is_none()
                 || proof.filter.pin(root).is_none()
             {
                 continue;

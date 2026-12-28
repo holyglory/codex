@@ -8,7 +8,6 @@ use super::super::KeyRows;
 use super::super::MAX_APPEND_ROWS;
 use super::super::MAX_ID_BYTES;
 use super::super::PAGE_ROWS;
-use super::super::PART_ROWS;
 use super::super::RecordProof;
 use super::super::SMALL_FILE_BYTES;
 use super::super::read_tail;
@@ -43,6 +42,10 @@ fn filter(full_pages: usize) -> (Vec<Page>, Vec<u8>) {
     (pages, bytes)
 }
 
+fn compact<'a>(file: &'a str, low: &'a [Page], bytes: u64) -> Columns<'a> {
+    Columns { file, low, bytes, high: None }
+}
+
 fn collect(
     pages: &[Page],
     size: u64,
@@ -55,7 +58,7 @@ fn collect(
         cache: &cache,
         ranges: Vec::new(),
     };
-    plan.add("proof", pages, size, queries, || Some(()), |_| None)?;
+    plan.add(compact("proof", pages, size), queries, || Some(()), |_| None)?;
     let mut hits = Vec::new();
     let reads = Mutex::new(reads);
     let result = plan.run(
@@ -169,9 +172,7 @@ fn consecutive_probes_recheck_each_file_and_search_new_keys_in_verified_bytes() 
         };
         for file in ["first", "second"] {
             plan.add(
-                file,
-                &pages,
-                data.len() as u64,
+                compact(file, &pages, data.len() as u64),
                 queries,
                 &mut *confirm,
                 &mut record,
@@ -260,19 +261,73 @@ fn append_keys_preserve_reuse_and_discard_partial_reads() -> crate::Result<()> {
     // At one row per part, the same ID in two inputs would straddle
     // the output boundary. Reject it before creating either output.
     let mut writer = storage::Writer::acquire(root)?.unwrap();
-    let split = |writer: &mut storage::Writer<'_>, second| {
+    let split = |writer: &mut storage::Writer<'_>, second, part_rows| {
         Proof::build_keys(
             writer,
             [("a.parquet", 1), (second, 1)].into_iter(),
-            "record_id",
+            Ids::Record,
             i64::MIN,
             i64::MAX,
             Instant::now() + super::super::SCAN_BUDGET,
-            /*part_rows*/ 1,
+            part_rows,
         )
     };
-    assert!(split(&mut writer, "duplicate.parquet").is_none());
-    assert_eq!(split(&mut writer, "b.parquet").unwrap().len(), 2);
+    assert!(split(&mut writer, "duplicate.parquet", /*part_rows*/ 1).is_none());
+    assert!(split(&mut writer, "b.parquet", Ids::Record.part_rows() + 1).is_none());
+    let parts = split(&mut writer, "b.parquet", /*part_rows*/ 1).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(parts.iter().all(|part| part.valid(Ids::Record) && !part.valid(Ids::Operation)));
+    let mut broken = parts[0].clone();
+    broken.pages[1].last ^= 1;
+    assert!(!broken.valid(Ids::Record));
+    broken.pages.pop();
+    assert!(!broken.valid(Ids::Record));
+
+    // Both halves of the absent hash occur on this page, but never at
+    // the same position. Two real IDs have the same low word.
+    let records = [0x0001_0000_0007, 0x0002_0000_0005, 0x0003_0000_0007];
+    let absent = 0x0002_0000_0007;
+    let mut write = |ids| {
+        let mut hashes = records;
+        Proof::write_part(
+            &mut writer,
+            &mut ["source.parquet".into()],
+            ids,
+            &mut hashes,
+            i64::MIN,
+            i64::MAX,
+        ).unwrap()
+    };
+    let compact = write(Ids::Operation);
+    assert!(compact.valid(Ids::Operation) && !compact.valid(Ids::Record));
+    let mut exact = write(Ids::Record);
+    let queries = [records[0], records[1], absent, records[2]];
+    let mut hits = Vec::new();
+    Proof::probe(root, Ids::Record, [&exact], &queries, |hash| {
+        hits.push(hash);
+        Some(())
+    }).unwrap();
+    assert_eq!(hits, records);
+    // Even when the low page is in cache, a damaged high page cannot
+    // establish absence.
+    exact.pages[1].checksum.clear();
+    assert!(Proof::probe(root, Ids::Record, [&exact], &[absent], |_| Some(())).is_none());
+
+    // Reserve all output parts before starting a scan. Even small inputs
+    // cannot stage more than the remaining number of full-size files.
+    let slots = (1..=64).rev().find(|&n| writer.can_stage(n)).unwrap();
+    let batch = (0..=slots).map(|id| serde_json::json!({"record_id": id.to_string()})).collect::<Vec<_>>();
+    write_rows(root, "batch.parquet", &batch, CONTRIBUTION_COLUMNS)?;
+    assert!(Proof::build_keys(
+        &mut writer,
+        [("batch.parquet", slots + 1)].into_iter(),
+        Ids::Record,
+        i64::MIN,
+        i64::MAX,
+        Instant::now() + super::super::SCAN_BUDGET,
+        /*part_rows*/ 1,
+    ).is_none());
+    assert!(writer.can_stage(slots));
     Ok(())
 }
 
@@ -344,7 +399,7 @@ fn record_proof_crosses_single_file_limit() -> crate::Result<()> {
     }
     drop(db);
     let started = Instant::now();
-    index.proof = RecordProof::build(&mut writer, &index.contributions, started, PART_ROWS);
+    index.proof = RecordProof::build(&mut writer, &index.contributions, started, Ids::Record.part_rows());
     writer.publish(&mut index)?;
     writer.sweep(&index)?;
     let elapsed = started.elapsed();
@@ -356,26 +411,28 @@ fn record_proof_crosses_single_file_limit() -> crate::Result<()> {
         .iter()
         .map(|part| part.filter.data_bytes())
         .collect::<Vec<_>>();
-    assert_eq!(sizes, [storage::MAX_OUTPUT, KEY_BYTES as u64]);
+    assert_eq!(sizes, [storage::MAX_OUTPUT, storage::MAX_OUTPUT, size_of::<u64>() as u64]);
     eprintln!(
         "Verified {} record IDs in {elapsed:?}, filter bytes {sizes:?}",
         proof.rows
     );
     assert!(elapsed < crate::review_worker::TIME_LIMIT);
 
-    // Include both sides of the physical split and both ends of the
+    // Include both sides of each physical split and both ends of the
     // original inputs. The final file holds just the largest full hash.
     let mut queries = vec![
         id_hash("0"),
         proof.parts[0].pages.last().unwrap().last,
         proof.parts[1].first_hash,
+        proof.parts[1].pages.last().unwrap().last,
+        proof.parts[2].first_hash,
         id_hash("33554432"),
     ];
     queries.sort_unstable();
     queries.dedup();
     let selected = proof.select(root, &[]).unwrap();
     let mut hits = Vec::new();
-    Proof::probe(root, &selected.proof.parts, &queries, |hash| {
+    Proof::probe(root, Ids::Record, &selected.proof.parts, &queries, |hash| {
         hits.push(hash);
         Some(())
     })
@@ -399,9 +456,7 @@ fn cancellation_stops_a_merged_probe_before_the_next_page() {
         };
         let queries = [pages[0].last, pages[1].last];
         plan.add(
-            "proof",
-            &pages,
-            bytes.len() as u64,
+            compact("proof", &pages, bytes.len() as u64),
             &queries,
             || Some(()),
             |_| None,

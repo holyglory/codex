@@ -23,8 +23,9 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
         )
     };
     let run = filter("source.parquet", CHAT_OPERATION_BUDGET + CHUNK_BYTES)?;
-    let records = filter("records.parquet", CHUNK_BYTES)?;
+    let records = filter("records.parquet", 2 * CHUNK_BYTES)?;
     let full = filter("full.parquet", FILTER_BUDGET)?;
+    let next = filter("next.parquet", FILTER_BUDGET)?;
     let prefix = filter("prefix.parquet", CHUNK_BYTES + 1)?;
     drop(writer);
 
@@ -58,17 +59,18 @@ fn hints_stop_at_the_byte_budget_and_skip_replaced_files() -> Result<()> {
             (2 * CHUNK_BYTES, 7),
         ]
     );
-    // A full record filter must still leave the operation allowance available.
+    // Two full record parts should hint only their first halves and still
+    // leave the complete operation allowance available.
     let mut idle = Hints {
         deadline,
         remaining: HINT_BUDGET,
         stopped: &|| false,
         request: |_: &File, _, _| Ok(()),
     };
-    idle.shared_filters(root, [&full], [&run]);
+    idle.shared_filters(root, [&full, &next], [&run]);
     assert_eq!(
         idle.remaining,
-        HINT_BUDGET - FILTER_BUDGET - CHAT_OPERATION_BUDGET - 2 * MARKER_BYTES
+        HINT_BUDGET - FILTER_BUDGET - CHAT_OPERATION_BUDGET - 3 * MARKER_BYTES
     );
     // The operation filter, requested chat payload and record probe share
     // one foreground allowance, including all three markers.

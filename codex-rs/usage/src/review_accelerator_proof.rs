@@ -47,9 +47,31 @@ const PAGE_BYTES: usize = PAGE_ROWS * KEY_BYTES;
 // Global uniqueness is checked before splitting the sorted keys. Bound
 // the sort independently of the size of one immutable output file.
 const MAX_SORT_ROWS: u64 = (512 << 20) / size_of::<u64>() as u64;
-pub(super) const PART_ROWS: usize = storage::MAX_OUTPUT as usize / KEY_BYTES;
 // Reserve time for the bounded in-memory sort, write and atomic publish.
 pub(super) const SCAN_BUDGET: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Ids {
+    Record,
+    Operation,
+}
+
+impl Ids {
+    const fn columns(self) -> usize {
+        match self {
+            Self::Record => 2,
+            Self::Operation => 1,
+        }
+    }
+
+    pub(super) const fn part_rows(self) -> usize {
+        storage::MAX_OUTPUT as usize / (self.columns() * KEY_BYTES)
+    }
+
+    pub(super) fn column_bytes(self, run: &Run) -> u64 {
+        run.data_bytes() / self.columns() as u64
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Page {
@@ -205,18 +227,24 @@ pub(super) fn read_tail(
 }
 
 impl Proof {
-    pub(super) fn valid(&self) -> bool {
-        self.hash_version == ID_HASH_VERSION
-            && self
-                .pages
-                .first()
-                .is_some_and(|page| self.first_hash <= page.last)
-            && self.filter.rows.checked_mul(KEY_BYTES as u64) == Some(self.filter.data_bytes())
-            && self.pages.len() as u64 == self.filter.rows.div_ceil(PAGE_ROWS as u64)
-            && self
-                .pages
-                .windows(2)
-                .all(|pair| pair[0].last < pair[1].last)
+    pub(super) fn valid(&self, ids: Ids) -> bool {
+        // The caller supplies the required layout. A compact operation
+        // filter can never authorize a record count, even after restart.
+        let rows = self.filter.rows;
+        if self.hash_version != ID_HASH_VERSION
+            || !(1..=ids.part_rows() as u64).contains(&rows)
+            || rows * (ids.columns() * KEY_BYTES) as u64 != self.filter.data_bytes()
+        {
+            return false;
+        }
+        let count = (rows as usize).div_ceil(PAGE_ROWS);
+        if self.pages.len() != count * ids.columns() {
+            return false;
+        }
+        let (low, high) = self.pages.split_at(count);
+        self.first_hash <= low[0].last
+            && low.windows(2).all(|pair| pair[0].last < pair[1].last)
+            && low.iter().zip(high).all(|(a, b)| a.last == b.last)
     }
 
     /// Check all immutable IDs together, including those still in the raw
@@ -224,7 +252,7 @@ impl Proof {
     pub(super) fn build_keys<'a>(
         writer: &mut storage::Writer<'_>,
         files: impl Iterator<Item = (&'a str, u64)> + Clone,
-        column: &str,
+        ids: Ids,
         first: i64,
         last: i64,
         deadline: Instant,
@@ -234,7 +262,7 @@ impl Proof {
             .clone()
             .try_fold(0u64, |sum, (_, rows)| sum.checked_add(rows))?;
         if !(1..=MAX_SORT_ROWS).contains(&count)
-            || !(1..=PART_ROWS).contains(&part_rows)
+            || !(1..=ids.part_rows()).contains(&part_rows)
             || !writer.can_stage(count.div_ceil(part_rows as u64))
         {
             return None;
@@ -243,6 +271,10 @@ impl Proof {
         hashes
             .try_reserve_exact(usize::try_from(count).ok()?)
             .ok()?;
+        let column = match ids {
+            Ids::Record => "record_id",
+            Ids::Operation => "operation_id",
+        };
         let mut sources = Vec::new();
         for (file, rows) in files {
             check().ok()?;
@@ -260,9 +292,9 @@ impl Proof {
         }
 
         let mut parts = Vec::new();
-        for part in hashes.chunks(part_rows) {
+        for part in hashes.chunks_mut(part_rows) {
             check().ok()?;
-            parts.push(Self::write_part(writer, &mut sources, part, first, last)?);
+            parts.push(Self::write_part(writer, &mut sources, ids, part, first, last)?);
         }
         Some(parts)
     }
@@ -270,15 +302,18 @@ impl Proof {
     fn write_part(
         writer: &mut storage::Writer<'_>,
         sources: &mut [String],
-        hashes: &[u64],
+        ids: Ids,
+        hashes: &mut [u64],
         first: i64,
         last: i64,
     ) -> Option<Self> {
-        // Route by the full hash. Within each page, retain only the low
-        // four bytes. False positives merely require normal winner selection.
-        // Each page has an independent digest in the authenticated index so
-        // a small journal need not read the entire filter on a cold request.
-        let mut pages = Vec::with_capacity(hashes.len().div_ceil(PAGE_ROWS));
+        // Route by full hash, then sort each page by (low, high) in the
+        // existing sort buffer. Keep the low column contiguous for sparse
+        // probes. Only record IDs need a second, aligned column to resolve
+        // a low-word hit without falling back to global winner selection.
+        let first_hash = *hashes.first()?;
+        let count = hashes.len().div_ceil(PAGE_ROWS);
+        let mut pages: Vec<Page> = Vec::with_capacity(count * ids.columns());
         let filter = writer
             .write_run(
                 storage::Contents::IdFilter,
@@ -289,17 +324,25 @@ impl Proof {
                 |path| {
                     let mut output = storage_file::create_new(path)?;
                     let mut keys = Vec::with_capacity(PAGE_ROWS);
-                    for page in hashes.chunks(PAGE_ROWS) {
-                        check()?;
-                        keys.clear();
-                        keys.extend(page.iter().map(|hash| (*hash as u32).to_be_bytes()));
-                        keys.sort_unstable();
-                        let bytes = keys.as_flattened();
-                        output.write_all(bytes)?;
-                        pages.push(Page {
-                            last: page[page.len() - 1],
-                            checksum: blake3::hash(bytes).to_hex().to_string(),
-                        });
+                    for column in 0..ids.columns() {
+                        for (index, page) in hashes.chunks_mut(PAGE_ROWS).enumerate() {
+                            check()?;
+                            let last = if column == 0 {
+                                let last = page[page.len() - 1];
+                                page.sort_unstable_by_key(|hash| hash.rotate_left(32));
+                                last
+                            } else {
+                                pages[index].last
+                            };
+                            keys.clear();
+                            keys.extend(page.iter().map(|hash| ((*hash >> (32 * column)) as u32).to_be_bytes()));
+                            let bytes = keys.as_flattened();
+                            output.write_all(bytes)?;
+                            pages.push(Page {
+                                last,
+                                checksum: blake3::hash(bytes).to_hex().to_string(),
+                            });
+                        }
                     }
                     Ok(())
                 },
@@ -307,7 +350,7 @@ impl Proof {
             .ok()?;
         Some(Self {
             hash_version: ID_HASH_VERSION,
-            first_hash: *hashes.first()?,
+            first_hash,
             filter,
             pages,
         })
@@ -324,7 +367,7 @@ impl RecordProof {
         let parts = Proof::build_keys(
             writer,
             runs.iter().map(|run| (run.file.as_str(), run.rows)),
-            "record_id",
+            Ids::Record,
             runs.iter().map(|run| run.first).min()?,
             runs.iter().map(|run| run.last).max()?,
             started + SCAN_BUDGET,
@@ -342,7 +385,7 @@ impl RecordProof {
     pub(super) fn covers(&self, cutoff: i64) -> bool {
         self.through >= cutoff
             && (1..=MAX_SORT_ROWS).contains(&self.rows)
-            && self.parts.iter().all(Proof::valid)
+            && self.parts.iter().all(|part| part.valid(Ids::Record))
             && self
                 .parts
                 .iter()
@@ -405,7 +448,7 @@ impl RecordProof {
         }
         profile
             .stage("record_id_proof", || {
-                Ok(Proof::probe(root, &self.parts, &hashes, |_| None))
+                Ok(Proof::probe(root, Ids::Record, &self.parts, &hashes, |_| None))
             })
             .ok()?
     }

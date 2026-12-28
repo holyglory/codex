@@ -709,7 +709,7 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
         .collect::<Vec<_>>();
     queries.sort_unstable();
     let mut hits = Vec::new();
-    proof::Proof::probe(root, &proof.parts, &queries, |hash| {
+    proof::Proof::probe(root, proof::Ids::Record, &proof.parts, &queries, |hash| {
         hits.push(hash);
         Some(())
     })
@@ -733,6 +733,15 @@ fn clustered_id_proof_preserves_scoped_winners_across_retirement_and_reuse() -> 
     // A replay of an admitted ID is already reconciled by the journal.
     journal.append_record(token("current-1", 8 * DAY, "second"))?;
     journal.append_record(token("late", 4 * DAY, "second"))?;
+    // This distinct append shares its low word and page with a retired
+    // record. It must keep scoped counts before and after publication.
+    let alias = "append-58a2682f";
+    let older = crate::id_hash("history-5548");
+    let newer = crate::id_hash(alias);
+    assert_eq!(older as u32, newer as u32);
+    assert_ne!(older, newer);
+    assert!(queries[8_192] < newer && newer < queries[HISTORY - 1]);
+    journal.append_record(token(alias, 9 * DAY, "second"))?;
     assert!(compare(&both)?);
     publisher.publish_batch(limits)?;
     assert!(compare(&both)?);

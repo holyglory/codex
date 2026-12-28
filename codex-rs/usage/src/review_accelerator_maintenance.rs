@@ -11,7 +11,7 @@ use super::Fragment;
 use super::Index;
 use super::Prefix;
 use super::Run;
-use super::proof::PART_ROWS;
+use super::proof::Ids;
 use super::proof::RecordProof;
 use super::storage;
 use super::storage::Writer;
@@ -530,7 +530,7 @@ pub(crate) fn maintain(root: &Path) -> Result<bool> {
             &mut builder.writer,
             &builder.index.contributions,
             started,
-            PART_ROWS,
+            Ids::Record.part_rows(),
         );
     }
     drop(builder.connection.take());
