@@ -1869,10 +1869,13 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             delayed.watermark,
             delayed.retired_operation_rows,
             "fixture-late",
-            expected.iter().map(|row| crate::operation_id_index::OperationIdEntry {
-                operation_id: row.operation_id.clone(),
-                first_sequence: row.first_sequence,
-            }).collect(),
+            expected
+                .iter()
+                .map(|row| crate::operation_id_index::OperationIdEntry {
+                    operation_id: row.operation_id.clone(),
+                    first_sequence: row.first_sequence,
+                })
+                .collect(),
         )?);
     }
     let before = TimeRange::from_millis(/*start_ms*/ 1, /*end_ms*/ 1_300)?;
@@ -2033,7 +2036,14 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
                 [],
                 |row| row.get(0),
             ).map_err(crate::review_storage::query_error)?;
-            assert_eq!(addresses, if range == late_work { "operation-3,operation-5" } else { "operation-3" });
+            assert_eq!(
+                addresses,
+                if range == late_work {
+                    "operation-3,operation-5"
+                } else {
+                    "operation-3"
+                }
+            );
         }
         if range == active && filter == &tree && original.records.is_empty() {
             // A bad timestamp bound in the final append must invalidate

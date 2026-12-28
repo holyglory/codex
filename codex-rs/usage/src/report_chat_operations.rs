@@ -427,7 +427,11 @@ impl Operations {
             });
         // A newly resolved direct ID could conflict with this previously
         // unique response, even if the late operation carries no work.
-        if token.uncaptured && direct.is_none() && token.operation_id.is_some() && response.is_some() {
+        if token.uncaptured
+            && direct.is_none()
+            && token.operation_id.is_some()
+            && response.is_some()
+        {
             self.late.response_match = true;
         }
         Some(Resolved {

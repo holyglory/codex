@@ -485,8 +485,12 @@ impl Timeline<'_> {
                 }
                 let mut visit = |thread: &str, row: packed_metrics::BorrowedMetric<'_>| {
                     if self.range.contains_millis(row.observed_at_ms) {
-                        if row.operation_id.is_some_and(|id| self.omitted_operations.contains(id))
-                            || row.response_id.is_some_and(|id| self.omitted_responses.contains(id))
+                        if row
+                            .operation_id
+                            .is_some_and(|id| self.omitted_operations.contains(id))
+                            || row
+                                .response_id
+                                .is_some_and(|id| self.omitted_responses.contains(id))
                         {
                             return Err(crate::review_state::invalid("late journal work link"));
                         }
@@ -499,7 +503,9 @@ impl Timeline<'_> {
                         self.filter.thread_ids.as_ref(),
                         skip,
                         buffered.take(),
-                        |thread, block| packed_metrics::decode(block, &mut |row| visit(thread, row)),
+                        |thread, block| {
+                            packed_metrics::decode(block, &mut |row| visit(thread, row))
+                        },
                     )?;
                 }
                 profile.stage("measurement_partitions", || {
@@ -514,7 +520,11 @@ impl Timeline<'_> {
             };
             let ((), intervals) = crate::read_cancel::parallel(
                 db,
-                || profile.stage("packed_measurements", || measure(&mut operations, &mut totals)),
+                || {
+                    profile.stage("packed_measurements", || {
+                        measure(&mut operations, &mut totals)
+                    })
+                },
                 |_| intervals.finish(),
             )?;
             // A checkpoint omits individual token links. Only a complete
@@ -534,16 +544,21 @@ impl Timeline<'_> {
                         let rows = profile.stage("packed_work_lookup", || {
                             super::work_lookup::packed(root, descriptor, db, ids)
                         })?;
-                        Ok(rows.filter(|rows| rows.iter().all(|row| {
-                            !links::in_window(row, self.range)
-                                && !self.excluded.contains(&row.first_sequence)
-                        })))
+                        Ok(rows.filter(|rows| {
+                            rows.iter().all(|row| {
+                                !links::in_window(row, self.range)
+                                    && !self.excluded.contains(&row.first_sequence)
+                            })
+                        }))
                     },
                     |operations| {
                         totals = Totals::default();
-                        profile.stage("packed_work_measurements", || measure(operations, &mut totals))
+                        profile.stage("packed_work_measurements", || {
+                            measure(operations, &mut totals)
+                        })
                     },
-                )? else {
+                )?
+                else {
                     return Ok(None);
                 };
                 rows

@@ -50,7 +50,9 @@ pub(super) fn packed(
     }
     let check = crate::read_cancel::check;
     let ids = ids.into_iter().collect();
-    let lookup = resolve_operations(root, descriptor, &ids, /*parquet_fallback*/ None, check)?;
+    let lookup = resolve_operations(
+        root, descriptor, &ids, /*parquet_fallback*/ None, check,
+    )?;
     if lookup.files.len() > MAX_FILES {
         return Ok(None);
     }

@@ -37,12 +37,16 @@ impl Operations {
         // a unique in-window response could have supplied one. Keep even
         // these rows for explicit operation overrides on deferred detail.
         if rows.is_empty()
-            || (!self.late.response_match && rows.iter().all(|row| {
-                row.work_native_project_id.is_none()
-                    && row.workstream_id.is_none()
-                    && row.work_outcome_id.is_none()
-                    && row.response_id.as_deref().is_none_or(|id| self.response_ids.get(id).is_none())
-            }))
+            || (!self.late.response_match
+                && rows.iter().all(|row| {
+                    row.work_native_project_id.is_none()
+                        && row.workstream_id.is_none()
+                        && row.work_outcome_id.is_none()
+                        && row
+                            .response_id
+                            .as_deref()
+                            .is_none_or(|id| self.response_ids.get(id).is_none())
+                }))
         {
             return Ok(Some(rows));
         }
@@ -65,14 +69,18 @@ impl Operations {
             let op = &self.direct[index as usize];
             op.observed.then_some(op)
         };
-        let direct = token.operation_id.filter(|id| {
-            scoped(id).is_some() || late.iter().any(|row| row.operation_id == *id)
-        });
+        let direct = token
+            .operation_id
+            .filter(|id| scoped(id).is_some() || late.iter().any(|row| row.operation_id == *id));
         let response = token.response_id.and_then(|id| {
             let local = self.response_ids.get(id);
-            let mut other = late.iter().filter(|row| row.response_id.as_deref() == Some(id));
+            let mut other = late
+                .iter()
+                .filter(|row| row.response_id.as_deref() == Some(id));
             match (local, other.next()) {
-                (Some(index), None) => self.responses[index as usize].unique.map(|key| self.operation_ids.name(key)),
+                (Some(index), None) => self.responses[index as usize]
+                    .unique
+                    .map(|key| self.operation_ids.name(key)),
                 (None, Some(row)) if other.next().is_none() => Some(row.operation_id.as_str()),
                 _ => None,
             }
@@ -85,9 +93,17 @@ impl Operations {
         };
         if let Some(op) = scoped(id) {
             let fields = &self.statistics.groups[op.group as usize].dimensions;
-            [fields[8].as_deref(), fields[9].as_deref(), fields[10].as_deref()]
+            [
+                fields[8].as_deref(),
+                fields[9].as_deref(),
+                fields[10].as_deref(),
+            ]
         } else if let Some(row) = late.iter().find(|row| row.operation_id == id) {
-            [row.work_native_project_id.as_deref(), row.workstream_id.as_deref(), row.work_outcome_id.as_deref()]
+            [
+                row.work_native_project_id.as_deref(),
+                row.workstream_id.as_deref(),
+                row.work_outcome_id.as_deref(),
+            ]
         } else {
             [None; 3]
         }
