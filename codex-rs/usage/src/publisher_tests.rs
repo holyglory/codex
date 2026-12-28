@@ -930,7 +930,7 @@ fn lineage_overlay_uses_canonical_tail_facts_and_validates_conflicts() {
     journal
         .append_record(linked_record("published-child", "child", "root"))
         .expect("canonical child");
-    let manifest = UsagePublisher::open_at(root)
+    let mut manifest = UsagePublisher::open_at(root)
         .expect("publisher")
         .publish_batch(limits())
         .expect("published parent");
@@ -972,13 +972,49 @@ fn lineage_overlay_uses_canonical_tail_facts_and_validates_conflicts() {
             Err(StorageError::InvalidData(_))
         ));
     }
-    let mut missing = manifest;
-    missing.lineage_file = Some("missing-index.parquet".into());
+    manifest.lineage_file = Some("missing-index.parquet".into());
     assert_eq!(
-        read_descendant_threads(root, &missing, "root", ThreadLineageScope::RootOnly, &tail)
+        read_descendant_threads(root, &manifest, "root", ThreadLineageScope::RootOnly, &tail)
             .expect("root-only needs no index"),
         vec!["root"]
     );
+
+    // The pinned review reader must see every link across batches and groups.
+    // Reversing the physical columns exercises the existing named SQL reader.
+    let store = ManifestStore::new(root.join("manifest.json"));
+    let connection = crate::duckdb_connection::open_in_memory().expect("lineage writer");
+    let chain = "SELECT 'node-' || i AS child_thread_id,
+                        'node-' || (i - 1) AS parent_thread_id
+                 FROM range(1, 4098) AS nodes(i)";
+    let mut expected = (0..=4097).map(|i| format!("node-{i}")).collect::<Vec<_>>();
+    expected.sort();
+    for (name, select) in [
+        ("chain", "*"),
+        ("reversed", "parent_thread_id, child_thread_id"),
+        (
+            "null",
+            "child_thread_id, NULLIF(parent_thread_id, 'node-4096') AS parent_thread_id",
+        ),
+    ] {
+        let file = format!("lineage-{name}.parquet");
+        let path = root.join("segments").join(&file);
+        let target = crate::review_storage::quoted(&path.to_string_lossy());
+        connection
+            .execute_batch(&format!(
+                "COPY (SELECT {select} FROM ({chain})) TO {target} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 2048)"
+            ))
+            .expect("multi-group lineage");
+        crate::storage_file::finish_generated(&path).expect("protect sidecar");
+        manifest.lineage_file = Some(file);
+        store.save(&manifest).expect("publish lineage");
+        let reader = UsageReader::open_review_at(root.to_owned()).expect("pin review");
+        let result = reader.thread_scope("node-0", ThreadLineageScope::Descendants);
+        if name == "null" {
+            assert!(matches!(result, Err(StorageError::InvalidData(_))));
+        } else {
+            assert_eq!(result.expect("entire transitive chain"), expected);
+        }
+    }
 }
 
 #[test]
