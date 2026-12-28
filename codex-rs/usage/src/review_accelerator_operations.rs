@@ -1,5 +1,7 @@
 //! Exclude token aliases only when they cannot name a live operation in
 //! any partition of the pinned descriptor. The journal is joined separately.
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -32,7 +34,7 @@ const MIN_FAN_IN: usize = 4;
 // A pinned reader can see the next active partition, whole unpublished
 // groups and replacements at once. Allow more small files while keeping
 // the same aggregate key budget as four full partitions.
-const MAX_TAIL_FILES: usize = 16;
+const MAX_TAIL_FILES: usize = u16::BITS as usize;
 const MAX_TAIL_KEYS: usize = 4 * REVIEW_PARTITION_SIZE as usize;
 
 impl Proof {
@@ -187,10 +189,18 @@ impl Index {
     }
 }
 
+struct Group<'a> {
+    proof: &'a Proof,
+    _pin: Pin,
+    partitions: Vec<u64>,
+}
+
 pub(crate) struct OperationFilter<'a> {
     root: &'a Path,
-    groups: Vec<(&'a Proof, Pin)>,
-    tail: HashSet<u64>,
+    groups: Vec<Group<'a>>,
+    // One bit per source, including all files on a full-hash collision.
+    tail: HashMap<u64, u16>,
+    tail_partitions: Vec<u64>,
 }
 
 impl Selection {
@@ -218,19 +228,19 @@ impl Selection {
         }
         // Reconcile against the reader's entire canonical address inventory.
         // Replacements and new publications have independent file names.
-        let mut remaining = descriptor
+        let inventory = descriptor
             .partitions
             .iter()
-            .map(|p| p.operation_index_file.as_str())
-            .collect::<HashSet<_>>();
-        if remaining.len() != descriptor.partitions.len() {
+            .map(|p| (p.operation_index_file.as_str(), p.partition))
+            .collect::<HashMap<_, _>>();
+        if inventory.len() != descriptor.partitions.len() {
             return None;
         }
         let mut groups = Vec::new();
         // Queue only references into the pinned inventory, never batches of
         // decoded marker strings. Retired addresses still count toward the
         // original group size when reconciling proofs in descriptor order.
-        let inventory = remaining.clone();
+        let mut remaining = inventory.keys().copied().collect::<HashSet<_>>();
         let profile = ReportProfile::preparation();
         profile
             .stage("operation_proof_sources", || {
@@ -240,7 +250,9 @@ impl Selection {
                         Ok(proof.addresses(root).map(|(pin, sources)| {
                             let live = sources
                                 .iter()
-                                .filter_map(|name| inventory.get(name.as_str()).copied())
+                                .filter_map(|name| {
+                                    inventory.get_key_value(name.as_str()).map(|(&file, _)| file)
+                                })
                                 .collect::<Vec<_>>();
                             (proof, pin, live)
                         }))
@@ -249,7 +261,11 @@ impl Selection {
                         if let Some((proof, pin, live)) = entry
                             && proof.cover_addresses(&live, &mut remaining)
                         {
-                            groups.push((proof, pin));
+                            groups.push(Group {
+                                proof,
+                                _pin: pin,
+                                partitions: live.into_iter().map(|file| inventory[file]).collect(),
+                            });
                         }
                         Ok(())
                     },
@@ -259,11 +275,13 @@ impl Selection {
         if groups.is_empty() || remaining.len() > MAX_TAIL_FILES {
             return None;
         }
-        let mut hashes = Vec::new();
+        let mut tail = HashMap::new();
+        let mut tail_partitions = Vec::new();
         if !remaining.is_empty() {
             // Budget the entire tail before parallel decoders allocate
             // buffers. Each footer and decoded batch must match its count.
             let mut files = Vec::with_capacity(remaining.len());
+            let mut ends = Vec::with_capacity(remaining.len());
             let mut count = 0;
             for part in &descriptor.partitions {
                 let file = part.operation_index_file.as_str();
@@ -279,7 +297,10 @@ impl Selection {
                     return None;
                 }
                 files.push((file, KeyRows::Exact(rows)));
+                tail_partitions.push(part.partition);
+                ends.push(count);
             }
+            let mut hashes = Vec::new();
             hashes.try_reserve_exact(count).ok()?;
             profile
                 .stage("operation_id_tail", || {
@@ -289,11 +310,21 @@ impl Selection {
             if hashes.len() != count {
                 return None;
             }
+            // read_tail emits the exact row counts in descriptor order.
+            tail.try_reserve(count).ok()?;
+            let mut start = 0;
+            for (file, end) in ends.into_iter().enumerate() {
+                for &hash in &hashes[start..end] {
+                    *tail.entry(hash).or_default() |= 1_u16 << file;
+                }
+                start = end;
+            }
         }
         Some(OperationFilter {
             root,
             groups,
-            tail: hashes.into_iter().collect(),
+            tail,
+            tail_partitions,
         })
     }
 }
@@ -306,7 +337,7 @@ impl OperationFilter<'_> {
         mut hashes: Vec<u64>,
         checkpoint: Option<&ChatPrefix>,
     ) -> bool {
-        if hashes.iter().any(|hash| self.tail.contains(hash)) {
+        if hashes.iter().any(|hash| self.tail.contains_key(hash)) {
             return false;
         }
         hashes.sort_unstable();
@@ -314,8 +345,9 @@ impl OperationFilter<'_> {
             let mut proofs = Vec::new();
             {
                 let saved = checkpoint.and_then(|entry| entry.exclusions(&hashes));
-                for (proof, _pin) in &self.groups {
+                for group in &self.groups {
                     crate::read_cancel::check()?;
+                    let proof = group.proof;
                     if saved.as_ref().is_some_and(|matches| matches(proof)) {
                         // As for a verified page-cache hit, reconfirm both
                         // stamps while the original source pin is still held.
@@ -323,7 +355,7 @@ impl OperationFilter<'_> {
                             return Ok(None);
                         }
                     } else {
-                        proofs.push(*proof);
+                        proofs.push(proof);
                     }
                 }
             }
@@ -342,21 +374,29 @@ impl OperationFilter<'_> {
     /// False leaves every ID for the canonical lookup. The packed reader
     /// requires a complete probe before attempting its bounded batch.
     pub(crate) fn retain_candidates(&self, ids: &mut Vec<String>) -> bool {
+        self.candidate_partitions(ids).is_some()
+    }
+
+    /// Keep every hit's live sources, including overlaps and stale groups
+    /// that might still contain a second address. A hit never proves an ID.
+    pub(crate) fn candidate_partitions(&self, ids: &mut Vec<String>) -> Option<BTreeSet<u64>> {
         let mut hashes = ids.iter().map(|id| id_hash(id)).collect::<Vec<_>>();
         hashes.sort_unstable();
         // A hit retains every original ID with this hash for exact lookup.
         // Only the operation candidate set can share a probe on collision.
         hashes.dedup();
         let mut possible = HashSet::new();
-        let proofs = self.groups.iter().map(|(proof, _pin)| *proof);
+        let mut groups = HashSet::new();
+        let proofs = self.groups.iter().map(|group| group.proof);
         let profile = ReportProfile::preparation();
         let result = profile.stage("operation_id_proof", || {
-            Ok(Proof::probe(
+            Ok(Proof::probe_groups(
                 self.root,
                 Ids::Operation,
                 proofs,
                 &hashes,
-                |hash| {
+                |group, hash| {
+                    groups.insert(group);
                     possible.insert(hash);
                     Some(())
                 },
@@ -364,12 +404,27 @@ impl OperationFilter<'_> {
         });
         if !matches!(result, Ok(Some(()))) {
             // A failed read must leave the entire batch for exact lookup.
-            return false;
+            return None;
         }
+        let mut files = 0_u16;
         ids.retain(|id| {
             let hash = id_hash(id);
-            self.tail.contains(&hash) || possible.contains(&hash)
+            if let Some(&hits) = self.tail.get(&hash) {
+                files |= hits;
+                true
+            } else {
+                possible.contains(&hash)
+            }
         });
-        true
+        let mut partitions = BTreeSet::new();
+        for group in groups {
+            partitions.extend(&self.groups[group].partitions);
+        }
+        for (file, &partition) in self.tail_partitions.iter().enumerate() {
+            if files & (1_u16 << file) != 0 {
+                partitions.insert(partition);
+            }
+        }
+        Some(partitions)
     }
 }

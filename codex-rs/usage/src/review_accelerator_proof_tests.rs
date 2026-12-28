@@ -44,6 +44,7 @@ fn filter(full_pages: usize) -> (Vec<Page>, Vec<u8>) {
 
 fn compact<'a>(file: &'a str, low: &'a [Page], bytes: u64) -> Columns<'a> {
     Columns {
+        group: 0,
         file,
         low,
         bytes,
@@ -67,7 +68,7 @@ fn collect(
         compact("proof", pages, size),
         queries,
         || Some(()),
-        |_| None,
+        |_, _| None,
     )?;
     let mut hits = Vec::new();
     let reads = Mutex::new(reads);
@@ -76,7 +77,7 @@ fn collect(
             reads.lock().unwrap().push((offset, range.len()));
             (&data[offset as usize..]).read_exact(range)
         },
-        |hash| {
+        |_, hash| {
             hits.push(hash);
             Some(())
         },
@@ -176,13 +177,16 @@ fn consecutive_probes_recheck_each_file_and_search_new_keys_in_verified_bytes() 
             ranges: Vec::new(),
         };
         let mut hits = Vec::new();
-        let mut record = |hash| {
-            hits.push(hash);
+        let mut record = |group, hash| {
+            hits.push((group, hash));
             Some(())
         };
-        for file in ["first", "second"] {
+        for (group, file) in ["first", "second"].into_iter().enumerate() {
             plan.add(
-                compact(file, &pages, data.len() as u64),
+                Columns {
+                    group,
+                    ..compact(file, &pages, data.len() as u64)
+                },
                 queries,
                 &mut *confirm,
                 &mut record,
@@ -203,15 +207,21 @@ fn consecutive_probes_recheck_each_file_and_search_new_keys_in_verified_bytes() 
         checks += 1;
         Some(())
     };
-    assert_eq!(lookup(&[a, b], &mut confirm), Some(vec![a, b, a, b]));
+    assert_eq!(
+        lookup(&[a, b], &mut confirm),
+        Some(vec![(0, a), (0, b), (1, a), (1, b)])
+    );
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     assert!(!cache.lock().unwrap().claim_hints());
     assert_eq!(reads.swap(/*val*/ 0, Ordering::Relaxed), 2);
-    assert_eq!(lookup(&[a - 1, b], &mut confirm), Some(vec![b, b]));
+    assert_eq!(lookup(&[a - 1, b], &mut confirm), Some(vec![(0, b), (1, b)]));
     assert_eq!(reads.swap(/*val*/ 0, Ordering::Relaxed), 0);
     // Both files lack the short final page. The previously checked full
     // pages still have to reject absent keys in this different query.
-    assert_eq!(lookup(&[a - 1, b - 1, c], &mut confirm), Some(vec![c, c]));
+    assert_eq!(
+        lookup(&[a - 1, b - 1, c], &mut confirm),
+        Some(vec![(0, c), (1, c)])
+    );
     assert_eq!(reads.load(Ordering::Relaxed), 2);
     assert_eq!(checks, 4);
     assert_eq!(lookup(&[a], &mut || None), None);
@@ -492,12 +502,12 @@ fn cancellation_stops_a_merged_probe_before_the_next_page() {
             compact("proof", &pages, bytes.len() as u64),
             &queries,
             || Some(()),
-            |_| None,
+            |_, _| None,
         )
         .unwrap();
         let result = plan.run(
             |_, offset, range| (&bytes[offset as usize..]).read_exact(range),
-            |_| {
+            |_, _| {
                 hits += 1;
                 if hits == 1 {
                     started.send(()).unwrap();

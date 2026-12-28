@@ -779,17 +779,26 @@ pub(crate) fn resolve_operations(
             check,
         )?
     };
-    let files = addresses
-        .values()
-        .map(|first| {
-            partitions[&((first - 1) / REVIEW_PARTITION_SIZE)]
-                .file
-                .clone()
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    Ok(OperationLookup { addresses, files })
+    Ok(OperationLookup::from_addresses(&partitions, addresses))
+}
+
+impl OperationLookup {
+    pub(crate) fn from_addresses(
+        partitions: &BTreeMap<u64, ReviewPartition>,
+        addresses: BTreeMap<String, u64>,
+    ) -> Self {
+        let files = addresses
+            .values()
+            .map(|first| {
+                partitions[&((first - 1) / REVIEW_PARTITION_SIZE)]
+                    .file
+                    .clone()
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Self { addresses, files }
+    }
 }
 
 pub(crate) fn load_review_operations_checked(

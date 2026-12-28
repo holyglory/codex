@@ -15,6 +15,8 @@ use crate::reader_query::query_error;
 use crate::report_query::Materialization;
 use crate::report_query::sql_columns;
 use crate::review_accelerator::Selection;
+use crate::review_projection::OperationLookup;
+use crate::review_projection::ReviewPartition;
 use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_projection::find_addresses;
 use crate::review_projection::load_review_operations_checked;
@@ -32,6 +34,15 @@ const MAX_INDEX_KEYS: u64 = 16_384;
 const MAX_KEY_BYTES: u64 = 8 << 20;
 const MAX_SQL_KEYS: u64 = 256;
 
+fn operation_partitions(descriptor: &ReviewProjectionDescriptor) -> BTreeMap<u64, ReviewPartition> {
+    descriptor
+        .partitions
+        .iter()
+        .cloned()
+        .map(|partition| (partition.partition, partition))
+        .collect()
+}
+
 /// One small batch from the packed reader. Require the exact index so a
 /// speculative lookup can never open the whole address inventory.
 pub(super) fn packed(
@@ -39,6 +50,7 @@ pub(super) fn packed(
     descriptor: &ReviewProjectionDescriptor,
     connection: &Connection,
     ids: Vec<String>,
+    candidates: &BTreeSet<u64>,
 ) -> Result<Option<Vec<ReviewOperation>>> {
     const MAX_REFERENCES: usize = 8;
     const MAX_FILES: usize = 4;
@@ -49,10 +61,33 @@ pub(super) fn packed(
         return Ok(None);
     }
     let check = crate::read_cancel::check;
+    check()?;
     let ids = ids.into_iter().collect();
-    let lookup = resolve_operations(
-        root, descriptor, &ids, /*parquet_fallback*/ None, check,
-    )?;
+    let Some(mut index) = operation_id_index::load(root, descriptor)? else {
+        return Ok(None);
+    };
+    // Validate the entire pinned descriptor first. A merge can span gaps
+    // and overlap other runs, so probe every intersecting run, even after
+    // an exact hit. Only verified negative groups may exclude a partition.
+    index.runs.retain(|entry| {
+        let first = (entry.run.min_sequence - 1) / REVIEW_PARTITION_SIZE;
+        let last = (entry.run.max_sequence - 1) / REVIEW_PARTITION_SIZE;
+        candidates.range(first..=last).next().is_some()
+    });
+    let partitions = operation_partitions(descriptor);
+    let addresses = operation_id_index::find_addresses(root, &index, &partitions, &ids)?;
+    // A compact collision, stale source or contradictory range cannot
+    // establish absence. Retry the original exact lookup on the same pins
+    // without forcing the timeline and measurement folds back through SQL.
+    let lookup = if addresses.len() != ids.len()
+        || addresses
+            .values()
+            .any(|first| !candidates.contains(&((first - 1) / REVIEW_PARTITION_SIZE)))
+    {
+        resolve_operations(root, descriptor, &ids, /*parquet_fallback*/ None, check)?
+    } else {
+        OperationLookup::from_addresses(&partitions, addresses)
+    };
     if lookup.files.len() > MAX_FILES {
         return Ok(None);
     }
@@ -176,14 +211,7 @@ pub(super) fn populate(
         }
         check()?;
         probed += ids.len();
-        let partitions = partitions.get_or_init(|| {
-            descriptor
-                .partitions
-                .iter()
-                .cloned()
-                .map(|partition| (partition.partition, partition))
-                .collect::<BTreeMap<_, _>>()
-        });
+        let partitions = partitions.get_or_init(|| operation_partitions(descriptor));
         let addresses = find_addresses(root, partitions, ids, index.as_ref(), connection, check)?;
         matched += addresses.len();
         if !addresses.is_empty() {

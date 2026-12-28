@@ -535,14 +535,14 @@ impl Timeline<'_> {
                         let Some(filter) = selected.operation_filter(root, descriptor) else {
                             return Ok(None);
                         };
-                        if !filter.retain_candidates(&mut ids) {
+                        let Some(partitions) = filter.candidate_partitions(&mut ids) else {
                             return Ok(None);
-                        }
+                        };
                         if ids.is_empty() {
                             return Ok(Some(Vec::new()));
                         }
                         let rows = profile.stage("packed_work_lookup", || {
-                            super::work_lookup::packed(root, descriptor, db, ids)
+                            super::work_lookup::packed(root, descriptor, db, ids, &partitions)
                         })?;
                         Ok(rows.filter(|rows| {
                             rows.iter().all(|row| {

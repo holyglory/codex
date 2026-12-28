@@ -9,6 +9,7 @@ use crate::Result;
 use crate::UsageJournal;
 use crate::UsagePublisher;
 use crate::UsageReader;
+use crate::operation_id_index;
 use crate::review_compaction::tests::publish;
 use crate::review_projection::load_review_projection;
 
@@ -1856,10 +1857,27 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     let late_unassigned = TimeRange::from_millis(/*start_ms*/ 1_130, /*end_ms*/ 1_140)?;
     let late_work = TimeRange::from_millis(/*start_ms*/ 1_150, /*end_ms*/ 1_301)?;
     if cases == PageProofCases::ChatWindows {
-        delayed.watermark = header.watermark;
-        delayed.operation_id_index_file = Some(crate::operation_id_index::publish(
+        // The original marker now covers only 3, 4, 6 and 7. A stale hit
+        // on 5 must also route to its live replacement in the four-file tail.
+        let segments = root.join("segments");
+        for number in [0, 1, 2, 5] {
+            let file = &mut delayed.partitions[number].operation_index_file;
+            let replacement = format!("late-index-{number}.parquet");
+            fs::copy(segments.join(file.as_str()), segments.join(&replacement))?;
+            *file = replacement;
+        }
+        let entries = |rows: &[crate::review_state::ReviewOperation]| {
+            rows.iter()
+                .map(|row| operation_id_index::OperationIdEntry {
+                    operation_id: row.operation_id.clone(),
+                    first_sequence: row.first_sequence,
+                })
+                .collect()
+        };
+        delayed.watermark.sequence = expected[2].first_sequence;
+        delayed.operation_id_index_file = Some(operation_id_index::publish(
             &root,
-            crate::operation_id_index::OperationIdIndex {
+            operation_id_index::OperationIdIndex {
                 version: 1,
                 hash_version: crate::id_index::ID_HASH_VERSION,
                 watermark: Default::default(),
@@ -1868,14 +1886,18 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             },
             delayed.watermark,
             delayed.retired_operation_rows,
+            "fixture-early",
+            entries(&expected[..3]),
+        )?);
+        let early = operation_id_index::load(&root, &delayed)?.unwrap();
+        delayed.watermark = header.watermark;
+        delayed.operation_id_index_file = Some(operation_id_index::publish(
+            &root,
+            early,
+            delayed.watermark,
+            delayed.retired_operation_rows,
             "fixture-late",
-            expected
-                .iter()
-                .map(|row| crate::operation_id_index::OperationIdEntry {
-                    operation_id: row.operation_id.clone(),
-                    first_sequence: row.first_sequence,
-                })
-                .collect(),
+            entries(&expected[3..]),
         )?);
     }
     let before = TimeRange::from_millis(/*start_ms*/ 1, /*end_ms*/ 1_300)?;
@@ -1955,7 +1977,10 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         ],
     };
     for (original, scoped, filter, range, batches, details) in scenarios {
-        let prepare_reader = |reader: &UsageReader, filter: &UsageFilter, clustered| {
+        let prepare_reader = |reader: &UsageReader,
+                              filter: &UsageFilter,
+                              scoped: &Descriptor,
+                              clustered| {
             let connection = crate::duckdb_connection::open_read_in_memory(
                 crate::duckdb_connection::ReadBudget::Report,
             )
@@ -1975,10 +2000,64 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             )
         };
         let prepare_for =
-            |filter: &UsageFilter, clustered| prepare_reader(original, filter, clustered);
+            |filter: &UsageFilter, clustered| prepare_reader(original, filter, scoped, clustered);
         let prepare = |clustered| prepare_for(filter, clustered);
         INDEXED_OBSERVATIONS.set(None);
-        let accelerated = prepare(selection(&root, scoped, range, filter))?;
+        let accelerated = if range == late_unassigned {
+            let mut index = operation_id_index::load(&root, scoped)?.unwrap();
+            let segments = root.join("segments");
+            let probe = |index: &operation_id_index::OperationIdIndex, stamp: &str| {
+                let mut changed = scoped.clone();
+                changed.operation_id_index_file =
+                    Some(operation_id_index::write(&root, index, stamp)?);
+                prepare_reader(
+                    original,
+                    filter,
+                    &changed,
+                    selection(&root, &changed, range, filter),
+                )
+            };
+            // Both hash ranges cover operation-3. Simulate a missing hint
+            // and unreadable data in the disjoint run: a global probe fails.
+            let unrelated = &index.runs[0].run;
+            let files = [&unrelated.data_file, unrelated.bloom_file.as_ref().unwrap()];
+            for file in files {
+                fs::rename(segments.join(file), segments.join(format!("{file}.saved")))?;
+            }
+            assert!(
+                crate::review_projection::resolve_operations(
+                    &root,
+                    scoped,
+                    &std::collections::BTreeSet::from(["operation-3".into()]),
+                    /*parquet_fallback*/ None,
+                    crate::read_cancel::check,
+                )
+                .is_err()
+            );
+            let accelerated = prepare(selection(&root, scoped, range, filter))?;
+            for file in files {
+                fs::rename(segments.join(format!("{file}.saved")), segments.join(file))?;
+            }
+            // Missing data on a matching run and a second overlapping
+            // exact address must both be caught before a report can escape.
+            let mut repeated = index.runs[1].clone();
+            repeated.run.data_file = "repeated-late.bin".into();
+            repeated.run.bloom_file = None;
+            index.runs.push(repeated);
+            assert!(probe(&index, "missing-late").is_err());
+            fs::copy(
+                segments.join(&index.runs[1].run.data_file),
+                segments.join(&index.runs[2].run.data_file),
+            )?;
+            assert!(matches!(
+                probe(&index, "duplicate-late"),
+                Err(crate::StorageError::InvalidData(message))
+                    if message == "conflicting current operation addresses"
+            ));
+            accelerated
+        } else {
+            prepare(selection(&root, scoped, range, filter))?
+        };
         if range == clipped && filter == &tree {
             assert_eq!(INDEXED_OBSERVATIONS.take(), Some(5));
         } else if range == hourly {
@@ -2133,12 +2212,12 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             // canonical winner scan if the raw ID proof is unavailable.
             let mut unproven = selection(&root, scoped, range, filter).unwrap();
             unproven.contribution_tail.as_mut().unwrap().proof = None;
-            let fallback = prepare_reader(&retired, filter, Some(unproven))?;
+            let fallback = prepare_reader(&retired, filter, scoped, Some(unproven))?;
             assert!(fallback.timeline.is_none());
             let mut ordinary = selection(&root, scoped, range, filter).unwrap();
             ordinary.timelines = timeline::Inputs::default();
             ordinary.contribution_tail = None;
-            let sql = prepare_reader(&retired, filter, Some(ordinary))?;
+            let sql = prepare_reader(&retired, filter, scoped, Some(ordinary))?;
             assert_eq!(
                 retired.review_from_query(range, filter, &fallback)?,
                 retired.review_from_query(range, filter, &sql)?
@@ -2569,11 +2648,37 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         if matches!(uncovered, 5 | 16) {
             let mut candidates = ids.clone();
             candidates.push("absent".into());
-            narrow
-                .operation_filter(&root, &delayed)
-                .unwrap()
-                .retain_candidates(&mut candidates);
+            let filter = narrow.operation_filter(&root, &delayed).unwrap();
+            filter.retain_candidates(&mut candidates);
             assert_eq!(candidates, ids);
+            let last_partition = delayed.partitions.last().unwrap().partition;
+            let mut last = vec![ids.last().unwrap().clone()];
+            assert_eq!(
+                filter.candidate_partitions(&mut last),
+                Some(std::collections::BTreeSet::from([last_partition]))
+            );
+            if uncovered == 16 {
+                // The same full hash in the first and last tail files must
+                // retain both sources for exact duplicate detection.
+                let mut repeated = delayed.clone();
+                let part = repeated.partitions.last_mut().unwrap();
+                part.operation_index_file = "repeated-tail.parquet".into();
+                crate::review_storage::write_rows(
+                    &root,
+                    &part.operation_index_file,
+                    &[serde_json::json!({
+                        "operation_id": "operation-1",
+                        "first_sequence": last_partition * partition_size + 1,
+                    })],
+                    crate::review_storage::OPERATION_INDEX_COLUMNS,
+                )?;
+                let filter = narrow.operation_filter(&root, &repeated).unwrap();
+                let mut alias = vec!["operation-1".into()];
+                assert_eq!(
+                    filter.candidate_partitions(&mut alias),
+                    Some(std::collections::BTreeSet::from([0, last_partition]))
+                );
+            }
         }
     }
     assert!(narrow.operation_filter(&root, &delayed).is_none());

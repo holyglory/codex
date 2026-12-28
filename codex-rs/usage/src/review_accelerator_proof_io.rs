@@ -80,6 +80,7 @@ impl VerifiedPages {
 
 #[derive(Clone, Copy)]
 struct Columns<'a> {
+    group: usize,
     file: &'a str,
     bytes: u64,
     low: &'a [Page],
@@ -231,11 +232,23 @@ impl Proof {
         hashes: &[u64],
         mut candidate: impl FnMut(u64) -> Option<()>,
     ) -> Option<()> {
+        Self::probe_groups(root, ids, proofs, hashes, |_, hash| candidate(hash))
+    }
+
+    /// Preserve the source of each possible match through both the page
+    /// cache and the ordered range queue. Only a complete probe can prune.
+    pub(in crate::review_accelerator) fn probe_groups<'a>(
+        root: &'a Path,
+        ids: Ids,
+        proofs: impl IntoIterator<Item = &'a Proof>,
+        hashes: &[u64],
+        mut candidate: impl FnMut(usize, u64) -> Option<()>,
+    ) -> Option<()> {
         let mut plan = Plan {
             cache: &CACHE,
             ranges: Vec::new(),
         };
-        for proof in proofs {
+        for (group, proof) in proofs.into_iter().enumerate() {
             if !proof.valid(ids) {
                 return None;
             }
@@ -245,6 +258,7 @@ impl Proof {
             let start = hashes.partition_point(|hash| *hash < proof.first_hash);
             plan.add(
                 Columns {
+                    group,
                     file: &proof.filter.file,
                     bytes: ids.column_bytes(&proof.filter),
                     low,
@@ -272,7 +286,7 @@ impl<'a> Plan<'a> {
         columns: Columns<'a>,
         mut pending: &'a [u64],
         mut confirm: impl FnMut() -> Option<()>,
-        mut candidate: impl FnMut(u64) -> Option<()>,
+        mut candidate: impl FnMut(usize, u64) -> Option<()>,
     ) -> Option<()> {
         let mut confirmed = false;
         let size = usize::try_from(columns.bytes).ok()?;
@@ -307,6 +321,7 @@ impl<'a> Plan<'a> {
             }
             let end = start + length;
             if let Some(range) = self.ranges.last_mut()
+                && range.columns.group == columns.group
                 && range.columns.file == columns.file
                 && start >= range.end
                 && start - range.end <= MAX_GAP_PAGES * PAGE_BYTES
@@ -329,7 +344,7 @@ impl<'a> Plan<'a> {
     fn run(
         self,
         read: impl Fn(&str, u64, &mut [u8]) -> std::io::Result<()> + Sync,
-        mut candidate: impl FnMut(u64) -> Option<()>,
+        mut candidate: impl FnMut(usize, u64) -> Option<()>,
     ) -> Option<()> {
         if self.ranges.is_empty() {
             return check().ok();
@@ -383,7 +398,7 @@ impl Columns<'_> {
         index: usize,
         bytes: &[u8],
         wanted: &[u64],
-        candidate: &mut impl FnMut(u64) -> Option<()>,
+        candidate: &mut impl FnMut(usize, u64) -> Option<()>,
     ) -> Option<()> {
         let (keys, extra) = bytes.as_chunks::<KEY_BYTES>();
         if !extra.is_empty() {
@@ -426,7 +441,7 @@ impl Columns<'_> {
                     continue;
                 }
             }
-            candidate(hash)?;
+            candidate(self.group, hash)?;
         }
         Some(())
     }

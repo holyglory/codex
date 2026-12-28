@@ -99,6 +99,19 @@ fn small_operation_proofs_preserve_readers_and_reject_cross_group_collisions() -
         })?;
         let published = storage::load(root).unwrap();
         verify(&selection(&published));
+        // The old reader still owns nine disjoint groups. Even a matching
+        // hash in the last batch must participate in exact duplicate checks.
+        let mut routes = (0..4).collect::<std::collections::BTreeSet<u64>>();
+        if duplicate {
+            routes.extend(32..36);
+        }
+        let mut references = vec!["operation-0".into()];
+        assert_eq!(pinned.candidate_partitions(&mut references), Some(routes));
+        let mut tail = vec![format!("operation-{current}")];
+        assert_eq!(
+            pinned.candidate_partitions(&mut tail),
+            Some(std::collections::BTreeSet::from([current]))
+        );
         let mut ids = expected.clone();
         ids.push("absent".into());
         pinned.retain_candidates(&mut ids);
