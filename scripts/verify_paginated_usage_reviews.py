@@ -215,9 +215,15 @@ def exchange(worker, request, start, max_bytes):
     require(0 < size <= max_bytes, "unexpected frame length")
     response = worker.stdout.read(size)
     require(len(response) == size, "short frame")
-    page = json.loads(response).get("Ok")
-    require(page is not None, "review unavailable")
-    return page
+    envelope = json.loads(response)
+    if "Ok" not in envelope:
+        error = envelope.get("Err")
+        if isinstance(error, dict):
+            if "exceeds byte limit" in error.get("message", ""):
+                raise RuntimeError("local review exceeds the public reply size")
+            raise RuntimeError(f"review unavailable (code {error.get('code')})")
+        raise RuntimeError("review unavailable")
+    return envelope["Ok"]
 
 
 def read_review(worker, home, current, thread, begin, finish, descendants, start):
