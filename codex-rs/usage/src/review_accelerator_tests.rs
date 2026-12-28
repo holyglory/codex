@@ -1542,6 +1542,20 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             .with_operation("operation-5");
             row.event = Some("token_observation".into());
             row.provider_total_tokens = Some(2);
+            if cases == PageProofCases::ChatWindows {
+                // A late direct reference changes work attribution on
+                // response-only observations and can conflict with a
+                // different late response. Keep all three at the same cut.
+                if id == 1 {
+                    row.operation_id = Some("operation-3".into());
+                    row.response_id = Some("late-response".into());
+                } else if id == 2 {
+                    row.operation_id = None;
+                    row.response_id = Some("shared-response".into());
+                } else if id == 3 {
+                    row.response_id = Some("late-response".into());
+                }
+            }
             row
         })
         .collect::<Vec<_>>();
@@ -1696,6 +1710,12 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             row.kind = crate::review_state::ReviewOperationKind::Tool;
             row.tool = Some("fixture-tool".into());
         }
+        if cases == PageProofCases::ChatWindows && number == 3 {
+            row.response_id = Some("late-response".into());
+            row.phase = Some("implementation".into());
+            row.activity = Some("coding".into());
+            row.classification = Some("agent_declared".into());
+        }
         if number == 5 || number == 7 {
             row.response_id = Some("shared-response".into());
             row.attempt_number = Some(2);
@@ -1829,6 +1849,32 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     let mut recent = scoped.clone();
     recent.watermark = latest.watermark;
     recent.contribution_fragments = latest.contribution_fragments;
+    // Install exact addresses matching the fixture's split operation
+    // partitions. A measurement is included at the lower bound while an
+    // ordinary operation ending at that instant is already outside.
+    let mut delayed = recent.clone();
+    let late_unassigned = TimeRange::from_millis(/*start_ms*/ 1_130, /*end_ms*/ 1_140)?;
+    let late_work = TimeRange::from_millis(/*start_ms*/ 1_150, /*end_ms*/ 1_301)?;
+    if cases == PageProofCases::ChatWindows {
+        delayed.watermark = header.watermark;
+        delayed.operation_id_index_file = Some(crate::operation_id_index::publish(
+            &root,
+            crate::operation_id_index::OperationIdIndex {
+                version: 1,
+                hash_version: crate::id_index::ID_HASH_VERSION,
+                watermark: Default::default(),
+                complete_from_sequence: delayed.complete_from_sequence,
+                runs: Vec::new(),
+            },
+            delayed.watermark,
+            delayed.retired_operation_rows,
+            "fixture-late",
+            expected.iter().map(|row| crate::operation_id_index::OperationIdEntry {
+                operation_id: row.operation_id.clone(),
+                first_sequence: row.first_sequence,
+            }).collect(),
+        )?);
+    }
     let before = TimeRange::from_millis(/*start_ms*/ 1, /*end_ms*/ 1_300)?;
     let crossing = TimeRange::from_millis(/*start_ms*/ 1, /*end_ms*/ 1_301)?;
     // Even when every append is pruned, the count must not try to open
@@ -1871,6 +1917,8 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     let scenarios = match cases {
         PageProofCases::BatchOverflow => vec![(&appended, &extended, &thread, all, 2, 4)],
         PageProofCases::ChatWindows => vec![
+            (&live, &delayed, &thread, late_unassigned, 1, 2),
+            (&live, &delayed, &thread, late_work, 1, 1),
             (&published, &recent, &thread, before, 1, 4),
             (&live, &recent, &thread, before, 1, 4),
             (&published, &recent, &thread, crossing, 1, 4),
@@ -1977,6 +2025,16 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
             review,
             original.review_from_query(range, filter, &canonical)?
         );
+        if range == late_unassigned || range == late_work {
+            // These canonical rows must remain available for the explicit
+            // overrides below without being added to the operation timeline.
+            let addresses: String = accelerated.connection.query_row(
+                "SELECT string_agg(operation_id, ',' ORDER BY operation_id) FROM work_operation_lookup",
+                [],
+                |row| row.get(0),
+            ).map_err(crate::review_storage::query_error)?;
+            assert_eq!(addresses, if range == late_work { "operation-3,operation-5" } else { "operation-3" });
+        }
         if range == active && filter == &tree && original.records.is_empty() {
             // A bad timestamp bound in the final append must invalidate
             // the entire count, including earlier already counted files.
@@ -2448,7 +2506,7 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         requested.iter().map(|id| crate::id_hash(id)).collect(),
         checkpoint
     ));
-    filter.retain_candidates(&mut ids);
+    assert!(filter.retain_candidates(&mut ids));
     assert_eq!(ids, ["operation-0", "operation-7"]);
 
     // An index replacement after the clustered build introduces a real
@@ -2536,7 +2594,7 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     assert!(!filter.excludes_all(vec![interior], checkpoint));
     assert!(!filter.excludes_all(vec![alias], checkpoint));
     let mut ids = requested.clone();
-    filter.retain_candidates(&mut ids);
+    assert!(!filter.retain_candidates(&mut ids));
     assert_eq!(ids, requested);
     drop(filter);
     drop(narrow);

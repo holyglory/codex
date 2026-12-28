@@ -1,5 +1,5 @@
-//! Route explicit late-token operation IDs in bounded batches, then read each
-//! required state partition once without round-tripping its JSON through Rust.
+//! Route explicit late-token operation IDs in bounded batches. The packed
+//! path decodes only a few rows. Larger selections stay in SQL.
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -17,7 +17,10 @@ use crate::report_query::sql_columns;
 use crate::review_accelerator::Selection;
 use crate::review_projection::ReviewProjectionDescriptor;
 use crate::review_projection::find_addresses;
+use crate::review_projection::load_review_operations_checked;
+use crate::review_projection::resolve_operations;
 use crate::review_state::REVIEW_PARTITION_SIZE;
+use crate::review_state::ReviewOperation;
 use crate::review_state::invalid;
 use crate::review_storage::OPERATION_COLUMNS;
 use crate::review_storage::parquet_batches;
@@ -28,6 +31,31 @@ use crate::review_storage::parquet_batches;
 const MAX_INDEX_KEYS: u64 = 16_384;
 const MAX_KEY_BYTES: u64 = 8 << 20;
 const MAX_SQL_KEYS: u64 = 256;
+
+/// One small batch from the packed reader. Require the exact index so a
+/// speculative lookup can never open the whole address inventory.
+pub(super) fn packed(
+    root: &Path,
+    descriptor: &ReviewProjectionDescriptor,
+    connection: &Connection,
+    ids: Vec<String>,
+) -> Result<Option<Vec<ReviewOperation>>> {
+    const MAX_REFERENCES: usize = 8;
+    const MAX_FILES: usize = 4;
+    if descriptor.operation_id_index_file.is_none()
+        || ids.len() > MAX_REFERENCES
+        || ids.iter().map(String::len).sum::<usize>() > 64 << 10
+    {
+        return Ok(None);
+    }
+    let check = crate::read_cancel::check;
+    let ids = ids.into_iter().collect();
+    let lookup = resolve_operations(root, descriptor, &ids, /*parquet_fallback*/ None, check)?;
+    if lookup.files.len() > MAX_FILES {
+        return Ok(None);
+    }
+    load_review_operations_checked(root, lookup, connection, check).map(Some)
+}
 
 /// Return true only if the selected operation rows already cover every
 /// live address and the full scoped journal overlay.

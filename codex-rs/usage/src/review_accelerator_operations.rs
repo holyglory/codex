@@ -339,7 +339,9 @@ impl OperationFilter<'_> {
         matches!(result, Ok(Some(())))
     }
 
-    pub(crate) fn retain_candidates(&self, ids: &mut Vec<String>) {
+    /// False leaves every ID for the canonical lookup. The packed reader
+    /// requires a complete probe before attempting its bounded batch.
+    pub(crate) fn retain_candidates(&self, ids: &mut Vec<String>) -> bool {
         let mut hashes = ids.iter().map(|id| id_hash(id)).collect::<Vec<_>>();
         hashes.sort_unstable();
         // A hit retains every original ID with this hash for exact lookup.
@@ -362,11 +364,12 @@ impl OperationFilter<'_> {
         });
         if !matches!(result, Ok(Some(()))) {
             // A failed read must leave the entire batch for exact lookup.
-            return;
+            return false;
         }
         ids.retain(|id| {
             let hash = id_hash(id);
             self.tail.contains(&hash) || possible.contains(&hash)
         });
+        true
     }
 }

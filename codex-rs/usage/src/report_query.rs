@@ -776,6 +776,10 @@ impl ReportQuery {
                         };
                         let attempt =
                             timeline.reduce(reader, worker, selected, descriptor, &files, |tail| {
+                                // Even with no raw append, a late exact lookup
+                                // may reset the shared external file cache.
+                                // Wait until the sibling's count scan is done.
+                                profile.stage("measurement_admission", || admission.wait())?;
                                 // The measurement SQL filters by the observed
                                 // thread and time before linking any operations.
                                 // Keep every candidate regardless of work IDs.
@@ -793,9 +797,6 @@ impl ReportQuery {
                                 {
                                     return Ok(None);
                                 }
-                                // Raw append files must pass the count and
-                                // ID budgets before binding the wider rows.
-                                profile.stage("measurement_admission", || admission.wait())?;
                                 let source = selection::raw_append(
                                     &directory,
                                     tail,
@@ -1284,10 +1285,19 @@ impl ReportQuery {
         // Late tokens can name an operation outside the operation-time slice.
         // Resolve only those explicit IDs through the immutable exact index;
         // provider-only response IDs never trigger a canonical history scan.
-        execute(&format!(
-            "CREATE {table} work_operation_lookup AS {}",
-            empty_source(&operation_columns)
-        ))?;
+        if let Some(timeline) = &mut evidence
+            && !timeline.late_operations.is_empty()
+        {
+            // Deferred explicit bindings must see the same work-only
+            // addresses as the packed reduction, including response conflicts.
+            let rows = std::mem::take(&mut timeline.late_operations);
+            tail_tables.write("work_operation_lookup", &operation_columns, &rows)?;
+        } else {
+            execute(&format!(
+                "CREATE {table} work_operation_lookup AS {}",
+                empty_source(&operation_columns)
+            ))?;
+        }
         let links = if evidence.is_some() {
             selection::Links {
                 operations: report_operations.to_owned(),

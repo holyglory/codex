@@ -20,6 +20,8 @@ use crate::review_state::invalid;
 #[path = "report_chat_ids.rs"]
 mod ids;
 use ids::Ids;
+#[path = "report_chat_late.rs"]
+mod late;
 #[path = "report_chat_prefix.rs"]
 mod prefix;
 #[path = "report_chat_tables.rs"]
@@ -153,9 +155,10 @@ pub(super) struct Operations {
     observed: usize,
     response_ids: Ids,
     responses: Vec<Response>,
-    // Append-only until model_coverage drains it. The timeline can prove
+    // Append-only until link resolution drains it. The timeline can prove
     // absence for the initial set while the measurement suffix is read.
     missing: HashSet<String>,
+    late: late::Links,
     metrics: usize,
     bytes: usize,
     fallback: bool,
@@ -202,6 +205,7 @@ impl Operations {
             response_ids: Ids::new(capacity / 8),
             responses: Vec::with_capacity(capacity / 8),
             missing: HashSet::new(),
+            late: late::Links::default(),
             metrics: 0,
             bytes: 0,
             fallback: expected > MAX_GROUPS,
@@ -402,6 +406,7 @@ impl Operations {
         if let Some(id) = direct {
             self.direct[id as usize].total |= token.total;
         } else if token.uncaptured
+            && self.late.rows.is_empty()
             && let Some(id) = token.operation_id
             && !self.missing.contains(id)
         {
@@ -420,6 +425,11 @@ impl Operations {
                 entry.total |= token.total;
                 entry.unique
             });
+        // A newly resolved direct ID could conflict with this previously
+        // unique response, even if the late operation carries no work.
+        if token.uncaptured && direct.is_none() && token.operation_id.is_some() && response.is_some() {
+            self.late.response_match = true;
+        }
         Some(Resolved {
             operation: direct.or(response)?,
             provider_only: direct.is_none(),
@@ -481,6 +491,9 @@ impl Operations {
         } else {
             [None; 3]
         };
+        if !self.late.rows.is_empty() && token.work_native_project_id.is_none() {
+            work = self.late_work(token);
+        }
         visit(TokenDimensions {
             phase: phase.or(token.phase).unwrap_or("unknown"),
             activity: activity.or(token.activity).unwrap_or("unknown"),

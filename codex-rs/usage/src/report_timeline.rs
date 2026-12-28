@@ -127,6 +127,7 @@ pub(super) struct Scan {
 
 struct Measured {
     operations: Operations,
+    late_operations: Vec<ReviewOperation>,
     intervals: IntervalReport,
     retry_links: Vec<Value>,
     detail_count: u64,
@@ -142,6 +143,7 @@ pub(crate) struct Evidence {
     pub(crate) detail_count: u64,
     pub(crate) model_without_total: u64,
     pub(crate) facets: Option<Facets>,
+    pub(super) late_operations: Vec<ReviewOperation>,
 }
 
 impl BorrowedOperation<'_> {
@@ -457,9 +459,6 @@ impl Timeline<'_> {
                 (scan, blocks, buffered)
             };
             let (remaining, skip) = self.uncovered(clusters, covered);
-            if hourly {
-                totals.hours = Some(Default::default());
-            }
             if planned != covered {
                 // A late operation invalidated the prefix. All the original
                 // measurements, including its previously skipped rows, apply.
@@ -471,58 +470,89 @@ impl Timeline<'_> {
             }
             // The interval union no longer needs the operation dictionary. Sort
             // and merge it while the primary thread uses that index to resolve
-            // measurements, without reading any input twice.
+            // measurements. An exact work lookup never repeats this union.
             let Scan {
                 mut operations,
                 intervals,
                 retry_links,
                 detail_count,
             } = scan;
-            let (totals, intervals) = crate::read_cancel::parallel(
-                db,
-                || {
-                    profile.stage("packed_measurements", || {
-                        let mut visit = |thread: &str, row: packed_metrics::BorrowedMetric<'_>| {
-                            if self.range.contains_millis(row.observed_at_ms) {
-                                if row
-                                    .operation_id
-                                    .is_some_and(|id| self.omitted_operations.contains(id))
-                                    || row
-                                        .response_id
-                                        .is_some_and(|id| self.omitted_responses.contains(id))
-                                {
-                                    // Let the canonical joins resolve the two scopes.
-                                    return Err(crate::review_state::invalid(
-                                        "late journal work link",
-                                    ));
-                                }
-                                totals.observe(&mut operations, thread, row)?;
-                            }
-                            Ok(())
-                        };
-                        if let Some(blocks) = blocks {
-                            blocks.visit_prepared(
-                                self.filter.thread_ids.as_ref(),
-                                skip,
-                                buffered,
-                                |thread, block| {
-                                    packed_metrics::decode(block, &mut |row| visit(thread, row))
-                                },
-                            )?;
+            let mut fresh = Some(fresh);
+            let mut append = None;
+            let mut measure = |operations: &mut Operations, totals: &mut Totals| {
+                if hourly {
+                    totals.hours = Some(Default::default());
+                }
+                let mut visit = |thread: &str, row: packed_metrics::BorrowedMetric<'_>| {
+                    if self.range.contains_millis(row.observed_at_ms) {
+                        if row.operation_id.is_some_and(|id| self.omitted_operations.contains(id))
+                            || row.response_id.is_some_and(|id| self.omitted_responses.contains(id))
+                        {
+                            return Err(crate::review_state::invalid("late journal work link"));
                         }
-                        profile.stage("measurement_partitions", || {
-                            if let Some(rows) = fresh(tail)? {
-                                packed_metrics::fresh_append(db, &rows, &mut visit)?;
-                            }
-                            Ok(())
-                        })
-                    })?;
-                    Ok(totals)
-                },
+                        totals.observe(operations, thread, row)?;
+                    }
+                    Ok(())
+                };
+                if let Some(blocks) = &blocks {
+                    blocks.visit_prepared(
+                        self.filter.thread_ids.as_ref(),
+                        skip,
+                        buffered.take(),
+                        |thread, block| packed_metrics::decode(block, &mut |row| visit(thread, row)),
+                    )?;
+                }
+                profile.stage("measurement_partitions", || {
+                    if let Some(fresh) = fresh.take() {
+                        append = fresh(tail)?;
+                    }
+                    if let Some(rows) = &append {
+                        packed_metrics::fresh_append(db, rows, &mut visit)?;
+                    }
+                    Ok(())
+                })
+            };
+            let ((), intervals) = crate::read_cancel::parallel(
+                db,
+                || profile.stage("packed_measurements", || measure(&mut operations, &mut totals)),
                 |_| intervals.finish(),
             )?;
+            // A checkpoint omits individual token links. Only a complete
+            // scan can revisit every measurement affected by a late response.
+            let late_operations = if covered == 0 {
+                let Some(rows) = operations.resolve_late(
+                    |mut ids| {
+                        let Some(filter) = selected.operation_filter(root, descriptor) else {
+                            return Ok(None);
+                        };
+                        if !filter.retain_candidates(&mut ids) {
+                            return Ok(None);
+                        }
+                        if ids.is_empty() {
+                            return Ok(Some(Vec::new()));
+                        }
+                        let rows = profile.stage("packed_work_lookup", || {
+                            super::work_lookup::packed(root, descriptor, db, ids)
+                        })?;
+                        Ok(rows.filter(|rows| rows.iter().all(|row| {
+                            !links::in_window(row, self.range)
+                                && !self.excluded.contains(&row.first_sequence)
+                        })))
+                    },
+                    |operations| {
+                        totals = Totals::default();
+                        profile.stage("packed_work_measurements", || measure(operations, &mut totals))
+                    },
+                )? else {
+                    return Ok(None);
+                };
+                rows
+            } else {
+                Vec::new()
+            };
             Ok(Some(Measured {
                 operations,
+                late_operations,
                 intervals,
                 retry_links,
                 detail_count,
@@ -540,6 +570,7 @@ impl Timeline<'_> {
         };
         let Some(Measured {
             operations,
+            late_operations,
             intervals,
             retry_links,
             detail_count,
@@ -574,6 +605,7 @@ impl Timeline<'_> {
             detail_count,
             model_without_total,
             facets: Some(facets),
+            late_operations,
         }))
     }
 }
@@ -609,6 +641,7 @@ impl Scan {
             reused_measurements: 0,
             model_without_total,
             facets: None,
+            late_operations: Vec::new(),
             intervals,
             retry_links: self.retry_links,
             detail_count: self.detail_count,
