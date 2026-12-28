@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import resource
 import subprocess
-from threading import Barrier
+from threading import Barrier, BrokenBarrierError
 import time
 
 from verify_large_usage_reviews import require, status, validate
@@ -102,7 +102,14 @@ def measure(candidate):
                 pool.submit(exercise, binary, home, current, scopes, barrier, role)
                 for role in ("tool", "local")
             ]
-            tool, local = (f.result() for f in pair)
+            # Surface the worker failure that interrupted the other request.
+            try:
+                tool, local = (f.result() for f in pair)
+            except BrokenBarrierError:
+                for future in pair:
+                    if not isinstance(future.exception(), BrokenBarrierError):
+                        future.result()
+                raise
             for index, ((t0, pages), (t1, rpc)) in enumerate(
                 zip(tool, local, strict=True)
             ):
