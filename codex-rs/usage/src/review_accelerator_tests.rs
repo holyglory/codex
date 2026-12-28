@@ -2047,11 +2047,18 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
                 segments.join(&index.runs[1].run.data_file),
                 segments.join(&index.runs[2].run.data_file),
             )?;
-            assert!(matches!(
-                probe(&index, "duplicate-late"),
-                Err(crate::StorageError::InvalidData(message))
-                    if message == "conflicting current operation addresses"
-            ));
+            // A packed error retries through the canonical work join. The
+            // report must reject the duplicate even on that second path.
+            let error = probe(&index, "duplicate-late")
+                .err()
+                .expect("overlapping live addresses must fail");
+            let crate::StorageError::InvalidData(message) = error else {
+                panic!("unexpected duplicate lookup failure: {error}");
+            };
+            assert_eq!(
+                message,
+                "performance report stage work_operation_lookup: conflicting current operation addresses"
+            );
             accelerated
         } else {
             prepare(selection(&root, scoped, range, filter))?
