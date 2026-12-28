@@ -43,7 +43,12 @@ fn filter(full_pages: usize) -> (Vec<Page>, Vec<u8>) {
 }
 
 fn compact<'a>(file: &'a str, low: &'a [Page], bytes: u64) -> Columns<'a> {
-    Columns { file, low, bytes, high: None }
+    Columns {
+        file,
+        low,
+        bytes,
+        high: None,
+    }
 }
 
 fn collect(
@@ -58,7 +63,12 @@ fn collect(
         cache: &cache,
         ranges: Vec::new(),
     };
-    plan.add(compact("proof", pages, size), queries, || Some(()), |_| None)?;
+    plan.add(
+        compact("proof", pages, size),
+        queries,
+        || Some(()),
+        |_| None,
+    )?;
     let mut hits = Vec::new();
     let reads = Mutex::new(reads);
     let result = plan.run(
@@ -276,7 +286,11 @@ fn append_keys_preserve_reuse_and_discard_partial_reads() -> crate::Result<()> {
     assert!(split(&mut writer, "b.parquet", Ids::Record.part_rows() + 1).is_none());
     let parts = split(&mut writer, "b.parquet", /*part_rows*/ 1).unwrap();
     assert_eq!(parts.len(), 2);
-    assert!(parts.iter().all(|part| part.valid(Ids::Record) && !part.valid(Ids::Operation)));
+    assert!(
+        parts
+            .iter()
+            .all(|part| part.valid(Ids::Record) && !part.valid(Ids::Operation))
+    );
     let mut broken = parts[0].clone();
     broken.pages[1].last ^= 1;
     assert!(!broken.valid(Ids::Record));
@@ -296,7 +310,8 @@ fn append_keys_preserve_reuse_and_discard_partial_reads() -> crate::Result<()> {
             &mut hashes,
             i64::MIN,
             i64::MAX,
-        ).unwrap()
+        )
+        .unwrap()
     };
     let compact = write(Ids::Operation);
     assert!(compact.valid(Ids::Operation) && !compact.valid(Ids::Record));
@@ -306,7 +321,8 @@ fn append_keys_preserve_reuse_and_discard_partial_reads() -> crate::Result<()> {
     Proof::probe(root, Ids::Record, [&exact], &queries, |hash| {
         hits.push(hash);
         Some(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(hits, records);
     // Even when the low page is in cache, a damaged high page cannot
     // establish absence.
@@ -316,17 +332,22 @@ fn append_keys_preserve_reuse_and_discard_partial_reads() -> crate::Result<()> {
     // Reserve all output parts before starting a scan. Even small inputs
     // cannot stage more than the remaining number of full-size files.
     let slots = (1..=64).rev().find(|&n| writer.can_stage(n)).unwrap();
-    let batch = (0..=slots).map(|id| serde_json::json!({"record_id": id.to_string()})).collect::<Vec<_>>();
+    let batch = (0..=slots)
+        .map(|id| serde_json::json!({"record_id": id.to_string()}))
+        .collect::<Vec<_>>();
     write_rows(root, "batch.parquet", &batch, CONTRIBUTION_COLUMNS)?;
-    assert!(Proof::build_keys(
-        &mut writer,
-        [("batch.parquet", slots + 1)].into_iter(),
-        Ids::Record,
-        i64::MIN,
-        i64::MAX,
-        Instant::now() + super::super::SCAN_BUDGET,
-        /*part_rows*/ 1,
-    ).is_none());
+    assert!(
+        Proof::build_keys(
+            &mut writer,
+            [("batch.parquet", slots + 1)].into_iter(),
+            Ids::Record,
+            i64::MIN,
+            i64::MAX,
+            Instant::now() + super::super::SCAN_BUDGET,
+            /*part_rows*/ 1,
+        )
+        .is_none()
+    );
     assert!(writer.can_stage(slots));
     Ok(())
 }
@@ -399,7 +420,12 @@ fn record_proof_crosses_single_file_limit() -> crate::Result<()> {
     }
     drop(db);
     let started = Instant::now();
-    index.proof = RecordProof::build(&mut writer, &index.contributions, started, Ids::Record.part_rows());
+    index.proof = RecordProof::build(
+        &mut writer,
+        &index.contributions,
+        started,
+        Ids::Record.part_rows(),
+    );
     writer.publish(&mut index)?;
     writer.sweep(&index)?;
     let elapsed = started.elapsed();
@@ -411,7 +437,14 @@ fn record_proof_crosses_single_file_limit() -> crate::Result<()> {
         .iter()
         .map(|part| part.filter.data_bytes())
         .collect::<Vec<_>>();
-    assert_eq!(sizes, [storage::MAX_OUTPUT, storage::MAX_OUTPUT, size_of::<u64>() as u64]);
+    assert_eq!(
+        sizes,
+        [
+            storage::MAX_OUTPUT,
+            storage::MAX_OUTPUT,
+            size_of::<u64>() as u64
+        ]
+    );
     eprintln!(
         "Verified {} record IDs in {elapsed:?}, filter bytes {sizes:?}",
         proof.rows

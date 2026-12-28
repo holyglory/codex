@@ -328,7 +328,13 @@ impl OperationFilter<'_> {
                 }
             }
             hashes.dedup();
-            Ok(Proof::probe(self.root, Ids::Operation, proofs, &hashes, |_| None))
+            Ok(Proof::probe(
+                self.root,
+                Ids::Operation,
+                proofs,
+                &hashes,
+                |_| None,
+            ))
         });
         matches!(result, Ok(Some(())))
     }
@@ -343,10 +349,16 @@ impl OperationFilter<'_> {
         let proofs = self.groups.iter().map(|(proof, _pin)| *proof);
         let profile = ReportProfile::preparation();
         let result = profile.stage("operation_id_proof", || {
-            Ok(Proof::probe(self.root, Ids::Operation, proofs, &hashes, |hash| {
-                possible.insert(hash);
-                Some(())
-            }))
+            Ok(Proof::probe(
+                self.root,
+                Ids::Operation,
+                proofs,
+                &hashes,
+                |hash| {
+                    possible.insert(hash);
+                    Some(())
+                },
+            ))
         });
         if !matches!(result, Ok(Some(()))) {
             // A failed read must leave the entire batch for exact lookup.

@@ -295,11 +295,17 @@ impl<F: FnMut(&File, u64, NonZeroU64) -> rustix::io::Result<()>> Hints<'_, F> {
         self.filters(root, operations, CHAT_OPERATION_BUDGET);
     }
 
-    fn record_filters<'a>(&mut self, root: &Path, runs: impl IntoIterator<Item = &'a Run>, budget: u64) {
+    fn record_filters<'a>(
+        &mut self,
+        root: &Path,
+        runs: impl IntoIterator<Item = &'a Run>,
+        budget: u64,
+    ) {
         // Only a low-word hit needs the corresponding high page.
         self.advise(
             root,
-            runs.into_iter().map(|run| (run, 0..Ids::Record.column_bytes(run))),
+            runs.into_iter()
+                .map(|run| (run, 0..Ids::Record.column_bytes(run))),
             budget,
         );
     }

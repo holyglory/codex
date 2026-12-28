@@ -294,7 +294,14 @@ impl Proof {
         let mut parts = Vec::new();
         for part in hashes.chunks_mut(part_rows) {
             check().ok()?;
-            parts.push(Self::write_part(writer, &mut sources, ids, part, first, last)?);
+            parts.push(Self::write_part(
+                writer,
+                &mut sources,
+                ids,
+                part,
+                first,
+                last,
+            )?);
         }
         Some(parts)
     }
@@ -335,7 +342,10 @@ impl Proof {
                                 pages[index].last
                             };
                             keys.clear();
-                            keys.extend(page.iter().map(|hash| ((*hash >> (32 * column)) as u32).to_be_bytes()));
+                            keys.extend(
+                                page.iter()
+                                    .map(|hash| ((*hash >> (32 * column)) as u32).to_be_bytes()),
+                            );
                             let bytes = keys.as_flattened();
                             output.write_all(bytes)?;
                             pages.push(Page {
@@ -448,7 +458,13 @@ impl RecordProof {
         }
         profile
             .stage("record_id_proof", || {
-                Ok(Proof::probe(root, Ids::Record, &self.parts, &hashes, |_| None))
+                Ok(Proof::probe(
+                    root,
+                    Ids::Record,
+                    &self.parts,
+                    &hashes,
+                    |_| None,
+                ))
             })
             .ok()?
     }

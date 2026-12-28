@@ -195,7 +195,11 @@ impl super::super::Index {
                 range.start_ms() < cutoff
                     && proof.covers(cutoff)
                     && may_span_filter(
-                        proof.parts.iter().map(|part| part.pages.len() / Ids::Record.columns()).sum(),
+                        proof
+                            .parts
+                            .iter()
+                            .map(|part| part.pages.len() / Ids::Record.columns())
+                            .sum(),
                         candidates,
                     )
             })
@@ -361,7 +365,9 @@ impl<'a> Plan<'a> {
                     if let Ok(mut cache) = self.cache.try_lock() {
                         cache.insert(&range.columns.low[index].checksum, data);
                     }
-                    range.columns.visit(index, data, wanted, &mut candidate)
+                    range
+                        .columns
+                        .visit(index, data, wanted, &mut candidate)
                         .ok_or_else(|| invalid("inconclusive review proof"))?;
                 }
                 Ok(())
@@ -386,7 +392,10 @@ impl Columns<'_> {
         let mut upper = Vec::new();
         for &hash in wanted {
             let low = hash as u32;
-            if keys.binary_search_by_key(&low, |key| u32::from_be_bytes(*key)).is_err() {
+            if keys
+                .binary_search_by_key(&low, |key| u32::from_be_bytes(*key))
+                .is_err()
+            {
                 continue;
             }
             if let Some((root, high)) = self.high {
