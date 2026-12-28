@@ -80,6 +80,17 @@ struct Window<'a> {
     range: TimeRange,
 }
 
+impl<'a> Window<'a> {
+    fn new(filter: &'a crate::UsageFilter, excluded: &'a HashSet<u64>, range: TimeRange) -> Self {
+        Self {
+            thread: filter.thread_id.as_deref(),
+            members: filter.thread_ids.clone().map(Arc::new),
+            excluded,
+            range,
+        }
+    }
+}
+
 struct Selection {
     metadata: ArrowReaderMetadata,
     thread_column: usize,
@@ -89,6 +100,64 @@ struct Selection {
 enum Partition {
     Projected(File),
     Buffered(Bytes, Selection),
+}
+
+/// Filter the fresh partitions while restoring the saved timeline. Keep
+/// Arrow batches in file order. Replacements, endpoints and classifications
+/// still go through the ordinary expansion after the packed history.
+pub(crate) struct Partitions<'a> {
+    window: Window<'a>,
+    files: &'a [String],
+    rows: Vec<StructArray>,
+}
+
+impl<'a> Partitions<'a> {
+    pub(crate) fn prepare(
+        root: &Path,
+        files: &'a [String],
+        filter: &'a crate::UsageFilter,
+        excluded: &'a HashSet<u64>,
+        range: TimeRange,
+        budget: usize,
+    ) -> Result<Option<Self>> {
+        if files.is_empty() || files.len() > MAX_PARQUET_FILES {
+            return Ok(None);
+        }
+        let window = Window::new(filter, excluded, range);
+        let mut rows = Vec::new();
+        let mut remaining = Some(budget);
+        let result = batches(root, files, &[], &window, |_, batch| {
+            // Charge the buffers, array objects and spare vector capacity.
+            let charge = batch.get_array_memory_size() + 2 * size_of::<StructArray>();
+            remaining = remaining.and_then(|left| left.checked_sub(charge));
+            if remaining.is_none() {
+                return Err(invalid("operation read-ahead budget exhausted"));
+            }
+            rows.push(batch);
+            Ok(())
+        });
+        if remaining.is_none() {
+            check()?;
+            return Ok(None);
+        }
+        result?;
+        Ok(Some(Self { window, files, rows }))
+    }
+
+    pub(crate) fn visit(
+        self,
+        files: &[String],
+        mut visit: impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if files != self.files {
+            return Err(invalid("operation read-ahead selection changed"));
+        }
+        for batch in self.rows {
+            check()?;
+            Window::expand(&batch, Source::Partition, Some(&self.window), &mut |_, row| visit(row))?;
+        }
+        check()
+    }
 }
 
 /// The caller retains the selection pins and applies classifications by
@@ -102,6 +171,19 @@ pub(crate) fn scan(
     range: TimeRange,
     mut visit: impl FnMut(BorrowedOperation<'_>) -> Result<()>,
 ) -> Result<()> {
+    let window = Window::new(filter, excluded, range);
+    batches(root, files, timeline_files, &window, |source, batch| {
+        Window::expand(&batch, source, Some(&window), &mut |_, row| visit(row))
+    })
+}
+
+fn batches(
+    root: &Path,
+    files: &[String],
+    timeline_files: &[String],
+    window: &Window<'_>,
+    mut visit: impl FnMut(Source, StructArray) -> Result<()>,
+) -> Result<()> {
     check()?;
     let prefix = files
         .iter()
@@ -111,15 +193,9 @@ pub(crate) fn scan(
     if prefix != timeline_files.len() || fresh.iter().any(|file| is_clustered_file(file)) {
         return Err(invalid("incomplete operation timeline selection"));
     }
-    if range.start_ms() >= range.end_ms() {
+    if window.range.start_ms() >= window.range.end_ms() {
         return Ok(());
     }
-    let window = Window {
-        thread: filter.thread_id.as_deref(),
-        members: filter.thread_ids.clone().map(Arc::new),
-        excluded,
-        range,
-    };
     // Limit speculative I/O to the last 128 partitions. A short append needs
     // no worker threads, and larger files keep their normal projected reads.
     let ahead = if fresh.len() > 1 {
@@ -197,7 +273,7 @@ impl Window<'_> {
         &self,
         file: File,
         source: Source,
-        visit: &mut impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+        visit: &mut impl FnMut(Source, StructArray) -> Result<()>,
     ) -> Result<()> {
         let Some(selection) = self.select(&file)? else {
             return Ok(());
@@ -242,7 +318,7 @@ impl Window<'_> {
         input: impl ChunkReader + 'static,
         selection: Selection,
         source: Source,
-        visit: &mut impl FnMut(BorrowedOperation<'_>) -> Result<()>,
+        visit: &mut impl FnMut(Source, StructArray) -> Result<()>,
     ) -> Result<()> {
         let Selection {
             metadata,
@@ -281,12 +357,7 @@ impl Window<'_> {
             .map_err(columnar)?;
         for batch in reader {
             check()?;
-            Self::expand(
-                &StructArray::from(batch.map_err(columnar)?),
-                source,
-                Some(self),
-                &mut |_, row| visit(row),
-            )?;
+            visit(source, StructArray::from(batch.map_err(columnar)?))?;
         }
         Ok(())
     }

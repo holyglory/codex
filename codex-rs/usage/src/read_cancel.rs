@@ -144,10 +144,24 @@ pub(crate) fn parallel<T, U: Send>(
     secondary: impl FnOnce(&Connection) -> Result<U> + Send,
 ) -> Result<(T, U)> {
     check()?;
-    let request = CURRENT.with_borrow(Clone::clone);
     let sibling = connection
         .try_clone()
         .map_err(crate::reader_query::query_error)?;
+    parallel_read(primary, move || {
+        let _registration = register(&sibling)?;
+        check()?;
+        secondary(&sibling)
+    })
+}
+
+/// Run a non-SQL reader under the same request without opening another
+/// database connection. Both branches finish before their inputs are released.
+pub(crate) fn parallel_read<T, U: Send>(
+    primary: impl FnOnce() -> Result<T>,
+    secondary: impl FnOnce() -> Result<U> + Send,
+) -> Result<(T, U)> {
+    check()?;
+    let request = CURRENT.with_borrow(Clone::clone);
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("usage-review-query".into())
@@ -155,9 +169,8 @@ pub(crate) fn parallel<T, U: Send>(
                 // A fresh scoped thread exits at join. Its cancellation latch
                 // covers both already running and yet-to-start statements.
                 CURRENT.set(request);
-                let _registration = register(&sibling)?;
                 check()?;
-                secondary(&sibling)
+                secondary()
             })?;
         let first = primary();
         let second = handle

@@ -2346,6 +2346,31 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
     observed.clear();
     scan(&fresh, &[], &mut observed)?;
     assert_eq!(observed, ["operation-5", "operation-7", "fresh-point"]);
+    // Saving the projected batches must preserve ordering, replacements,
+    // a point on the lower bound and exact thread membership. A capacity
+    // miss cannot return a partially prepared suffix.
+    let direct = UsageFilter::default().for_thread("thread-1");
+    for filter in [&direct, &tree] {
+        let prepare = |budget| {
+            crate::report_query::timeline_scan::Partitions::prepare(
+                &root, &fresh, filter, &excluded, clipped, budget,
+            )
+        };
+        assert!(prepare(/*budget*/ 1)?.is_none());
+        let mut prepared = Vec::new();
+        prepare(/*budget*/ 8 << 20)?.unwrap().visit(&fresh, |row| {
+            prepared.push(row.operation_id.to_owned());
+            Ok(())
+        })?;
+        let mut streamed = Vec::new();
+        crate::report_query::timeline_scan::scan(
+            &root, &fresh, &[], filter, &excluded, clipped, |row| {
+                streamed.push(row.operation_id.to_owned());
+                Ok(())
+            },
+        )?;
+        assert_eq!(prepared, streamed);
+    }
     // A truncated last file must fail at its original place in the stream.
     let path = root.join("segments").join(last);
     let length = fs::metadata(&path)?.len();
@@ -2355,6 +2380,9 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         .set_len(length - 1)?;
     observed.clear();
     assert!(scan(&fresh, &[], &mut observed).is_err());
+    assert!(crate::report_query::timeline_scan::Partitions::prepare(
+        &root, &fresh, &direct, &excluded, clipped, /*budget*/ 8 << 20,
+    ).is_err());
     assert_eq!(observed, ["operation-5", "operation-7"]);
     fs::write(root.join("segments").join(&timelines[0]), b"damaged")?;
     let fallback = select(&pages).unwrap();

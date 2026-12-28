@@ -15,6 +15,7 @@ use serde_json::json;
 use super::BorrowedOperation;
 use super::GroupCache;
 use super::IntervalAccumulator;
+use super::OperationReads;
 use super::Operations;
 use super::PrefixReads;
 use super::Prepared;
@@ -25,6 +26,7 @@ use super::Timeline;
 use super::Totals;
 use super::packed_metrics;
 use super::packed_operations;
+use super::timeline_scan;
 use crate::Result;
 use crate::TimeRange;
 use crate::duckdb_connection::ReadBudget;
@@ -63,7 +65,7 @@ impl Reduction {
         timeline: &Timeline<'_>,
         root: &Path,
         selected: &Selection,
-        prepared: Option<Prepared<'_>>,
+        prepared: OperationReads<'_>,
     ) -> Result<Option<(Scan, Totals, usize)>> {
         // Add all newer operations before resolving any newer metrics.
         // Old measurements may refer to a now changed/missing operation or
@@ -304,12 +306,13 @@ impl Timeline<'_> {
         };
         let (op_files, op_skip) = self.uncovered(&self.timelines, ops);
         let (metric_files, metric_skip) = self.uncovered(measurements, metrics);
-        if op_files.is_empty() && metric_files.is_empty() {
+        let fresh = &self.files[self.timelines.len()..];
+        if op_files.is_empty() && metric_files.is_empty() && fresh.is_empty() {
             return Ok((restore()?, None));
         }
         let members = self.filter.thread_ids.as_ref();
         let tree = members.is_some_and(|ids| ids.len() > 1);
-        let read = |files: &[String], skip, stage| -> Result<Option<Prepared<'a>>> {
+        let read = |files: &[String], skip, stage, budget| -> Result<Option<Prepared<'a>>> {
             let Some(blocks) = selected.blocks(root, self.thread, files) else {
                 return Ok(None);
             };
@@ -317,14 +320,17 @@ impl Timeline<'_> {
                 blocks.read_ahead(
                     members,
                     skip,
-                    READ_AHEAD_BYTES,
+                    budget,
                     crate::read_cancel::scoped_check(),
                 )
             })?;
             Ok(Some(Prepared { blocks, rows }))
         };
         let operations = || {
-            read(
+            // Share the existing operation budget between packed blocks
+            // and the small suffix of recently replaced Parquet files.
+            let budget = if fresh.is_empty() { 0 } else { READ_AHEAD_BYTES / 8 };
+            let packed = read(
                 op_files,
                 op_skip,
                 if tree {
@@ -332,7 +338,14 @@ impl Timeline<'_> {
                 } else {
                     "chat_operation_read"
                 },
-            )
+                READ_AHEAD_BYTES - budget,
+            )?;
+            let partitions = ReportProfile::preparation().stage("operation_partition_read", || {
+                timeline_scan::Partitions::prepare(
+                    root, fresh, self.filter, &self.excluded, self.range, budget,
+                )
+            })?;
+            Ok(OperationReads { packed, partitions })
         };
         let metrics_ahead = || {
             read(
@@ -343,22 +356,23 @@ impl Timeline<'_> {
                 } else {
                     "chat_measurement_read"
                 },
+                READ_AHEAD_BYTES,
             )
         };
         let (checkpoint, (operations, measurements)) =
-            crate::read_cancel::parallel(db, restore, |worker| {
-                if op_files.is_empty() {
-                    Ok((None, metrics_ahead()?))
+            crate::read_cancel::parallel_read(restore, || {
+                if op_files.is_empty() && fresh.is_empty() {
+                    Ok((OperationReads::default(), metrics_ahead()?))
                 } else if metric_files.is_empty() {
                     Ok((operations()?, None))
                 } else {
-                    crate::read_cancel::parallel(worker, operations, |_| metrics_ahead())
+                    crate::read_cancel::parallel_read(operations, metrics_ahead)
                 }
             })?;
         let prepared = if checkpoint
             .as_ref()
             .is_some_and(|saved| saved.timelines == ops && saved.covered == metrics)
-            && (op_files.is_empty() || operations.is_some())
+            && (op_files.is_empty() || operations.packed.is_some())
             && (metric_files.is_empty() || measurements.is_some())
         {
             Some(PrefixReads {

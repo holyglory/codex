@@ -44,10 +44,16 @@ struct Prepared<'a> {
     rows: Option<Vec<Vec<(&'a str, bytes::Bytes)>>>,
 }
 
+#[derive(Default)]
+struct OperationReads<'a> {
+    packed: Option<Prepared<'a>>,
+    partitions: Option<timeline_scan::Partitions<'a>>,
+}
+
 // A direct chat can have just one uncovered family. None here means
 // there are no packed files left in that family, not a failed read.
 struct PrefixReads<'a> {
-    operations: Option<Prepared<'a>>,
+    operations: OperationReads<'a>,
     measurements: Option<Prepared<'a>>,
 }
 
@@ -215,7 +221,7 @@ impl<'a> Timeline<'a> {
             selected,
             /*covered*/ 0,
             &mut rollup,
-            /*prepared*/ None,
+            OperationReads::default(),
         )?;
         Ok(rollup.into_scan())
     }
@@ -226,12 +232,12 @@ impl<'a> Timeline<'a> {
         selected: Option<&Selection>,
         covered: usize,
         rollup: &mut Rollup,
-        prepared: Option<Prepared<'_>>,
+        reads: OperationReads<'_>,
     ) -> Result<()> {
         let (remaining, skip) = self.uncovered(&self.timelines, covered);
         let members = self.filter.thread_ids.as_ref();
-        let prepared = if prepared.is_some() {
-            prepared
+        let prepared = if reads.packed.is_some() {
+            reads.packed
         } else if let Some(blocks) = selected.and_then(|s| s.blocks(root, self.thread, remaining)) {
             let buffered = if let Some(ids) = members.filter(|ids| ids.len() > 1) {
                 crate::report::ReportProfile::preparation().stage("tree_operation_read", || {
@@ -275,6 +281,9 @@ impl<'a> Timeline<'a> {
         let mut visit =
             |row: BorrowedOperation<'_>| rollup.observe(&row, &mut GroupCache::default());
         crate::report::ReportProfile::preparation().stage("operation_partitions", || {
+            if let Some(partitions) = reads.partitions {
+                return partitions.visit(files, &mut visit);
+            }
             timeline_scan::scan(
                 root,
                 files,
@@ -398,7 +407,7 @@ impl Timeline<'_> {
                 profile.stage("packed_operations", || {
                     if let Some(checkpoint) = checkpoint
                         && let Some(reduction) =
-                            checkpoint.extend(self, root, selected, /*prepared*/ None)?
+                            checkpoint.extend(self, root, selected, OperationReads::default())?
                     {
                         return Ok(reduction);
                     }
