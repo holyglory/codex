@@ -29,11 +29,46 @@ use std::collections::hash_map::Entry;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::MissedTickBehavior;
+use tokio::time::Instant;
 
 const ASTRA: &str = "gpt-6.3-astra";
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+// Weekly history keeps the first observation per UTC minute. Start at :20 so
+// the quota client's ten-second timeout leaves ample room before the boundary.
+// Recompute after each batch, skipping elapsed slots instead of catching up.
+fn next_sample_delay(started_minute: i64, now_ms: i64) -> Duration {
+    const MINUTE_MS: i64 = 60_000;
+    const PHASE_MS: i64 = 20_000;
+    let offset = now_ms.rem_euclid(MINUTE_MS);
+    let target = if now_ms.div_euclid(MINUTE_MS) == started_minute || offset >= PHASE_MS {
+        MINUTE_MS + PHASE_MS
+    } else {
+        PHASE_MS
+    };
+    Duration::from_millis((target - offset) as u64)
+}
+
+#[derive(Clone, Copy)]
+struct QuotaSample {
+    minute: i64,
+    completed: Instant,
+}
+
+impl QuotaSample {
+    fn observed(at: i64) -> Self {
+        Self {
+            minute: at.div_euclid(60),
+            completed: Instant::now(),
+        }
+    }
+
+    fn covers(self, minute: i64) -> bool {
+        // A wall-clock correction must not indefinitely suppress fresh probes.
+        self.minute == minute && self.completed.elapsed() < SAMPLE_INTERVAL
+    }
+}
 
 /// Run until server shutdown. Keep only the sampler locks across ticks, never
 /// account leases. Each client with a process pin can sample just that account.
@@ -43,14 +78,17 @@ pub async fn run_account_health_monitor(config: Arc<Config>, router: SharedProfi
     }
     let home = config.codex_home.as_path();
     let health = AccountHealthStore::new(home);
-    let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let router = router.for_model(ASTRA);
     let (refresh, mut ready) = tokio::sync::watch::channel(Vec::<AccountId>::new());
     let sample = async {
         let mut owned = HashMap::new();
+        let mut previous_minute = None;
         loop {
-            ticks.tick().await;
+            if let Some(started) = previous_minute {
+                tokio::time::sleep(next_sample_delay(started, Utc::now().timestamp_millis())).await;
+            }
+            let minute = Utc::now().timestamp().div_euclid(60);
+            previous_minute = Some(minute);
             let Ok(Some(profiles)) = router.router_if_configured().await else {
                 owned.clear();
                 refresh.send_replace(Vec::new());
@@ -75,7 +113,7 @@ pub async fn run_account_health_monitor(config: Arc<Config>, router: SharedProfi
                 if let Entry::Vacant(entry) = owned.entry(id) {
                     match health.try_claim_sampler(entry.key()) {
                         Ok(Some(lock)) => {
-                            entry.insert(lock);
+                            entry.insert((lock, None::<QuotaSample>));
                         }
                         Ok(None) => {}
                         Err(_) => tracing::warn!("Could not acquire the account usage sampler"),
@@ -85,15 +123,21 @@ pub async fn run_account_health_monitor(config: Arc<Config>, router: SharedProfi
             let profiles = &profiles;
             let router = &router;
             let config = config.as_ref();
-            let ids = owned.keys().cloned().collect::<Vec<_>>();
-            futures::stream::iter(ids.clone())
-                .for_each_concurrent(16, |id| async move {
-                    if let Ok(lease) = profiles.lease_for_account(&id).await {
-                        refresh_quota(config, router, lease).await;
+            // Startup replies can straddle a boundary. Only skip the profiles
+            // whose own successful probe already landed in this minute.
+            owned = futures::stream::iter(owned)
+                .map(|(id, (lock, mut last))| async move {
+                    if !last.is_some_and(|sample| sample.covers(minute))
+                        && let Ok(lease) = profiles.lease_for_account(&id).await
+                    {
+                        last = refresh_quota(config, router, lease).await;
                     }
+                    (id, (lock, last))
                 })
+                .buffer_unordered(16)
+                .collect()
                 .await;
-            refresh.send_replace(ids);
+            refresh.send_replace(owned.keys().cloned().collect());
         }
     };
     // A diagnostic deadline can fall anywhere between minute samples.
@@ -120,17 +164,22 @@ pub async fn run_account_health_monitor(config: Arc<Config>, router: SharedProfi
     }
 }
 
-async fn refresh_quota(config: &Config, router: &SharedProfileAuthRouter, lease: AccountLease) {
+async fn refresh_quota(
+    config: &Config,
+    router: &SharedProfileAuthRouter,
+    lease: AccountLease,
+) -> Option<QuotaSample> {
     let id = lease.account_id().clone();
-    if let Some(limits) = codex_backend_client::fetch_profile_rate_limits(
+    let limits = codex_backend_client::fetch_profile_rate_limits(
         AuthManagerLease::profile(lease),
         config.chatgpt_base_url.clone(),
         config.http_client_factory(),
     )
-    .await
-    {
-        let _ = router.record_rate_limits(id, Utc::now().timestamp(), limits);
-    }
+    .await?;
+    let observed_at = Utc::now().timestamp();
+    let sample = QuotaSample::observed(observed_at);
+    let _ = router.record_rate_limits(id, observed_at, limits);
+    Some(sample)
 }
 
 async fn dispatch_diagnostics(
@@ -400,3 +449,7 @@ impl TurnContext {
 fn diagnostic_error(_: io::Error) -> CodexErr {
     CodexErr::Fatal("Unable to read or save account health. Retry the turn.".into())
 }
+
+#[cfg(test)]
+#[path = "account_health_tests.rs"]
+mod tests;

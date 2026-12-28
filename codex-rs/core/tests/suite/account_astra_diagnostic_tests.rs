@@ -445,7 +445,11 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs(
     tokio::time::timeout(Duration::from_secs(10), async {
         while usage_reads().await.len() < sampled.len()
             || sampled.iter().any(|account| {
-                !router.has_available_quota(&account.id, chrono::Utc::now().timestamp())
+                let at = chrono::Utc::now().timestamp();
+                !router.has_available_quota(&account.id, at)
+                    || !health
+                        .usage(&account.id, at)
+                        .is_ok_and(|usage| usage.hour_samples > 0)
             })
         {
             tokio::time::sleep(Duration::from_millis(/*millis*/ 10)).await;
@@ -454,6 +458,12 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs(
     .await?;
     assert!(mock.requests().is_empty());
     assert_eq!(usage_reads().await, expected);
+    for account in &accounts {
+        assert_eq!(
+            health.try_claim_sampler(&account.id)?.is_none(),
+            sampled.iter().any(|sample| sample.id == account.id)
+        );
+    }
     assert_eq!(
         router.has_available_quota(&accounts[0].id, chrono::Utc::now().timestamp()),
         pin.is_none()
@@ -466,9 +476,10 @@ async fn account_monitor_samples_idle_quota_but_rechecks_only_running_jobs(
         .await?
         .expect("live turn");
     assert_eq!(active.account_id(), &accounts[1].id);
-    // Advance only the sampler's minute timer. The on-disk timestamps use UTC.
+    // Startup at :00 has the longest wait (80s). Even when starting near :59,
+    // a late wake should run one round, with no catch-up probes. UTC stays real.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::advance(Duration::from_secs(/*secs*/ 81)).await;
     tokio::time::resume();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
