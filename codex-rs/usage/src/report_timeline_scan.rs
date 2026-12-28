@@ -141,7 +141,11 @@ impl<'a> Partitions<'a> {
             return Ok(None);
         }
         result?;
-        Ok(Some(Self { window, files, rows }))
+        Ok(Some(Self {
+            window,
+            files,
+            rows,
+        }))
     }
 
     pub(crate) fn visit(
@@ -154,7 +158,12 @@ impl<'a> Partitions<'a> {
         }
         for batch in self.rows {
             check()?;
-            Window::expand(&batch, Source::Partition, Some(&self.window), &mut |_, row| visit(row))?;
+            Window::expand(
+                &batch,
+                Source::Partition,
+                Some(&self.window),
+                &mut |_, row| visit(row),
+            )?;
         }
         check()
     }

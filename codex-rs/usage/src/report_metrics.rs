@@ -184,10 +184,7 @@ pub(crate) fn context_metrics(query: &ReportQuery) -> Result<Value> {
 /// Keep its checked, immutable totals typed until a consumer needs JSON.
 pub(crate) type CostGroups = Arc<BTreeMap<String, CostTotals>>;
 
-pub(crate) fn grouped_costs(
-    connection: &Connection,
-    rows: &str,
-) -> Result<CostGroups> {
+pub(crate) fn grouped_costs(connection: &Connection, rows: &str) -> Result<CostGroups> {
     #[derive(Deserialize)]
     struct Group {
         cost_group: String,
@@ -199,10 +196,12 @@ pub(crate) fn grouped_costs(
         &sql::cost_query(rows),
         /*max_rows*/ 262_144,
     )?;
-    Ok(Arc::new(groups
-        .into_iter()
-        .map(|group| (group.cost_group, group.cost))
-        .collect()))
+    Ok(Arc::new(
+        groups
+            .into_iter()
+            .map(|group| (group.cost_group, group.cost))
+            .collect(),
+    ))
 }
 
 pub(crate) fn empty_cost() -> Value {

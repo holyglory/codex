@@ -2366,7 +2366,13 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         })?;
         let mut streamed = Vec::new();
         crate::report_query::timeline_scan::scan(
-            &root, &fresh, &[], filter, &excluded, clipped, |row| {
+            &root,
+            &fresh,
+            &[],
+            filter,
+            &excluded,
+            clipped,
+            |row| {
                 streamed.push(row.operation_id.to_owned());
                 Ok(())
             },
@@ -2382,9 +2388,17 @@ fn exercise_page_proof(cases: PageProofCases) -> Result<()> {
         .set_len(length - 1)?;
     observed.clear();
     assert!(scan(&fresh, &[], &mut observed).is_err());
-    assert!(crate::report_query::timeline_scan::Partitions::prepare(
-        &root, &fresh, &direct, &excluded, clipped, /*budget*/ 8 << 20,
-    ).is_err());
+    assert!(
+        crate::report_query::timeline_scan::Partitions::prepare(
+            &root,
+            &fresh,
+            &direct,
+            &excluded,
+            clipped,
+            /*budget*/ 8 << 20,
+        )
+        .is_err()
+    );
     assert_eq!(observed, ["operation-5", "operation-7"]);
     fs::write(root.join("segments").join(&timelines[0]), b"damaged")?;
     let fallback = select(&pages).unwrap();

@@ -200,28 +200,30 @@ impl Operations {
             take(input)?;
         }
         let mut names = &names[..names.len() - input.len()];
-        let mut restore = || Ids::restore_pair(
-            &mut names,
-            direct.len(),
-            responses.len(),
-            |response_ids, operation_bytes| {
-                let mut remaining = operations.restore_groups(&mut statistics, groups, observed)?;
-                // Every name contributes its length once. Correction names
-                // are already charged and must match exactly after the join.
-                operations.bytes += operation_bytes
-                    .checked_sub(operations.operation_ids.text_bytes())
-                    .ok_or_else(|| invalid("invalid chat prefix correction ID"))?;
-                operations.bytes += response_ids.text_bytes();
-                operations.response_ids = response_ids;
-                operations.restore_links(direct, responses, &mut remaining, bytes)
-            },
-        );
-        let ((operation_ids, first_missing), tail) =
-            if direct.len() >= super::ids::PARALLEL_IDS {
-                crate::read_cancel::parallel_read(restore, || remaining(input))?
-            } else {
-                (restore()?, remaining(input)?)
-            };
+        let mut restore = || {
+            Ids::restore_pair(
+                &mut names,
+                direct.len(),
+                responses.len(),
+                |response_ids, operation_bytes| {
+                    let mut remaining =
+                        operations.restore_groups(&mut statistics, groups, observed)?;
+                    // Every name contributes its length once. Correction names
+                    // are already charged and must match exactly after the join.
+                    operations.bytes += operation_bytes
+                        .checked_sub(operations.operation_ids.text_bytes())
+                        .ok_or_else(|| invalid("invalid chat prefix correction ID"))?;
+                    operations.bytes += response_ids.text_bytes();
+                    operations.response_ids = response_ids;
+                    operations.restore_links(direct, responses, &mut remaining, bytes)
+                },
+            )
+        };
+        let ((operation_ids, first_missing), tail) = if direct.len() >= super::ids::PARALLEL_IDS {
+            crate::read_cancel::parallel_read(restore, || remaining(input))?
+        } else {
+            (restore()?, remaining(input)?)
+        };
         if !names.is_empty() {
             return Err(invalid("incomplete chat prefix ID read"));
         }

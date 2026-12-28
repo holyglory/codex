@@ -198,7 +198,8 @@ fn read_small_graph(path: &Path) -> Result<Option<BTreeMap<String, String>>> {
                 return Ok(None);
             }
             // A dictionary can expand its longest string once per row.
-            batch_rows = batch_rows.min((COLUMN_BYTES / column.uncompressed_size().max(1)) as usize);
+            batch_rows =
+                batch_rows.min((COLUMN_BYTES / column.uncompressed_size().max(1)) as usize);
         }
     }
     if declared != 0 {

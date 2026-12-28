@@ -317,19 +317,18 @@ impl Timeline<'_> {
                 return Ok(None);
             };
             let rows = ReportProfile::preparation().stage(stage, || {
-                blocks.read_ahead(
-                    members,
-                    skip,
-                    budget,
-                    crate::read_cancel::scoped_check(),
-                )
+                blocks.read_ahead(members, skip, budget, crate::read_cancel::scoped_check())
             })?;
             Ok(Some(Prepared { blocks, rows }))
         };
         let operations = || {
             // Share the existing operation budget between packed blocks
             // and the small suffix of recently replaced Parquet files.
-            let budget = if fresh.is_empty() { 0 } else { READ_AHEAD_BYTES / 8 };
+            let budget = if fresh.is_empty() {
+                0
+            } else {
+                READ_AHEAD_BYTES / 8
+            };
             let packed = read(
                 op_files,
                 op_skip,
@@ -340,11 +339,17 @@ impl Timeline<'_> {
                 },
                 READ_AHEAD_BYTES - budget,
             )?;
-            let partitions = ReportProfile::preparation().stage("operation_partition_read", || {
-                timeline_scan::Partitions::prepare(
-                    root, fresh, self.filter, &self.excluded, self.range, budget,
-                )
-            })?;
+            let partitions =
+                ReportProfile::preparation().stage("operation_partition_read", || {
+                    timeline_scan::Partitions::prepare(
+                        root,
+                        fresh,
+                        self.filter,
+                        &self.excluded,
+                        self.range,
+                        budget,
+                    )
+                })?;
             Ok(OperationReads { packed, partitions })
         };
         let metrics_ahead = || {
@@ -428,13 +433,14 @@ fn decode_prefix(
     if retries.len() > 17 || !bounds.accepts(range, excluded) {
         return Ok(None);
     }
-    let (operations, (intervals, totals)) = Operations::restore_prefix(db, range, &mut input, |tail| {
-        ReportProfile::preparation().stage("prefix_intervals_and_totals", || {
-            let intervals = IntervalAccumulator::restore_prefix(range, tail)?;
-            let totals = Totals::restore_prefix(tail, thread)?;
-            Ok((intervals, totals))
-        })
-    })?;
+    let (operations, (intervals, totals)) =
+        Operations::restore_prefix(db, range, &mut input, |tail| {
+            ReportProfile::preparation().stage("prefix_intervals_and_totals", || {
+                let intervals = IntervalAccumulator::restore_prefix(range, tail)?;
+                let totals = Totals::restore_prefix(tail, thread)?;
+                Ok((intervals, totals))
+            })
+        })?;
     if !input.is_empty() {
         return Err(invalid("trailing data in review checkpoint"));
     }

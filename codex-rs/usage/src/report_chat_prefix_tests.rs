@@ -240,7 +240,9 @@ fn restored_links_preserve_coverage_and_reject_late_aliases_or_changed_correctio
     duplicate[offset + last.len() - 1] -= 1;
     assert!(Operations::restore_prefix(&db, range, &mut duplicate.as_slice(), |_| Ok(())).is_err());
     assert_eq!(restore()?.bytes, prefix.bytes);
-    assert!(Operations::restore_prefix(&db, range, &mut &saved[..saved.len() - 1], |_| Ok(())).is_err());
+    assert!(
+        Operations::restore_prefix(&db, range, &mut &saved[..saved.len() - 1], |_| Ok(())).is_err()
+    );
     // The independently decoded tail begins exactly after both dictionaries.
     // A valid (even cached) name index cannot hide a truncated tail.
     let mut joined = saved.clone();
