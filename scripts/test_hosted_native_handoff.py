@@ -250,6 +250,40 @@ class HostedNativeHandoffTest(unittest.TestCase):
                 jobs,
             )
 
+    def test_mac_retry_requires_both_original_pairs_and_the_apple_silicon_package(self):
+        run = self.records["actions/runs/123"]
+        candidate = handoff.candidate
+        jobs = [
+            job
+            for job in self.records["actions/runs/123/jobs"]["jobs"]
+            if "linux" not in job["name"]
+        ]
+        for job in jobs:
+            if job["name"] == candidate.HOSTED_PACKAGE_JOBS[2]:
+                job["conclusion"] = "success"
+        args = (run, handoff.REPOSITORY, self.sources["123"])
+        candidate.verify_macos_intel_retry(*args, jobs)
+        with self.assertRaises(ValueError):
+            candidate.verify_candidate_run(*args, jobs, hosted_v8=True)
+        with self.assertRaises(ValueError):
+            candidate.verify_candidate_run(*args, jobs)
+        with self.assertRaises(ValueError):
+            candidate.verify_macos_intel_retry(run, handoff.REPOSITORY, "f" * 40, jobs)
+        for index, job in enumerate(jobs):
+            if job["conclusion"] != "success":
+                continue
+            with self.subTest(job=job["name"]):
+                with self.assertRaises(ValueError):
+                    candidate.verify_macos_intel_retry(*args, jobs + [job])
+                with self.assertRaises(ValueError):
+                    candidate.verify_macos_intel_retry(
+                        *args, jobs[:index] + jobs[index + 1 :]
+                    )
+                changed = copy.deepcopy(jobs)
+                changed[index]["steps"][-1]["conclusion"] = "failure"
+                with self.assertRaises(ValueError):
+                    candidate.verify_macos_intel_retry(*args, changed)
+
     def test_failed_or_incomplete_selected_target_is_rejected(self):
         jobs = self.records["actions/runs/123/jobs"]["jobs"]
         selected = next(
