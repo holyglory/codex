@@ -1563,7 +1563,7 @@ python3() {
                         )
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
-    def test_intel_package_runs_with_one_test_process(self):
+    def test_intel_package_limits_test_concurrency_and_cross_crate_linking(self):
         workflow = (
             Path(__file__).resolve().parents[1]
             / ".github/workflows/downstream-unix-native-target.yml"
@@ -1575,26 +1575,32 @@ python3() {
         command = "\n".join(
             line[10:] for line in step.split("        run: |\n", 1)[1].splitlines()
         )
-        for target, threads in (
-            ("x86_64-apple-darwin", "1"),
-            ("aarch64-apple-darwin", "4"),
-            ("x86_64-unknown-linux-musl", "4"),
+        for target, threads, lto in (
+            ("x86_64-apple-darwin", "1", "false"),
+            ("aarch64-apple-darwin", "4", "thin"),
+            ("x86_64-unknown-linux-musl", "4", "thin"),
         ):
             with self.subTest(target=target):
                 result = subprocess.run(
                     [
                         "bash",
                         "-c",
-                        'bash() { echo "$* $NEXTEST_TEST_THREADS"; }\n' + command,
+                        'bash() { echo "$* $NEXTEST_TEST_THREADS $CARGO_PROFILE_RELEASE_LTO"; }\n'
+                        + command,
                     ],
                     capture_output=True,
                     check=True,
                     text=True,
-                    env={**os.environ, "TARGET": target, "NEXTEST_TEST_THREADS": "4"},
+                    env={
+                        **os.environ,
+                        "TARGET": target,
+                        "NEXTEST_TEST_THREADS": "4",
+                        "CARGO_PROFILE_RELEASE_LTO": "thin",
+                    },
                 )
                 self.assertEqual(
                     result.stdout,
-                    f".github/scripts/downstream-unix-native.sh package {threads}\n",
+                    f".github/scripts/downstream-unix-native.sh package {threads} {lto}\n",
                 )
 
     def test_native_only_success_cannot_qualify_npm_publication(self) -> None:

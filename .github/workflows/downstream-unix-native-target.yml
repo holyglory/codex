@@ -220,6 +220,9 @@ jobs:
           # Intel storage fixtures compete for CPU and I/O. Keep all test deadlines.
           if [[ "$TARGET" == x86_64-apple-darwin ]]; then
             export NEXTEST_TEST_THREADS=1
+            # Cross-crate ThinLTO can exhaust the hosted Intel job's six hours.
+            # Keep the optimized release profile and local ThinLTO within each crate.
+            export CARGO_PROFILE_RELEASE_LTO=false
           fi
           bash .github/scripts/downstream-unix-native.sh package
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
