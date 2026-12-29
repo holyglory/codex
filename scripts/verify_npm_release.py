@@ -39,6 +39,10 @@ def verify_release(dist_dir: Path, version: str) -> None:
     paths = tarball_paths(dist_dir, version)
     if set(dist_dir.glob("*.tgz")) != set(paths.values()):
         raise ValueError("Expected exactly the root launcher and six platform tarballs")
+    root = Path(__file__).resolve().parents[1]
+    guide = (root / "README.md").read_bytes()
+    if b"@openai/codex" in guide or f"npm install -g {PACKAGE_NAME}".encode() not in guide:
+        raise ValueError("README must install the downstream npm package")
     for tag, path in paths.items():
         with tarfile.open(path, "r:gz") as archive:
             members = archive.getmembers()
@@ -62,10 +66,12 @@ def verify_release(dist_dir: Path, version: str) -> None:
                 member = archive.getmember(f"package/{name}")
                 if (
                     member.size > 65536
-                    or archive.extractfile(member).read()
-                    != (Path(__file__).resolve().parents[1] / name).read_bytes()
+                    or archive.extractfile(member).read() != (root / name).read_bytes()
                 ):
                     raise ValueError(f"Redistribution file differs: {path.name}/{name}")
+            readme = archive.getmember("package/README.md")
+            if readme.size != len(guide) or archive.extractfile(readme).read() != guide:
+                raise ValueError(f"README differs from the release source: {path.name}")
             if tag == "root":
                 expected_dependencies = {
                     platform["npm_name"]: f"npm:{PACKAGE_NAME}@{version}-{platform_tag}"
@@ -82,9 +88,6 @@ def verify_release(dist_dir: Path, version: str) -> None:
                     raise ValueError(
                         "Launcher still points to the upstream npm package"
                     )
-                readme = archive.extractfile("package/README.md")
-                if readme is not None and b"@openai/codex" in readme.read():
-                    raise ValueError("README still points to the upstream npm package")
                 continue
             platform = PLATFORMS[tag]
             if metadata.get("os") != [platform["os"]] or metadata.get("cpu") != [

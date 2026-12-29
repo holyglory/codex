@@ -1,81 +1,167 @@
-<p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
-<p align="center">
-  <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
-</p>
-</br>
-If you want Codex in your code editor (VS Code, Cursor, Windsurf), <a href="https://developers.openai.com/codex/ide">install in your IDE.</a>
-</br>If you want the desktop app experience, run <code>codex app</code> or visit <a href="https://chatgpt.com/codex?app-landing-page=true">the Codex App page</a>.
-</br>If you are looking for the <em>cloud-based agent</em> from OpenAI, <strong>Codex Web</strong>, go to <a href="https://chatgpt.com/codex">chatgpt.com/codex</a>.</p>
+# CodexMulti
 
----
+**Manage multiple ChatGPT accounts from one terminal.** Keep each chat on its account, route new work by quota and priority, and see which tasks used your tokens.
 
-## Quickstart
+CodexMulti keeps the `codex` command. Give `work` and `studio` equal priority, keep `backup` in reserve, or pin a session to one profile. If automatic routing switches accounts, the chat keeps its local history and completed tool results.
 
-### Installing and running Codex CLI
+[Install with npm](#install-with-npm) | [Set up routing](#set-up-routing) | [Read the numbers](#read-the-numbers) | [DevCoordinator Console](#works-best-with-devcoordinator)
 
-Run the following on Mac or Linux to install Codex CLI:
+![Three example profiles in codex account list, with plans, limits, usage rates, turn success and overload counts](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/accounts.png)
 
-```shell
-curl -fsSL https://chatgpt.com/codex/install.sh | sh
+_Screenshots use example accounts and sample projects. The asterisk marks the default profile. A chat may be using a different one._
+
+## Install with npm
+
+Use a supported Node.js LTS release with npm. Install in the environment where you run your commands, including inside WSL if you develop there. npm picks the native package for Linux, macOS or Windows on x64 or ARM64.
+
+```sh
+npm install -g @holyglory/codex@latest
+codex --version
+codex account --help
 ```
 
-Run the following on Windows to install Codex CLI:
+Look for `+multi.` in the version and `list`, `info` and `auto` in the account help. To update, run the same install command again.
 
-```shell
-powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+**Already have a `codex` command?** Run `type -a codex` in Bash or `Get-Command codex -All` in PowerShell. If another installation comes first, put npm's global executable directory first on your `PATH` and reopen the terminal. Keep your Codex home directory so you retain your local history.
+
+## Set up routing
+
+### 1. Sign in once per account
+
+Choose short names for the accounts you're authorized to use. Complete each sign-in before starting the next one. For a single account, run the first command and then `codex`.
+
+```sh
+codex account add work
+codex account add studio
+codex account add backup
+codex account use work
+codex account list
 ```
 
-The standalone installers download from `https://releases.openai.com/codex` by default and fall back to GitHub Releases if a metadata or asset download is unavailable. To force GitHub Releases, set `CODEX_INSTALLER_USE_RELEASES_OPENAI_COM` to `false` (`0` and `no` are also accepted):
+For a remote shell, use `codex account add work --device-auth` instead of the first command. Already signed in? Run `codex account list` first and substitute your aliases.
 
-```shell
-curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_INSTALLER_USE_RELEASES_OPENAI_COM=false sh
+### 2. Choose a default, a pool or a single account
+
+| What you want                             | What to run              |
+| ----------------------------------------- | ------------------------ |
+| Start a chat with the current settings    | `codex`                  |
+| Choose the default for manual use         | `codex account use work` |
+| Keep one invocation on a specific profile | `codex --account work`   |
+| Resume the most recent local session      | `codex resume --last`    |
+| Return to manual selection                | `codex account auto off` |
+
+Automatic selection is opt-in and applies only to locally managed ChatGPT sign-ins. A switch may send project context to another eligible account. **Only enable profiles that may receive the same project data.** Use `--account` for a session that must stay on one profile.
+
+### 3. Give new chats a preferred pool
+
+```sh
+codex account priority set work 2000
+codex account priority set studio 2000
+codex account priority set backup 1000
+codex account auto on
+codex account auto status
+codex
 ```
 
-```powershell
-$env:CODEX_INSTALLER_USE_RELEASES_OPENAI_COM='false'; irm https://chatgpt.com/codex/install.ps1 | iex
-```
+![Current account and priority list showing work and studio at 2000, with backup at 1000](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/priorities.png)
 
-Codex CLI can also be installed via the following package managers:
+### How CodexMulti picks an account
 
-```shell
-# Install using npm
-npm install -g @openai/codex
-```
+1. An existing chat keeps its eligible account, even if a higher-priority profile becomes available. There is no account-count cap or 90% cutoff.
+2. A new subagent working in the same repository prefers its parent's account if that account consumed less than **0.55 percentage points** of its weekly quota in the last hour. Next it looks for other accounts with active work in that repository below the same threshold.
+3. For an independent chat, higher priority comes first. Within a tier, CodexMulti favors accounts below the hourly threshold and a lower measured rate of weekly quota consumption. Here, `backup` is the fallback.
+4. If a limit or a qualifying rejection makes a profile ineligible, automatic selection can move work to another eligible profile. If all otherwise eligible profiles have a penalty, the chat can wait for the first one to expire.
 
-```shell
-# Install using Homebrew
-brew install --cask codex
-```
+Use `codex account priority list` to see the priority order. Inside the terminal interface, open `/account` to manage profiles, or type `/account use work` or `/account limits work` directly.
 
-Then simply run `codex` to get started.
+## Read the numbers
+
+Start with `codex account list` for a comparison. Use `codex account info work` to investigate one row or `codex account info` for the full set.
+
+![Detailed account report for work with quota windows, sample coverage, diagnostic results and retry delays](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/account-info.png)
+
+In this example, **124 of 125 turns succeeded** and **3 of 512 requests were overloaded**. One turn can make several requests, retry an overloaded request and still succeed.
+
+| Field                            | How to use it                                                                                                                                                                      |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Plan**                         | Shows the subscription reported by the service. A saved value is marked when live data is unavailable.                                                                             |
+| **Limits** and **Reset in**      | Check quota used and the next relevant reset. `codex account limits --all` shows the individual windows.                                                                           |
+| **Usage hour(day)**              | `0.3%(7.2%)` means an average of 0.3 percentage points of weekly quota per hour and 7.2 points consumed over the observed day. The detailed report shows the last hour separately. |
+| **Turn success**                 | Successful turns divided by recorded turns for this account. A successful retry on the same account takes precedence for that turn.                                                |
+| **WAV** and **Safety buffering** | See how often Astra's separate audio check passed and how often the response confirmed the buffering header. These signals cannot identify the backend model.                      |
+| **Overloaded** and **Penalty**   | Check overloaded requests and any temporary exclusion. The detailed report shows suggested retry delays, including the median and 95th percentile.                                 |
+
+Weekly samples are collected about once a minute while the app-server runs. The average uses the observed part of the last 24 hours. You can start routing immediately. Check **Coverage** before comparing a new profile with an established one. `n/a` means there is no usable measurement yet.
 
 <details>
-<summary>You can also go to the <a href="https://github.com/openai/codex/releases/latest">latest GitHub Release</a> and download the appropriate binary for your platform.</summary>
+<summary>Adjust health checks and credit use</summary>
 
-Each GitHub Release contains many executables, but in practice, you likely want one of these:
+For eligible managed Astra profiles, the WAV check sends an independent empty audio request. After a successful check, active profiles are checked again in 15 to 25 minutes. Idle profiles wait until they're used. A failed compatibility check or a missing previously confirmed safety-buffering marker can exclude the account for 12 hours.
 
-- macOS
-  - Apple Silicon/arm64: `codex-aarch64-apple-darwin.tar.gz`
-  - x86_64 (older Mac hardware): `codex-x86_64-apple-darwin.tar.gz`
-- Linux
-  - x86_64: `codex-x86_64-unknown-linux-musl.tar.gz`
-  - arm64: `codex-aarch64-unknown-linux-musl.tar.gz`
+To change the defaults, edit `[account_routing]` in `~/.codex/config.toml` or the `config.toml` under your custom `CODEX_HOME`. Keep a single copy of that section.
 
-Each archive contains a single entry with the platform baked into the name (e.g., `codex-x86_64-unknown-linux-musl`), so you likely want to rename it to `codex` after extracting it.
+```toml
+[account_routing]
+wav_diagnostic = true
+overload_retry_threshold_seconds = 100
+overload_penalty_seconds = 3600
+```
+
+Set `wav_diagnostic = false` to turn off the separate request. With these defaults, an overload advising a delay **over 100 seconds** excludes the profile for an hour.
+
+Automatic credit fallback is off by default. `codex account edit work --credit-usage enabled` allows the router to spend credits once the included quota at that priority is exhausted. Run `codex account edit work --credit-usage disabled` to turn it off. Banked resets are separate. `codex account reset work` **spends one available reset immediately**.
 
 </details>
 
-### Using Codex with your ChatGPT plan
+## Find out what a task used
 
-Run `codex` and select **Sign in with ChatGPT**. We recommend signing into your ChatGPT account to use Codex as part of your Plus, Pro, Business, Edu, or Enterprise plan. [Learn more about what's included in your ChatGPT plan](https://help.openai.com/en/articles/11369540-codex-in-chatgpt).
+In a chat with the built-in `usage_stats` tool, try either prompt.
 
-You can also use Codex with an API key, but this requires [additional setup](https://developers.openai.com/codex/auth#sign-in-with-an-api-key).
+> Show this chat's usage, including its subagents. Separate model requests, tool calls, active time and recorded waits. Flag missing data.
 
-## Docs
+> Compare coding and testing in this repository over the last 24 hours. Show cached input, uncached input, cache writes, output and estimated API cost by activity.
 
-- [**Codex Documentation**](https://developers.openai.com/codex)
-- [**Contributing**](./docs/contributing.md)
-- [**Installing & building**](./docs/install.md)
-- [**Open source fund**](./docs/open-source-fund.md)
+The local collector keeps counts and timing separate from chat history. Its accounting records exclude prompts, model replies and tool payloads. Reports cover work observed on this installation and flag missing measurements or prices. API-equivalent costs estimate what the measured tokens would cost at published API rates. Check your account for actual charges and quota.
 
-This repository is licensed under the [Apache-2.0 License](LICENSE).
+## Works best with DevCoordinator
+
+Use [DevCoordinator2](https://github.com/holyglory/DevCoordinator2) alongside CodexMulti when several chats, worktrees or agents contribute to one project. CodexMulti records local usage. DevCoordinator connects those measurements to project tasks, tests and deployments. Account routing and local reports also work without DevCoordinator.
+
+1. Follow the [DevCoordinator installation guide](https://github.com/holyglory/DevCoordinator2#installation) and [connect the CodexMulti usage source](https://github.com/holyglory/DevCoordinator2/blob/main/docs/codex-usage-consumer.md). The Console is a separate application.
+2. In the Console, choose a project and open **Codex Usage**. Pick a period and worktree scope, then select a model to inspect its token counts and pricing coverage.
+3. Open **Performance** to compare activities and assigned outcomes. Work without an explicit assignment stays unattributed. Use **Progress** to compare completed work with incoming tasks.
+
+### Codex Usage
+
+In the sample day below, 97.2% of input tokens came from cache. Select a model in the cost ledger to see what was priced and what remains unknown.
+
+![DevCoordinator Console showing a 24-hour work-phase chart, cache efficiency, requests and model costs](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/console-usage.png)
+
+### Performance
+
+In this separate seven-day example, integration testing used 2.5 million tokens. Open **Exact values** to see the breakdown behind the rounded totals.
+
+![DevCoordinator Console showing how coding and integration testing contribute to token use and estimated cost](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/console-performance.png)
+
+<details>
+<summary>See release progress and the work behind the forecast</summary>
+
+![DevCoordinator Console showing daily tasks completed and created, forecast confidence and open release work](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/console-progress.png)
+
+</details>
+
+## Troubleshooting
+
+| Symptom                                       | First check                                                                                                                                               |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A chat still uses a lower-priority profile    | Check `codex account info` for existing assignments, running turns and penalties. Check `codex account auto status` and whether the invocation is pinned. |
+| A profile is unavailable                      | Run `codex account doctor` and `codex account limits work`. An unknown limit is different from zero usage.                                                |
+| You want to pause one account                 | Run `codex account disable work`. Restore it with `codex account enable work`.                                                                            |
+| You want to delete a profile                  | `codex account remove work` asks for confirmation, lets current work finish and removes the local credentials.                                            |
+| An installation is missing its native package | Reinstall with `npm install -g --include=optional @holyglory/codex@latest` in the environment where you run it.                                           |
+
+For scripts, use `codex account list --json` or `codex account info work --json`. Review the output for account and chat identifiers before sharing it.
+
+[CodexMulti on npm](https://www.npmjs.com/package/@holyglory/codex) | [Source and release tags](https://github.com/holyglory/codex/tags) | [Apache 2.0 license](https://github.com/holyglory/codex/blob/main/LICENSE) | [Notices](https://github.com/holyglory/codex/blob/main/NOTICE)
+
+CodexMulti is an independent fork of [OpenAI Codex](https://github.com/openai/codex).

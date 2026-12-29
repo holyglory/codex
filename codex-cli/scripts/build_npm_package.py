@@ -241,19 +241,11 @@ def stage_sources(staging_dir: Path, version: str, package: str) -> None:
         bin_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(CODEX_CLI_ROOT / "bin" / "codex.js", bin_dir / "codex.js")
 
-        readme_src = REPO_ROOT / "README.md"
-        if readme_src.exists():
-            shutil.copy2(readme_src, staging_dir / "README.md")
-
         package_json_path = CODEX_CLI_ROOT / "package.json"
     elif package in CODEX_PLATFORM_PACKAGES:
         platform_package = CODEX_PLATFORM_PACKAGES[package]
         platform_npm_tag = platform_package["npm_tag"]
         platform_version = compute_platform_package_version(version, platform_npm_tag)
-
-        readme_src = REPO_ROOT / "README.md"
-        if readme_src.exists():
-            shutil.copy2(readme_src, staging_dir / "README.md")
 
         with open(CODEX_CLI_ROOT / "package.json", "r", encoding="utf-8") as fh:
             codex_package_json = json.load(fh)
@@ -295,16 +287,6 @@ def stage_sources(staging_dir: Path, version: str, package: str) -> None:
     else:
         raise RuntimeError(f"Unknown package '{package}'.")
 
-    if package == "codex" or package in CODEX_PLATFORM_PACKAGES:
-        readme_path = staging_dir / "README.md"
-        if readme_path.is_file():
-            readme_path.write_text(
-                readme_path.read_text(encoding="utf-8").replace(
-                    "@openai/codex", CODEX_NPM_NAME
-                ),
-                encoding="utf-8",
-            )
-
     if package_json_path is not None:
         with open(package_json_path, "r", encoding="utf-8") as fh:
             package_json = json.load(fh)
@@ -333,7 +315,7 @@ def stage_sources(staging_dir: Path, version: str, package: str) -> None:
         package_json["dependencies"] = dependencies
 
     if package == "codex" or package in CODEX_PLATFORM_PACKAGES:
-        for name in ("LICENSE", "NOTICE"):
+        for name in ("LICENSE", "NOTICE", "README.md"):
             shutil.copy2(REPO_ROOT / name, staging_dir / name)
 
     with open(staging_dir / "package.json", "w", encoding="utf-8") as out:

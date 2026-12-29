@@ -3,6 +3,7 @@
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,13 +22,30 @@ from verify_npm_release import tarball_paths, verify_release  # noqa: E402
 
 
 class NpmPackageTest(unittest.TestCase):
-    def test_downstream_readme_uses_fork_install_command(self) -> None:
+    def test_downstream_readme_is_the_same_user_guide_for_every_package(self) -> None:
+        guide = (REPO_ROOT / "README.md").read_bytes()
+        self.assertIn(b"npm install -g @holyglory/codex", guide)
+        self.assertNotRegex(
+            guide,
+            rb"(?i)@openai/codex|\b(?:homebrew|brew|pnpm|yarn|bun|winget|choco)\b|codex/install\.",
+        )
+        images = re.findall(rb"!\[[^\]]+\]\(([^)]+)\)", guide)
+        self.assertTrue(images)
+        for image in images:
+            self.assertRegex(
+                image,
+                rb"^https://raw\.githubusercontent\.com/holyglory/codex/"
+                rb"[0-9a-f]{40}/\.github/readme/[a-z-]+\.png$",
+            )
+            path = REPO_ROOT / ".github/readme" / image.decode().rsplit("/", 1)[1]
+            self.assertTrue(path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
         with tempfile.TemporaryDirectory() as temp:
-            staging = Path(temp)
-            stage_sources(staging, "0.166.0-multi.5", "codex")
-            readme = (staging / "README.md").read_text(encoding="utf-8")
-            self.assertIn("npm install -g @holyglory/codex", readme)
-            self.assertNotIn("@openai/codex", readme)
+            for package in ("codex", *CODEX_PLATFORM_PACKAGES):
+                with self.subTest(package=package):
+                    staging = Path(temp) / package
+                    staging.mkdir()
+                    stage_sources(staging, "0.166.0-multi.5", package)
+                    self.assertEqual((staging / "README.md").read_bytes(), guide)
 
     def test_downloaded_archives_build_seven_packages_and_launch_in_isolation(
         self,
@@ -98,6 +116,22 @@ class NpmPackageTest(unittest.TestCase):
             verify_release(dist, version)
             smoke_install(dist, version, fixture=True)
             self.assertEqual(len(list(dist.glob("*.tgz"))), 7)
+            # A platform publication can also supply npm's displayed README.
+            payload = tarball_paths(dist, version)["darwin-arm64"]
+            original = payload.read_bytes()
+            with tarfile.open(payload) as archive:
+                entries = [
+                    (member, archive.extractfile(member).read())
+                    for member in archive.getmembers()
+                ]
+            with tarfile.open(payload, "w:gz") as archive:
+                for member, content in entries:
+                    if member.name == "package/README.md":
+                        content = b"!" + content[1:]
+                    archive.addfile(member, io.BytesIO(content))
+            with self.assertRaisesRegex(ValueError, "README differs"):
+                verify_release(dist, version)
+            payload.write_bytes(original)
             # A package can have a plausible version and still lose a helper.
             # Exercise the verifier at the actual archive boundary.
             payload = tarball_paths(dist, version)["win32-arm64"]
