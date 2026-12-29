@@ -140,6 +140,17 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
         serde_json::to_value(unsupported)?,
     )
     .await?;
+    let project_only = LocalUsageBindingTransitionParams {
+        native_project_id: Some("project".into()),
+        ..params(/*expected_revision*/ 0, /*outcome*/ None)
+    };
+    let initial_project: LocalUsageBindingTransitionResponse = server
+        .request(|request_id| ClientRequest::LocalUsageBindingTransition {
+            request_id,
+            params: project_only,
+        })
+        .await?;
+    assert_eq!(initial_project.revision, 1);
     codex_usage::capture_records(
         home.path(),
         captured_pair(fixture_fact(
@@ -150,11 +161,12 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
     let first: LocalUsageBindingTransitionResponse = server
         .request(|request_id| ClientRequest::LocalUsageBindingTransition {
             request_id,
-            params: params(/*expected_revision*/ 0, Some("job-a")),
+            params: params(/*expected_revision*/ 1, Some("job-a")),
         })
         .await?;
-    assert_eq!(first.revision, 1);
-    for expected_revision in [0, 1] {
+    assert_eq!(first.revision, 2);
+    assert!(first.effective_capture_sequence > initial_project.effective_capture_sequence);
+    for expected_revision in [1, 2] {
         let repeated: LocalUsageBindingTransitionResponse = server
             .request(|request_id| ClientRequest::LocalUsageBindingTransition {
                 request_id,
@@ -166,7 +178,7 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
             "lost receipt and unchanged binding return the actual existing revision"
         );
     }
-    let mut forged = serde_json::to_value(params(/*expected_revision*/ 1, Some("forged")))?;
+    let mut forged = serde_json::to_value(params(/*expected_revision*/ 2, Some("forged")))?;
     forged["source"] = json!("verified_user");
     forged["authority"] = json!("verified_assignment");
     invalid_request(&mut server, "localUsage/bindingTransition", forged).await?;
@@ -265,7 +277,7 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
     let second: LocalUsageBindingTransitionResponse = server
         .request(|request_id| ClientRequest::LocalUsageBindingTransition {
             request_id,
-            params: params(/*expected_revision*/ 1, Some("job-b")),
+            params: params(/*expected_revision*/ 2, Some("job-b")),
         })
         .await?;
     assert!(second.effective_capture_sequence > first.effective_capture_sequence);
@@ -286,25 +298,31 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
     finish.cache_write_input_tokens = Some(3);
     finish.output_tokens = 5;
     finish.reasoning_output_tokens = 2;
-    finish.cost_provenance = Some(codex_usage::price_observation(
-        codex_usage::PricingRequest {
-            model: "gpt-6.3-astra",
-            provider_name: "OpenAI",
-            provider: codex_usage::PricingProvider::OpenAiDirect,
-            service_tier: Some("standard"),
-            region: None,
-            input_tokens: 25,
-            cached_tokens: 5,
-            write_tokens: 3,
-            output_tokens: 5,
-            reasoning_tokens: 2,
-            observed_at_ms: base + 2_000,
-        },
+    let price = |fact: &UsageRecord, metadata: Option<&Value>| -> Result<_> {
+        Ok(codex_usage::price_observation(
+            codex_usage::PricingRequest {
+                model: "gpt-6.3-astra",
+                provider_name: "OpenAI",
+                provider: codex_usage::PricingProvider::OpenAiDirect,
+                service_tier: Some("standard"),
+                region: None,
+                input_tokens: fact.input_tokens.try_into()?,
+                cached_tokens: fact.cached_input_tokens.try_into()?,
+                write_tokens: fact.cache_write_input_tokens.unwrap().try_into()?,
+                output_tokens: fact.output_tokens.try_into()?,
+                reasoning_tokens: fact.reasoning_output_tokens.try_into()?,
+                observed_at_ms: base + 2_000,
+            },
+            metadata,
+        ))
+    };
+    finish.cost_provenance = Some(price(
+        &finish,
         Some(
             &json!({"input_tokens_details":{"cache_write_tokens_details":{
             "ttl_30m_tokens":2,"ttl_12h_tokens":1}}}),
         ),
-    ));
+    )?);
     let mut records = captured_pair(fixture_fact(
         "b", thread, "turn-b", "repo", base, /*tokens*/ 20,
     ))
@@ -331,19 +349,22 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
         /*tokens*/ 17,
     );
     unknown_retry.retry_of_operation_id = Some("missing-predecessor".into());
-    let mut records = captured_pair(late_retry).to_vec();
+    let [retry_start, mut retry_finish] = captured_pair(late_retry);
+    retry_finish.cache_write_input_tokens = Some(0);
+    retry_finish.cost_provenance = Some(price(&retry_finish, /*metadata*/ None)?);
+    let mut records = vec![retry_start, retry_finish];
     records.push(unknown_retry); // A terminal without an observed start stays unattributed.
     codex_usage::capture_records(home.path(), records)?;
     let cleared: LocalUsageBindingTransitionResponse = server
         .request(|request_id| ClientRequest::LocalUsageBindingTransition {
             request_id,
-            params: params(/*expected_revision*/ 2, None),
+            params: params(/*expected_revision*/ 3, None),
         })
         .await?;
     let repeated: LocalUsageBindingTransitionResponse = server
         .request(|request_id| ClientRequest::LocalUsageBindingTransition {
             request_id,
-            params: params(/*expected_revision*/ 2, None),
+            params: params(/*expected_revision*/ 3, None),
         })
         .await?;
     assert_eq!(cleared, repeated);
@@ -369,8 +390,48 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
             },
         })
         .await?;
-    assert_eq!(status.revision, 3);
+    assert_eq!(status.revision, 4);
     assert_eq!(status.transition.unwrap().native_project_id, None);
+    // Before testing an operation-specific override, read the sparse
+    // assignment on its own. Project-only facts keep their project and no outcome.
+    let sparse: LocalUsageSummaryResponse = server
+        .request(|request_id| ClientRequest::LocalUsageSummary {
+            request_id,
+            params: LocalUsageSummaryParams {
+                from_at_ms: Some(base),
+                to_at_ms: Some(base + 3_000),
+                repository_id: Some("repo".into()),
+                include_review: true,
+                ..Default::default()
+            },
+        })
+        .await?;
+    let groups = &sparse.review.as_ref().unwrap()["outcomes"];
+    let rows = groups["rows"].as_array().unwrap();
+    let job_a = rows.iter().find(|row| row["outcomeId"] == "job-a").unwrap();
+    let job_b = rows.iter().find(|row| row["outcomeId"] == "job-b").unwrap();
+    assert_eq!(
+        json!({
+            "stream":job_b["workstreamId"],
+            "tokens":job_b["effort"]["providerTotalTokens"]["measured"],
+            "unassigned":groups["unattributed"]["providerTotalTokens"]["measured"],
+            "cost":job_b["effort"]["cost"]["estimated_usd_micros"],
+            "activities":job_b["effort"]["activities"].as_object().unwrap().keys().collect::<std::collections::BTreeSet<_>>()
+        }),
+        json!({"stream":"workstream","tokens":50,"unassigned":69,"cost":378,"activities":["coding","integration_testing"]})
+    );
+    let assigned_cost = &job_b["effort"]["cost"];
+    assert_eq!(assigned_cost["priced_observations"], 1);
+    assert_eq!(assigned_cost["unknown_tokens"], 20);
+    let retry_cost = &job_a["effort"]["cost"];
+    assert_eq!(retry_cost["estimated_usd_micros"], 104);
+    assert_eq!(retry_cost["priced_observations"], 1);
+    assert_eq!(
+        retry_cost["rate_card_refs"],
+        assigned_cost["rate_card_refs"]
+    );
+    assert_eq!(groups["totals"]["cost"]["priced_observations"], 2);
+    assert_eq!(groups["totals"]["cost"]["estimated_usd_micros"], 482);
     let declaration = serde_json::from_value(
         json!({"schemaVersion":1,"operationId":"exception","capturedAtMs":base,
         "workContext":{"schemaVersion":1,"id":"exception-context","repositoryId":null,"nativeProjectId":"project",
@@ -413,6 +474,16 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
         .find(|row| row["outcomeId"] == "exception-job")
         .unwrap();
     let cost = &exception["effort"]["cost"];
+    for key in [
+        "rate_card_refs",
+        "estimated_usd_micros",
+        "input_usd_micros",
+        "cached_input_usd_micros",
+        "cache_write_usd_micros",
+        "output_usd_micros",
+    ] {
+        assert_eq!(assigned_cost[key], cost[key], "same observation for {key}");
+    }
     assert_eq!(testing["cost"], *cost);
     assert_eq!(
         exception["effort"]["activities"],
@@ -429,7 +500,7 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
         "cards":["openai-api-2026-12-11-v1:gpt-6.3-astra:standard:short@openai-api-2026-12-11-v1"],
         "coverage":["complete",1,0,0]})
     );
-    assert_eq!(outcomes["totals"]["cost"]["estimated_usd_micros"], 378);
+    assert_eq!(outcomes["totals"]["cost"], groups["totals"]["cost"]);
     assert_eq!(outcomes["unattributed"]["cost"]["unknown_tokens"], 69);
     assert_eq!(
         report["time"]["request_to_delivery"],
@@ -452,8 +523,8 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
         actual,
         std::collections::BTreeMap::from([("job-a", 346), ("job-b", 20), ("exception-job", 30)])
     );
-    assert_eq!(response.report["workBindings"]["boundOperations"], 306);
-    assert_eq!(response.report["workBindings"]["unknownOperations"], 4);
+    assert_eq!(response.report["workBindings"]["boundOperations"], 307);
+    assert_eq!(response.report["workBindings"]["unknownOperations"], 3);
     let elapsed = json!({"measured":1_000,"exact":1_000,"unknown":0});
     let active = json!({"measured":2_000,"exact":2_000,"unknown":0});
     assert_eq!(
@@ -474,7 +545,7 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
     let transitions = codex_usage::read_work_binding_transitions(home.path())?;
     assert_eq!(
         transitions.len(),
-        3,
+        4,
         "one durable event per accepted job switch"
     );
     assert_eq!(transitions.last().unwrap().update.native_project_id, None);
@@ -489,7 +560,7 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
         codex_usage::TimeRange::from_millis(base, base + 3_000)?,
         &codex_usage::UsageFilter::default().for_repository("repo"),
     )?;
-    assert_eq!(native["workBindings"]["boundOperations"], 306);
+    assert_eq!(native["workBindings"]["boundOperations"], 307);
     assert_eq!(
         native["outcomes"]["attributed"]["providerTotalTokens"]["measured"],
         396
@@ -499,7 +570,7 @@ async fn local_usage_sparse_switches_survive_restart_and_do_not_scale_with_opera
         69
     );
     eprintln!(
-        "sparse attribution fixture: 310 operations, 3 transitions, 0 operation/model metadata additions; transition bytes unchanged across 302 operations"
+        "sparse attribution fixture: 310 operations, 4 transitions, 0 operation/model metadata additions; transition bytes unchanged across 302 operations"
     );
     Ok(())
 }

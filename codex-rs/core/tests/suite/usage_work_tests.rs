@@ -380,17 +380,17 @@ async fn inherited_and_resumed_bindings_skip_boundary_prompt() -> Result<()> {
             responses::sse(vec![
                 responses::ev_response_created("parent-response"),
                 responses::ev_assistant_message("parent-message", "parent done"),
-                responses::ev_completed("parent-response"),
+                responses::ev_completed_with_tokens("parent-response", /*total_tokens*/ 11),
             ]),
             responses::sse(vec![
                 responses::ev_response_created("child-response"),
                 responses::ev_assistant_message("child-message", "child done"),
-                responses::ev_completed("child-response"),
+                responses::ev_completed_with_tokens("child-response", /*total_tokens*/ 13),
             ]),
             responses::sse(vec![
                 responses::ev_response_created("resumed-response"),
                 responses::ev_assistant_message("resumed-message", "resumed done"),
-                responses::ev_completed("resumed-response"),
+                responses::ev_completed_with_tokens("resumed-response", /*total_tokens*/ 17),
             ]),
         ],
     )
@@ -416,9 +416,21 @@ async fn inherited_and_resumed_bindings_skip_boundary_prompt() -> Result<()> {
             parent_id,
             UsageWorkAction::Set {
                 native_project_id: "project-child".into(),
+                workstream_id: None,
+                outcome_id: None,
+                expected_revision: 0,
+            },
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+    test.thread_manager
+        .usage_work(
+            parent_id,
+            UsageWorkAction::Set {
+                native_project_id: "project-child".into(),
                 workstream_id: Some("stream-child".into()),
                 outcome_id: Some("outcome-child".into()),
-                expected_revision: 0,
+                expected_revision: 1,
             },
         )
         .await
@@ -487,6 +499,33 @@ async fn inherited_and_resumed_bindings_skip_boundary_prompt() -> Result<()> {
             })
             .context("completed request")?;
         assert_eq!(finished.worktree_key.as_ref(), checkout);
+    }
+    let reader = codex_usage::UsageReader::open(test.home.path())?;
+    for (thread, expected_tokens) in [(parent_id, 28), (child.thread_id, 13)] {
+        let report = reader.performance_review(
+            codex_usage::TimeRange::all(),
+            &codex_usage::UsageFilter::default().for_thread(thread.to_string()),
+        )?;
+        let outcomes = &report["outcomes"];
+        let row = &outcomes["rows"][0];
+        assert_eq!(
+            json!([
+                outcomes["totalRows"],
+                row["nativeProjectId"],
+                row["workstreamId"],
+                row["outcomeId"],
+                row["effort"]["providerTotalTokens"]["measured"],
+                outcomes["unattributed"]["providerTotalTokens"]["measured"]
+            ]),
+            json!([
+                1,
+                "project-child",
+                "stream-child",
+                "outcome-child",
+                expected_tokens,
+                0
+            ])
+        );
     }
     Ok(())
 }
