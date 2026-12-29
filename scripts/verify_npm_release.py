@@ -41,7 +41,10 @@ def verify_release(dist_dir: Path, version: str) -> None:
         raise ValueError("Expected exactly the root launcher and six platform tarballs")
     root = Path(__file__).resolve().parents[1]
     guide = (root / "README.md").read_bytes()
-    if b"@openai/codex" in guide or f"npm install -g {PACKAGE_NAME}".encode() not in guide:
+    if (
+        b"@openai/codex" in guide
+        or f"npm install -g {PACKAGE_NAME}".encode() not in guide
+    ):
         raise ValueError("README must install the downstream npm package")
     for tag, path in paths.items():
         with tarfile.open(path, "r:gz") as archive:
