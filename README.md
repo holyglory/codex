@@ -1,482 +1,167 @@
-# Codex Multi
+# CodexMulti
 
-**Codex Multi is an unofficial fork of [OpenAI Codex](https://github.com/openai/codex) for working with multiple accounts and understanding where agent time and tokens go.** It keeps the `codex` command and the familiar terminal and app-server workflows, while adding account management, local usage reports, and event-driven task continuation.
+**Manage multiple ChatGPT accounts from one terminal.** Keep each chat on its account, route new work by quota and priority, and see which tasks used your tokens.
 
-The public package is **`@holyglory/codex`**, maintained in **[holyglory/codex](https://github.com/holyglory/codex)**. It is not an OpenAI distribution.
+CodexMulti keeps the `codex` command. Give `work` and `studio` equal priority, keep `backup` in reserve, or pin a session to one profile. If automatic routing switches accounts, the chat keeps its local history and completed tool results.
 
-## Why this fork exists
+[Install with npm](#install-with-npm) · [Set up routing](#set-up-routing) · [Read the numbers](#read-the-numbers) · [DevCoordinator Console](#works-best-with-devcoordinator)
 
-Using several authorized Codex accounts should not require repeatedly signing out or manually swapping credential files. Likewise, understanding the effort spent on a project should not require reading conversation logs or guessing from a single token total.
+![Three example profiles in codex account list, with plans, limits, usage rates, turn success and overload counts](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/accounts.png)
 
-This fork adds:
+_Screenshots use example accounts and sample projects. The asterisk marks the default profile, which can differ from the account serving a chat._
 
-- **Named account profiles:** sign in once per account, inspect available limits, choose a default, or pin one invocation to a particular account.
-- **Priority-based automatic selection:** opt in to selecting eligible ChatGPT accounts before turns, with higher-priority accounts used first.
-- **Content-free local accounting:** inspect tokens, tool calls, activity categories, timing, and collection gaps by task, repository, account, or across local history. Ask the agent for a task-tree report that includes its delegated work.
-- **Event subscriptions and heartbeats:** let an existing task continue when a matching event arrives or a scheduled heartbeat becomes due, rather than repeatedly asking the model to poll.
-- **Additive app-server APIs:** expose the account, accounting, and subscription features to compatible clients without replacing the existing single-account interfaces.
+## Install with npm
 
-These features manage local workflows; they do not combine subscriptions, grant additional service access, or bypass OpenAI account, workspace, billing, or rate-limit rules.
-
-## Install Codex Multi
-
-### Requirements
-
-- Node.js and npm. The published launcher declares Node.js 16 or newer; use a currently supported Node.js LTS release.
-- A supported platform: Linux, macOS, or Windows, on x64 or ARM64. The npm package selects the corresponding native package automatically. Install inside WSL if that is where you run Codex.
-- A Codex-compatible sign-in. Managed multi-account automatic selection uses ChatGPT OAuth accounts; other authentication modes are not part of that automatic pool.
-
-You do not need Rust or a source checkout to install the published package.
-
-### 1. Remove a conflicting standard Codex installation
-
-Both distributions install a command named `codex`. If standard OpenAI Codex is already installed, close its running terminal sessions and remove the old CLI using the method that installed it. Skip this step on a new installation.
-
-First locate existing commands:
-
-**macOS / Linux / WSL**
-
-```sh
-type -a codex
-npm list -g --depth=0
-```
-
-**Windows PowerShell**
-
-```powershell
-Get-Command codex -All | Select-Object CommandType, Source
-npm list -g --depth=0
-```
-
-Use the applicable uninstall command, not every command in this table:
-
-| Original installation                             | Remove standard OpenAI Codex                                                                                                                                               |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| npm                                               | `npm uninstall -g @openai/codex`                                                                                                                                           |
-| Homebrew cask                                     | `brew uninstall --cask codex`                                                                                                                                              |
-| pnpm                                              | `pnpm remove -g @openai/codex`                                                                                                                                             |
-| Bun                                               | `bun remove -g @openai/codex`                                                                                                                                              |
-| Standalone installer or manually extracted binary | Remove the old installation's executable or launcher at the path identified above. Do not remove an unrelated package-manager installation by deleting its files manually. |
-
-If multiple installations appear, resolve each conflicting one. With a Node version manager, check the global packages for the Node installation you actually use.
-
-**Keep your Codex data.** Uninstalling the executable is not a request to delete `CODEX_HOME` (normally `~/.codex`, or `$HOME\.codex` on Windows). That directory holds configuration, sessions, and authentication data. Back it up privately before migrating; do not use a cleanup command that deletes it.
-
-This procedure replaces the CLI, not the separately installed OpenAI desktop app or IDE extension.
-
-### 2. Install the fork
+Use a supported Node.js LTS release with npm. Install in the environment where you run your commands, including inside WSL if you develop there. npm picks the native package for Linux, macOS or Windows on x64 or ARM64.
 
 ```sh
 npm install -g @holyglory/codex@latest
-```
-
-Open a new terminal so it resolves the new executable, then verify:
-
-```sh
 codex --version
-npm list -g @holyglory/codex --depth=0
 codex account --help
-codex usage --help
 ```
 
-The native version includes a downstream `+multi.<revision>` suffix. npm represents that revision with `-multi.<revision>`, so the two version strings need not be identical. If `account` or `usage` is unknown, check the executable paths again: an old binary, alias, or wrapper may still take precedence.
+Look for `+multi.` in the version and `list`, `info` and `auto` in the account help. To update, run the same install command again.
 
-Do not use `npm install -g @openai/codex`, `brew install --cask codex`, or OpenAI's standalone installer to install this fork. Those install the upstream distribution. The supported public installation path here is npm; do not assume a GitHub workflow artifact is a published release or a complete standalone installation.
+**Already have a `codex` command?** Run `type -a codex` in Bash or `Get-Command codex -All` in PowerShell. If another installation comes first, put npm’s global executable directory first on your `PATH` and reopen the terminal. Keep your Codex home directory so you retain your local history.
 
-### 3. Start working
+## Set up routing
 
-From a project directory:
+### 1. Sign in once per account
 
-```sh
-codex
-```
-
-On a fresh installation, follow the sign-in flow. Existing supported legacy authentication is migrated into a local account profile when the fork initializes its account registry. Check the imported alias rather than assuming it is named `default`:
+Choose short names for the accounts you’re authorized to use. Complete each sign-in before starting the next one. The first account is enough to get started.
 
 ```sh
-codex account list
-codex account current
-```
-
-`codex account list` refreshes available service limits for every profile and shows
-the next reset date and time in UTC. JSON output includes the original limit
-windows and `nextResetAt` on each account's `limits` object. Disabled, signed-out,
-unsupported or unavailable profiles retain an explicit unknown state.
-
-Configuration and authentication profiles are different concepts: `--profile` selects a configuration profile; `--account` selects a signed-in account.
-
-## Use multiple accounts
-
-The following examples use `personal` and `work` as local aliases. Substitute your existing aliases, or add the missing accounts first.
-
-### Add accounts and choose a default
-
-```sh
-codex account add personal
 codex account add work
+codex account add studio
+codex account add backup
+codex account use work
 codex account list
-codex account use personal
-codex account current
 ```
 
-Each `add` opens a separate authorization flow. For a machine where a browser callback is inconvenient, use device authorization:
+For a remote shell, use `codex account add work --device-auth` instead of the first command. Already signed in? Run `codex account list` first and substitute your aliases.
 
-```sh
-codex account add work --device-auth
-```
+### 2. Choose a default, a pool or a single account
 
-Use either the normal or device-auth form for an account, not both. Finish signing in before using the new profile.
+| What you want                             | What to run              |
+| ----------------------------------------- | ------------------------ |
+| Start a chat with the current settings    | `codex`                  |
+| Choose the default for manual use         | `codex account use work` |
+| Keep one invocation on a specific profile | `codex --account work`   |
+| Resume the most recent local session      | `codex resume --last`    |
+| Return to manual selection                | `codex account auto off` |
 
-### Pin an invocation
+Automatic selection is opt-in and applies only to locally managed ChatGPT sign-ins. A switch may send project context to another eligible account. **Only enable profiles that may receive the same project data.** Pin a session with `--account` when you need to keep it on one profile.
 
-```sh
-codex --account work
-codex --account work exec "Explain this repository"
-codex --account work resume --last
-```
-
-A pin applies to that process without changing the saved default. It also prevents automatic selection from moving that process to another account. Changing the default affects subsequent unpinned turns; a turn already running keeps its selected account.
-
-### Set automatic-selection priorities
-
-Automatic selection is off by default. Higher numbers are used first; smaller numbers are kept for later. Among eligible accounts with the same priority, the account with the most time left until its main Codex quota resets is used first. The current account stays unless another account resets at least 10 minutes later. New profiles start at priority `1000`.
+### 3. Give new chats a preferred pool
 
 ```sh
 codex account priority set work 2000
-codex account priority set personal 1000
-codex account priority list
+codex account priority set studio 2000
+codex account priority set backup 1000
 codex account auto on
 codex account auto status
-codex account limits --all
+codex
 ```
 
-When enabled, selection considers enabled, authenticated, locally managed ChatGPT OAuth profiles and service-reported availability. API keys and other externally managed authentication modes are not silently added to the pool. Unavailable limit information stays unknown rather than being reported as free capacity.
+![Current account and priority list showing work and studio at 2000, with backup at 1000](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/priorities.png)
 
-Failover is limited to eligible failures before response content has started; it does not replay a partially completed response or completed tools. It is not a promise that every failure can continue on another account.
+### How CodexMulti picks an account
 
-To return to manual selection or reset the numeric priorities:
+1. An existing chat keeps its eligible account, even if a higher-priority profile becomes available. The router considers all eligible profiles and uses the actual quota limit.
+2. A new subagent working in the same repository prefers its parent’s account if that account consumed less than **0.55 percentage points** of its weekly quota in the last hour. Next it looks for other accounts with active work in that repository below the same threshold.
+3. For an independent chat, higher priority comes first. Within a tier, CodexMulti favors accounts below the hourly threshold and a lower measured rate of weekly quota consumption. Here, `backup` is the fallback.
+4. If a limit or a qualifying rejection makes a profile ineligible, automatic selection can move work to another eligible profile. If all otherwise eligible profiles have a penalty, the chat can wait for the first one to expire.
 
-```sh
-codex account auto off
-codex account priority set-all 1000
+Use `codex account priority list` to see the priority order. Inside the terminal interface, open `/account` to manage profiles, or type `/account use work` or `/account limits work` directly.
+
+## Read the numbers
+
+Start with `codex account list` for a comparison. Use `codex account info work` to investigate one row or `codex account info` for the full set.
+
+![Detailed account report for work with quota windows, sample coverage, diagnostic results and retry delays](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/account-info.png)
+
+In this example, **124 of 125 turns succeeded** and **3 of 512 requests were overloaded**. One turn can make several requests, retry an overloaded request and still succeed.
+
+| Field                            | How to use it                                                                                                                                                                      |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Plan**                         | Shows the subscription reported by the service. A saved value is marked when live data is unavailable.                                                                             |
+| **Limits** and **Reset in**      | Check quota used and the next relevant reset. `codex account limits --all` shows the individual windows.                                                                           |
+| **Usage hour(day)**              | `0.3%(7.2%)` means an average of 0.3 percentage points of weekly quota per hour and 7.2 points consumed over the observed day. The detailed report shows the last hour separately. |
+| **Turn success**                 | Successful turns divided by recorded turns for this account. A successful retry on the same account takes precedence for that turn.                                                |
+| **WAV** and **Safety buffering** | See how often Astra’s separate audio check passed and how often the response confirmed the buffering header. These signals cannot identify the backend model.                      |
+| **Overloaded** and **Penalty**   | Check overloaded requests and any temporary exclusion. The detailed report shows suggested retry delays, including the median and 95th percentile.                                 |
+
+Weekly samples are collected about once a minute while the app-server runs. The average uses the observed part of the last 24 hours. You can start routing immediately. Check **Coverage** before comparing a new profile with an established one. `n/a` means there is no usable measurement yet.
+
+<details>
+<summary>Adjust health checks and credit use</summary>
+
+For eligible managed Astra profiles, the WAV check sends an independent empty audio request. After a successful check, active profiles are checked again in 15–25 minutes. Idle profiles wait until they’re used. A failed compatibility check or a missing previously confirmed safety-buffering marker can exclude the account for 12 hours.
+
+To change the defaults, edit `[account_routing]` in `~/.codex/config.toml` or the `config.toml` under your custom `CODEX_HOME`. Keep a single copy of that section.
+
+```toml
+[account_routing]
+wav_diagnostic = true
+overload_retry_threshold_seconds = 100
+overload_penalty_seconds = 3600
 ```
 
-Apply one banked reset to a specified profile with `codex account reset work`.
-The command applies immediately and selects the available credit that expires soonest;
-non-expiring credits are used last. Use `--credit-id CREDIT` to choose one explicitly,
-or `--json` for the outcome, windows reset, request identity and refreshed usage.
-
-If the response is uncertain, retry the same operation with
-`codex account reset work --credit-id CREDIT --request-id REQUEST`, using the
-identifiers printed by the original attempt. The replay reaches the service even
-when that credit has already been consumed; it does not select another credit.
-Confirmed resets and explicit no-op outcomes return zero. No credit, unsupported
-authentication, request failures and uncertain outcomes return nonzero. A refresh
-failure is reported separately and does not undo a confirmed reset.
-
-### Permit credit fallback per account
-
-`codex account list` shows remaining spendable credits and whether automatic credit
-use is enabled. Banked resets are separate and are never redeemed automatically.
-
-```sh
-codex account edit work --credit-usage enabled
-codex account edit work --credit-usage disabled
-```
-
-Credit use defaults to disabled. With automatic selection enabled, Codex first uses
-included allowance within the highest priority tier, then permitted credits in that
-tier, then lower priorities. Unknown peer allowance blocks that tier's credit
-fallback; a failed check is not proof of exhaustion. Available included allowance
-takes precedence again after a reset. Service spending restrictions still apply.
-
-This is a routing permission, not a backend spending cap: running turns keep their
-account lease, and explicit `--account` pins and manual mode are unchanged.
-Older binaries cannot read a registry while an enabled credit permission is saved;
-disable credit use with this version before returning to an older binary.
-
-### Inspect and maintain accounts
-
-| Command                                         | Purpose                                                           |
-| ----------------------------------------------- | ----------------------------------------------------------------- |
-| `codex account show work`                       | Show one profile's metadata.                                      |
-| `codex account limits work`                     | Fetch that account's service-reported limits.                     |
-| `codex account rename work office`              | Change its local alias.                                           |
-| `codex account edit work --note "Work account"` | Change a local note; `--clear-note` removes it.                   |
-| `codex account disable work`                    | Keep the profile but make it unavailable for selection.           |
-| `codex account enable work`                     | Make a disabled profile eligible again.                           |
-| `codex account remove work`                     | Remove the profile and its stored credentials after confirmation. |
-| `codex account doctor`                          | Diagnose registry and credential-storage problems.                |
-
-These are independent examples: after renaming an account, use its new alias. Removal can be rejected while a turn or process is using that profile. Use `--json` for structured account-command output, and consult each subcommand's `--help` before scripting mutations.
-
-### Manage existing accounts from an agent
-
-Running Codex agents have the native `account_management` tool. It supports
-`list`, `set_priority`, `set_all_priorities`, `rename`, `enable`, `disable`,
-`set_default`, `set_auto_selection` and `set_credit_usage`. Read `list` first and supply its
-`generation` as `expected_generation` when changing profiles. Automatic selection
-uses `mode: "enabled"` or `mode: "disabled"`; `set_credit_usage` uses the same modes plus an account reference. Rename uses `new_alias`.
-
-For live limits, call `list` with `refresh_service_usage: true` and follow
-`nextOffset` to inspect every account. Each `serviceUsage` includes service reset
-timestamps, `nextResetAt` and a readable `nextResetAtUtc`. The accompanying
-`serviceUsageBucketFields` identifies the compact bucket columns. Responses omit
-credentials, email, service/workspace identifiers and notes. Profile changes keep
-the running turn's credential lease; subsequent routing uses the saved changes.
-Login and profile removal remain in the owner-controlled account flows.
-
-### Manage accounts inside the terminal UI
-
-Enter these in the interactive Codex prompt, not your shell:
-
-```text
-/account
-/account use work
-/account add work
-/account edit work
-/account limits
-/account auto
-```
-
-`/account` opens the account list; the other forms open the corresponding action or view. Clients connected to an upstream server do not gain these capabilities just because the local executable is the fork.
-
-You can also ask the agent to list local account aliases, identify which profile handled the current turn, show available limits, or change priorities. The built-in `account_management` tool also supports renaming, enabling, disabling, selecting a default profile, and changing credit-use permission. Read its list first and use the returned registry generation for metadata changes. It does not add profiles, sign in, remove profiles, or reveal credentials, email, or service/workspace identifiers. Running turns retain their existing account lease.
-
-## Diagnose network failures
+Set `wav_diagnostic = false` to turn off the separate request. With these defaults, an overload advising a delay **over 100 seconds** excludes the profile for an hour.
 
-Codex Multi keeps model HTTP and WebSocket diagnostics in a separate private
-`network_diagnostics_1.sqlite` database beside its other SQLite state files
-(normally in `~/.codex`). Records have no automatic expiry or per-task row cap;
-ordinary debug-log pruning and runtime restarts do not remove them.
+Automatic credit fallback is off by default. `codex account edit work --credit-usage enabled` allows the router to spend credits once the included quota at that priority is exhausted. Run `codex account edit work --credit-usage disabled` to turn it off. Banked resets are separate. `codex account reset work` **spends one available reset immediately**.
 
-```sh
-codex debug network-errors --thread-id TASK_ID --limit 20
-codex debug network-errors --thread-id TASK_ID --before-id NEXT_BEFORE_ID
-codex debug network-errors --thread-id TASK_ID --include-context
-```
-
-The JSON report includes UTC Unix timestamps in milliseconds, task and turn IDs,
-available request/response IDs, HTTP statuses, provider error codes, WebSocket
-close codes and redacted reasons, retry schedules, fallback, and completion
-markers. `--since-ms` limits the time range; `nextBeforeId` continues an older page.
-The default view shows incidents; `--include-context` includes non-incident request
-and completion records matching the same filters. Incident queries use dedicated indexes, so a long
-successful run does not bury earlier failures or require scanning all its activity.
+</details>
 
-Large WebSocket requests upload complete context items in ordered batches before
-generating one response. The client targets 4 MiB per request; this is a batching
-choice, not the server's documented limit. If an item cannot fit intact or the
-server rejects preparation, Codex uses HTTP with the complete request. No images
-or conversation items are discarded. The ledger records request byte counts and
-batch preparation alongside recovery events.
+## Find out what a task used
 
-Request/response bodies, prompts, tool output, credentials, and arbitrary headers
-are excluded. Individual error/reason fields retain up to 8,192 characters, with
-an explicit truncation marker; metadata fields retain up to 512. Disk write
-failures are reported and retried without stopping model work. Queue overflow is
-reported immediately and counted in the next retained record. The ledger grows
-with network activity and is not uploaded automatically.
+In a chat with the built-in `usage_stats` tool, try either prompt.
 
-## Inspect local usage
+> Show this chat’s usage, including its subagents. Separate model requests, tool calls, active time and recorded waits. Flag missing data.
 
-Local accounting answers **what this fork observed on this machine**, not how much quota remains on OpenAI's service. Use `codex account limits` for service limits. The local collector does not reconstruct a complete usage history from before it was installed.
+> Compare coding and testing in this repository over the last 24 hours. Show cached input, uncached input, cache writes, output and estimated API cost by activity.
 
-### Read reports
+The local collector keeps counts and timing separate from chat history. Its accounting records exclude prompts, model replies and tool payloads. Reports cover work observed on this installation and flag missing measurements or prices. API-equivalent costs estimate what the measured tokens would cost at published API rates. Check your account for actual charges and quota.
 
-```sh
-codex usage summary
-codex usage repo
-codex usage chat THREAD_ID
-codex usage summary --account work --json
-codex usage repositories --json
-codex usage tools --limit 20
-codex usage activities --limit 20
-codex usage events --limit 20
-```
+## Works best with DevCoordinator
 
-Replace `THREAD_ID` with a real task/thread UUID. `repo` uses the repository in the current working directory; `repositories` lists identities known to the collector. `codex usage repo --identity-only --json` resolves the current stored repository identity without aggregating its history.
+Use [DevCoordinator2](https://github.com/holyglory/DevCoordinator2) alongside CodexMulti when several chats, worktrees or agents contribute to one project. CodexMulti records local usage. DevCoordinator connects those measurements to project tasks, tests and deployments. Account routing and local reports also work without DevCoordinator.
 
-Summary reports include model-token categories, tool and model operation counts, activities, timing, and coverage. Unknown or missing measurements are not zero. Provider-measured tokens and estimates remain distinct, and summed active time across concurrent agents is not the same as elapsed time.
+1. Follow the [DevCoordinator installation guide](https://github.com/holyglory/DevCoordinator2#installation) and [connect the CodexMulti usage source](https://github.com/holyglory/DevCoordinator2/blob/main/docs/codex-usage-consumer.md). The Console is a separate application.
+2. In the Console, choose a project and open **Codex Usage**. Pick a period and worktree scope, then select a model to inspect its token counts and pricing coverage.
+3. Open **Performance** to compare activities and assigned outcomes. Work without an explicit assignment stays unattributed. Use **Progress** to compare completed work with incoming tasks.
 
-Use `--since` and `--until` to select a time window with RFC3339 timestamps or Unix milliseconds; the start is inclusive and the end exclusive. For example:
+### Codex Usage
 
-```sh
-codex usage summary --since 2026-09-01T00:00:00Z --until 2026-09-02T00:00:00Z --json
-```
+In the sample day below, 97.2% of input tokens came from cache. The model ledger separates priced requests from usage with no known rate.
 
-This example selects one historical UTC day. Available filters and breakdowns depend on the subcommand; use `codex usage --help` and the relevant subcommand's `--help` for the supported combinations. Paginated lists accept `--limit` and the returned `--cursor` for the next page.
+![DevCoordinator Console showing a 24-hour work-phase chart, cache efficiency, requests and model costs](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/console-usage.png)
 
-### Read reports while working
+### Performance
 
-In the terminal UI:
+In this separate seven-day example, integration testing used 2.5 million tokens. Open **Exact values** to see the breakdown behind the rounded totals.
 
-```text
-/usage all
-/usage chat
-/usage repo
-/usage tools
-/usage activities
-/usage events
-```
+![DevCoordinator Console showing how coding and integration testing contribute to token use and estimated cost](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/console-performance.png)
 
-Use an explicit scope for the fork's local reports. The existing `/usage` service view and its `daily`, `weekly`, and `cumulative` variants are separate from local accounting.
+<details>
+<summary>See release progress and the work behind the forecast</summary>
 
-In a model-routed chat, ask for a local usage report or send `/usage all`, `/usage chat`, or `/usage repo`. These use the built-in `usage_stats` tool rather than a terminal slash-command dispatcher. For a combined parent-and-subagent view, ask:
+![DevCoordinator Console showing daily tasks completed and created, forecast confidence and open release work](https://raw.githubusercontent.com/holyglory/codex/0bc4d0efcc09dd17ea37c5c431a936ebcb4fbdba/.github/readme/console-progress.png)
 
-> Summarize this task's local usage, including delegated agents, active time, waiting time, and any missing measurements.
+</details>
 
-The tool's `task_tree_summary` report accepts `root_thread_id="current"` and `include_descendants=true`. Agent activity declarations and explicit classification corrections are recorded through `usage_activity`; neither tool needs conversation content to produce the accounting report.
+## Troubleshooting
 
-### Export and diagnose
+| Symptom                                       | First check                                                                                                                                               |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A chat still uses a lower-priority profile    | Check `codex account info` for existing assignments, running turns and penalties. Check `codex account auto status` and whether the invocation is pinned. |
+| A profile is unavailable                      | Run `codex account doctor` and `codex account limits work`. An unknown limit is different from zero usage.                                                |
+| You want to pause one account                 | Run `codex account disable work`. Restore it with `codex account enable work`.                                                                            |
+| You want to delete a profile                  | `codex account remove work` asks for confirmation, lets current work finish and removes the local credentials.                                            |
+| An installation is missing its native package | Reinstall with `npm install -g --include=optional @holyglory/codex@latest` in the environment where you run it.                                           |
 
-```sh
-codex usage export --format jsonl --output usage-report.jsonl
-codex usage doctor
-```
+For scripts, use `codex account list --json` or `codex account info work --json`. Review the output for account and chat identifiers before sharing it.
 
-CLI exports support `jsonl` and `csv`, write a new file, and do not overwrite an existing file. `codex usage details --help` exposes the detailed record families; `codex usage classify --help` and `codex usage repo --help` describe classification corrections and repository identity maintenance.
+[CodexMulti on npm](https://www.npmjs.com/package/@holyglory/codex) · [Source and release tags](https://github.com/holyglory/codex/tags) · [Apache 2.0 license](https://github.com/holyglory/codex/blob/main/LICENSE) · [Notices](https://github.com/holyglory/codex/blob/main/NOTICE)
 
-The accounting database is stored at `CODEX_HOME/usage/usage.sqlite3`. Its records and exports exclude prompts, responses, source code, shell commands, tool payloads, credentials, raw filesystem paths, and repository remotes. This **content-free guarantee applies to the accounting store**, not to all Codex session files or to the metadata displayed by account-management commands.
-
-Accounting failures are reported as collection gaps and do not cancel model or tool work. A report with incomplete coverage is not a complete measurement.
-
-## Project reviews and delivery deadlines
-
-DevCoordinator2 owns project outcomes, review schedules, delivery deadlines, and
-completion receipts. Configure those policies through its supported review and
-planning commands. CodexMulti supplies generic durable alarms and event waits;
-acknowledging an alarm does not complete a review or a delivery.
-
-The agent's `await_work` tool waits for real event publishers without asking the
-model to poll. An event integration must already be connected to the app-server;
-naming a source does not create that connection. Use the exact operation labels
-and last observed sequence, or the provider's supported blocking wait when event
-delivery is unavailable. A deadline or disconnected publisher is not success.
-
-Alarms normally arrive during running user work. Waking an inactive task requires
-explicit user permission, and Stop suspends that permission. Registration alone
-does not authorize background model work.
-
-## Continue tasks on events or heartbeats
-
-**Experimental, opt-in.** A subscription belongs to an existing persistent task and can match an event source/type, a periodic heartbeat, or both. Registration defaults to delivery during running user work. Starting an inactive task requires explicit background-wake permission; that turn consumes usage.
-
-Enable the feature in the Codex home used by your server:
-
-```sh
-codex features enable event_subscriptions
-```
-
-Keep a fork app-server running. If you already use its local daemon, restart it to load the feature:
-
-```sh
-codex app-server daemon restart
-```
-
-If no persistent server is configured, see `codex app-server daemon --help` and the [app-server guide](codex-rs/app-server/README.md) first. Subscription commands require a persistent local daemon or an explicitly configured authenticated remote endpoint; they do not leave a short-lived embedded server running for future deadlines.
-
-For a real task UUID, subscribe to build completion and also check every 15 minutes:
-
-```sh
-codex subscriptions create --thread THREAD_ID --source build --event-type completed --label branch=main --heartbeat-seconds 900
-codex subscriptions list --thread THREAD_ID
-```
-
-Inspect wake permissions and pending alarms with:
-
-```sh
-codex subscriptions wake-policy --thread THREAD_ID
-```
-
-Only following an explicit user request, use the returned revision to allow a
-particular subscription to wake an inactive task:
-
-```sh
-codex subscriptions wake-policy --thread THREAD_ID --subscription SUBSCRIPTION_ID --policy allow-background --expected-revision REVISION --authorization-ref USER_REQUEST
-```
-
-Omit `--subscription` for a task-wide grant. Project alarms can instead use
-`--project PROJECT_ID --target TARGET` for one delivery target, or
-`--project PROJECT_ID --review` for its review timer. Specific policies take
-precedence over the task-wide policy. `--policy running-only` restricts a scope
-to running user work. Ordinary clock registration and standing review/delivery
-cadences do not authorize background grants.
-
-Stop suspends existing grants until the user resumes work. Fresh permission while
-stopped enables its requested scope. Handling one permitted alarm keeps unrelated
-stopped work and alarms deferred. Pending alarms and permissions survive restart;
-missed intervals coalesce, and obsolete or already delivered alarms are retired.
-
-Your build integration must publish an event after the build actually completes; creating a subscription does not connect a build service automatically:
-
-```sh
-codex subscriptions publish --source build --event-type completed --sequence 42 --label branch=main
-```
-
-`42` is an example sequence number. Publishers must advance the source sequence for subsequent events; duplicate and out-of-order sequences are ignored for each subscription. Use the same matching source, event type, and labels as the subscription.
-
-For a heartbeat-only subscription, omit `--source`, `--event-type`, and `--label`. To request an immediate continuation or cancel future wakes, substitute an ID returned by `subscriptions list`:
-
-```sh
-codex subscriptions trigger --id SUBSCRIPTION_ID
-codex subscriptions cancel --id SUBSCRIPTION_ID
-```
-
-Due alarms are combined and join running user work at a safe input boundary.
-An explicit `trigger` authorizes immediate handling of the selected subscriptions;
-Stop cancels pending immediate triggers while preserving timed/event alarms.
-Event ingress uses the existing app-server connection and bounded typed metadata.
-See the [generated app-server API schemas](codex-rs/app-server-protocol/schema) for event subscription request and response types used by remote integrations.
-
-## Update Codex Multi
-
-### Published npm installation
-
-Use the fork's package name explicitly:
-
-```sh
-npm view @holyglory/codex version
-npm install -g @holyglory/codex@latest
-codex --version
-```
-
-Close and relaunch running CLI sessions after updating. An already running app-server also needs to be restarted through the mechanism that owns it; changing files on disk does not replace a process already in memory.
-
-Published fork builds also support `codex update` for recognized package-manager installations and target `@holyglory/codex@latest`, not `@openai/codex`. For an older fork build whose updater predates that behavior, use the explicit npm command above. Homebrew, standalone, and manually deployed builds do not have a fork-hosted automatic update path; update them through their original delivery method or switch to npm.
-
-To install a particular published version instead of the current npm release:
-
-```sh
-npm view @holyglory/codex dist-tags --json
-npm view @holyglory/codex versions --json
-npm install -g @holyglory/codex@VERSION
-```
-
-Replace `VERSION` with a published launcher version, not a platform-suffixed package version. npm's `latest` tag is the release channel; a newer source commit or successful candidate workflow does not by itself mean a new package has been published.
-
-### Development checkout
-
-If you want to change the fork rather than use the packaged release:
-
-```sh
-git clone https://github.com/holyglory/codex.git
-cd codex/codex-rs
-cargo build --locked --bin codex
-cargo run --locked --bin codex -- --help
-```
-
-Install Rust through rustup and your platform's native build prerequisites first. Use the toolchain pinned in `codex-rs/rust-toolchain.toml`; the build may download additional native dependencies. This creates a development build, not a global installation or a complete distributable package. See the [package assembly guide](scripts/codex_package/README.md) when packaging companion executables and resources.
-
-To update a clean checkout, run `git pull --ff-only` from its repository directory, then rebuild with the same commands. If the pull refuses because of local changes or divergence, preserve and reconcile those changes; do not reset them just to follow an update recipe. Rebuilding a checkout does not update an npm installation.
-
-## Clients and further reference
-
-- **[App-server API and examples](codex-rs/app-server/README.md):** compatible clients must detect `multiAccount`, `localUsageAccounting`, and, when enabled, `eventSubscriptions` in the initialization response and opt in to the experimental extension APIs.
-- **[Upstream Codex documentation](https://developers.openai.com/codex):** reference for shared coding, configuration, authentication, and tool workflows. Its installation instructions target standard OpenAI Codex, not this fork.
-- **[Contributing](docs/contributing.md):** development guidance; also read the applicable `AGENTS.md` instructions before changing code.
-- **[Issues](https://github.com/holyglory/codex/issues):** report problems with this distribution here.
-
-Installing this package does not add a graphical multi-account manager to the unmodified OpenAI desktop app or IDE extension. Fork-specific behavior depends on the connected server and what that client exposes.
-
-Licensed under [Apache-2.0](LICENSE), with upstream and bundled-component notices in [NOTICE](NOTICE).
+CodexMulti is an independent fork of [OpenAI Codex](https://github.com/openai/codex).
